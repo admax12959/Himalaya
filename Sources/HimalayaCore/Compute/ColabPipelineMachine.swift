@@ -39,6 +39,7 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
     case preflightRejected
     case allocationRefused
     case allocationExhausted
+    case driveMountTimedOut
     case bootstrapFailed
     case exposeFailed
     case stopUnverified(endpoint: String)
@@ -47,10 +48,12 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
 /// Explicit 14-state `Sendable` finite state machine governing the entire Colab Pipeline stage lifecycle.
 ///
 /// Key formal invariants (mirrored in `specs/HimalayaMachines.tla` `CombinedColabSpec` and verified by BFS):
-/// 1. **Anti-double-open**: `.startNewRun` is accepted ONLY from `.idle`, `.sessionLost`, or `.failed`;
-///    `.startReattach` is accepted ONLY from `.idle`. Active/starting/running/receipt states NEVER emit `.allocateSession`.
+/// 1. **Anti-double-open**: `.startNewRun` and `.startReattach` are accepted ONLY when `!state.isBusy`
+///    (`.idle`, `.sessionLost`, or `.failed`). Active/starting/running/receipt states NEVER emit `.allocateSession`.
 /// 2. **Monotonic `runID` linearizability**: Every launch, reattach, wind-down, cancel, or loss allocates a
 ///    strictly increasing `runID`; any async completion carrying a mismatched `runID` is dropped as a strict no-op (`[]`).
+///    Any `.allocationSucceeded` that does not match an active `.allocating(runID, _)` state and carries a distinct
+///    non-empty `endpoint != activeEndpoint` immediately emits `.releaseRejectedEndpoint` without mutating state.
 /// 3. **Cancel-reattach vs cancel-new separation**: Canceling `.reattaching` enters
 ///    `.canceling(_, kind: .reattachDetachment)` and NEVER emits `.stopAndVerifySession` or `.unassignEndpoint`;
 ///    completion restores the remote session to the external list with `costCU == 0`.
@@ -59,8 +62,8 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
 /// 5. **Ready hitstop preemption**: Triggering `.tunnelDropped` during `.ready(_, _, readyConfirmationActive: true)`
 ///    transitions to `.recoveringTunnel`, clears `isReadyConfirmationActive`, and emits `.clearReadyConfirmation`.
 /// 6. **Zero-orphan billing**: Once a GPU is allocated (`isBilling == true`), the machine NEVER transitions to
-///    `.idle`, `.receipt`, or `.failed` without verified teardown (or explicit `.stopUnverified` / `.sessionLost` /
-///    non-destructive `.reattachDetachment` surfacing).
+///    `.idle`, `.receipt`, or `.failed` without verified teardown (or explicit `.stopUnverified` / `.sessionLost`
+///    with external banner surfacing / non-destructive `.reattachDetachment` surfacing).
 public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public static let maxAllocationAttempts: Int = 3
     public static let maxTunnelReconnectAttempts: Int = 5
@@ -70,8 +73,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case idle
         case preflight(runID: UInt64)
         case allocating(runID: UInt64, attempt: Int)
-        case mountingDrive(runID: UInt64, endpoint: String)
-        case bootstrapping(runID: UInt64, endpoint: String)
+        case mountingDrive(runID: UInt64, endpoint: String, afterBootstrap: Bool = false)
+        case bootstrapping(runID: UInt64, endpoint: String, pendingDriveMount: Bool = false)
         case exposing(runID: UInt64, endpoint: String)
         case ready(runID: UInt64, endpoint: String, readyConfirmationActive: Bool)
         case recoveringTunnel(runID: UInt64, endpoint: String, attempt: Int)
@@ -86,8 +89,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch self {
             case .preflight(let runID),
                  .allocating(let runID, _),
-                 .mountingDrive(let runID, _),
-                 .bootstrapping(let runID, _),
+                 .mountingDrive(let runID, _, _),
+                 .bootstrapping(let runID, _, _),
                  .exposing(let runID, _),
                  .ready(let runID, _, _),
                  .recoveringTunnel(let runID, _, _),
@@ -102,8 +105,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         public var activeEndpoint: String? {
             switch self {
-            case .mountingDrive(_, let endpoint),
-                 .bootstrapping(_, let endpoint),
+            case .mountingDrive(_, let endpoint, _),
+                 .bootstrapping(_, let endpoint, _),
                  .exposing(_, let endpoint),
                  .ready(_, let endpoint, _),
                  .recoveringTunnel(_, let endpoint, _),
@@ -149,12 +152,19 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var isStarting: Bool {
             switch self {
             case .preflight, .allocating, .mountingDrive, .bootstrapping,
-                 .exposing, .reattaching, .canceling:
+                 .exposing, .reattaching:
                 return true
-            case .idle, .ready, .recoveringTunnel, .windingDown,
+            case .idle, .ready, .recoveringTunnel, .windingDown, .canceling,
                  .receipt, .sessionLost, .failed:
                 return false
             }
+        }
+
+        public var isCanceling: Bool {
+            if case .canceling = self {
+                return true
+            }
+            return false
         }
 
         public var isRunning: Bool {
@@ -193,7 +203,12 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case preflightFailed(runID: UInt64)
 
         case allocationInsufficientVRAM(runID: UInt64, rejectedEndpoint: String)
-        case allocationSucceeded(runID: UInt64, endpoint: String, requiresDriveMount: Bool)
+        case allocationSucceeded(
+            runID: UInt64,
+            endpoint: String,
+            requiresDriveMount: Bool,
+            deferDriveMountAfterBootstrap: Bool = false
+        )
         case allocationFailed(runID: UInt64)
 
         case driveMountVerified(runID: UInt64)
@@ -212,7 +227,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case readyConfirmationElapsed(runID: UInt64)
         case tunnelDropped(runID: UInt64, manual: Bool)
         case tunnelRecovered(runID: UInt64)
-        case tunnelReconnectFailed(runID: UInt64, isNotFound404: Bool)
+        case tunnelReconnectFailed(runID: UInt64, isNotFound404: Bool, costCU: Double = 0.0)
         case proxyGuardBlockedAssign(runID: UInt64, costCU: Double)
         case remoteSessionLost404(runID: UInt64, costCU: Double)
 
@@ -270,6 +285,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public var activeEndpoint: String? { state.activeEndpoint }
     public var isBilling: Bool { state.isBilling }
     public var isStarting: Bool { state.isStarting }
+    public var isCanceling: Bool { state.isCanceling }
     public var isRunning: Bool { state.isRunning }
     public var isBusy: Bool { state.isBusy }
     public var isReadyConfirmationActive: Bool { state.isReadyConfirmationActive }
@@ -282,16 +298,40 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
+    private static func sanitizedCost(_ value: Double) -> Double {
+        value.isFinite ? max(0.0, value) : 0.0
+    }
+
+    private static func trimmedEndpoint(_ raw: String) -> String {
+        var sub = raw[...]
+        while let first = sub.first, first.isWhitespace {
+            sub = sub.dropFirst()
+        }
+        while let last = sub.last, last.isWhitespace {
+            sub = sub.dropLast()
+        }
+        return String(sub)
+    }
+
     public mutating func transition(_ event: Event) -> [Effect] {
-        // Anti-orphan-billing guard: if a stale `.allocationSucceeded` lands after `.allocating`
-        // was canceled/superseded, preserve state linearizability (state unchanged) while immediately
-        // releasing the late-allocated remote endpoint so it never leaks undetected billing.
-        if case .allocationSucceeded(let runID, let endpoint, _) = event,
-           !endpoint.isEmpty,
-           runID != state.activeRunID,
-           endpoint != state.activeEndpoint {
-            return [.releaseRejectedEndpoint(endpoint: endpoint)]
+        // Anti-orphan-billing guard: if ANY `.allocationSucceeded` lands when the machine is NOT
+        // currently in a matching `.allocating(runID, _)` state (whether stale runID OR duplicate
+        // same-runID after advancing to mountingDrive/bootstrapping/exposing/ready), preserve state
+        // linearizability while immediately releasing any distinct non-empty late-allocated endpoint.
+        if case .allocationSucceeded(let runID, let endpoint, _, _) = event {
+            let isMatchingAllocating: Bool
+            if case .allocating(let activeID, _) = state, runID == activeID {
+                isMatchingAllocating = true
+            } else {
+                isMatchingAllocating = false
+            }
+            if !isMatchingAllocating {
+                let normalizedEndpoint = Self.trimmedEndpoint(endpoint)
+                if !normalizedEndpoint.isEmpty, normalizedEndpoint != state.activeEndpoint {
+                    return [.releaseRejectedEndpoint(endpoint: normalizedEndpoint)]
+                }
+                return []
+            }
         }
 
         switch (state, event) {
@@ -303,11 +343,14 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             state = .preflight(runID: runID)
             return [.runPreflight(runID: runID)]
 
-        case (.idle, .startReattach(let endpoint, let origin)):
-            guard !endpoint.isEmpty else { return [] }
+        case (.idle, .startReattach(let endpoint, let origin)),
+             (.sessionLost, .startReattach(let endpoint, let origin)),
+             (.failed, .startReattach(let endpoint, let origin)):
+            let normalizedEndpoint = Self.trimmedEndpoint(endpoint)
+            guard !normalizedEndpoint.isEmpty else { return [] }
             let runID = allocateRunID()
-            state = .reattaching(runID: runID, endpoint: endpoint, origin: origin)
-            return [.reattachTunnel(runID: runID, endpoint: endpoint, origin: origin)]
+            state = .reattaching(runID: runID, endpoint: normalizedEndpoint, origin: origin)
+            return [.reattachTunnel(runID: runID, endpoint: normalizedEndpoint, origin: origin)]
 
         // MARK: Preflight
         case (.preflight(let activeID), .preflightPassed(let runID)):
@@ -328,29 +371,61 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         // MARK: Allocating
         case (.allocating(let activeID, let attempt), .allocationInsufficientVRAM(let runID, let rejectedEndpoint)):
             guard runID == activeID else { return [] }
+            let normalizedEndpoint = Self.trimmedEndpoint(rejectedEndpoint)
             if attempt < Self.maxAllocationAttempts {
                 let nextAttempt = attempt + 1
                 state = .allocating(runID: activeID, attempt: nextAttempt)
                 return [
                     .releaseRejectedEndpointAndRetryAllocate(
                         runID: activeID,
-                        rejectedEndpoint: rejectedEndpoint,
+                        rejectedEndpoint: normalizedEndpoint,
                         nextAttempt: nextAttempt
                     )
                 ]
             } else {
-                state = .failed(reason: .allocationExhausted)
-                return [.releaseRejectedEndpoint(endpoint: rejectedEndpoint)]
+                // Anti-orphan-billing (Invariant 6): the 3rd rejected 40GB VM is already billed on Colab,
+                // so route through verified teardown in `.canceling(.newRunBilled)` before surfacing `.allocationExhausted`.
+                guard !normalizedEndpoint.isEmpty else {
+                    state = .failed(reason: .allocationExhausted)
+                    return []
+                }
+                let cancelRunID = allocateRunID()
+                state = .canceling(
+                    runID: cancelRunID,
+                    kind: .newRunBilled(endpoint: normalizedEndpoint, failureAfterCleanup: .allocationExhausted)
+                )
+                return [
+                    .lockTunnelClosed(endpoint: normalizedEndpoint),
+                    .stopAndVerifySession(
+                        runID: cancelRunID,
+                        endpoint: normalizedEndpoint,
+                        saveToDrive: false,
+                        reason: .errorCleanup
+                    )
+                ]
             }
 
-        case (.allocating(let activeID, _), .allocationSucceeded(let runID, let endpoint, let requiresDriveMount)):
-            guard runID == activeID, !endpoint.isEmpty else { return [] }
-            if requiresDriveMount {
-                state = .mountingDrive(runID: activeID, endpoint: endpoint)
-                return [.startDriveMount(runID: activeID, endpoint: endpoint)]
+        case (.allocating(let activeID, _), .allocationSucceeded(let runID, let endpoint, let requiresDriveMount, let deferDriveMountAfterBootstrap)):
+            guard runID == activeID else { return [] }
+            let normalizedEndpoint = Self.trimmedEndpoint(endpoint)
+            guard !normalizedEndpoint.isEmpty else {
+                // Fail-closed rather than remaining stuck in `.allocating` on an empty endpoint payload.
+                state = .failed(reason: .allocationRefused)
+                return []
+            }
+            if requiresDriveMount && !deferDriveMountAfterBootstrap {
+                // `.comfyui`: mount Drive before starting workload so `--output-directory` exists before launch.
+                state = .mountingDrive(runID: activeID, endpoint: normalizedEndpoint, afterBootstrap: false)
+                return [.startDriveMount(runID: activeID, endpoint: normalizedEndpoint)]
             } else {
-                state = .bootstrapping(runID: activeID, endpoint: endpoint)
-                return [.startBootstrapWorkload(runID: activeID, endpoint: endpoint)]
+                // `.llm` / `.notebook` with Drive: start bootstrapping immediately (0s GPU idle wait),
+                // then mount Drive once bootstrap finishes and the single Jupyter kernel is completely idle.
+                state = .bootstrapping(
+                    runID: activeID,
+                    endpoint: normalizedEndpoint,
+                    pendingDriveMount: requiresDriveMount && deferDriveMountAfterBootstrap
+                )
+                return [.startBootstrapWorkload(runID: activeID, endpoint: normalizedEndpoint)]
             }
 
         case (.allocating(let activeID, _), .allocationFailed(let runID)):
@@ -365,14 +440,35 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             return [.abortAllocationAndReconcile(runID: cancelRunID)]
 
         // MARK: Mounting Drive
-        case (.mountingDrive(let activeID, let endpoint), .driveMountVerified(let runID)),
-             (.mountingDrive(let activeID, let endpoint), .driveMountSkipped(let runID)):
+        case (.mountingDrive(let activeID, let endpoint, let afterBootstrap), .driveMountVerified(let runID)),
+             (.mountingDrive(let activeID, let endpoint, let afterBootstrap), .driveMountSkipped(let runID)):
             guard runID == activeID else { return [] }
-            state = .bootstrapping(runID: activeID, endpoint: endpoint)
-            return [.startBootstrapWorkload(runID: activeID, endpoint: endpoint)]
+            if afterBootstrap {
+                state = .exposing(runID: activeID, endpoint: endpoint)
+                return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            } else {
+                state = .bootstrapping(runID: activeID, endpoint: endpoint, pendingDriveMount: false)
+                return [.startBootstrapWorkload(runID: activeID, endpoint: endpoint)]
+            }
 
-        case (.mountingDrive(let activeID, let endpoint), .driveMountTimedOut(let runID)):
+        case (.mountingDrive(let activeID, let endpoint, _), .driveMountTimedOut(let runID)):
             guard runID == activeID else { return [] }
+            let cancelRunID = allocateRunID()
+            state = .canceling(
+                runID: cancelRunID,
+                kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: .driveMountTimedOut)
+            )
+            return [
+                .lockTunnelClosed(endpoint: endpoint),
+                .stopAndVerifySession(
+                    runID: cancelRunID,
+                    endpoint: endpoint,
+                    saveToDrive: false,
+                    reason: .errorCleanup
+                )
+            ]
+
+        case (.mountingDrive(_, let endpoint, _), .requestCancel):
             let cancelRunID = allocateRunID()
             state = .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: nil))
             return [
@@ -385,35 +481,39 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.mountingDrive(_, let endpoint), .requestCancel):
-            let cancelRunID = allocateRunID()
-            state = .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: nil))
-            return [
-                .lockTunnelClosed(endpoint: endpoint),
-                .stopAndVerifySession(
-                    runID: cancelRunID,
-                    endpoint: endpoint,
-                    saveToDrive: false,
-                    reason: .manualStop
-                )
-            ]
-
-        case (.mountingDrive(let activeID, let endpoint), .remoteSessionLost404(let runID, let costCU)):
+        case (.mountingDrive(let activeID, let endpoint, _), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
+            ]
+
+        case (.mountingDrive(let activeID, let endpoint, _), .proxyGuardBlockedAssign(let runID, let costCU)):
+            guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
+            _ = allocateRunID()
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
+            return [
+                .lockTunnelClosed(endpoint: endpoint),
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             ]
 
         // MARK: Bootstrapping
-        case (.bootstrapping(let activeID, let endpoint), .bootstrapSucceeded(let runID)):
+        case (.bootstrapping(let activeID, let endpoint, let pendingDriveMount), .bootstrapSucceeded(let runID)):
             guard runID == activeID else { return [] }
-            state = .exposing(runID: activeID, endpoint: endpoint)
-            return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            if pendingDriveMount {
+                state = .mountingDrive(runID: activeID, endpoint: endpoint, afterBootstrap: true)
+                return [.startDriveMount(runID: activeID, endpoint: endpoint)]
+            } else {
+                state = .exposing(runID: activeID, endpoint: endpoint)
+                return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            }
 
-        case (.bootstrapping(let activeID, let endpoint), .bootstrapFailed(let runID)):
+        case (.bootstrapping(let activeID, let endpoint, _), .bootstrapFailed(let runID)):
             guard runID == activeID else { return [] }
             // Anti-orphan-billing: a billed VM MUST be unassigned and verified before entering `.failed`.
             let cancelRunID = allocateRunID()
@@ -431,7 +531,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.bootstrapping(_, let endpoint), .requestCancel):
+        case (.bootstrapping(_, let endpoint, _), .requestCancel):
             let cancelRunID = allocateRunID()
             state = .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: nil))
             return [
@@ -444,13 +544,25 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.bootstrapping(let activeID, let endpoint), .remoteSessionLost404(let runID, let costCU)):
+        case (.bootstrapping(let activeID, let endpoint, _), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
+            ]
+
+        case (.bootstrapping(let activeID, let endpoint, _), .proxyGuardBlockedAssign(let runID, let costCU)):
+            guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
+            _ = allocateRunID()
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
+            return [
+                .lockTunnelClosed(endpoint: endpoint),
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             ]
 
         // MARK: Exposing
@@ -492,11 +604,41 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         case (.exposing(let activeID, let endpoint), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
+            ]
+
+        case (.exposing(let activeID, let endpoint), .proxyGuardBlockedAssign(let runID, let costCU)):
+            guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
+            _ = allocateRunID()
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
+            return [
+                .lockTunnelClosed(endpoint: endpoint),
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
+            ]
+
+        case (.exposing(let activeID, let endpoint), .tunnelReconnectFailed(let runID, let isNotFound404, let costCU)):
+            guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
+            _ = allocateRunID()
+            if isNotFound404 {
+                state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
+                return [
+                    .lockTunnelClosed(endpoint: endpoint),
+                    .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
+                ]
+            }
+            state = .sessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: cost)
+            return [
+                .lockTunnelClosed(endpoint: endpoint),
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: cost)
             ]
 
         // MARK: Reattaching (NEVER allocates, NEVER unassigns on cancel)
@@ -517,10 +659,13 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             _ = allocateRunID()
             if isNotFound404 {
                 state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
-                return [
-                    .lockTunnelClosed(endpoint: endpoint),
-                    .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
-                ]
+                var effects: [Effect] = [.lockTunnelClosed(endpoint: endpoint)]
+                if origin == .externalTakeover {
+                    // Remove dead 404 row from the external billing banner so `.attaching` lock is immediately released.
+                    effects.append(.markExternalSessionTakenOver(endpoint: endpoint))
+                }
+                effects.append(.recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0))
+                return effects
             } else {
                 state = .idle
                 return [
@@ -529,13 +674,28 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 ]
             }
 
-        case (.reattaching(let activeID, let endpoint, _), .remoteSessionLost404(let runID, _)):
+        case (.reattaching(let activeID, let endpoint, let origin), .remoteSessionLost404(let runID, _)):
             guard runID == activeID else { return [] }
             _ = allocateRunID()
             state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
+            var effects: [Effect] = [.lockTunnelClosed(endpoint: endpoint)]
+            if origin == .externalTakeover {
+                // Remove dead 404 row from the external billing banner so `.attaching` lock is immediately released.
+                effects.append(.markExternalSessionTakenOver(endpoint: endpoint))
+            }
+            effects.append(.recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0))
+            return effects
+
+        case (.reattaching(let activeID, let endpoint, let origin), .proxyGuardBlockedAssign(let runID, let costCU)):
+            guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
+            _ = allocateRunID()
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
+            // Remote VM is still alive on Colab; release `.attaching` (externalTakeover) or surface (appRestartRecovery).
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: origin, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             ]
 
         case (.reattaching(_, let endpoint, let origin), .requestCancel):
@@ -571,22 +731,25 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         case (.ready(let activeID, let endpoint, let hadConfirmation), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             var effects: [Effect] = []
             if hadConfirmation { effects.append(.clearReadyConfirmation) }
             effects.append(.lockTunnelClosed(endpoint: endpoint))
-            effects.append(.recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU)))
+            effects.append(.recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost))
             return effects
 
         case (.ready(let activeID, let endpoint, let hadConfirmation), .proxyGuardBlockedAssign(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             var effects: [Effect] = []
             if hadConfirmation { effects.append(.clearReadyConfirmation) }
             effects.append(.lockTunnelClosed(endpoint: endpoint))
-            effects.append(.recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: max(0.0, costCU)))
+            effects.append(.restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0))
+            effects.append(.recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost))
             return effects
 
         case (.ready(_, let endpoint, let hadConfirmation), .requestWindDown(let reason, let saveToDrive)):
@@ -611,22 +774,26 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             state = .ready(runID: activeID, endpoint: endpoint, readyConfirmationActive: false)
             return []
 
-        case (.recoveringTunnel(let activeID, let endpoint, let attempt), .tunnelReconnectFailed(let runID, let isNotFound404)):
+        case (.recoveringTunnel(let activeID, let endpoint, let attempt), .tunnelReconnectFailed(let runID, let isNotFound404, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             if isNotFound404 {
                 _ = allocateRunID()
-                state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
+                state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
                 return [
                     .lockTunnelClosed(endpoint: endpoint),
-                    .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: 0.0)
+                    .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
                 ]
             }
             if attempt >= Self.maxTunnelReconnectAttempts {
                 _ = allocateRunID()
-                state = .sessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: 0.0)
+                state = .sessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: cost)
+                // Remote VM may still be alive & billing after local SSH reconnect exhaustion; surface it
+                // into the external billing banner so it is never silently orphaned.
                 return [
                     .lockTunnelClosed(endpoint: endpoint),
-                    .recordSessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: 0.0)
+                    .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                    .recordSessionLost(endpoint: endpoint, reason: .tunnelReconnectExhausted, costCU: cost)
                 ]
             }
             let nextAttempt = attempt + 1
@@ -635,20 +802,23 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         case (.recoveringTunnel(let activeID, let endpoint, _), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: max(0.0, costCU))
+                .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             ]
 
         case (.recoveringTunnel(let activeID, let endpoint, _), .proxyGuardBlockedAssign(let runID, let costCU)):
             guard runID == activeID else { return [] }
+            let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
-            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: max(0.0, costCU))
+            state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             return [
                 .lockTunnelClosed(endpoint: endpoint),
-                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: max(0.0, costCU))
+                .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: .appRestartRecovery, costCU: 0.0),
+                .recordSessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign, costCU: cost)
             ]
 
         case (.recoveringTunnel(_, let endpoint, _), .requestWindDown(let reason, let saveToDrive)):
@@ -670,7 +840,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             state = .receipt(
                 endpoint: endpoint,
                 durationSeconds: max(0, durationSeconds),
-                costCU: max(0.0, costCU),
+                costCU: Self.sanitizedCost(costCU),
                 savedToDrive: saveToDrive
             )
             return [.scheduleReceiptHitstop(durationMs: Self.receiptHitstopMs)]
@@ -709,10 +879,28 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 ]
             }
 
-        case (.canceling(let activeID, .newRunBilled(let endpoint, _)), .cancelUnverified(let runID)):
+        case (.canceling(let activeID, let kind), .cancelUnverified(let runID)):
             guard runID == activeID else { return [] }
-            state = .failed(reason: .stopUnverified(endpoint: endpoint))
-            return []
+            switch kind {
+            case .newRunBilled(let endpoint, _):
+                state = .failed(reason: .stopUnverified(endpoint: endpoint))
+                return []
+
+            case .inFlightAllocation:
+                state = .failed(reason: .stopUnverified(endpoint: ""))
+                return []
+
+            case .newRunPreBilling:
+                state = .idle
+                return []
+
+            case .reattachDetachment(let endpoint, let origin):
+                // Never unassign remote VM on reattach cancel; restore external visibility and clear `.attaching`.
+                state = .idle
+                return [
+                    .restoreExternalSessionAfterDetach(endpoint: endpoint, origin: origin, costCU: 0.0)
+                ]
+            }
 
         // MARK: Receipt, SessionLost, Failed -> Idle
         case (.receipt, .receiptDismissed),

@@ -137,6 +137,39 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
         self.supportsReasoning = supportsReasoning
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case endpointID
+        case baseURLRoot
+        case openAIBaseURL
+        case modelAlias
+        case modelDisplayName
+        case contextWindow
+        case maxTokens
+        case supportsReasoning
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let endpointID = try container.decode(String.self, forKey: .endpointID)
+        let baseURLRoot = try container.decode(String.self, forKey: .baseURLRoot)
+        let openAIBaseURL = try container.decode(String.self, forKey: .openAIBaseURL)
+        let modelAlias = try container.decode(String.self, forKey: .modelAlias)
+        let modelDisplayName = try container.decode(String.self, forKey: .modelDisplayName)
+        let contextWindow = try container.decode(Int.self, forKey: .contextWindow)
+        let maxTokens = try container.decode(Int.self, forKey: .maxTokens)
+        let supportsReasoning = try container.decode(Bool.self, forKey: .supportsReasoning)
+        self.init(
+            endpointID: endpointID,
+            baseURLRoot: baseURLRoot,
+            openAIBaseURL: openAIBaseURL,
+            modelAlias: modelAlias,
+            modelDisplayName: modelDisplayName,
+            contextWindow: contextWindow,
+            maxTokens: maxTokens,
+            supportsReasoning: supportsReasoning
+        )
+    }
+
     /// Generates a deterministic, URL/TOML/CLI-safe clean model alias (e.g. `himalaya-qwen3-32b`).
     public static func makeModelAlias(modelID: String, customModelRepoID: String?) -> String {
         let rawBase: String
@@ -156,8 +189,8 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
 
     /// VRAM-adaptive `llama-server -c` context window:
     /// - `< 20 GB` (T4): `16384`
-    /// - `20..<40 GB` (L4): `32768`
-    /// - `>= 40 GB` (A100 / H100 / G4): `65536`
+    /// - `20..<38 GB` (L4): `32768`
+    /// - `>= 38 GB` (A100 40GB ECC ~39.59 GiB / A100 80GB / H100 / G4): `65536`
     public static func recommendedContextWindow(
         measuredVRAMGB: Double?,
         accelerator: ColabAccelerator
@@ -171,7 +204,7 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
         if effectiveVRAMGB < 20.0 {
             return 16_384
         }
-        if effectiveVRAMGB < 40.0 {
+        if effectiveVRAMGB < 38.0 {
             return 32_768
         }
         return 65_536
@@ -182,11 +215,18 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
         min(8_192, max(2_048, contextWindow / 2))
     }
 
-    /// Infers whether a model exposes reasoning / chain-of-thought traces from its ID or repo slug.
+    /// Infers whether a model exposes reasoning / chain-of-thought traces from its active slug.
+    /// Consistent with `makeModelAlias`: when `customModelRepoID` is non-empty, inspect ONLY `customModelRepoID`
+    /// so a stale default `modelID` (e.g. `qwen3-32b`) never falsely marks non-reasoning custom models as reasoning.
     public static func detectsReasoningSupport(modelID: String, customModelRepoID: String?) -> Bool {
-        let haystack = "\(modelID) \(customModelRepoID ?? "")".lowercased()
+        let target: String
+        if let custom = customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines), !custom.isEmpty {
+            target = custom.lowercased()
+        } else {
+            target = modelID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
         let reasoningMarkers = ["qwen3", "deepseek-r1", "qwq", "thinking", "reasoner", "-r1"]
-        return reasoningMarkers.contains { haystack.contains($0) }
+        return reasoningMarkers.contains { target.contains($0) }
     }
 
     /// Builds a consistent descriptor for an active local loopback LLM tunnel.

@@ -23,6 +23,7 @@ public enum AppUpdateLaunchPromptEligibility {
         case alreadyPresentedThisLaunch
         case invalidCurrentVersion
         case noNewerCandidate
+        case channelMismatch
         case skippedVersion
     }
 
@@ -45,7 +46,9 @@ public enum AppUpdateLaunchPromptEligibility {
         source: AppUpdateLaunchPromptCandidateSource,
         hasPresentedThisLaunch: Bool,
         canSwapInPlace: Bool = true,
-        enableIO: Bool = true
+        enableIO: Bool = true,
+        channel: AppUpdateChannel = .stable,
+        candidateIsPrerelease: Bool = false
     ) -> Decision {
         guard enableIO else {
             return .ineligible(.ioDisabled)
@@ -62,7 +65,13 @@ public enum AppUpdateLaunchPromptEligibility {
         guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
             return .ineligible(.invalidCurrentVersion)
         }
-        guard let candidateVersion, candidateVersion > currentVersion else {
+        guard let candidateVersion else {
+            return .ineligible(.noNewerCandidate)
+        }
+        guard channel.accepts(version: candidateVersion, isGitHubPrerelease: candidateIsPrerelease) else {
+            return .ineligible(.channelMismatch)
+        }
+        guard candidateVersion > currentVersion else {
             return .ineligible(.noNewerCandidate)
         }
         if isVersionSkipped(candidateVersion, skippedVersionRaw: skippedVersionRaw) {

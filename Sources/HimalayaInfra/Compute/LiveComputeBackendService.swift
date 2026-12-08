@@ -14,6 +14,10 @@ import os
 public final class LiveComputeBackendService: ComputeBackendService, @unchecked Sendable {
     public typealias ProxyProber = @Sendable (ProxyConfig) async -> ProxyHealthReport
 
+    private struct StartupHistoryScrubState: Sendable {
+        var hasScrubbedResidualHistoryOnStartup: Bool = false
+    }
+
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "LiveComputeBackendService")
 
     public let appSupportPaths: AppSupportPaths
@@ -22,6 +26,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public let secretStore: ComputeSecretStore
     public let hfCatalogClient: HuggingFaceCatalogClient
 
+    private let homeDirectoryURL: URL
     private let proxyConfigProvider: @Sendable () -> ProxyConfig
     private let toolchainResolver: ColabToolchainResolver
     private let proxyProber: ProxyProber
@@ -31,6 +36,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let checkTimeout: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
+    private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: StartupHistoryScrubState())
 
     public init(
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
@@ -58,6 +64,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.logCenter = logCenter
         self.logCategory = logCategory
         self.appSupportPaths = appSupportPaths
+        self.homeDirectoryURL = homeDirectoryURL
         self.toolchainResolver = toolchainResolver
         self.hfCatalogClient = hfCatalogClient
         self.baseEnvironmentProvider = baseEnvironmentProvider
@@ -287,19 +294,28 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     // MARK: - App-Private Secrets & Local SSH Keys
 
     public func loadSecretMetadata() async throws -> [ComputeSecretMetadata] {
-        var list: [ComputeSecretMetadata] = []
-        for kind in ComputeSecretKind.allCases {
-            let key = Self.secretKey(for: kind)
-            let preview = try secretStore.maskedPreview(for: key)
-            list.append(
-                ComputeSecretMetadata(
+        do {
+            let payload = try await secretStore.loadAsync()
+            triggerStartupHistoryScrubIfNeeded(preloadedPayload: payload)
+            return ComputeSecretKind.allCases.map { kind in
+                let key = Self.secretKey(for: kind)
+                let raw = payload.token(for: key)
+                let preview: String? = if let raw, !raw.isEmpty {
+                    ComputeSecretStore.maskSecret(raw)
+                } else {
+                    nil
+                }
+                return ComputeSecretMetadata(
                     kind: kind,
                     isPresent: preview != nil,
                     maskedPreview: preview
                 )
-            )
+            }
+        } catch let error as ComputeBackendError {
+            throw error
+        } catch {
+            throw Self.mapSecretStoreError(error, defaultCode: "secret_load_failed")
         }
-        return list
     }
 
     public func saveSecret(
@@ -309,24 +325,33 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         let key = Self.secretKey(for: kind)
         do {
             try await secretStore.setToken(value, for: key)
+            let raw = try await secretStore.tokenAsync(for: key)
+            let preview: String? = if let raw, !raw.isEmpty {
+                ComputeSecretStore.maskSecret(raw)
+            } else {
+                nil
+            }
+            logInfo("Updated compute secret metadata for \(kind.rawValue)")
+            return ComputeSecretMetadata(
+                kind: kind,
+                isPresent: preview != nil,
+                maskedPreview: preview
+            )
+        } catch let error as ComputeBackendError {
+            throw error
         } catch {
-            throw ComputeBackendError.backendFailure(code: "secret_save_failed")
+            throw Self.mapSecretStoreError(error, defaultCode: "secret_save_failed")
         }
-        let preview = try secretStore.maskedPreview(for: key)
-        logInfo("Updated compute secret metadata for \(kind.rawValue)")
-        return ComputeSecretMetadata(
-            kind: kind,
-            isPresent: preview != nil,
-            maskedPreview: preview
-        )
     }
 
     public func removeSecret(kind: ComputeSecretKind) async throws {
         let key = Self.secretKey(for: kind)
         do {
             try await secretStore.setToken(nil, for: key)
+        } catch let error as ComputeBackendError {
+            throw error
         } catch {
-            throw ComputeBackendError.backendFailure(code: "secret_remove_failed")
+            throw Self.mapSecretStoreError(error, defaultCode: "secret_remove_failed")
         }
         logInfo("Removed compute secret for \(kind.rawValue)")
     }
@@ -335,11 +360,11 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         try await cliRunner.ensureEd25519SSHKey(regenerate: regenerate)
     }
 
-    // MARK: - Hugging Face Metadata & Toolchain Self-Checks
+    // MARK: - Hugging Face Metadata, Live GGUF Search & Toolchain Self-Checks
 
     public func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
         let proxyConfig = proxyConfigProvider()
-        let hfToken = try? secretStore.token(for: .huggingFaceToken)
+        let hfToken = try? await secretStore.tokenAsync(for: .huggingFaceToken)
         return await hfCatalogClient.fetchModelMetadata(
             repoID: repoID,
             proxyConfig: proxyConfig,
@@ -347,21 +372,60 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         )
     }
 
-    public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
-        let snapshot = await resolveToolchainSnapshot()
-        let sshStatus = await cliRunner.inspectSSHKeyStatus()
-        let version = snapshot.colabExecutableURL != nil ? await cliRunner.probeColabVersion() : nil
-
-        let keyringAvailable: Bool
-        if snapshot.cliPythonURL != nil {
-            if let status = try? await slotCoordinator.inspectKeyringStatus() {
-                keyringAvailable = !status.legacyTokenFilePresent
-            } else {
-                keyringAvailable = false
+    public func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {
+        let proxyConfig = proxyConfigProvider()
+        let hfToken = try? await secretStore.tokenAsync(for: .huggingFaceToken)
+        do {
+            let items = try await hfCatalogClient.searchGGUFModels(
+                query: query,
+                proxyConfig: proxyConfig,
+                hfToken: hfToken,
+                limit: limit
+            )
+            return items.map { item in
+                ComputeHFModelSearchItem(
+                    repoID: item.repoID,
+                    downloads: item.downloads,
+                    likes: item.likes,
+                    isGated: item.isGated
+                )
             }
-        } else {
-            keyringAvailable = false
+        } catch is CancellationError {
+            throw ComputeBackendError.cancelled
+        } catch let error as ComputeBackendError {
+            throw error
+        } catch let error as HTTPClientError {
+            switch error {
+            case .invalidProxyConfiguration:
+                throw ComputeBackendError.proxyOffline
+            case .networkFailed(let detail):
+                if detail.contains("-999") {
+                    throw ComputeBackendError.cancelled
+                }
+                throw ComputeBackendError.proxyOffline
+            default:
+                throw ComputeBackendError.backendFailure(code: "hf_search_failed")
+            }
+        } catch {
+            throw ComputeBackendError.backendFailure(code: "hf_search_failed")
         }
+    }
+
+    public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+        triggerStartupHistoryScrubIfNeeded()
+        await toolchainResolver.invalidateCache()
+        async let sshStatusProbe = cliRunner.inspectSSHKeyStatus()
+        let snapshot = await resolveToolchainSnapshot()
+        async let versionProbe: String? = snapshot.colabExecutableURL != nil
+            ? await cliRunner.probeColabVersion()
+            : nil
+        async let keyringProbe: Bool = {
+            guard snapshot.cliPythonURL != nil else { return false }
+            guard let status = try? await slotCoordinator.inspectKeyringStatus() else { return false }
+            return !status.legacyTokenFilePresent && !status.hasPendingBackup
+        }()
+
+        let (sshStatus, version, keyringAvailable) = await (sshStatusProbe, versionProbe, keyringProbe)
 
         let proxyConfig = proxyConfigProvider()
         if (requiresPySocks || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy))
@@ -393,7 +457,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             case .hfToken:
                 return await self.checkHFToken()
             case .cfToken:
-                return self.checkCFToken()
+                return await self.checkCFToken()
             case .sshKey:
                 return await self.checkSSHKey()
             case .proxy:
@@ -458,7 +522,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     private func checkHFToken() async -> ComputeCheckStatus {
-        guard let token = try? secretStore.token(for: .huggingFaceToken),
+        guard let token = try? await secretStore.tokenAsync(for: .huggingFaceToken),
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return .failed(.missing)
@@ -466,8 +530,8 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         return await hfCatalogClient.verifyToken(token, proxyConfig: proxyConfigProvider())
     }
 
-    private func checkCFToken() -> ComputeCheckStatus {
-        guard let token = try? secretStore.token(for: .cloudflareTunnelToken),
+    private func checkCFToken() async -> ComputeCheckStatus {
+        guard let token = try? await secretStore.tokenAsync(for: .cloudflareTunnelToken),
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else {
             return .optionalUnset
@@ -527,6 +591,9 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             if status.legacyTokenFilePresent {
                 return .failed(.invalid)
             }
+            if status.hasPendingBackup {
+                return .failed(.locked)
+            }
             return .passed
         } catch let error as ComputeBackendError {
             switch error {
@@ -543,6 +610,66 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     // MARK: - Helpers
+
+    private func triggerStartupHistoryScrubIfNeeded(preloadedPayload: ComputeSecretsPayload? = nil) {
+        let shouldRun = startupHistoryScrubLock.withLock { state -> Bool in
+            guard !state.hasScrubbedResidualHistoryOnStartup else { return false }
+            state.hasScrubbedResidualHistoryOnStartup = true
+            return true
+        }
+        guard shouldRun else { return }
+
+        if let preloadedPayload, Self.extractNonEmptySecrets(from: preloadedPayload).isEmpty {
+            return
+        }
+
+        let capturedHome = homeDirectoryURL
+        let capturedSecretStore = secretStore
+        let capturedLogCenter = logCenter
+        let capturedLogCategory = logCategory
+        Task.detached(priority: .utility) {
+            let payload: ComputeSecretsPayload? = if let preloadedPayload {
+                preloadedPayload
+            } else {
+                try? await capturedSecretStore.loadAsync()
+            }
+            guard let payload else { return }
+            let secrets = Self.extractNonEmptySecrets(from: payload)
+            guard !secrets.isEmpty else { return }
+            Self.runStartupHistoryScrub(
+                homeDirectory: capturedHome,
+                secrets: secrets,
+                logCenter: capturedLogCenter,
+                logCategory: capturedLogCategory
+            )
+        }
+    }
+
+    private static func runStartupHistoryScrub(
+        homeDirectory: URL,
+        secrets: [String],
+        logCenter: AppLogCenter?,
+        logCategory: AppLogCategory
+    ) {
+        let scrubbedCount = ColabHistoryRedactor.scrubAllHistoryFiles(
+            homeDirectory: homeDirectory,
+            secrets: secrets
+        ) { error in
+            logger.warning("Startup history scrub encountered file error: \(error.localizedDescription, privacy: .public)")
+        }
+        if scrubbedCount > 0 {
+            let message = "Scrubbed \(scrubbedCount) residual secret occurrence(s) from Colab CLI history on startup"
+            logger.info("\(message, privacy: .public)")
+            logCenter?.info(category: logCategory, source: "Compute", message)
+        }
+    }
+
+    private static func extractNonEmptySecrets(from payload: ComputeSecretsPayload) -> [String] {
+        ComputeSecretKey.allCases.compactMap { key in
+            guard let value = payload.token(for: key), !value.isEmpty else { return nil }
+            return value
+        }
+    }
 
     private func resolveToolchainSnapshot() async -> ColabToolchainSnapshot {
         await toolchainResolver.resolve(
@@ -562,12 +689,28 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             }
             group.addTask {
                 try? await Task.sleep(for: timeout)
-                return .failed(.timeout)
+                return Task.isCancelled ? .unchecked : .failed(.timeout)
             }
             let first = await group.next() ?? .failed(.timeout)
             group.cancelAll()
             return first
         }
+    }
+
+    private static func mapSecretStoreError(_ error: any Error, defaultCode: String) -> ComputeBackendError {
+        if let secretError = error as? ComputeSecretStoreError {
+            switch secretError {
+            case .invalidSecretControlCharacters:
+                return .backendFailure(code: "secret_invalid_characters")
+            case .invalidSessionName:
+                return .backendFailure(code: "invalid_session_name")
+            case .corruptSecretsFile:
+                return .backendFailure(code: "secret_store_corrupt")
+            case .persistenceFailed:
+                return .backendFailure(code: defaultCode)
+            }
+        }
+        return .backendFailure(code: defaultCode)
     }
 
     private static func secretKey(for kind: ComputeSecretKind) -> ComputeSecretKey {

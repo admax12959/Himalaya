@@ -222,9 +222,21 @@ public struct AppUpdateLaunchPromptSheet: View {
                                 .lineLimit(1)
                                 .truncationMode(.tail)
 
+                            if let release, release.releaseStage.isPrerelease {
+                                HimalayaBadge(
+                                    l10n.releaseStageBadge(release.releaseStage),
+                                    tone: Self.stageBadgeTone(for: release.releaseStage),
+                                    monospaced: true
+                                )
+                            }
+
                             UpdateLaunchTrustPillButton(
                                 isStagedReady: isStagedReady,
-                                pillLabel: isStagedReady ? l10n.updatePromptTrustVerified : l10n.updatePromptTrustAvailable,
+                                pillLabel: isStagedReady
+                                    ? l10n.updatePromptTrustVerified
+                                    : ((release?.releaseStage.isPrerelease == true)
+                                        ? l10n.updatePromptTrustPrereleaseAvailable
+                                        : l10n.updatePromptTrustAvailable),
                                 helpText: l10n.updatePromptTrustHelp,
                                 popoverTitle: l10n.updatePromptTrustPopoverTitle,
                                 popoverBody: isStagedReady
@@ -353,6 +365,17 @@ public struct AppUpdateLaunchPromptSheet: View {
 
     private func handleRemindLater() {
         viewModel.remindLaterLaunchPrompt()
+    }
+
+    private static func stageBadgeTone(for stage: AppReleaseStage) -> HimalayaBadgeTone {
+        switch stage {
+        case .nightly, .alpha:
+            return .amber
+        case .beta, .rc:
+            return .accent
+        case .stable:
+            return .neutral
+        }
     }
 }
 

@@ -48,6 +48,7 @@ struct ComputeExternalBillingStrip: View {
                                 rowPhase: model.rowPhase,
                                 isAnyAttaching: anyAttaching,
                                 isPipelineBusy: pipelineBusy,
+                                isCompact: isCompact,
                                 originLabel: model.originLabel,
                                 l10n: currentL10n,
                                 isDark: isDark,
@@ -107,7 +108,7 @@ struct ComputeExternalBillingStrip: View {
                 Text(l10n.computeExternalScanFailed)
                     .font(.system(size: 13))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
+                    .lineLimit(isCompact ? 2 : 1)
                     .truncationMode(.tail)
                 Spacer()
                 HimalayaSecondaryButton(l10n.retryAction) {
@@ -164,6 +165,7 @@ private struct ComputeExternalInstanceRow: View {
     let rowPhase: OrphanRowPhase
     let isAnyAttaching: Bool
     let isPipelineBusy: Bool
+    let isCompact: Bool
     let originLabel: String
     let l10n: L10n
     let isDark: Bool
@@ -175,6 +177,7 @@ private struct ComputeExternalInstanceRow: View {
         rowPhase: OrphanRowPhase,
         isAnyAttaching: Bool,
         isPipelineBusy: Bool,
+        isCompact: Bool,
         originLabel: String,
         l10n: L10n,
         isDark: Bool,
@@ -185,6 +188,7 @@ private struct ComputeExternalInstanceRow: View {
         self.rowPhase = rowPhase
         self.isAnyAttaching = isAnyAttaching
         self.isPipelineBusy = isPipelineBusy
+        self.isCompact = isCompact
         self.originLabel = originLabel
         self.l10n = l10n
         self.isDark = isDark
@@ -197,21 +201,37 @@ private struct ComputeExternalInstanceRow: View {
         let titleText = "\(session.hardwareLabel) · \(originLabel) · \(rateStr) \(l10n.computeCUPerHourUnit)"
 
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text(titleText)
-                    .font(.system(size: 13))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(session.endpoint)
+            if isCompact {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(titleText)
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(2)
+                        .truncationMode(.tail)
+                        .help(session.endpoint)
 
-                Spacer(minLength: 8)
+                    rowControls
+                }
+                .padding(.vertical, 8)
+                .frame(minHeight: 48, alignment: .leading)
+            } else {
+                HStack(spacing: 10) {
+                    Text(titleText)
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(session.endpoint)
 
-                rowControls
+                    Spacer(minLength: 8)
+
+                    rowControls
+                }
+                .padding(.vertical, 6)
+                .frame(minHeight: 48)
             }
-            .padding(.vertical, 6)
-            .frame(minHeight: 48)
 
             HimalayaRowDivider()
         }

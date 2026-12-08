@@ -76,6 +76,8 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             hasMyDriveDirectory: Bool
         )
         case tickSecond
+        /// Generation-scoped countdown tick that drops cross-generation ticks (e.g. across `.renewAuthLink`).
+        case tickSecondForGeneration(generation: UInt64)
         case countdownExpired(generation: UInt64)
         case skipDrive
         case cancel
@@ -95,13 +97,40 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
     public private(set) var nextGeneration: UInt64
 
     public init(state: State = .idle, nextGeneration: UInt64 = 1) {
-        self.state = state
-        let active = state.activeGeneration
+        let sanitizedNext = nextGeneration == 0 ? 1 : nextGeneration
+        func sanitizeActive(_ gen: UInt64, _ sec: Int) -> (gen: UInt64, sec: Int, timedOut: Bool) {
+            let validGen = gen == 0 ? 1 : gen
+            if sec <= 0 {
+                return (validGen, 0, true)
+            }
+            return (validGen, min(Self.consentTimeoutSeconds, sec), false)
+        }
+
+        let sanitizedState: State
+        switch state {
+        case .waitingForAuthLink(let gen, let sec):
+            let res = sanitizeActive(gen, sec)
+            sanitizedState = res.timedOut ? .timedOut : .waitingForAuthLink(generation: res.gen, remainingSeconds: res.sec)
+        case .awaitingUserConsent(let gen, let sec):
+            let res = sanitizeActive(gen, sec)
+            sanitizedState = res.timedOut ? .timedOut : .awaitingUserConsent(generation: res.gen, remainingSeconds: res.sec)
+        case .linkExpired(let gen, let sec):
+            let res = sanitizeActive(gen, sec)
+            sanitizedState = res.timedOut ? .timedOut : .linkExpired(generation: res.gen, remainingSeconds: res.sec)
+        case .verifyingMount(let gen, let sec):
+            let res = sanitizeActive(gen, sec)
+            sanitizedState = res.timedOut ? .timedOut : .verifyingMount(generation: res.gen, remainingSeconds: res.sec)
+        case .idle, .mounted, .skipped, .timedOut, .cancelled:
+            sanitizedState = state
+        }
+
+        self.state = sanitizedState
+        let active = sanitizedState.activeGeneration
         if active > 0 {
             let minNext = active &+ 1 == 0 ? 1 : active &+ 1
-            self.nextGeneration = max(nextGeneration, minNext)
+            self.nextGeneration = max(sanitizedNext, minNext)
         } else {
-            self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
+            self.nextGeneration = sanitizedNext
         }
     }
 
@@ -117,7 +146,6 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch (state, event) {
         case (_, .reset):
@@ -145,13 +173,15 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             return []
 
         case (.waitingForAuthLink(let activeGen, let remaining), .tickSecond):
-            let nextRemaining = remaining - 1
-            if nextRemaining <= 0 {
-                state = .timedOut
-                return [.abortDriveMountAndCancelPipeline]
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .waitingForAuthLink(generation: activeGen, remainingSeconds: $0)
             }
-            state = .waitingForAuthLink(generation: activeGen, remainingSeconds: nextRemaining)
-            return []
+
+        case (.waitingForAuthLink(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
+            guard gen == activeGen else { return [] }
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .waitingForAuthLink(generation: activeGen, remainingSeconds: $0)
+            }
 
         case (.waitingForAuthLink(let activeGen, _), .countdownExpired(let gen)):
             guard gen == activeGen else { return [] }
@@ -174,13 +204,15 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             return [.abortDriveMountProcess, .requestDriveAuthLink(generation: gen)]
 
         case (.awaitingUserConsent(let activeGen, let remaining), .tickSecond):
-            let nextRemaining = remaining - 1
-            if nextRemaining <= 0 {
-                state = .timedOut
-                return [.abortDriveMountAndCancelPipeline]
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .awaitingUserConsent(generation: activeGen, remainingSeconds: $0)
             }
-            state = .awaitingUserConsent(generation: activeGen, remainingSeconds: nextRemaining)
-            return []
+
+        case (.awaitingUserConsent(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
+            guard gen == activeGen else { return [] }
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .awaitingUserConsent(generation: activeGen, remainingSeconds: $0)
+            }
 
         case (.awaitingUserConsent(let activeGen, _), .countdownExpired(let gen)):
             guard gen == activeGen else { return [] }
@@ -194,13 +226,15 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             return [.abortDriveMountProcess, .requestDriveAuthLink(generation: gen)]
 
         case (.linkExpired(let activeGen, let remaining), .tickSecond):
-            let nextRemaining = remaining - 1
-            if nextRemaining <= 0 {
-                state = .timedOut
-                return [.abortDriveMountAndCancelPipeline]
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .linkExpired(generation: activeGen, remainingSeconds: $0)
             }
-            state = .linkExpired(generation: activeGen, remainingSeconds: nextRemaining)
-            return []
+
+        case (.linkExpired(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
+            guard gen == activeGen else { return [] }
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .linkExpired(generation: activeGen, remainingSeconds: $0)
+            }
 
         case (.linkExpired(let activeGen, _), .countdownExpired(let gen)):
             guard gen == activeGen else { return [] }
@@ -220,13 +254,15 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             }
 
         case (.verifyingMount(let activeGen, let remaining), .tickSecond):
-            let nextRemaining = remaining - 1
-            if nextRemaining <= 0 {
-                state = .timedOut
-                return [.abortDriveMountAndCancelPipeline]
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .verifyingMount(generation: activeGen, remainingSeconds: $0)
             }
-            state = .verifyingMount(generation: activeGen, remainingSeconds: nextRemaining)
-            return []
+
+        case (.verifyingMount(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
+            guard gen == activeGen else { return [] }
+            return applyTick(activeGen: activeGen, remaining: remaining) {
+                .verifyingMount(generation: activeGen, remainingSeconds: $0)
+            }
 
         case (.verifyingMount(let activeGen, _), .countdownExpired(let gen)):
             guard gen == activeGen else { return [] }
@@ -251,5 +287,20 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
         default:
             return []
         }
+    }
+
+    private mutating func applyTick(
+        activeGen: UInt64,
+        remaining: Int,
+        rebuild: (Int) -> State
+    ) -> [Effect] {
+        _ = activeGen
+        let nextRemaining = remaining - 1
+        if nextRemaining <= 0 {
+            state = .timedOut
+            return [.abortDriveMountAndCancelPipeline]
+        }
+        state = rebuild(nextRemaining)
+        return []
     }
 }

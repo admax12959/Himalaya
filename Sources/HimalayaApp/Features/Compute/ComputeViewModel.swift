@@ -83,6 +83,51 @@ public enum CodingAgentActionPhase: Equatable, Sendable {
     case copiedCodexCommand
 }
 
+public enum ComputeConfigSheetActionPhase: Equatable, Sendable {
+    case idle
+    case submitting
+    case failed(summary: String, details: String?)
+}
+
+public enum ComputeUsageRefreshPhase: Equatable, Sendable {
+    case idle
+    case refreshing
+}
+
+public struct ComputeInlineError: Equatable, Sendable {
+    public let summary: String
+    public let details: String?
+
+    public init(summary: String, details: String? = nil) {
+        self.summary = summary
+        self.details = details
+    }
+}
+
+// MARK: - Isolated High-Frequency Telemetry Model (1Hz / 4Hz)
+
+/// Lightweight `@Observable` sub-model holding high-frequency (1Hz / 4Hz) live run telemetry.
+/// Observed directly by leaf views (`ComputeRunningMeterStripView`, `ComputeStartingProgressBlockView`,
+/// `ComputeDriveCountdownBadgeView`, `ComputePublicExposureCountdownText`) so 1Hz timers and 4Hz
+/// download progress ticks never invalidate `ComputeStageCardView` or `SentenceFlowLayout`.
+@MainActor
+@Observable
+public final class ComputeLiveTelemetryModel {
+    public internal(set) var liveElapsedSeconds: Int = 0
+    public internal(set) var liveBilledCostCU: Double = 0.0
+    public internal(set) var workloadProgress: ComputeWorkloadProgress?
+    public internal(set) var driveRemainingSeconds: Int = 0
+
+    public init() {}
+
+    public func resetForNewRun() {
+        liveElapsedSeconds = 0
+        liveBilledCostCU = 0.0
+        workloadProgress = nil
+        driveRemainingSeconds = 0
+    }
+}
+
 // MARK: - ComputeViewModel
 
 @MainActor
@@ -101,19 +146,50 @@ public final class ComputeViewModel {
     // MARK: Authoritative Phase 1 FSMs
     public private(set) var pipelineMachine = ColabPipelineMachine()
     public private(set) var tunnelMachine = ColabTunnelMachine()
-    public private(set) var driveConsentMachine = ColabDriveConsentMachine()
+    @ObservationIgnored private var _driveConsentMachine = ColabDriveConsentMachine()
+    private var driveConsentPhaseRevision: UInt64 = 0
     public private(set) var preflightCheckMachine = ComputePreflightCheckMachine()
     public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine()
     public private(set) var stageUXMachine = ComputeStageUXMachine()
 
+    /// Coarse-phase-tracked projection of `ColabDriveConsentMachine`.
+    /// Pure 1Hz `remainingSeconds` decrements update `telemetry.driveRemainingSeconds` without bumping
+    /// `driveConsentPhaseRevision`, preventing 1Hz invalidation of `SentenceFlowLayout` and the main card.
+    public var driveConsentMachine: ColabDriveConsentMachine {
+        _ = driveConsentPhaseRevision
+        return _driveConsentMachine
+    }
+
+    // MARK: Isolated High-Frequency Telemetry Sub-Model
+    public let telemetry = ComputeLiveTelemetryModel()
+
     // MARK: Navigation & Sheet FSMs
     public var activeRoute: ComputeRoute = .stage
     public var selectedConfigPane: ComputeConfigPane = .account
-    public var activeSheet: ComputeSheetPresentation?
+    public var activeSheet: ComputeSheetPresentation? {
+        didSet {
+            guard activeSheet != oldValue else { return }
+            configSheetActionTask?.cancel()
+            configSheetActionTask = nil
+            configSheetActionGeneration &+= 1
+            if configSheetActionPhase != .idle {
+                configSheetActionPhase = .idle
+            }
+        }
+    }
     public var oauthPhase: ComputeOAuthDialogPhase = .idle
     public var footerNotice: ComputeFooterNotice = .none
     public var renewalPhase: ComputeRenewalPhase = .idle
     public var secretRemovePhase: ComputeSecretRemovePhase = .idle
+    public private(set) var configSheetActionPhase: ComputeConfigSheetActionPhase = .idle
+    public private(set) var usageRefreshPhase: ComputeUsageRefreshPhase = .idle
+    public private(set) var configCenterInlineError: ComputeInlineError?
+
+    // MARK: Live Hugging Face GGUF Search State
+    public private(set) var hfSearchQuery: String = ""
+    public private(set) var hfSearchResults: [ComputeHFModelSearchItem] = []
+    public private(set) var isSearchingHFModels: Bool = false
+    public private(set) var hfSearchError: String?
 
     // MARK: Draft & Persisted Domain State
     public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm) {
@@ -155,41 +231,60 @@ public final class ComputeViewModel {
     public private(set) var activeTunnelHandle: ComputeTunnelHandle?
     public private(set) var activePublicExposure: ComputePublicExposureHandle?
     public private(set) var activeDriveChallenge: ComputeDriveMountChallenge?
-    public private(set) var workloadProgress: ComputeWorkloadProgress?
     public private(set) var runStartedAt: Date?
     public private(set) var billingStartedAt: Date?
     public private(set) var watchdogDeadlineAt: Date?
     public private(set) var lastSavedToDriveAt: Date?
-    public private(set) var liveElapsedSeconds: Int = 0
-    public private(set) var liveBilledCostCU: Double = 0.0
     public private(set) var lastErrorDetails: String?
     public private(set) var activeTakeoverOriginSession: ColabServerSession?
 
+    /// Forwarding projections backed by `telemetry` for non-stage consumers and tests.
+    public var workloadProgress: ComputeWorkloadProgress? { telemetry.workloadProgress }
+    public var liveElapsedSeconds: Int { telemetry.liveElapsedSeconds }
+    public var liveBilledCostCU: Double { telemetry.liveBilledCostCU }
+    public var driveRemainingSeconds: Int { telemetry.driveRemainingSeconds }
+
     // MARK: Managed Background Tasks (Cancelled Cleanly on Teardown)
     @ObservationIgnored private var activePipelineTask: Task<Void, Never>?
-    @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var activeCheckTasks: [ComputeCheckItemID: Task<Void, Never>] = [:]
     @ObservationIgnored private var meterTimerTask: Task<Void, Never>?
     @ObservationIgnored private var driveCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var driveRequestTask: Task<Void, Never>?
     @ObservationIgnored private var cloudflareExposureTask: Task<Void, Never>?
     @ObservationIgnored private var customModelLookupTask: Task<Void, Never>?
+    @ObservationIgnored private var hfSearchTask: Task<Void, Never>?
     @ObservationIgnored private var popoverTimerTask: Task<Void, Never>?
     @ObservationIgnored private var balanceHoverTimerTask: Task<Void, Never>?
-    @ObservationIgnored private var spinnerTimerTask: Task<Void, Never>?
     @ObservationIgnored private var hitstopTimerTask: Task<Void, Never>?
     @ObservationIgnored private var receiptTimerTask: Task<Void, Never>?
     @ObservationIgnored private var readyConfirmTimerTask: Task<Void, Never>?
     @ObservationIgnored private var portDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var renewalConfirmTask: Task<Void, Never>?
+    @ObservationIgnored private var secretRemoveTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var oauthTask: Task<Void, Never>?
+    @ObservationIgnored private var configSheetActionTask: Task<Void, Never>?
+    @ObservationIgnored private var proxyRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var manualUsageRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var activeBootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var orphanRowTimers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var orphanStopTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var orphanBulkTimer: Task<Void, Never>?
     @ObservationIgnored private var orphanSettledTimer: Task<Void, Never>?
     @ObservationIgnored private var codingAgentTask: Task<Void, Never>?
     @ObservationIgnored private var codexCopyHitstopTask: Task<Void, Never>?
     @ObservationIgnored private var codingAgentGeneration: UInt64 = 0
+    @ObservationIgnored private var oauthGeneration: UInt64 = 0
+    @ObservationIgnored private var configSheetActionGeneration: UInt64 = 0
+    @ObservationIgnored private var hfSearchGeneration: UInt64 = 0
+    @ObservationIgnored private var usageRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var proxyRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var isActiveRunExternalTakeover: Bool = false
     @ObservationIgnored private var lastProgressEmitUptimeNs: UInt64 = 0
     @ObservationIgnored private var hasBootstrappedOnce = false
+    @ObservationIgnored private var hasLoadedPersistedState = false
+    @ObservationIgnored private var hasPendingPersist = false
     @ObservationIgnored private var isRestoringPersistedState = false
     @ObservationIgnored private var managedSessionCacheByEndpoint: [String: ColabServerSession] = [:]
 
@@ -267,10 +362,25 @@ public final class ComputeViewModel {
         }
     }
 
+    public var portDraftValidationError: ComputePortValidationError? {
+        let trimmed = portInputDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsed = Int(trimmed) else {
+            return .outOfRange
+        }
+        return ComputeDraftConfig.validatePort(parsed)
+    }
+
     public var launchGateVerdict: ComputeLaunchGateVerdict {
         // Fail-closed: before toolchainReport is probed, never assume CLI/PySocks/Keyring/SSH are ready.
+        // Validate invalid port draft without corrupting `draftConfig.localPort` to `0` on disk.
+        var evaluatedConfig = draftConfig
+        if let draftPortErr = portDraftValidationError {
+            evaluatedConfig.localPort = (draftPortErr == .reservedByColab8080)
+                ? ComputeDraftConfig.forbiddenColabRuntimePort
+                : 0
+        }
         let input = ComputeGateInput(
-            config: draftConfig,
+            config: evaluatedConfig,
             model: currentModelSpec,
             guards: guardsConfig,
             activeAccount: activeAccount,
@@ -294,7 +404,7 @@ public final class ComputeViewModel {
             case .cliToolchainUnavailable, .socks5MissingPySocks, .keyringLocked,
                  .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken:
                 return true
-            case .networkOffline, .invalidPort, .balanceBelowFloor, .insufficientVRAM:
+            case .networkOffline, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM:
                 return false
             }
         }
@@ -309,7 +419,9 @@ public final class ComputeViewModel {
             return .amber
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
             return .amber
-        case .idle, .receipt, .sessionLost, .failed:
+        case .sessionLost, .failed:
+            return .red
+        case .idle, .receipt:
             if !orphanBannerMachine.endpoints.isEmpty || orphanBannerMachine.bannerPhase == .scanFailed {
                 return .amber
             }
@@ -430,21 +542,94 @@ public final class ComputeViewModel {
 
     public func bootstrapIfNeeded() async {
         guard !hasBootstrappedOnce else { return }
-        hasBootstrappedOnce = true
-        loadPersistedStateIfEnabled()
-        await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
-        await refreshEnvironmentSnapshot()
-        if pipelineMachine.state == .idle {
-            await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+        if let existing = activeBootstrapTask {
+            await withTaskCancellationHandler {
+                await existing.value
+            } onCancel: {
+                existing.cancel()
+            }
+            return
+        }
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.loadPersistedStateIfEnabled()
+            guard !Task.isCancelled else { return }
+            await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+            guard !Task.isCancelled else { return }
+            await self.refreshEnvironmentSnapshot()
+            guard !Task.isCancelled else { return }
+            if self.pipelineMachine.state == .idle {
+                await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+            }
+            guard !Task.isCancelled else { return }
+            self.hasBootstrappedOnce = true
+        }
+        activeBootstrapTask = task
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        if activeBootstrapTask == task {
+            activeBootstrapTask = nil
         }
     }
 
-    private func loadPersistedStateIfEnabled() {
-        guard enableIO else { return }
+    /// Invoked by `HimalayaDesktopApp` once `proxyHubViewModel.bootstrap()` finishes synchronizing
+    /// the lock-mirrored `ProxyConfig`. Eliminates the startup race when a user switches to the
+    /// Compute tab before proxy bootstrap completes.
+    public func syncAfterProxyBootstrap() async {
+        if let inFlight = activeBootstrapTask {
+            inFlight.cancel()
+            activeBootstrapTask = nil
+            hasBootstrappedOnce = false
+            await bootstrapIfNeeded()
+            return
+        }
+        if hasBootstrappedOnce {
+            invalidateCheckItem(.proxy)
+            invalidateCheckItem(.cliToolchain)
+            await refreshEnvironmentSnapshot()
+        } else {
+            await bootstrapIfNeeded()
+        }
+    }
+
+    /// Invoked by `HimalayaDesktopApp` when `ProxyHubViewModel.onConfigChanged` fires.
+    /// Invalidates `.proxy`/`.cliToolchain` checks and refreshes the toolchain snapshot (invalidating cache).
+    public func handleProxyConfigChanged() {
+        invalidateCheckItem(.proxy)
+        invalidateCheckItem(.cliToolchain)
+        proxyRefreshTask?.cancel()
+        proxyRefreshGeneration &+= 1
+        let gen = proxyRefreshGeneration
+        let needsPySocks = requiresPySocksForProxy
+        proxyRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            let report = try? await self.backend.inspectToolchain(requiresPySocks: needsPySocks)
+            guard !Task.isCancelled, self.proxyRefreshGeneration == gen else { return }
+            if let report {
+                self.toolchainReport = report
+            }
+        }
+    }
+
+    private func loadPersistedStateIfEnabled() async {
+        guard enableIO, !hasLoadedPersistedState else { return }
         let fileURL = paths.computeHistoryFileURL
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
-        do {
-            let loaded = try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL)
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<ComputePersistedState?, any Error> in
+            guard FileManager.default.fileExists(atPath: fileURL.path) else {
+                return .success(nil)
+            }
+            return Result {
+                try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL)
+            }
+        }.value
+        guard !Task.isCancelled else { return }
+        hasLoadedPersistedState = true
+        switch result {
+        case .success(let loaded?):
             isRestoringPersistedState = true
             draftConfig = loaded.draftConfig
             guardsConfig = loaded.guardsConfig
@@ -452,7 +637,9 @@ public final class ComputeViewModel {
             agentPreferences = loaded.agentPreferences
             portInputDraft = String(draftConfig.localPort)
             isRestoringPersistedState = false
-        } catch {
+        case .success(nil):
+            break
+        case .failure(let error):
             isRestoringPersistedState = false
             logCompute(.warning, "Failed to load persisted compute state: \(error)")
         }
@@ -460,6 +647,18 @@ public final class ComputeViewModel {
 
     private func schedulePersistState() {
         guard enableIO else { return }
+        hasPendingPersist = true
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(200))
+            guard !Task.isCancelled, let self else { return }
+            self.enqueuePersistStateNow()
+        }
+    }
+
+    private func enqueuePersistStateNow() {
+        guard enableIO, hasPendingPersist else { return }
+        hasPendingPersist = false
         let snapshot = ComputePersistedState(
             draftConfig: draftConfig,
             guardsConfig: guardsConfig,
@@ -469,45 +668,70 @@ public final class ComputeViewModel {
         let targetPaths = paths
         let historyURL = paths.computeHistoryFileURL
         persistenceQueue.enqueue {
-            try? targetPaths.ensureBaseDirectories()
+            try? targetPaths.ensureComputeDirectories()
             try? AtomicFileStore.writeJSON(snapshot, to: historyURL, permissions: 0o600)
         }
     }
 
-    public func flushPersistenceForTesting() async {
+    private func flushPendingPersistence() async {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        if hasPendingPersist {
+            enqueuePersistStateNow()
+        }
         await persistenceQueue.flush()
+    }
+
+    public func flushPersistenceForTesting() async {
+        await flushPendingPersistence()
     }
 
     public func adoptExistingKeyringAccount() {
         Task { [weak self] in
             guard let self else { return }
-            if let adopted = try? await self.backend.adoptActiveKeyringAccount() {
-                self.accounts = (try? await self.backend.listAccounts()) ?? [adopted]
-                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
-                HimalayaHaptics.success()
-                await self.refreshUsageAndSessions(for: adopted.id)
+            do {
+                if let adopted = try await self.backend.adoptActiveKeyringAccount() {
+                    self.accounts = (try? await self.backend.listAccounts()) ?? [adopted]
+                    self.invalidateCheckItem(.account)
+                    self.configCenterInlineError = nil
+                    HimalayaHaptics.success()
+                    await self.refreshUsageAndSessions(for: adopted.id)
+                }
+            } catch {
+                self.configCenterInlineError = self.makeInlineError(for: error)
+                self.logCompute(.warning, "Adopt keyring account failed: \(error)")
             }
         }
     }
 
     public func refreshEnvironmentSnapshot() async {
+        envRefreshGeneration &+= 1
+        let gen = envRefreshGeneration
         do {
             var loadedAccounts = try await backend.listAccounts()
+            guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             if loadedAccounts.isEmpty,
                let adopted = try? await backend.adoptActiveKeyringAccount()
             {
+                guard !Task.isCancelled, envRefreshGeneration == gen else { return }
                 loadedAccounts = (try? await backend.listAccounts()) ?? [adopted]
             }
+            guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             accounts = loadedAccounts
             if let metaList = try? await backend.loadSecretMetadata() {
+                guard !Task.isCancelled, envRefreshGeneration == gen else { return }
                 var map: [ComputeSecretKind: ComputeSecretMetadata] = [:]
                 for item in metaList {
                     map[item.kind] = item
                 }
                 secretMetadata = map
             }
-            toolchainReport = try? await backend.inspectToolchain(requiresPySocks: requiresPySocksForProxy)
-            preflightCheckMachine = ComputePreflightCheckMachine(hasCloudflareToken: hasCFToken)
+            let report = try? await backend.inspectToolchain(requiresPySocks: requiresPySocksForProxy)
+            guard !Task.isCancelled, envRefreshGeneration == gen else { return }
+            toolchainReport = report
+            cancelAllCheckTasks()
+            let resetEffects = preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken))
+            applyCheckEffects(resetEffects)
 
             if let active = activeAccount {
                 await refreshUsageAndSessions(for: active.id)
@@ -519,17 +743,55 @@ public final class ComputeViewModel {
         }
     }
 
+    /// Triggers an on-demand usage & session refresh for the active Google Colab account
+    /// (used by the `.balanceUnknown` quick-fix button to unblock launch after syncing CU balance).
+    public func refreshUsageAndSessions() {
+        guard let accountID = activeAccount?.id else { return }
+        manualUsageRefreshTask?.cancel()
+        manualUsageRefreshTask = Task { [weak self] in
+            await self?.refreshUsageAndSessions(for: accountID)
+        }
+    }
+
     public func refreshUsageAndSessions(for accountID: String) async {
-        if let usage = try? await backend.fetchUsage(accountID: accountID) {
+        usageRefreshGeneration &+= 1
+        let gen = usageRefreshGeneration
+        usageRefreshPhase = .refreshing
+        defer {
+            if usageRefreshGeneration == gen {
+                usageRefreshPhase = .idle
+            }
+        }
+        var detectedOAuthRequired = false
+
+        do {
+            let usage = try await backend.fetchUsage(accountID: accountID)
+            guard !Task.isCancelled,
+                  usageRefreshGeneration == gen,
+                  activeAccount?.id == accountID
+            else { return }
             usageSnapshot = usage
             if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
                 accounts[idx].lastKnownBalanceCU = usage.balanceCU
                 accounts[idx].lastSyncedAt = usage.fetchedAt
             }
+        } catch let err as ComputeBackendError where err == .oauthAuthorizationRequired {
+            detectedOAuthRequired = true
+        } catch {
+            logCompute(.warning, "Usage refresh failed: \(error)")
         }
+
+        guard !Task.isCancelled,
+              usageRefreshGeneration == gen,
+              activeAccount?.id == accountID
+        else { return }
 
         do {
             let sessions = try await backend.listServerSessions(accountID: accountID)
+            guard !Task.isCancelled,
+                  usageRefreshGeneration == gen,
+                  activeAccount?.id == accountID
+            else { return }
             for session in sessions where session.origin == .managedByHimalaya {
                 managedSessionCacheByEndpoint[session.endpoint] = session
             }
@@ -561,10 +823,39 @@ public final class ComputeViewModel {
                 )
                 applyPipelineEffects(reattachEffects)
             }
+        } catch let err as ComputeBackendError where err == .oauthAuthorizationRequired {
+            detectedOAuthRequired = true
+            guard !Task.isCancelled,
+                  usageRefreshGeneration == gen,
+                  activeAccount?.id == accountID
+            else { return }
+            let effects = orphanBannerMachine.transition(.scanFailed)
+            applyOrphanEffects(effects)
+            logCompute(.warning, "External session scan requires OAuth re-authorization")
         } catch {
+            guard !Task.isCancelled,
+                  usageRefreshGeneration == gen,
+                  activeAccount?.id == accountID
+            else { return }
             let effects = orphanBannerMachine.transition(.scanFailed)
             applyOrphanEffects(effects)
             logCompute(.warning, "External session scan failed (fail-closed): \(error)")
+        }
+
+        if detectedOAuthRequired,
+           !Task.isCancelled,
+           usageRefreshGeneration == gen,
+           activeAccount?.id == accountID
+        {
+            if let refreshedAccounts = try? await backend.listAccounts(),
+               !Task.isCancelled,
+               usageRefreshGeneration == gen
+            {
+                accounts = refreshedAccounts
+            } else if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
+                accounts[idx].isExpired = true
+            }
+            invalidateCheckItem(.account)
         }
     }
 
@@ -652,7 +943,64 @@ public final class ComputeViewModel {
         draftConfig.quantization = preset
     }
 
+    public func updateHFModelSearchQuery(_ rawQuery: String, debounceMs: Int = 250, limit: Int = 6) {
+        let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        hfSearchQuery = trimmed
+        hfSearchTask?.cancel()
+        hfSearchTask = nil
+        hfSearchGeneration &+= 1
+        let gen = hfSearchGeneration
+
+        guard draftConfig.recipe == .llm, trimmed.count >= 2 else {
+            hfSearchResults = []
+            isSearchingHFModels = false
+            hfSearchError = nil
+            return
+        }
+
+        isSearchingHFModels = true
+        hfSearchError = nil
+
+        hfSearchTask = Task { [weak self] in
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled, let self, self.hfSearchGeneration == gen else { return }
+            do {
+                let items = try await self.backend.searchHFModels(query: trimmed, limit: limit)
+                guard !Task.isCancelled, self.hfSearchGeneration == gen else { return }
+                self.hfSearchResults = items
+                self.isSearchingHFModels = false
+                self.hfSearchError = nil
+            } catch let err as ComputeBackendError where err == .cancelled {
+                guard self.hfSearchGeneration == gen else { return }
+                self.isSearchingHFModels = false
+            } catch is CancellationError {
+                guard self.hfSearchGeneration == gen else { return }
+                self.isSearchingHFModels = false
+            } catch {
+                guard !Task.isCancelled, self.hfSearchGeneration == gen else { return }
+                self.hfSearchResults = []
+                self.isSearchingHFModels = false
+                self.hfSearchError = self.l10nProvider().computeBackendErrorMessage(
+                    (error as? ComputeBackendError) ?? .backendFailure(code: "hf_search_failed")
+                )
+            }
+        }
+    }
+
+    public func clearHFModelSearch() {
+        hfSearchTask?.cancel()
+        hfSearchTask = nil
+        hfSearchGeneration &+= 1
+        hfSearchQuery = ""
+        hfSearchResults = []
+        isSearchingHFModels = false
+        hfSearchError = nil
+    }
+
     public func updatePortInputDraft(_ raw: String) {
+        guard !pipelineMachine.isBusy else { return }
         portInputDraft = raw
         portDebounceTask?.cancel()
         portDebounceTask = Task { [weak self] in
@@ -663,11 +1011,12 @@ public final class ComputeViewModel {
     }
 
     public func commitPortDraft() {
+        portDebounceTask?.cancel()
+        portDebounceTask = nil
+        guard !pipelineMachine.isBusy else { return }
         let trimmed = portInputDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let parsed = Int(trimmed) {
+        if let parsed = Int(trimmed), ComputeDraftConfig.validatePort(parsed) == nil {
             draftConfig.localPort = parsed
-        } else {
-            draftConfig.localPort = 0
         }
     }
 
@@ -709,7 +1058,7 @@ public final class ComputeViewModel {
         case .blocked:
             return
         case .requiresUnknownVRAMConfirmation where !confirmUnknownVRAM:
-            activeSheet = .unknownVRAMConfirmation
+            presentSheet(.unknownVRAMConfirmation)
             return
         case .ready, .requiresUnknownVRAMConfirmation:
             break
@@ -722,18 +1071,15 @@ public final class ComputeViewModel {
         activeTunnelHandle = nil
         activePublicExposure = nil
         activeDriveChallenge = nil
-        workloadProgress = nil
         activeTakeoverOriginSession = nil
         isActiveRunExternalTakeover = false
         runStartedAt = Date()
         billingStartedAt = nil
         watchdogDeadlineAt = nil
         lastSavedToDriveAt = nil
-        liveElapsedSeconds = 0
-        liveBilledCostCU = 0.0
+        telemetry.resetForNewRun()
 
         sendUXEvent(.closePopover)
-        sendUXEvent(.asyncWorkStarted)
         let effects = pipelineMachine.transition(.startNewRun)
         applyPipelineEffects(effects)
     }
@@ -743,20 +1089,24 @@ public final class ComputeViewModel {
         HimalayaHaptics.tap()
         activePipelineTask?.cancel()
         stopDriveCountdown()
+        if _driveConsentMachine.isInFlight {
+            let driveCancelEffects = transitionDriveConsent(.cancel)
+            applyDriveConsentEffects(driveCancelEffects)
+        }
         let effects = pipelineMachine.transition(.requestCancel)
         applyPipelineEffects(effects)
     }
 
     public func presentStopConfirmation() {
         guard pipelineMachine.isRunning else { return }
-        activeSheet = .stopConfirmation
+        presentSheet(.stopConfirmation)
     }
 
     public func confirmWindDownStop(reason: ColabWindDownReason = .manualStop) {
-        activeSheet = nil
+        dismissActiveSheet()
         guard pipelineMachine.isRunning else { return }
         HimalayaHaptics.tap()
-        let saveToDrive = draftConfig.effectiveSaveBeforeShutdown && driveConsentMachine.state == .mounted
+        let saveToDrive = draftConfig.effectiveSaveBeforeShutdown && _driveConsentMachine.state == .mounted
         let effects = pipelineMachine.transition(.requestWindDown(reason: reason, saveToDrive: saveToDrive))
         applyPipelineEffects(effects)
     }
@@ -764,11 +1114,16 @@ public final class ComputeViewModel {
     public func resetFromTerminalState() {
         let effects = pipelineMachine.transition(.resetToIdle)
         applyPipelineEffects(effects)
+        clearActiveAllocationTelemetry()
         footerNotice = .none
         lastErrorDetails = nil
         isActiveRunExternalTakeover = false
         stopMeterTimer()
-        sendUXEvent(.asyncWorkFinished)
+    }
+
+    private func clearActiveAllocationTelemetry() {
+        activeAllocationAccelerator = nil
+        activeMeasuredVRAMGB = nil
     }
 
     public func rerunAfterSessionLost() {
@@ -822,15 +1177,22 @@ public final class ComputeViewModel {
         }
     }
 
-    public func closeActivePublicExposure() {
-        guard let accountID = activeAccount?.id,
-              let sessionName = activeSessionName
-        else { return }
-        let tunnelEffects = tunnelMachine.transition(.closeCloudflare)
+    public func closeActivePublicExposure(expired: Bool = false) {
+        let accountID = activeAccount?.id
+        let sessionName = activeSessionName
+        let event: ColabTunnelMachine.Event = expired ? .cloudflareExpired : .closeCloudflare
+        let tunnelEffects = tunnelMachine.transition(event)
         applyTunnelEffects(tunnelEffects)
+        cloudflareExposureTask?.cancel()
+        cloudflareExposureTask = nil
         activePublicExposure = nil
-        Task { [backend] in
-            await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+        if !tunnelEffects.contains(.closeCloudflareTunnel),
+           let accountID,
+           let sessionName
+        {
+            Task { [backend] in
+                await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+            }
         }
     }
 
@@ -842,17 +1204,17 @@ public final class ComputeViewModel {
     }
 
     public func confirmDriveConsentAuthorized() {
-        let effects = driveConsentMachine.transition(.userConfirmedConsent)
+        let effects = transitionDriveConsent(.userConfirmedConsent)
         applyDriveConsentEffects(effects)
     }
 
     public func renewDriveConsentLink() {
-        let effects = driveConsentMachine.transition(.renewAuthLink)
+        let effects = transitionDriveConsent(.renewAuthLink)
         applyDriveConsentEffects(effects)
     }
 
     public func skipDriveConsentAndContinue() {
-        let effects = driveConsentMachine.transition(.skipDrive)
+        let effects = transitionDriveConsent(.skipDrive)
         applyDriveConsentEffects(effects)
     }
 
@@ -904,6 +1266,8 @@ public final class ComputeViewModel {
         if let pane {
             selectedConfigPane = pane
         }
+        configCenterInlineError = nil
+        resetSecretRemovePhase()
         sendUXEvent(.closePopover)
         sendUXEvent(.dismissBalanceHover)
         activeRoute = .configCenter
@@ -911,7 +1275,34 @@ public final class ComputeViewModel {
 
     public func returnToStageFromConfigCenter() {
         activeRoute = .stage
+        configCenterInlineError = nil
+        resetSecretRemovePhase()
+    }
+
+    public func resetSecretRemovePhase() {
+        secretRemoveTimerTask?.cancel()
+        secretRemoveTimerTask = nil
         secretRemovePhase = .idle
+    }
+
+    public func clearConfigCenterInlineError() {
+        configCenterInlineError = nil
+    }
+
+    public func presentSheet(_ sheet: ComputeSheetPresentation) {
+        configSheetActionTask?.cancel()
+        configSheetActionTask = nil
+        configSheetActionGeneration &+= 1
+        configSheetActionPhase = .idle
+        activeSheet = sheet
+    }
+
+    public func dismissActiveSheet() {
+        configSheetActionTask?.cancel()
+        configSheetActionTask = nil
+        configSheetActionGeneration &+= 1
+        configSheetActionPhase = .idle
+        activeSheet = nil
     }
 
     public func startCheckAllConfigItems() {
@@ -925,16 +1316,22 @@ public final class ComputeViewModel {
     }
 
     public func beginOAuthAccountFlow(reauthorizingAccountID: String? = nil) {
+        oauthTask?.cancel()
+        oauthGeneration &+= 1
+        let gen = oauthGeneration
+        configSheetActionPhase = .idle
         oauthPhase = .requestingURL
         activeSheet = .oauth(reauthorizingAccountID: reauthorizingAccountID)
-        Task { [weak self] in
+        oauthTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let result = try await self.backend.beginAccountAuthorization(
                     reauthorizingAccountID: reauthorizingAccountID
                 )
+                guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.oauthPhase = .awaitingCode(url: result.authorizationURL, sessionToken: result.sessionToken)
             } catch {
+                guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.oauthPhase = .failed(message: self.localizedBackendError(error))
             }
         }
@@ -948,27 +1345,37 @@ public final class ComputeViewModel {
         } else {
             URL(string: "https://accounts.google.com")!
         }
+        oauthTask?.cancel()
+        oauthGeneration &+= 1
+        let gen = oauthGeneration
         oauthPhase = .submittingCode(url: currentURL)
-        Task { [weak self] in
+        oauthTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let account = try await self.backend.completeAccountAuthorization(
                     authorizationCode: trimmed,
                     reauthorizingAccountID: reauthorizingAccountID
                 )
+                guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.accounts = (try? await self.backend.listAccounts()) ?? [account]
+                guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.oauthPhase = .idle
                 self.activeSheet = nil
-                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                self.configCenterInlineError = nil
+                self.invalidateCheckItem(.account)
                 HimalayaHaptics.success()
                 await self.refreshUsageAndSessions(for: account.id)
             } catch {
+                guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.oauthPhase = .failed(message: self.localizedBackendError(error))
             }
         }
     }
 
     public func cancelOAuthFlow() {
+        oauthGeneration &+= 1
+        oauthTask?.cancel()
+        oauthTask = nil
         activeSheet = nil
         oauthPhase = .idle
         Task { [backend] in
@@ -977,84 +1384,147 @@ public final class ComputeViewModel {
     }
 
     public func confirmSwitchAccount(_ account: ComputeAccountSummary) {
-        activeSheet = nil
-        Task { [weak self] in
+        guard !pipelineMachine.isBusy else {
+            configSheetActionPhase = .failed(
+                summary: l10nProvider().computeAccountSwitchBusyError,
+                details: nil
+            )
+            logCompute(.warning, "Rejected account switch while compute pipeline is busy")
+            return
+        }
+        configSheetActionTask?.cancel()
+        configSheetActionGeneration &+= 1
+        let gen = configSheetActionGeneration
+        configSheetActionPhase = .submitting
+        configSheetActionTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.backend.switchActiveAccount(accountID: account.id)
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 self.accounts = (try? await self.backend.listAccounts()) ?? self.accounts
-                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
-                await self.refreshUsageAndSessions(for: account.id)
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
+                self.invalidateCheckItem(.account)
+                self.configSheetActionPhase = .idle
+                self.configCenterInlineError = nil
+                self.activeSheet = nil
                 HimalayaHaptics.success()
+                await self.refreshUsageAndSessions(for: account.id)
             } catch {
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
+                let errInfo = self.makeInlineError(for: error)
+                self.configSheetActionPhase = .failed(summary: errInfo.summary, details: errInfo.details)
                 self.logCompute(.warning, "Switch account failed: \(error)")
             }
         }
     }
 
     public func confirmRemoveAccount(_ account: ComputeAccountSummary) {
-        activeSheet = nil
-        Task { [weak self] in
+        guard !pipelineMachine.isBusy else {
+            configSheetActionPhase = .failed(
+                summary: l10nProvider().computeAccountRemoveBusyError,
+                details: nil
+            )
+            logCompute(.warning, "Rejected account removal while compute pipeline is busy")
+            return
+        }
+        configSheetActionTask?.cancel()
+        configSheetActionGeneration &+= 1
+        let gen = configSheetActionGeneration
+        configSheetActionPhase = .submitting
+        configSheetActionTask = Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.backend.removeAccount(accountID: account.id)
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 self.accounts = (try? await self.backend.listAccounts()) ?? []
-                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
+                self.invalidateCheckItem(.account)
+                self.configSheetActionPhase = .idle
+                self.configCenterInlineError = nil
+                self.activeSheet = nil
+                HimalayaHaptics.success()
                 if let active = self.activeAccount {
                     await self.refreshUsageAndSessions(for: active.id)
                 } else {
+                    self.usageSnapshot = nil
                     self.applyOrphanEffects(self.orphanBannerMachine.transition(.accountSignedOut))
                 }
             } catch {
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
+                let errInfo = self.makeInlineError(for: error)
+                self.configSheetActionPhase = .failed(summary: errInfo.summary, details: errInfo.details)
                 self.logCompute(.warning, "Remove account failed: \(error)")
             }
         }
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) {
-        activeSheet = nil
-        Task { [weak self] in
+        configSheetActionTask?.cancel()
+        configSheetActionGeneration &+= 1
+        let gen = configSheetActionGeneration
+        configSheetActionPhase = .submitting
+        configSheetActionTask = Task { [weak self] in
             guard let self else { return }
             do {
                 let meta = try await self.backend.saveSecret(kind: kind, value: value)
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 self.secretMetadata[kind] = meta
                 let checkItem: ComputeCheckItemID = (kind == .huggingFace) ? .hfToken : .cfToken
-                _ = self.preflightCheckMachine.transition(.invalidate(item: checkItem, hasCloudflareToken: self.hasCFToken))
+                self.invalidateCheckItem(checkItem)
+                self.configSheetActionPhase = .idle
+                self.configCenterInlineError = nil
+                self.activeSheet = nil
                 HimalayaHaptics.success()
             } catch {
+                guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
+                let errInfo = self.makeInlineError(for: error)
+                self.configSheetActionPhase = .failed(summary: errInfo.summary, details: errInfo.details)
                 self.logCompute(.warning, "Save secret failed: \(error)")
             }
         }
     }
 
-    public func handleRemoveSecretTap(kind: ComputeSecretKind) {
+    public func handleRemoveSecretTap(kind: ComputeSecretKind, confirmTimeoutMs: Int = 3_000) {
         if secretRemovePhase == .confirming(kind) {
-            secretRemovePhase = .idle
+            resetSecretRemovePhase()
+            configCenterInlineError = nil
             Task { [weak self] in
                 guard let self else { return }
                 do {
                     try await self.backend.removeSecret(kind: kind)
                     self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
                     let checkItem: ComputeCheckItemID = (kind == .huggingFace) ? .hfToken : .cfToken
-                    _ = self.preflightCheckMachine.transition(.invalidate(item: checkItem, hasCloudflareToken: self.hasCFToken))
+                    self.invalidateCheckItem(checkItem)
                 } catch {
+                    self.configCenterInlineError = self.makeInlineError(for: error)
                     self.logCompute(.warning, "Remove secret failed: \(error)")
                 }
             }
         } else {
             secretRemovePhase = .confirming(kind)
+            secretRemoveTimerTask?.cancel()
+            let delayMs = max(1, confirmTimeoutMs)
+            secretRemoveTimerTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                guard !Task.isCancelled, let self else { return }
+                if self.secretRemovePhase == .confirming(kind) {
+                    self.secretRemovePhase = .idle
+                }
+            }
         }
     }
 
     public func ensureEd25519SSHKey(regenerate: Bool) {
+        configCenterInlineError = nil
         Task { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.backend.ensureEd25519SSHKey(regenerate: regenerate)
                 self.toolchainReport = try? await self.backend.inspectToolchain(requiresPySocks: self.requiresPySocksForProxy)
-                _ = self.preflightCheckMachine.transition(.invalidate(item: .sshKey, hasCloudflareToken: self.hasCFToken))
+                self.invalidateCheckItem(.sshKey)
                 HimalayaHaptics.success()
             } catch {
+                self.configCenterInlineError = self.makeInlineError(for: error)
                 self.logCompute(.warning, "SSH key setup failed: \(error)")
             }
         }
@@ -1147,7 +1617,12 @@ public final class ComputeViewModel {
         codingAgentTask = Task { [weak self] in
             guard let self else { return }
             let statuses = await self.codingAgentManager.importBindings(agents: targets, descriptor: descriptor)
-            guard !Task.isCancelled, self.codingAgentGeneration == gen else { return }
+            guard !Task.isCancelled, self.codingAgentGeneration == gen else {
+                if self.codingAgentGeneration == gen, self.codingAgentActionPhase == .importing {
+                    self.codingAgentActionPhase = .idle
+                }
+                return
+            }
             self.applyDetectedCodingAgentStatuses(statuses)
             self.codingAgentActionPhase = .idle
             if statuses.values.contains(where: { $0.phase == .imported }) {
@@ -1164,7 +1639,12 @@ public final class ComputeViewModel {
         codingAgentTask = Task { [weak self] in
             guard let self else { return }
             let statuses = await self.codingAgentManager.cleanupBindings(agents: agents)
-            guard !Task.isCancelled, self.codingAgentGeneration == gen else { return }
+            guard !Task.isCancelled, self.codingAgentGeneration == gen else {
+                if self.codingAgentGeneration == gen, self.codingAgentActionPhase == .cleaning {
+                    self.codingAgentActionPhase = .idle
+                }
+                return
+            }
             self.applyDetectedCodingAgentStatuses(statuses)
             self.codingAgentActionPhase = .idle
             HimalayaHaptics.success()
@@ -1219,6 +1699,9 @@ public final class ComputeViewModel {
                   self.codingAgentGeneration == gen,
                   self.pipelineMachine.activeRunID == runID
             else {
+                if self.codingAgentGeneration == gen, self.codingAgentActionPhase == .importing {
+                    self.codingAgentActionPhase = .idle
+                }
                 return
             }
             self.applyDetectedCodingAgentStatuses(updated)
@@ -1313,7 +1796,7 @@ public final class ComputeViewModel {
             if case .oauth = activeSheet {
                 cancelOAuthFlow()
             } else {
-                activeSheet = nil
+                dismissActiveSheet()
             }
             return true
         }
@@ -1359,52 +1842,71 @@ public final class ComputeViewModel {
     // MARK: - Host App Termination (Red Line 5: ONLY close local tunnels, NEVER stop remote VM)
 
     public func handleApplicationWillTerminate() {
-        cancelAllLocalTasks()
-        let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
-        let shouldCleanupAgents = agentPreferences.autoCleanupOnStop
-        let backendRef = backend
-        let agentManagerRef = codingAgentManager
-        if endpointToClose != nil || shouldCleanupAgents || backendRef is LiveComputeBackendService {
-            Task.detached {
-                if let endpointToClose {
-                    await backendRef.closeLocalTunnel(endpoint: endpointToClose)
-                }
-                if shouldCleanupAgents {
-                    _ = await agentManagerRef.cleanupBindings(agents: nil)
-                }
-                if let live = backendRef as? LiveComputeBackendService {
-                    await live.shutdownLocalSubprocessesOnly()
-                }
-            }
+        Task { @MainActor [weak self] in
+            await self?.shutdownLocalSubprocessesOnAppTerminate()
         }
     }
 
-    /// Async termination entry point that strictly shuts down local SSH tunnels and local helper tasks.
-    /// NEVER calls `stopAndVerifySession` or kills remote billing VMs.
+    /// Unified async termination entry point shared by production (`applicationShouldTerminate`)
+    /// and tests. Strictly shuts down local SSH tunnels, optional Cloudflare exposure, coding agent
+    /// bindings, local helper subprocesses, and flushes persistence — NEVER calls `stopAndVerifySession`.
     public func shutdownLocalSubprocessesOnAppTerminate() async {
         cancelAllLocalTasks()
         let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
-        _ = tunnelMachine.transition(.lockForShutdown)
-        if let endpointToClose {
+        let cfAccountID = activeAccount?.id
+        let cfSessionName = activeSessionName
+        let hasActivePublicExposure = (activePublicExposure != nil) || (tunnelMachine.state.cloudflarePhase == .starting || tunnelMachine.state.cloudflarePhase == .active)
+
+        let lockEffects = tunnelMachine.transition(.lockForShutdown)
+        var shouldCloseLocalTunnel = (endpointToClose != nil)
+        var shouldCloseCloudflare = hasActivePublicExposure
+        for effect in lockEffects {
+            switch effect {
+            case .terminateLocalSSHForward:
+                shouldCloseLocalTunnel = true
+            case .closeCloudflareTunnel:
+                shouldCloseCloudflare = true
+            case .spawnLocalSSHForward, .startCloudflareTunnel, .notifyTunnelReady, .notifySessionLost:
+                break
+            }
+        }
+        cloudflareExposureTask?.cancel()
+        cloudflareExposureTask = nil
+        activePublicExposure = nil
+
+        if shouldCloseLocalTunnel, let endpointToClose {
             await backend.closeLocalTunnel(endpoint: endpointToClose)
         }
-        if let accountID = activeAccount?.id, let sessionName = activeSessionName, activePublicExposure != nil {
-            await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+        if shouldCloseCloudflare, let cfAccountID, let cfSessionName {
+            await backend.closeCloudflareExposure(accountID: cfAccountID, sessionName: cfSessionName)
         }
         if agentPreferences.autoCleanupOnStop {
             _ = await performAutomaticCodingAgentCleanup()
         }
-        if let live = backend as? LiveComputeBackendService {
-            await live.shutdownLocalSubprocessesOnly()
+        await backend.shutdownLocalSubprocessesOnly()
+        await flushPendingPersistence()
+        logCompute(.info, "Closed local compute tunnels and flushed persistence on app termination (remote VMs left untouched)")
+    }
+
+    private func cancelAllCheckTasks() {
+        for task in activeCheckTasks.values {
+            task.cancel()
         }
-        logCompute(.info, "Closed local compute tunnels on app termination (remote VMs left untouched)")
+        activeCheckTasks.removeAll()
+    }
+
+    private func invalidateCheckItem(_ item: ComputeCheckItemID) {
+        activeCheckTasks.removeValue(forKey: item)?.cancel()
+        let effects = preflightCheckMachine.transition(
+            .invalidate(item: item, hasCloudflareToken: hasCFToken)
+        )
+        applyCheckEffects(effects)
     }
 
     private func cancelAllLocalTasks() {
         activePipelineTask?.cancel()
         activePipelineTask = nil
-        activeCheckTask?.cancel()
-        activeCheckTask = nil
+        cancelAllCheckTasks()
         meterTimerTask?.cancel()
         meterTimerTask = nil
         driveCountdownTask?.cancel()
@@ -1415,12 +1917,12 @@ public final class ComputeViewModel {
         cloudflareExposureTask = nil
         customModelLookupTask?.cancel()
         customModelLookupTask = nil
+        hfSearchTask?.cancel()
+        hfSearchTask = nil
         popoverTimerTask?.cancel()
         popoverTimerTask = nil
         balanceHoverTimerTask?.cancel()
         balanceHoverTimerTask = nil
-        spinnerTimerTask?.cancel()
-        spinnerTimerTask = nil
         hitstopTimerTask?.cancel()
         hitstopTimerTask = nil
         receiptTimerTask?.cancel()
@@ -1431,6 +1933,21 @@ public final class ComputeViewModel {
         portDebounceTask = nil
         renewalConfirmTask?.cancel()
         renewalConfirmTask = nil
+        secretRemoveTimerTask?.cancel()
+        secretRemoveTimerTask = nil
+        oauthTask?.cancel()
+        oauthTask = nil
+        configSheetActionTask?.cancel()
+        configSheetActionTask = nil
+        proxyRefreshTask?.cancel()
+        proxyRefreshTask = nil
+        manualUsageRefreshTask?.cancel()
+        manualUsageRefreshTask = nil
+        if usageRefreshPhase != .idle {
+            usageRefreshPhase = .idle
+        }
+        activeBootstrapTask?.cancel()
+        activeBootstrapTask = nil
         orphanBulkTimer?.cancel()
         orphanBulkTimer = nil
         orphanSettledTimer?.cancel()
@@ -1439,10 +1956,17 @@ public final class ComputeViewModel {
         codingAgentTask = nil
         codexCopyHitstopTask?.cancel()
         codexCopyHitstopTask = nil
+        if codingAgentActionPhase != .idle {
+            codingAgentActionPhase = .idle
+        }
         for task in orphanRowTimers.values {
             task.cancel()
         }
         orphanRowTimers.removeAll()
+        for task in orphanStopTasks.values {
+            task.cancel()
+        }
+        orphanStopTasks.removeAll()
     }
 
     // MARK: - Pipeline Effect Execution
@@ -1474,16 +1998,17 @@ public final class ComputeViewModel {
             case .startDriveMount(let runID, let endpoint):
                 _ = endpoint
                 _ = runID
-                let driveEffects = driveConsentMachine.transition(.reset)
+                let driveEffects = transitionDriveConsent(.reset)
                 applyDriveConsentEffects(driveEffects)
-                let startEffects = driveConsentMachine.transition(.startConsent)
+                let startEffects = transitionDriveConsent(.startConsent)
                 applyDriveConsentEffects(startEffects)
 
             case .startBootstrapWorkload(let runID, let endpoint):
                 executeBootstrapWorkload(runID: runID, endpoint: endpoint)
 
             case .openTunnel(let runID, let endpoint):
-                _ = tunnelMachine.transition(.resetForNewSession)
+                let resetTunnelEffects = tunnelMachine.transition(.resetForNewSession)
+                applyTunnelEffects(resetTunnelEffects, pipelineRunID: runID)
                 let tunnelEffects = tunnelMachine.transition(
                     .open(endpoint: endpoint, enableCloudflare: draftConfig.enableCloudflareTunnel)
                 )
@@ -1497,13 +2022,14 @@ public final class ComputeViewModel {
 
             case .lockTunnelClosed(let endpoint):
                 let tunnelEffects = tunnelMachine.transition(.lockForShutdown)
-                applyTunnelEffects(tunnelEffects)
-                Task { [backend] in
-                    await backend.closeLocalTunnel(endpoint: endpoint)
+                applyTunnelEffects(tunnelEffects, explicitCloseEndpoint: endpoint)
+                if !tunnelEffects.contains(.terminateLocalSSHForward) {
+                    Task { [backend] in
+                        await backend.closeLocalTunnel(endpoint: endpoint)
+                    }
                 }
 
             case .scheduleReadyConfirmationHitstop(let runID):
-                sendUXEvent(.asyncWorkFinished)
                 startMeterTimer()
                 HimalayaHaptics.success()
                 handleLLMReadyCodingAgents(runID: runID)
@@ -1520,11 +2046,16 @@ public final class ComputeViewModel {
                 readyConfirmTimerTask = nil
 
             case .markExternalSessionTakenOver(let endpoint):
-                applyOrphanEffects(orphanBannerMachine.transition(.attachSucceeded(endpoint: endpoint)))
+                let attachGen = orphanBannerMachine.attachGeneration
+                applyOrphanEffects(
+                    orphanBannerMachine.transition(
+                        .attachSucceeded(endpoint: endpoint, generation: attachGen > 0 ? attachGen : nil)
+                    )
+                )
 
             case .abortPreBillingLaunch(let runID):
                 activePipelineTask?.cancel()
-                sendUXEvent(.asyncWorkFinished)
+                clearActiveAllocationTelemetry()
                 footerNotice = .cancelledNoCharge
                 let next = pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
                 applyPipelineEffects(next)
@@ -1539,11 +2070,18 @@ public final class ComputeViewModel {
 
             case .restoreExternalSessionAfterDetach(let endpoint, let origin, let costCU):
                 _ = costCU
-                sendUXEvent(.asyncWorkFinished)
-                liveBilledCostCU = 0.0
-                footerNotice = .cancelledReattachDetached
+                if pipelineMachine.state == .idle {
+                    telemetry.liveBilledCostCU = 0.0
+                    footerNotice = .cancelledReattachDetached
+                    clearActiveAllocationTelemetry()
+                }
                 if origin == .externalTakeover {
-                    applyOrphanEffects(orphanBannerMachine.transition(.attachCancelledOrFailed(endpoint: endpoint)))
+                    let attachGen = orphanBannerMachine.attachGeneration
+                    applyOrphanEffects(
+                        orphanBannerMachine.transition(
+                            .attachCancelledOrFailed(endpoint: endpoint, generation: attachGen > 0 ? attachGen : nil)
+                        )
+                    )
                 } else {
                     detachedManagedEndpoints.insert(endpoint)
                     if let cached = managedSessionCacheByEndpoint[endpoint] {
@@ -1558,21 +2096,21 @@ public final class ComputeViewModel {
 
             case .scheduleReceiptHitstop(let durationMs):
                 stopMeterTimer()
-                sendUXEvent(.asyncWorkFinished)
                 sendUXEvent(.triggerReceiptHold)
                 HimalayaHaptics.success()
                 receiptTimerTask?.cancel()
                 receiptTimerTask = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(durationMs))
                     guard !Task.isCancelled, let self else { return }
+                    self.clearActiveAllocationTelemetry()
                     let next = self.pipelineMachine.transition(.receiptDismissed)
                     self.applyPipelineEffects(next)
                 }
 
             case .recordSessionLost(let endpoint, let reason, let costCU):
                 stopMeterTimer()
-                sendUXEvent(.asyncWorkFinished)
                 recordHistory(outcome: .sessionLost, costCU: costCU)
+                clearActiveAllocationTelemetry()
                 lastErrorDetails = "endpoint=\(endpoint), reason=\(reason.rawValue)"
                 logCompute(.warning, "Remote session lost: reason=\(reason.rawValue)")
                 handleSessionLostCodingAgents()
@@ -1594,7 +2132,6 @@ public final class ComputeViewModel {
             if verdict.isBlocked {
                 let next = self.pipelineMachine.transition(.preflightFailed(runID: runID))
                 self.applyPipelineEffects(next)
-                self.sendUXEvent(.asyncWorkFinished)
                 return
             }
             let next = self.pipelineMachine.transition(.preflightPassed(runID: runID))
@@ -1604,6 +2141,7 @@ public final class ComputeViewModel {
 
     private func executeAllocateSession(runID: UInt64, attempt: Int) {
         guard let accountID = activeAccount?.id else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
             return
         }
@@ -1627,7 +2165,12 @@ public final class ComputeViewModel {
                 // Always feed allocationSucceeded so anti-orphan-billing releases late endpoints even if runID changed
                 if self.pipelineMachine.activeRunID != runID {
                     let next = self.pipelineMachine.transition(
-                        .allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false)
+                        .allocationSucceeded(
+                            runID: runID,
+                            endpoint: result.endpoint,
+                            requiresDriveMount: false,
+                            deferDriveMountAfterBootstrap: false
+                        )
                     )
                     self.applyPipelineEffects(next)
                     return
@@ -1649,7 +2192,8 @@ public final class ComputeViewModel {
                     .allocationSucceeded(
                         runID: runID,
                         endpoint: result.endpoint,
-                        requiresDriveMount: self.draftConfig.mountDrive
+                        requiresDriveMount: self.draftConfig.mountDrive,
+                        deferDriveMountAfterBootstrap: self.draftConfig.recipe != .comfyui
                     )
                 )
                 self.applyPipelineEffects(next)
@@ -1659,7 +2203,6 @@ public final class ComputeViewModel {
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 self.lastErrorDetails = self.localizedBackendError(error)
-                self.sendUXEvent(.asyncWorkFinished)
                 let next = self.pipelineMachine.transition(.allocationFailed(runID: runID))
                 self.applyPipelineEffects(next)
             }
@@ -1667,7 +2210,11 @@ public final class ComputeViewModel {
     }
 
     private func executeReleaseAndRetryAllocate(runID: UInt64, rejectedEndpoint: String, nextAttempt: Int) {
-        guard let accountID = activeAccount?.id else { return }
+        guard let accountID = activeAccount?.id else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+            applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
+            return
+        }
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
@@ -1677,13 +2224,14 @@ public final class ComputeViewModel {
                 sessionName: nil,
                 saveToDrive: false
             )
-            guard self.pipelineMachine.activeRunID == runID else { return }
+            guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
             self.executeAllocateSession(runID: runID, attempt: nextAttempt)
         }
     }
 
     private func executeBootstrapWorkload(runID: UInt64, endpoint: String) {
         guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.bootstrapFailed(runID: runID)))
             return
         }
@@ -1715,7 +2263,7 @@ public final class ComputeViewModel {
                     Task { @MainActor [weak self] in
                         guard let self, self.pipelineMachine.activeRunID == runID else { return }
                         self.lastProgressEmitUptimeNs = now
-                        self.workloadProgress = progress
+                        self.telemetry.workloadProgress = progress
                     }
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
@@ -1732,13 +2280,13 @@ public final class ComputeViewModel {
 
     private func executeReattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
         guard let accountID = activeAccount?.id else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
             return
         }
         activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
         isActiveRunExternalTakeover = (origin == .externalTakeover)
         activeAllocationAccelerator = activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
-        sendUXEvent(.asyncWorkStarted)
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
@@ -1749,31 +2297,25 @@ public final class ComputeViewModel {
                 } else {
                     adoptedName = self.activeSessionName ?? "reattach-\(endpoint)"
                 }
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
                 self.activeSessionName = adoptedName
-                let port = self.draftConfig.localPort
-                let handle = try await self.backend.openLocalTunnel(
-                    accountID: accountID,
-                    sessionName: adoptedName,
-                    endpoint: endpoint,
-                    localPort: port,
-                    remotePort: port
-                )
-                guard self.pipelineMachine.activeRunID == runID else {
-                    await self.backend.closeLocalTunnel(endpoint: endpoint)
-                    return
-                }
-                self.activeTunnelHandle = handle
-                self.billingStartedAt = Date()
-                self.watchdogDeadlineAt = Date().addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
-                let next = self.pipelineMachine.transition(.reattachSucceeded(runID: runID))
-                self.applyPipelineEffects(next)
+                let resetEffects = self.tunnelMachine.transition(.resetForNewSession)
+                self.applyTunnelEffects(resetEffects, pipelineRunID: runID)
+                let openEffects = self.tunnelMachine.transition(.open(endpoint: endpoint, enableCloudflare: false))
+                self.applyTunnelEffects(openEffects, pipelineRunID: runID)
             } catch let err as ComputeBackendError where err == .sessionLost404 {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                self.lastErrorDetails = self.localizedBackendError(err)
                 let next = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: true))
                 self.applyPipelineEffects(next)
+            } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                self.lastErrorDetails = self.localizedBackendError(err)
+                let next = self.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU))
+                self.applyPipelineEffects(next)
             } catch {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                self.lastErrorDetails = self.localizedBackendError(error)
                 let next = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false))
                 self.applyPipelineEffects(next)
             }
@@ -1781,14 +2323,48 @@ public final class ComputeViewModel {
     }
 
     private func executeReconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool) {
-        guard let accountID = activeAccount?.id else { return }
+        guard let accountID = activeAccount?.id else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+            applyPipelineEffects(
+                pipelineMachine.transition(
+                    .tunnelReconnectFailed(runID: runID, isNotFound404: false, costCU: liveBilledCostCU)
+                )
+            )
+            return
+        }
+
+        // Synchronize `tunnelMachine` with `pipelineMachine` reconnects so SSH and Cloudflare generations never split-brain.
+        if attempt == 1 {
+            if tunnelMachine.isConnected {
+                let dropEvent: ColabTunnelMachine.Event = manual
+                    ? .requestManualReconnect
+                    : .connectionDropped(generation: tunnelMachine.activeGeneration)
+                let dropEffects = tunnelMachine.transition(dropEvent)
+                applyTunnelEffects(dropEffects, pipelineRunID: runID, suppressReconnectSpawn: true, deferLocalTunnelClose: true)
+            } else if !tunnelMachine.isReconnecting {
+                let resetEffects = tunnelMachine.transition(.resetForNewSession)
+                applyTunnelEffects(resetEffects, pipelineRunID: runID, suppressReconnectSpawn: true, deferLocalTunnelClose: true)
+                let openEffects = tunnelMachine.transition(.open(endpoint: endpoint, enableCloudflare: false))
+                applyTunnelEffects(openEffects, pipelineRunID: runID, suppressReconnectSpawn: true, deferLocalTunnelClose: true)
+            }
+        }
+        let expectedTunnelGen = tunnelMachine.activeGeneration
+
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
+            await self.backend.closeLocalTunnel(endpoint: endpoint)
+            guard !Task.isCancelled,
+                  self.pipelineMachine.activeRunID == runID,
+                  self.tunnelMachine.activeGeneration == expectedTunnelGen
+            else { return }
             if !manual && self.enableIO && attempt > 1 {
                 let backoffSeconds = min(8, 1 << (attempt - 1))
                 try? await Task.sleep(for: .seconds(backoffSeconds))
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled,
+                      self.pipelineMachine.activeRunID == runID,
+                      self.tunnelMachine.activeGeneration == expectedTunnelGen
+                else { return }
             }
             let port = self.activeTunnelHandle?.localPort ?? self.draftConfig.localPort
             do {
@@ -1799,25 +2375,48 @@ public final class ComputeViewModel {
                     localPort: port,
                     remotePort: port
                 )
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else {
+                guard !Task.isCancelled,
+                      self.pipelineMachine.activeRunID == runID,
+                      self.tunnelMachine.activeGeneration == expectedTunnelGen
+                else {
                     await self.backend.closeLocalTunnel(endpoint: endpoint)
                     return
                 }
                 self.activeTunnelHandle = handle
-                let next = self.pipelineMachine.transition(.tunnelRecovered(runID: runID))
-                self.applyPipelineEffects(next)
+                let establishedEffects = self.tunnelMachine.transition(.connectionEstablished(generation: expectedTunnelGen))
+                self.applyTunnelEffects(establishedEffects, pipelineRunID: runID)
             } catch let err as ComputeBackendError where err == .sessionLost404 {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
-                let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: true))
-                self.applyPipelineEffects(next)
+                guard !Task.isCancelled,
+                      self.pipelineMachine.activeRunID == runID,
+                      self.tunnelMachine.activeGeneration == expectedTunnelGen
+                else { return }
+                self.lastErrorDetails = self.localizedBackendError(err)
+                let lostEffects = self.tunnelMachine.transition(.remoteNotFound404(generation: expectedTunnelGen))
+                self.applyTunnelEffects(lostEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
             } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
-                let next = self.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU))
-                self.applyPipelineEffects(next)
+                guard !Task.isCancelled,
+                      self.pipelineMachine.activeRunID == runID,
+                      self.tunnelMachine.activeGeneration == expectedTunnelGen
+                else { return }
+                self.lastErrorDetails = self.localizedBackendError(err)
+                let guardEffects = self.tunnelMachine.transition(.proxyGuardBlockedAssign(generation: expectedTunnelGen))
+                self.applyTunnelEffects(guardEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
             } catch {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
-                let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: false))
-                self.applyPipelineEffects(next)
+                guard !Task.isCancelled,
+                      self.pipelineMachine.activeRunID == runID,
+                      self.tunnelMachine.activeGeneration == expectedTunnelGen
+                else { return }
+                self.lastErrorDetails = self.localizedBackendError(error)
+                let failEffects = self.tunnelMachine.transition(
+                    .reconnectAttemptFailed(generation: expectedTunnelGen, isHTTP404: false)
+                )
+                self.applyTunnelEffects(failEffects, pipelineRunID: runID, suppressReconnectSpawn: true, deferLocalTunnelClose: !self.tunnelMachine.isSessionLost)
+                if !self.tunnelMachine.isSessionLost {
+                    let next = self.pipelineMachine.transition(
+                        .tunnelReconnectFailed(runID: runID, isNotFound404: false, costCU: self.liveBilledCostCU)
+                    )
+                    self.applyPipelineEffects(next)
+                }
             }
         }
     }
@@ -1842,7 +2441,7 @@ public final class ComputeViewModel {
                         )
                         guard self.pipelineMachine.activeRunID == runID else { return }
                         if !stopResult.verifiedStopped {
-                            self.sendUXEvent(.asyncWorkFinished)
+                            self.clearActiveAllocationTelemetry()
                             self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
                             let failNext = self.pipelineMachine.transition(
                                 .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
@@ -1852,7 +2451,7 @@ public final class ComputeViewModel {
                         }
                     } catch {
                         guard self.pipelineMachine.activeRunID == runID else { return }
-                        self.sendUXEvent(.asyncWorkFinished)
+                        self.clearActiveAllocationTelemetry()
                         self.lastErrorDetails = self.localizedBackendError(error)
                         let failNext = self.pipelineMachine.transition(
                             .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
@@ -1864,7 +2463,7 @@ public final class ComputeViewModel {
                 await self.refreshUsageAndSessions(for: accountID)
             }
             guard self.pipelineMachine.activeRunID == runID else { return }
-            self.sendUXEvent(.asyncWorkFinished)
+            self.clearActiveAllocationTelemetry()
             self.footerNotice = .cancelledNoCharge
             let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
             self.applyPipelineEffects(next)
@@ -1887,17 +2486,25 @@ public final class ComputeViewModel {
                 await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
             }
             guard self.pipelineMachine.activeRunID == runID else { return }
+            self.clearActiveAllocationTelemetry()
             let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
             self.applyPipelineEffects(next)
         }
     }
 
     private func executeStopAndVerify(runID: UInt64, endpoint: String, saveToDrive: Bool, reason: ColabWindDownReason) {
-        guard let accountID = activeAccount?.id else { return }
+        let isCanceling: Bool = if case .canceling = pipelineMachine.state { true } else { false }
+        guard let accountID = activeAccount?.id else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+            let event: ColabPipelineMachine.Event = isCanceling
+                ? .cancelUnverified(runID: runID)
+                : .windDownUnverified(runID: runID)
+            applyPipelineEffects(pipelineMachine.transition(event))
+            return
+        }
         let sessionName = activeSessionName
         let duration = liveElapsedSeconds
         let cost = liveBilledCostCU
-        let isCanceling: Bool = if case .canceling = pipelineMachine.state { true } else { false }
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
@@ -1923,8 +2530,9 @@ public final class ComputeViewModel {
                     }
                     if isCanceling {
                         self.recordHistory(outcome: .cancelled, costCU: cost)
-                        self.sendUXEvent(.asyncWorkFinished)
-                        self.footerNotice = .cancelledNoCharge
+                        self.clearActiveAllocationTelemetry()
+                        // Billing truth: a remote GPU was already allocated & billed; NEVER display `.cancelledNoCharge`.
+                        self.footerNotice = .none
                         let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
                         self.applyPipelineEffects(next)
                     } else {
@@ -1936,6 +2544,7 @@ public final class ComputeViewModel {
                         case .errorCleanup: .cancelled
                         }
                         self.recordHistory(outcome: outcome, costCU: cost)
+                        self.clearActiveAllocationTelemetry()
                         let next = self.pipelineMachine.transition(
                             .windDownVerified(runID: runID, durationSeconds: duration, costCU: cost)
                         )
@@ -1946,7 +2555,7 @@ public final class ComputeViewModel {
                     if !self.agentPreferences.autoCleanupOnStop {
                         await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
                     }
-                    self.sendUXEvent(.asyncWorkFinished)
+                    self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
                     let event: ColabPipelineMachine.Event = isCanceling
                         ? .cancelUnverified(runID: runID)
                         : .windDownUnverified(runID: runID)
@@ -1957,7 +2566,7 @@ public final class ComputeViewModel {
                 if !self.agentPreferences.autoCleanupOnStop {
                     await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
                 }
-                self.sendUXEvent(.asyncWorkFinished)
+                self.lastErrorDetails = self.localizedBackendError(error)
                 let event: ColabPipelineMachine.Event = isCanceling
                     ? .cancelUnverified(runID: runID)
                     : .windDownUnverified(runID: runID)
@@ -1968,14 +2577,39 @@ public final class ComputeViewModel {
 
     // MARK: - Tunnel Effect Execution
 
-    private func applyTunnelEffects(_ effects: [ColabTunnelMachine.Effect], pipelineRunID: UInt64? = nil) {
+    private func applyTunnelEffects(
+        _ effects: [ColabTunnelMachine.Effect],
+        pipelineRunID: UInt64? = nil,
+        explicitCloseEndpoint: String? = nil,
+        suppressReconnectSpawn: Bool = false,
+        deferLocalTunnelClose: Bool = false
+    ) {
         let runID = pipelineRunID ?? pipelineMachine.activeRunID
         for effect in effects {
             switch effect {
             case .spawnLocalSSHForward(let generation, let endpoint, _):
-                guard let accountID = activeAccount?.id else { return }
+                guard !suppressReconnectSpawn else { continue }
+                guard let accountID = activeAccount?.id else {
+                    lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+                    let lockEffects = tunnelMachine.transition(.lockForShutdown)
+                    applyTunnelEffects(lockEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
+                    switch pipelineMachine.state {
+                    case .reattaching:
+                        applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
+                    case .recoveringTunnel:
+                        applyPipelineEffects(
+                            pipelineMachine.transition(
+                                .tunnelReconnectFailed(runID: runID, isNotFound404: false, costCU: liveBilledCostCU)
+                            )
+                        )
+                    default:
+                        applyPipelineEffects(pipelineMachine.transition(.exposeFailed(runID: runID)))
+                    }
+                    return
+                }
                 let port = draftConfig.localPort
                 let sessionName = activeSessionName
+                activePipelineTask?.cancel()
                 activePipelineTask = Task { [weak self] in
                     guard let self else { return }
                     do {
@@ -1986,37 +2620,68 @@ public final class ComputeViewModel {
                             localPort: port,
                             remotePort: port
                         )
-                        guard self.tunnelMachine.activeGeneration == generation else {
+                        guard !Task.isCancelled,
+                              self.pipelineMachine.activeRunID == runID,
+                              self.tunnelMachine.activeGeneration == generation
+                        else {
                             await self.backend.closeLocalTunnel(endpoint: endpoint)
                             return
                         }
                         self.activeTunnelHandle = handle
+                        if case .reattaching = self.pipelineMachine.state {
+                            self.billingStartedAt = Date()
+                            self.watchdogDeadlineAt = Date().addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
+                        }
                         let nextTunnel = self.tunnelMachine.transition(.connectionEstablished(generation: generation))
                         self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
                     } catch let err as ComputeBackendError where err == .sessionLost404 {
+                        guard !Task.isCancelled,
+                              self.pipelineMachine.activeRunID == runID,
+                              self.tunnelMachine.activeGeneration == generation
+                        else { return }
+                        self.lastErrorDetails = self.localizedBackendError(err)
                         let nextTunnel = self.tunnelMachine.transition(.remoteNotFound404(generation: generation))
                         self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
                     } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
+                        guard !Task.isCancelled,
+                              self.pipelineMachine.activeRunID == runID,
+                              self.tunnelMachine.activeGeneration == generation
+                        else { return }
+                        self.lastErrorDetails = self.localizedBackendError(err)
                         let nextTunnel = self.tunnelMachine.transition(.proxyGuardBlockedAssign(generation: generation))
                         self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
                     } catch {
+                        guard !Task.isCancelled,
+                              self.pipelineMachine.activeRunID == runID,
+                              self.tunnelMachine.activeGeneration == generation
+                        else { return }
                         self.lastErrorDetails = self.localizedBackendError(error)
-                        let nextPipe = self.pipelineMachine.transition(.exposeFailed(runID: runID))
-                        self.applyPipelineEffects(nextPipe)
+                        let lockEffects = self.tunnelMachine.transition(.lockForShutdown)
+                        self.applyTunnelEffects(lockEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
+                        if case .reattaching = self.pipelineMachine.state {
+                            let nextPipe = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false))
+                            self.applyPipelineEffects(nextPipe)
+                        } else {
+                            let nextPipe = self.pipelineMachine.transition(.exposeFailed(runID: runID))
+                            self.applyPipelineEffects(nextPipe)
+                        }
                     }
                 }
 
             case .terminateLocalSSHForward:
-                cloudflareExposureTask?.cancel()
-                cloudflareExposureTask = nil
-                if let ep = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint {
+                guard !deferLocalTunnelClose else { continue }
+                if let ep = explicitCloseEndpoint ?? activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint {
                     Task { [backend] in
                         await backend.closeLocalTunnel(endpoint: ep)
                     }
                 }
 
             case .startCloudflareTunnel(let generation, _):
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                    let failEffects = tunnelMachine.transition(.cloudflareFailed(generation: generation))
+                    applyTunnelEffects(failEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
+                    continue
+                }
                 let port = draftConfig.localPort
                 let minutes = draftConfig.cloudflareExposureMinutes
                 cloudflareExposureTask?.cancel()
@@ -2029,12 +2694,18 @@ public final class ComputeViewModel {
                             remotePort: port,
                             exposureMinutes: minutes
                         )
-                        guard !Task.isCancelled, self.tunnelMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled,
+                              self.tunnelMachine.activeCloudflareGeneration == generation
+                        else { return }
                         self.activePublicExposure = pub
-                        _ = self.tunnelMachine.transition(.cloudflareReady(generation: generation))
+                        let readyEffects = self.tunnelMachine.transition(.cloudflareReady(generation: generation))
+                        self.applyTunnelEffects(readyEffects, pipelineRunID: runID)
                     } catch {
-                        guard !Task.isCancelled else { return }
-                        _ = self.tunnelMachine.transition(.cloudflareFailed(generation: generation))
+                        guard !Task.isCancelled,
+                              self.tunnelMachine.activeCloudflareGeneration == generation
+                        else { return }
+                        let failEffects = self.tunnelMachine.transition(.cloudflareFailed(generation: generation))
+                        self.applyTunnelEffects(failEffects, pipelineRunID: runID)
                     }
                 }
 
@@ -2049,8 +2720,16 @@ public final class ComputeViewModel {
                 }
 
             case .notifyTunnelReady:
-                let nextPipe = pipelineMachine.transition(.exposeSucceeded(runID: runID))
-                applyPipelineEffects(nextPipe)
+                switch pipelineMachine.state {
+                case .exposing(let activeID, _) where activeID == runID:
+                    applyPipelineEffects(pipelineMachine.transition(.exposeSucceeded(runID: runID)))
+                case .recoveringTunnel(let activeID, _, _) where activeID == runID:
+                    applyPipelineEffects(pipelineMachine.transition(.tunnelRecovered(runID: runID)))
+                case .reattaching(let activeID, _, _) where activeID == runID:
+                    applyPipelineEffects(pipelineMachine.transition(.reattachSucceeded(runID: runID)))
+                default:
+                    break
+                }
 
             case .notifySessionLost(_, let reason):
                 let event: ColabPipelineMachine.Event = switch reason {
@@ -2059,7 +2738,7 @@ public final class ComputeViewModel {
                 case .proxyGuardBlockedAssign:
                     .proxyGuardBlockedAssign(runID: runID, costCU: liveBilledCostCU)
                 case .reconnectAttemptsExhausted:
-                    .tunnelReconnectFailed(runID: runID, isNotFound404: false)
+                    .tunnelReconnectFailed(runID: runID, isNotFound404: false, costCU: liveBilledCostCU)
                 }
                 applyPipelineEffects(pipelineMachine.transition(event))
             }
@@ -2068,13 +2747,66 @@ public final class ComputeViewModel {
 
     // MARK: - Drive Consent Effect Execution
 
+    private struct DriveConsentCoarsePhase: Equatable {
+        enum Tag: Equatable {
+            case idle
+            case waitingForAuthLink
+            case awaitingUserConsent
+            case linkExpired
+            case verifyingMount
+            case mounted
+            case skipped
+            case timedOut
+            case cancelled
+        }
+
+        let tag: Tag
+        let generation: UInt64
+
+        init(_ state: ColabDriveConsentMachine.State) {
+            self.generation = state.activeGeneration
+            switch state {
+            case .idle: self.tag = .idle
+            case .waitingForAuthLink: self.tag = .waitingForAuthLink
+            case .awaitingUserConsent: self.tag = .awaitingUserConsent
+            case .linkExpired: self.tag = .linkExpired
+            case .verifyingMount: self.tag = .verifyingMount
+            case .mounted: self.tag = .mounted
+            case .skipped: self.tag = .skipped
+            case .timedOut: self.tag = .timedOut
+            case .cancelled: self.tag = .cancelled
+            }
+        }
+    }
+
+    /// Transitions `_driveConsentMachine`, mirroring `remainingSeconds` into `telemetry.driveRemainingSeconds`
+    /// and ONLY bumping `driveConsentPhaseRevision` when the coarse phase or generation changes.
+    private func transitionDriveConsent(_ event: ColabDriveConsentMachine.Event) -> [ColabDriveConsentMachine.Effect] {
+        let beforePhase = DriveConsentCoarsePhase(_driveConsentMachine.state)
+        let effects = _driveConsentMachine.transition(event)
+        let afterPhase = DriveConsentCoarsePhase(_driveConsentMachine.state)
+        let nextRemaining = _driveConsentMachine.remainingSeconds
+        if telemetry.driveRemainingSeconds != nextRemaining {
+            telemetry.driveRemainingSeconds = nextRemaining
+        }
+        if beforePhase != afterPhase {
+            driveConsentPhaseRevision &+= 1
+        }
+        return effects
+    }
+
     private func applyDriveConsentEffects(_ effects: [ColabDriveConsentMachine.Effect]) {
         let runID = pipelineMachine.activeRunID
         for effect in effects {
             switch effect {
             case .requestDriveAuthLink(let generation):
-                startDriveCountdown()
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                startDriveCountdown(generation: generation)
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                    lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+                    let next = transitionDriveConsent(.authLinkExpired(generation: generation))
+                    applyDriveConsentEffects(next)
+                    return
+                }
                 driveRequestTask?.cancel()
                 driveRequestTask = Task { [weak self] in
                     guard let self else { return }
@@ -2083,19 +2815,31 @@ public final class ComputeViewModel {
                             accountID: accountID,
                             sessionName: sessionName
                         )
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
                         self.activeDriveChallenge = challenge
-                        let next = self.driveConsentMachine.transition(.authLinkReceived(generation: generation))
+                        let next = self.transitionDriveConsent(.authLinkReceived(generation: generation))
                         self.applyDriveConsentEffects(next)
                     } catch {
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
-                        let next = self.driveConsentMachine.transition(.authLinkExpired(generation: generation))
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
+                        self.lastErrorDetails = self.localizedBackendError(error)
+                        let next = self.transitionDriveConsent(.authLinkExpired(generation: generation))
                         self.applyDriveConsentEffects(next)
                     }
                 }
 
             case .verifyProcMountsFuseDrive(let generation):
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                    lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+                    let next = transitionDriveConsent(
+                        .mountVerificationCompleted(
+                            generation: generation,
+                            hasFuseDriveInProcMounts: false,
+                            hasMyDriveDirectory: false
+                        )
+                    )
+                    applyDriveConsentEffects(next)
+                    return
+                }
                 driveRequestTask?.cancel()
                 driveRequestTask = Task { [weak self] in
                     guard let self else { return }
@@ -2104,8 +2848,8 @@ public final class ComputeViewModel {
                             accountID: accountID,
                             sessionName: sessionName
                         )
-                        guard !Task.isCancelled else { return }
-                        let next = self.driveConsentMachine.transition(
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
+                        let next = self.transitionDriveConsent(
                             .mountVerificationCompleted(
                                 generation: generation,
                                 hasFuseDriveInProcMounts: result.verifiedViaProcMounts,
@@ -2114,8 +2858,9 @@ public final class ComputeViewModel {
                         )
                         self.applyDriveConsentEffects(next)
                     } catch {
-                        guard !Task.isCancelled else { return }
-                        let next = self.driveConsentMachine.transition(
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
+                        self.lastErrorDetails = self.localizedBackendError(error)
+                        let next = self.transitionDriveConsent(
                             .mountVerificationCompleted(
                                 generation: generation,
                                 hasFuseDriveInProcMounts: false,
@@ -2136,30 +2881,45 @@ public final class ComputeViewModel {
                 stopDriveCountdown()
                 driveRequestTask?.cancel()
                 driveRequestTask = nil
+                if let accountID = activeAccount?.id, let sessionName = activeSessionName {
+                    Task { [backend] in
+                        await backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
+                    }
+                }
 
             case .continuePipelineWithoutDrive:
                 stopDriveCountdown()
                 driveRequestTask?.cancel()
                 driveRequestTask = nil
-                draftConfig.saveBeforeShutdown = false
+                // Do NOT permanently mutate `draftConfig.saveBeforeShutdown`; per-run stop already checks `driveConsentMachine.state == .mounted`.
                 applyPipelineEffects(pipelineMachine.transition(.driveMountSkipped(runID: runID)))
 
             case .abortDriveMountAndCancelPipeline:
                 stopDriveCountdown()
                 driveRequestTask?.cancel()
                 driveRequestTask = nil
+                if let accountID = activeAccount?.id, let sessionName = activeSessionName {
+                    Task { [backend] in
+                        await backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
+                    }
+                }
                 applyPipelineEffects(pipelineMachine.transition(.driveMountTimedOut(runID: runID)))
             }
         }
     }
 
-    private func startDriveCountdown() {
+    private func startDriveCountdown(generation: UInt64) {
         driveCountdownTask?.cancel()
         driveCountdownTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled, let self, self.driveConsentMachine.isInFlight else { return }
-                let effects = self.driveConsentMachine.transition(.tickSecond)
+                guard !Task.isCancelled,
+                      let self,
+                      self._driveConsentMachine.activeGeneration == generation
+                else { return }
+                let effects = self.transitionDriveConsent(
+                    .tickSecondForGeneration(generation: generation)
+                )
                 self.applyDriveConsentEffects(effects)
             }
         }
@@ -2170,24 +2930,27 @@ public final class ComputeViewModel {
         driveCountdownTask = nil
     }
 
-    // MARK: - Config Center Check Machine Effects
+    // MARK: - Config Center Check Machine Effects (Parallel Fan-Out)
 
     private func applyCheckEffects(_ effects: [ComputePreflightCheckMachine.Effect]) {
         for effect in effects {
             switch effect {
             case .cancelAllCheckTasks:
-                activeCheckTask?.cancel()
-                activeCheckTask = nil
+                cancelAllCheckTasks()
 
             case .runCheckItem(let generation, let item, let timeoutSeconds):
-                activeCheckTask?.cancel()
+                activeCheckTasks[item]?.cancel()
                 let accountID = activeAccount?.id
                 let needsPySocks = requiresPySocksForProxy
-                activeCheckTask = Task { [weak self] in
+                activeCheckTasks[item] = Task { [weak self] in
                     guard let self else { return }
                     let timeoutTask = Task { [weak self] in
                         try? await Task.sleep(for: .seconds(timeoutSeconds))
-                        guard !Task.isCancelled, let self else { return }
+                        guard !Task.isCancelled,
+                              let self,
+                              self.preflightCheckMachine.probeGeneration == generation
+                        else { return }
+                        self.activeCheckTasks.removeValue(forKey: item)?.cancel()
                         let timeoutEffects = self.preflightCheckMachine.transition(
                             .itemTimedOut(generation: generation, item: item)
                         )
@@ -2203,7 +2966,8 @@ public final class ComputeViewModel {
                         timeoutTask.cancel()
                     }
                     timeoutTask.cancel()
-                    guard !Task.isCancelled else { return }
+                    guard !Task.isCancelled, self.preflightCheckMachine.probeGeneration == generation else { return }
+                    self.activeCheckTasks.removeValue(forKey: item)
                     let next = self.preflightCheckMachine.transition(
                         .itemCompleted(generation: generation, item: item, status: status)
                     )
@@ -2243,9 +3007,16 @@ public final class ComputeViewModel {
                 }
 
             case .stopExternalSession(let endpoint):
-                guard let accountID = activeAccount?.id else { return }
+                let stopGen = orphanBannerMachine.activeStopGeneration(for: endpoint)
+                guard let accountID = activeAccount?.id else {
+                    applyOrphanEffects(
+                        orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint, generation: stopGen))
+                    )
+                    return
+                }
                 let sessionName = externalSessionsByEndpoint[endpoint]?.sessionName
-                Task { [weak self] in
+                orphanStopTasks[endpoint]?.cancel()
+                orphanStopTasks[endpoint] = Task { [weak self] in
                     guard let self else { return }
                     do {
                         let result = try await self.backend.stopAndVerifySession(
@@ -2254,17 +3025,32 @@ public final class ComputeViewModel {
                             sessionName: sessionName,
                             saveToDrive: false
                         )
+                        guard !Task.isCancelled else { return }
                         if result.verifiedStopped {
-                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopVerified(endpoint: endpoint)))
+                            self.applyOrphanEffects(
+                                self.orphanBannerMachine.transition(.stopVerified(endpoint: endpoint, generation: stopGen))
+                            )
                             try? await Task.sleep(for: .milliseconds(900))
                             guard !Task.isCancelled else { return }
-                            self.externalSessionsByEndpoint.removeValue(forKey: endpoint)
-                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.removeStoppedRow(endpoint: endpoint)))
+                            if stopGen == nil || self.orphanBannerMachine.activeStopGeneration(for: endpoint) == stopGen {
+                                self.externalSessionsByEndpoint.removeValue(forKey: endpoint)
+                            }
+                            self.orphanStopTasks.removeValue(forKey: endpoint)
+                            self.applyOrphanEffects(
+                                self.orphanBannerMachine.transition(.removeStoppedRow(endpoint: endpoint, generation: stopGen))
+                            )
                         } else {
-                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint)))
+                            self.orphanStopTasks.removeValue(forKey: endpoint)
+                            self.applyOrphanEffects(
+                                self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint, generation: stopGen))
+                            )
                         }
                     } catch {
-                        self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint)))
+                        guard !Task.isCancelled else { return }
+                        self.orphanStopTasks.removeValue(forKey: endpoint)
+                        self.applyOrphanEffects(
+                            self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint, generation: stopGen))
+                        )
                     }
                 }
 
@@ -2273,11 +3059,15 @@ public final class ComputeViewModel {
                 applyPipelineEffects(next)
 
             case .scheduleSettledDismiss(let delayMs):
+                let settledGen = orphanBannerMachine.settledGeneration
                 orphanSettledTimer?.cancel()
                 orphanSettledTimer = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(delayMs))
                     guard !Task.isCancelled, let self else { return }
-                    self.applyOrphanEffects(self.orphanBannerMachine.transition(.settledHoldExpired))
+                    let event: OrphanInstancesBannerMachine.Event = settledGen > 0
+                        ? .settledHoldExpiredForGeneration(generation: settledGen)
+                        : .settledHoldExpired
+                    self.applyOrphanEffects(self.orphanBannerMachine.transition(event))
                 }
             }
         }
@@ -2317,17 +3107,6 @@ public final class ComputeViewModel {
                 balanceHoverTimerTask?.cancel()
                 balanceHoverTimerTask = nil
 
-            case .scheduleSpinnerReveal(let gen, let delayMs):
-                spinnerTimerTask?.cancel()
-                spinnerTimerTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard !Task.isCancelled, let self else { return }
-                    self.sendUXEvent(.spinnerGateExpired(generation: gen))
-                }
-            case .cancelSpinnerTimer:
-                spinnerTimerTask?.cancel()
-                spinnerTimerTask = nil
-
             case .scheduleHitstopExpiry(let gen, let delayMs):
                 hitstopTimerTask?.cancel()
                 hitstopTimerTask = Task { [weak self] in
@@ -2355,11 +3134,11 @@ public final class ComputeViewModel {
                 let now = Date()
                 let started = self.billingStartedAt ?? self.runStartedAt ?? now
                 let elapsed = max(0, Int(now.timeIntervalSince(started)))
-                self.liveElapsedSeconds = elapsed
-                self.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
+                self.telemetry.liveElapsedSeconds = elapsed
+                self.telemetry.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
 
                 if let pub = self.activePublicExposure, now >= pub.expiresAt {
-                    self.closeActivePublicExposure()
+                    self.closeActivePublicExposure(expired: true)
                 }
                 if self.evaluateRunningCostGuards(now: now) {
                     return
@@ -2418,11 +3197,20 @@ public final class ComputeViewModel {
     }
 
     internal func setMeterTelemetryForTesting(elapsedSeconds: Int, billedCostCU: Double, deadline: Date? = nil) {
-        self.liveElapsedSeconds = elapsedSeconds
-        self.liveBilledCostCU = billedCostCU
+        self.telemetry.liveElapsedSeconds = elapsedSeconds
+        self.telemetry.liveBilledCostCU = billedCostCU
         if let deadline {
             self.watchdogDeadlineAt = deadline
         }
+    }
+
+    internal func setWorkloadProgressForTesting(_ progress: ComputeWorkloadProgress?) {
+        self.telemetry.workloadProgress = progress
+    }
+
+    internal func applyDriveConsentEventForTesting(_ event: ColabDriveConsentMachine.Event) {
+        let effects = transitionDriveConsent(event)
+        applyDriveConsentEffects(effects)
     }
 
     private func stopMeterTimer() {
@@ -2457,11 +3245,32 @@ public final class ComputeViewModel {
         logCenter.log(level, category: .app, source: "Compute", message)
     }
 
-    private func localizedBackendError(_ error: any Error) -> String {
+    public func localizedBackendError(_ error: any Error) -> String {
         if let computeErr = error as? ComputeBackendError {
-            return l10nProvider().computeBackendErrorMessage(computeErr)
+            let base = l10nProvider().computeBackendErrorMessage(computeErr)
+            if case .backendFailure(let code) = computeErr {
+                let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return "\(base) [code: \(trimmed)]"
+                }
+            }
+            return base
         }
         return error.localizedDescription
+    }
+
+    private func makeInlineError(for error: any Error) -> ComputeInlineError {
+        if let computeErr = error as? ComputeBackendError {
+            let summary = l10nProvider().computeBackendErrorMessage(computeErr)
+            if case .backendFailure(let code) = computeErr {
+                let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    return ComputeInlineError(summary: summary, details: "code=\(trimmed)")
+                }
+            }
+            return ComputeInlineError(summary: summary, details: nil)
+        }
+        return ComputeInlineError(summary: error.localizedDescription, details: nil)
     }
 
     // MARK: - Formatting Helpers (Zero ICU DateFormatter / NumberFormatter)
@@ -2481,16 +3290,7 @@ public final class ComputeViewModel {
         let clamped = max(0, seconds)
         let hours = clamped / 3600
         let minutes = (clamped % 3600) / 60
-        if l10n.lang == .zhHans || l10n.lang == .zhHant {
-            if hours > 0 {
-                return "\(hours) 小时 \(minutes) 分"
-            }
-            return "\(minutes) 分钟"
-        }
-        if hours > 0 {
-            return "\(hours)h \(minutes)m"
-        }
-        return "\(minutes)m"
+        return l10n.computeFormatRunnableDuration(hours: hours, minutes: minutes)
     }
 
     public static func formatClockHHMM(_ date: Date) -> String {

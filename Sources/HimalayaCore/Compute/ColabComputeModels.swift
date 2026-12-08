@@ -186,14 +186,30 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
     }
 
     public var hasCompleteVRAMMetadata: Bool {
-        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv >= 0 else {
+        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv.isFinite, kv >= 0 else {
             return false
         }
         return QuantizationPreset.concretePresets.allSatisfy { preset in
             if let value = weights[preset] {
-                return value > 0
+                return value.isFinite && value > 0
             }
             return false
+        }
+    }
+
+    /// Returns `true` when `kvCacheGB` is finite and non-negative AND either the explicitly requested
+    /// concrete quantization (or at least one concrete quantization when `.auto`) has finite positive weight.
+    public func hasVRAMMetadata(for quantization: QuantizationPreset) -> Bool {
+        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv.isFinite, kv >= 0 else {
+            return false
+        }
+        if quantization.isConcrete {
+            guard let value = weights[quantization] else { return false }
+            return value.isFinite && value > 0
+        }
+        return QuantizationPreset.concretePresets.contains { preset in
+            guard let value = weights[preset] else { return false }
+            return value.isFinite && value > 0
         }
     }
 }
@@ -313,10 +329,25 @@ public enum ComputePortValidationError: String, Sendable, Equatable, Hashable, C
 
 /// Persistent cost-guard and default exposure preferences.
 public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
-    public var maxRunMinutes: Int
-    public var balanceFloorCU: Double
-    public var defaultIdleMinutes: Int
-    public var defaultCloudflareMinutes: Int
+    public static let minRunMinutes: Int = 15
+    public static let maxRunMinutesLimit: Int = 1_440
+    public static let minIdleMinutes: Int = 5
+    public static let maxIdleMinutes: Int = 1_440
+    public static let minCloudflareMinutes: Int = 5
+    public static let maxCloudflareMinutes: Int = 1_440
+
+    public var maxRunMinutes: Int {
+        didSet { maxRunMinutes = Self.clampRunMinutes(maxRunMinutes) }
+    }
+    public var balanceFloorCU: Double {
+        didSet { balanceFloorCU = Self.sanitizeBalanceFloor(balanceFloorCU) }
+    }
+    public var defaultIdleMinutes: Int {
+        didSet { defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes) }
+    }
+    public var defaultCloudflareMinutes: Int {
+        didSet { defaultCloudflareMinutes = Self.clampCloudflareMinutes(defaultCloudflareMinutes) }
+    }
 
     public init(
         maxRunMinutes: Int = 120,
@@ -324,10 +355,47 @@ public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
         defaultIdleMinutes: Int = 30,
         defaultCloudflareMinutes: Int = 30
     ) {
-        self.maxRunMinutes = max(15, maxRunMinutes)
-        self.balanceFloorCU = max(0.0, balanceFloorCU)
-        self.defaultIdleMinutes = max(5, defaultIdleMinutes)
-        self.defaultCloudflareMinutes = max(5, defaultCloudflareMinutes)
+        self.maxRunMinutes = Self.clampRunMinutes(maxRunMinutes)
+        self.balanceFloorCU = Self.sanitizeBalanceFloor(balanceFloorCU)
+        self.defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes)
+        self.defaultCloudflareMinutes = Self.clampCloudflareMinutes(defaultCloudflareMinutes)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case maxRunMinutes
+        case balanceFloorCU
+        case defaultIdleMinutes
+        case defaultCloudflareMinutes
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let maxRun = try container.decodeIfPresent(Int.self, forKey: .maxRunMinutes) ?? 120
+        let floor = try container.decodeIfPresent(Double.self, forKey: .balanceFloorCU) ?? 5.0
+        let idle = try container.decodeIfPresent(Int.self, forKey: .defaultIdleMinutes) ?? 30
+        let cf = try container.decodeIfPresent(Int.self, forKey: .defaultCloudflareMinutes) ?? 30
+        self.init(
+            maxRunMinutes: maxRun,
+            balanceFloorCU: floor,
+            defaultIdleMinutes: idle,
+            defaultCloudflareMinutes: cf
+        )
+    }
+
+    private static func clampRunMinutes(_ value: Int) -> Int {
+        min(maxRunMinutesLimit, max(minRunMinutes, value))
+    }
+
+    private static func sanitizeBalanceFloor(_ value: Double) -> Double {
+        value.isFinite ? max(0.0, value) : 0.0
+    }
+
+    private static func clampIdleMinutes(_ value: Int) -> Int {
+        min(maxIdleMinutes, max(minIdleMinutes, value))
+    }
+
+    private static func clampCloudflareMinutes(_ value: Int) -> Int {
+        min(maxCloudflareMinutes, max(minCloudflareMinutes, value))
     }
 }
 
@@ -342,13 +410,19 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public var require80GB: Bool
     public var requestHighMem: Bool
     public var modelID: String
-    public var customModelRepoID: String?
+    public var customModelRepoID: String? {
+        didSet { customModelRepoID = Self.normalizeCustomRepoID(customModelRepoID) }
+    }
     public var quantization: QuantizationPreset
     public var mountDrive: Bool
     public var localPort: Int
     public var enableCloudflareTunnel: Bool
-    public var cloudflareExposureMinutes: Int
-    public var idleShutdownMinutes: Int
+    public var cloudflareExposureMinutes: Int {
+        didSet { cloudflareExposureMinutes = Self.clampCloudflareMinutes(cloudflareExposureMinutes) }
+    }
+    public var idleShutdownMinutes: Int {
+        didSet { idleShutdownMinutes = Self.clampIdleMinutes(idleShutdownMinutes) }
+    }
     public var saveBeforeShutdown: Bool
 
     public init(
@@ -371,14 +445,77 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         self.require80GB = require80GB
         self.requestHighMem = requestHighMem
         self.modelID = modelID
-        self.customModelRepoID = customModelRepoID
+        self.customModelRepoID = Self.normalizeCustomRepoID(customModelRepoID)
         self.quantization = quantization
         self.mountDrive = mountDrive
         self.localPort = localPort
         self.enableCloudflareTunnel = enableCloudflareTunnel
-        self.cloudflareExposureMinutes = cloudflareExposureMinutes
-        self.idleShutdownMinutes = idleShutdownMinutes
+        self.cloudflareExposureMinutes = Self.clampCloudflareMinutes(cloudflareExposureMinutes)
+        self.idleShutdownMinutes = Self.clampIdleMinutes(idleShutdownMinutes)
         self.saveBeforeShutdown = saveBeforeShutdown
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case recipe
+        case accelerator
+        case require80GB
+        case requestHighMem
+        case modelID
+        case customModelRepoID
+        case quantization
+        case mountDrive
+        case localPort
+        case enableCloudflareTunnel
+        case cloudflareExposureMinutes
+        case idleShutdownMinutes
+        case saveBeforeShutdown
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let recipe = try container.decode(ComputeRecipe.self, forKey: .recipe)
+        let accelerator = try container.decode(ColabAccelerator.self, forKey: .accelerator)
+        let require80GB = try container.decodeIfPresent(Bool.self, forKey: .require80GB) ?? recipe.defaultRequire80GB
+        let requestHighMem = try container.decodeIfPresent(Bool.self, forKey: .requestHighMem) ?? false
+        let modelID = try container.decodeIfPresent(String.self, forKey: .modelID) ?? recipe.defaultModelID
+        let customModelRepoID = try container.decodeIfPresent(String.self, forKey: .customModelRepoID)
+        let quantization = try container.decodeIfPresent(QuantizationPreset.self, forKey: .quantization) ?? .auto
+        let mountDrive = try container.decodeIfPresent(Bool.self, forKey: .mountDrive) ?? true
+        let localPort = try container.decodeIfPresent(Int.self, forKey: .localPort) ?? recipe.defaultLocalPort
+        let enableCloudflareTunnel = try container.decodeIfPresent(Bool.self, forKey: .enableCloudflareTunnel) ?? false
+        let cloudflareExposureMinutes = try container.decodeIfPresent(Int.self, forKey: .cloudflareExposureMinutes) ?? 30
+        let idleShutdownMinutes = try container.decodeIfPresent(Int.self, forKey: .idleShutdownMinutes) ?? 30
+        let saveBeforeShutdown = try container.decodeIfPresent(Bool.self, forKey: .saveBeforeShutdown) ?? true
+        self.init(
+            recipe: recipe,
+            accelerator: accelerator,
+            require80GB: require80GB,
+            requestHighMem: requestHighMem,
+            modelID: modelID,
+            customModelRepoID: customModelRepoID,
+            quantization: quantization,
+            mountDrive: mountDrive,
+            localPort: localPort,
+            enableCloudflareTunnel: enableCloudflareTunnel,
+            cloudflareExposureMinutes: cloudflareExposureMinutes,
+            idleShutdownMinutes: idleShutdownMinutes,
+            saveBeforeShutdown: saveBeforeShutdown
+        )
+    }
+
+    private static func normalizeCustomRepoID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func clampCloudflareMinutes(_ value: Int) -> Int {
+        min(ComputeGuardsConfig.maxCloudflareMinutes, max(ComputeGuardsConfig.minCloudflareMinutes, value))
+    }
+
+    private static func clampIdleMinutes(_ value: Int) -> Int {
+        min(ComputeGuardsConfig.maxIdleMinutes, max(ComputeGuardsConfig.minIdleMinutes, value))
     }
 
     public static func defaultConfig(
@@ -582,12 +719,55 @@ public struct ComputeRunHistoryEntry: Sendable, Equatable, Hashable, Codable, Id
         self.title = title
         self.startedAt = startedAt
         self.durationSeconds = max(0, durationSeconds)
-        self.estimatedCostCU = max(0.0, estimatedCostCU)
+        self.estimatedCostCU = estimatedCostCU.isFinite ? max(0.0, estimatedCostCU) : 0.0
         self.outcome = outcome
         self.recipe = recipe
         self.draftSnapshot = draftSnapshot
         self.wasExternalTakeover = wasExternalTakeover
-        self.externalEndpoint = externalEndpoint
+        if let trimmed = externalEndpoint?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            self.externalEndpoint = trimmed
+        } else {
+            self.externalEndpoint = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case title
+        case startedAt
+        case durationSeconds
+        case estimatedCostCU
+        case outcome
+        case recipe
+        case draftSnapshot
+        case wasExternalTakeover
+        case externalEndpoint
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try container.decode(UUID.self, forKey: .id)
+        let title = try container.decode(String.self, forKey: .title)
+        let startedAt = try container.decode(Date.self, forKey: .startedAt)
+        let durationSeconds = try container.decode(Int.self, forKey: .durationSeconds)
+        let estimatedCostCU = try container.decode(Double.self, forKey: .estimatedCostCU)
+        let outcome = try container.decode(ComputeRunOutcome.self, forKey: .outcome)
+        let recipe = try container.decode(ComputeRecipe.self, forKey: .recipe)
+        let draftSnapshot = try container.decode(ComputeDraftConfig.self, forKey: .draftSnapshot)
+        let wasExternalTakeover = try container.decodeIfPresent(Bool.self, forKey: .wasExternalTakeover) ?? false
+        let externalEndpoint = try container.decodeIfPresent(String.self, forKey: .externalEndpoint)
+        self.init(
+            id: id,
+            title: title,
+            startedAt: startedAt,
+            durationSeconds: durationSeconds,
+            estimatedCostCU: estimatedCostCU,
+            outcome: outcome,
+            recipe: recipe,
+            draftSnapshot: draftSnapshot,
+            wasExternalTakeover: wasExternalTakeover,
+            externalEndpoint: externalEndpoint
+        )
     }
 
     public var canLoadIntoComposer: Bool {
@@ -826,10 +1006,25 @@ public enum ComputeVRAMEstimator {
         }
 
         guard let model,
-              model.hasCompleteVRAMMetadata,
+              model.recipe == config.recipe,
               let weightsByQuant = model.weightsGBByQuant,
-              let kvCacheGB = model.kvCacheGB
+              let kvCacheGB = model.kvCacheGB,
+              kvCacheGB.isFinite,
+              kvCacheGB >= 0
         else {
+            return .unknown(
+                capacityGB: capacityGB,
+                isConservativeWorstCase: isConservativeWorstCase,
+                phase: phase,
+                estimatedCUPerHour: rate
+            )
+        }
+
+        let availableConcrete = QuantizationPreset.concretePresets.filter { preset in
+            guard let value = weightsByQuant[preset] else { return false }
+            return value.isFinite && value > 0
+        }
+        guard !availableConcrete.isEmpty else {
             return .unknown(
                 capacityGB: capacityGB,
                 isConservativeWorstCase: isConservativeWorstCase,
@@ -840,15 +1035,18 @@ public enum ComputeVRAMEstimator {
 
         let selectedQuant: QuantizationPreset
         if config.recipe != .llm || config.quantization == .auto {
-            selectedQuant = QuantizationPreset.concretePresets.first { preset in
+            selectedQuant = availableConcrete.first { preset in
                 guard let weights = weightsByQuant[preset] else { return false }
                 return weights + kvCacheGB + systemOverheadGB <= capacityGB * autoQuantSafetyHeadroomRatio
-            } ?? .q4_K_M
+            } ?? availableConcrete.last!
         } else {
             selectedQuant = config.quantization
         }
 
-        guard let weightsGB = weightsByQuant[selectedQuant] else {
+        guard let weightsGB = weightsByQuant[selectedQuant],
+              weightsGB.isFinite,
+              weightsGB > 0
+        else {
             return .unknown(
                 capacityGB: capacityGB,
                 isConservativeWorstCase: isConservativeWorstCase,
@@ -858,6 +1056,14 @@ public enum ComputeVRAMEstimator {
         }
 
         let requiredGB = roundTenth(weightsGB + kvCacheGB + systemOverheadGB)
+        guard requiredGB.isFinite else {
+            return .unknown(
+                capacityGB: capacityGB,
+                isConservativeWorstCase: isConservativeWorstCase,
+                phase: phase,
+                estimatedCUPerHour: rate
+            )
+        }
         let fits = requiredGB <= capacityGB
         let freeGB = fits ? roundTenth(max(0.0, capacityGB - requiredGB)) : 0.0
         let overflowGB = fits ? 0.0 : roundTenth(max(0.0, requiredGB - capacityGB))
@@ -888,9 +1094,11 @@ public enum ComputeVRAMEstimator {
     ) -> QuantizationPreset? {
         guard config.recipe == .llm,
               let model,
-              model.hasCompleteVRAMMetadata,
+              model.recipe == config.recipe,
               let weightsByQuant = model.weightsGBByQuant,
-              let kvCacheGB = model.kvCacheGB
+              let kvCacheGB = model.kvCacheGB,
+              kvCacheGB.isFinite,
+              kvCacheGB >= 0
         else {
             return nil
         }
@@ -902,7 +1110,11 @@ public enum ComputeVRAMEstimator {
         ).capacityGB
 
         return QuantizationPreset.concretePresets.first { preset in
-            guard preset != config.quantization, let weights = weightsByQuant[preset] else {
+            guard preset != config.quantization,
+                  let weights = weightsByQuant[preset],
+                  weights.isFinite,
+                  weights > 0
+            else {
                 return false
             }
             return roundTenth(weights + kvCacheGB + systemOverheadGB) <= capacityGB
@@ -939,6 +1151,7 @@ public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
     case sshKeyUnsupported(ComputeSSHKeyStatus)
     case missingHFToken(modelName: String)
     case invalidPort(ComputePortValidationError)
+    case balanceUnknown(floorCU: Double)
     case balanceBelowFloor(balanceCU: Double, floorCU: Double)
     case insufficientVRAM(
         requiredGB: Double,
@@ -947,6 +1160,33 @@ public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
         canLock80GB: Bool,
         canUpgradeToA100: Bool
     )
+
+    /// Returns `true` when `.insufficientVRAM` exceeds current capacity yet fits within `.g4` (96 GB).
+    public var canUpgradeToG4: Bool {
+        guard case .insufficientVRAM(let requiredGB, let capacityGB, _, _, _) = self,
+              requiredGB.isFinite, capacityGB.isFinite else {
+            return false
+        }
+        return capacityGB < ColabAccelerator.g4.nominalVRAMGB
+            && requiredGB <= ColabAccelerator.g4.nominalVRAMGB
+    }
+
+    /// Recommends the smallest-capacity upgrade accelerator (`.a100` 80 GB or `.g4` 96 GB) that fits
+    /// `requiredGB`, or `nil` when no Colab accelerator can fit the workload.
+    public var recommendedUpgradeAccelerator: ColabAccelerator? {
+        guard case .insufficientVRAM(let requiredGB, let capacityGB, _, let canLock80GB, let canUpgradeToA100) = self,
+              requiredGB.isFinite, capacityGB.isFinite else {
+            return nil
+        }
+        if canLock80GB || canUpgradeToA100 {
+            return .a100
+        }
+        if capacityGB < ColabAccelerator.g4.nominalVRAMGB
+            && requiredGB <= ColabAccelerator.g4.nominalVRAMGB {
+            return .g4
+        }
+        return nil
+    }
 }
 
 /// Priority-ordered launch gate verdict (blockers > unknown-VRAM confirmation > normal estimate).
@@ -1014,6 +1254,26 @@ public struct ComputeGateInput: Sendable, Equatable, Hashable {
 
 /// Deterministic fail-closed launch gate evaluator.
 public enum ComputeLaunchGateEvaluator {
+    /// Recommends the smallest supported accelerator strictly larger than current capacity that fits
+    /// `requiredGB` (covering `.l4` 24 GB, `.a100` 80 GB, and `.g4` 96 GB), or `nil` if none fit.
+    public static func recommendedUpgradeAccelerator(
+        for requiredGB: Double,
+        current: ColabAccelerator,
+        require80GB: Bool
+    ) -> ColabAccelerator? {
+        guard requiredGB.isFinite, requiredGB > 0 else { return nil }
+        let currentEffectiveCapacity = (current == .a100 && !require80GB)
+            ? current.conservativeWorstCaseVRAMGB
+            : current.nominalVRAMGB
+        if current == .a100 && !require80GB && requiredGB <= ColabAccelerator.a100.nominalVRAMGB {
+            return .a100
+        }
+        let candidates: [ColabAccelerator] = [.l4, .a100, .g4]
+        return candidates.first { candidate in
+            candidate.nominalVRAMGB > currentEffectiveCapacity && requiredGB <= candidate.nominalVRAMGB
+        }
+    }
+
     public static func evaluate(_ input: ComputeGateInput) -> ComputeLaunchGateVerdict {
         if !input.isNetworkOnline {
             return .blocked(.networkOffline)
@@ -1036,22 +1296,52 @@ public enum ComputeLaunchGateEvaluator {
         if !input.sshKeyStatus.isSupportedByColab {
             return .blocked(.sshKeyUnsupported(input.sshKeyStatus))
         }
-        if let model = input.model, model.requiresHFToken && !input.hasHFToken {
+
+        // Enforce `model.recipe == config.recipe`; a cross-recipe model spec must never pass as ready.
+        let matchingModel: ComputeModelSpec? = {
+            guard let model = input.model, model.recipe == input.config.recipe else {
+                return nil
+            }
+            return model
+        }()
+
+        if let model = matchingModel, model.requiresHFToken && !input.hasHFToken {
             return .blocked(.missingHFToken(modelName: model.displayName))
         }
         if let portError = input.config.portValidationError {
             return .blocked(.invalidPort(portError))
         }
-        if let balance = account.lastKnownBalanceCU, balance <= input.guards.balanceFloorCU {
-            return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: input.guards.balanceFloorCU))
+
+        let floorCU = input.guards.balanceFloorCU.isFinite ? max(0.0, input.guards.balanceFloorCU) : 0.0
+        if let balance = account.lastKnownBalanceCU {
+            if !balance.isFinite {
+                // Fail-closed: NaN or ±Infinity balance must never bypass floor protection or trap Int(...).
+                return .blocked(.balanceBelowFloor(balanceCU: 0.0, floorCU: floorCU))
+            }
+            if balance <= floorCU {
+                return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: floorCU))
+            }
+        } else if floorCU > 0.0 {
+            // Fail-closed: when balance floor protection is enabled, an unsynced/unknown balance MUST block launch.
+            return .blocked(.balanceUnknown(floorCU: floorCU))
         }
 
-        let estimate = ComputeVRAMEstimator.estimate(config: input.config, model: input.model)
+        let estimate = ComputeVRAMEstimator.estimate(config: input.config, model: matchingModel)
         let rate = estimate.estimatedCUPerHour
         let runnableSeconds: Int?
-        if let balance = account.lastKnownBalanceCU, rate > 0 {
-            let usableCU = max(0.0, balance - input.guards.balanceFloorCU)
-            runnableSeconds = Int((usableCU / rate) * 3600.0)
+        if let balance = account.lastKnownBalanceCU,
+           balance.isFinite,
+           rate.isFinite,
+           rate > 0 {
+            let usableCU = max(0.0, balance - floorCU)
+            let rawSeconds = (usableCU / rate) * 3600.0
+            if !rawSeconds.isFinite || rawSeconds >= Double(Int.max) {
+                runnableSeconds = Int.max
+            } else if rawSeconds <= 0.0 {
+                runnableSeconds = 0
+            } else {
+                runnableSeconds = Int(rawSeconds)
+            }
         } else {
             runnableSeconds = nil
         }
@@ -1067,10 +1357,14 @@ public enum ComputeLaunchGateEvaluator {
             if !breakdown.fits {
                 let suggestedQuant = ComputeVRAMEstimator.suggestedQuantizationFix(
                     config: input.config,
-                    model: input.model
+                    model: matchingModel
                 )
-                let canLock80GB = input.config.accelerator == .a100 && !input.config.effectiveRequire80GB
-                let canUpgradeToA100 = !canLock80GB && input.config.accelerator.nominalVRAMGB < ColabAccelerator.a100.nominalVRAMGB
+                let canLock80GB = input.config.accelerator == .a100
+                    && !input.config.effectiveRequire80GB
+                    && breakdown.requiredGB <= ColabAccelerator.a100.nominalVRAMGB
+                let canUpgradeToA100 = !canLock80GB
+                    && input.config.accelerator.nominalVRAMGB < ColabAccelerator.a100.nominalVRAMGB
+                    && breakdown.requiredGB <= ColabAccelerator.a100.nominalVRAMGB
                 return .blocked(
                     .insufficientVRAM(
                         requiredGB: breakdown.requiredGB,
@@ -1156,6 +1450,30 @@ public struct ComputeAllocationRequest: Sendable, Equatable, Hashable, Codable {
         self.requestHighMem = accelerator.effectiveHighMemFlag(requested: requestHighMem)
         self.require80GB = accelerator.supports80GBStrictFilter && require80GB
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID
+        case sessionName
+        case accelerator
+        case requestHighMem
+        case require80GB
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let accountID = try container.decode(String.self, forKey: .accountID)
+        let sessionName = try container.decode(String.self, forKey: .sessionName)
+        let accelerator = try container.decode(ColabAccelerator.self, forKey: .accelerator)
+        let requestHighMem = try container.decodeIfPresent(Bool.self, forKey: .requestHighMem) ?? false
+        let require80GB = try container.decodeIfPresent(Bool.self, forKey: .require80GB) ?? false
+        self.init(
+            accountID: accountID,
+            sessionName: sessionName,
+            accelerator: accelerator,
+            requestHighMem: requestHighMem,
+            require80GB: require80GB
+        )
+    }
 }
 
 /// Verified runtime allocation result (including `nvidia-smi` measured VRAM).
@@ -1211,6 +1529,27 @@ public struct ComputeDriveMountResult: Sendable, Equatable, Hashable, Codable {
         self.verifiedViaProcMounts = verifiedViaProcMounts
         self.hasMyDriveDirectory = hasMyDriveDirectory
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case isMounted
+        case mountPoint
+        case verifiedViaProcMounts
+        case hasMyDriveDirectory
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let isMounted = try container.decode(Bool.self, forKey: .isMounted)
+        let mountPoint = try container.decodeIfPresent(String.self, forKey: .mountPoint)
+        let verifiedViaProcMounts = try container.decode(Bool.self, forKey: .verifiedViaProcMounts)
+        let hasMyDriveDirectory = try container.decode(Bool.self, forKey: .hasMyDriveDirectory)
+        self.init(
+            isMounted: isMounted,
+            mountPoint: mountPoint,
+            verifiedViaProcMounts: verifiedViaProcMounts,
+            hasMyDriveDirectory: hasMyDriveDirectory
+        )
+    }
 }
 
 /// Sub-stage emitted while bootstrapping a remote workload.
@@ -1235,9 +1574,38 @@ public struct ComputeWorkloadProgress: Sendable, Equatable, Hashable, Codable {
         totalGB: Double? = nil
     ) {
         self.stage = stage
-        self.fractionCompleted = min(1.0, max(0.0, fractionCompleted))
-        self.downloadedGB = downloadedGB
-        self.totalGB = totalGB
+        self.fractionCompleted = fractionCompleted.isFinite ? min(1.0, max(0.0, fractionCompleted)) : 0.0
+        if let downloaded = downloadedGB, downloaded.isFinite {
+            self.downloadedGB = max(0.0, downloaded)
+        } else {
+            self.downloadedGB = nil
+        }
+        if let total = totalGB, total.isFinite, total > 0 {
+            self.totalGB = total
+        } else {
+            self.totalGB = nil
+        }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case stage
+        case fractionCompleted
+        case downloadedGB
+        case totalGB
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let stage = try container.decode(ComputeWorkloadStage.self, forKey: .stage)
+        let fractionCompleted = try container.decode(Double.self, forKey: .fractionCompleted)
+        let downloadedGB = try container.decodeIfPresent(Double.self, forKey: .downloadedGB)
+        let totalGB = try container.decodeIfPresent(Double.self, forKey: .totalGB)
+        self.init(
+            stage: stage,
+            fractionCompleted: fractionCompleted,
+            downloadedGB: downloadedGB,
+            totalGB: totalGB
+        )
     }
 }
 
@@ -1302,6 +1670,20 @@ public struct ComputeSecretMetadata: Sendable, Equatable, Hashable, Codable {
         self.isPresent = isPresent
         self.maskedPreview = isPresent ? maskedPreview : nil
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case kind
+        case isPresent
+        case maskedPreview
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try container.decode(ComputeSecretKind.self, forKey: .kind)
+        let isPresent = try container.decode(Bool.self, forKey: .isPresent)
+        let maskedPreview = try container.decodeIfPresent(String.self, forKey: .maskedPreview)
+        self.init(kind: kind, isPresent: isPresent, maskedPreview: maskedPreview)
+    }
 }
 
 /// Verified result of stopping a Colab runtime and confirming endpoint disappearance.
@@ -1332,6 +1714,43 @@ public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
         self.isGated = isGated
         self.weightsGBByQuant = weightsGBByQuant
         self.kvCacheGB = kvCacheGB
+    }
+}
+
+/// Lightweight Hugging Face GGUF model search item shared across Core, Infra, and App layers.
+public struct ComputeHFModelSearchItem: Equatable, Hashable, Sendable, Identifiable, Codable {
+    public var id: String { repoID }
+    public let repoID: String
+    public let downloads: Int
+    public let likes: Int
+    public let isGated: Bool
+
+    public init(
+        repoID: String,
+        downloads: Int = 0,
+        likes: Int = 0,
+        isGated: Bool = false
+    ) {
+        self.repoID = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.downloads = max(0, downloads)
+        self.likes = max(0, likes)
+        self.isGated = isGated
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case repoID
+        case downloads
+        case likes
+        case isGated
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let repoID = try container.decode(String.self, forKey: .repoID)
+        let downloads = try container.decodeIfPresent(Int.self, forKey: .downloads) ?? 0
+        let likes = try container.decodeIfPresent(Int.self, forKey: .likes) ?? 0
+        let isGated = try container.decodeIfPresent(Bool.self, forKey: .isGated) ?? false
+        self.init(repoID: repoID, downloads: downloads, likes: likes, isGated: isGated)
     }
 }
 
@@ -1395,6 +1814,8 @@ public protocol ComputeBackendService: Sendable {
     // Google Drive Consent & Verification
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
+    /// Cancels and cleans up any pending background Drive mount helper for `(accountID, sessionName)`.
+    func cancelPendingDriveMount(accountID: String, sessionName: String) async
 
     // Remote Workload Bootstrap & Watchdog
     func bootstrapWorkload(
@@ -1427,14 +1848,19 @@ public protocol ComputeBackendService: Sendable {
     ) async throws -> ComputePublicExposureHandle
     func closeCloudflareExposure(accountID: String, sessionName: String) async
 
+    /// Terminates ONLY local SSH tunnels and local auxiliary subprocesses (Drive/OAuth helpers).
+    /// NEVER stops remote billable Colab VMs.
+    func shutdownLocalSubprocessesOnly() async
+
     // App-Private Secrets & Local SSH Keys
     func loadSecretMetadata() async throws -> [ComputeSecretMetadata]
     func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata
     func removeSecret(kind: ComputeSecretKind) async throws
     func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus
 
-    // Hugging Face Metadata & Toolchain Self-Checks
+    // Hugging Face Metadata, Live GGUF Search & Toolchain Self-Checks
     func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata
+    func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem]
     func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport
     func runCheckItem(
         _ item: ComputeCheckItemID,

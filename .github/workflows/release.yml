@@ -6,16 +6,22 @@ on:
       - 'v*'
   workflow_dispatch:
     inputs:
+      channel:
+        description: 'Release channel (stable, rc, beta, alpha, nightly)'
+        required: false
+        type: choice
+        default: 'stable'
+        options:
+          - stable
+          - rc
+          - beta
+          - alpha
+          - nightly
       tag:
-        description: 'Release tag (e.g. v0.5.2). Leave empty to use v<MARKETING_VERSION> from version.env.'
+        description: 'Optional explicit release tag override (e.g. v0.13.0-beta.1). Leave empty to auto-compute from channel and version.env.'
         required: false
         type: string
         default: ''
-      prerelease:
-        description: 'Mark GitHub Release as a prerelease'
-        required: false
-        type: boolean
-        default: false
       draft:
         description: 'Create GitHub Release as a draft'
         required: false
@@ -26,7 +32,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  group: release-${{ github.ref }}-${{ inputs.channel || 'tag' }}-${{ inputs.tag || 'auto' }}
   cancel-in-progress: false
 
 jobs:
@@ -42,8 +48,8 @@ jobs:
       - name: Resolve and validate release metadata
         id: meta
         env:
+          INPUT_CHANNEL: ${{ inputs.channel }}
           INPUT_TAG: ${{ inputs.tag }}
-          INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_DRAFT: ${{ inputs.draft }}
           EVENT_NAME: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
@@ -63,66 +69,190 @@ jobs:
           BUILD_NUMBER="${BUILD_NUMBER:-0}"
           MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-14.0}"
 
+          SEMVER_CORE_REGEX='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "${MARKETING_VERSION}" =~ ${SEMVER_CORE_REGEX} ]]; then
+            echo "::error::Invalid MARKETING_VERSION '${MARKETING_VERSION}' in version.env. Expected strict 3-part SemVer (X.Y.Z)."
+            exit 1
+          fi
+
+          classify_release_tag() {
+            local candidate_tag="$1"
+            if [[ "${candidate_tag}" != v* ]]; then
+              echo "::error::Invalid release tag '${candidate_tag}'. Release tags must start with 'v'." >&2
+              return 1
+            fi
+            local ver="${candidate_tag#v}"
+            if [[ "${ver}" != "${MARKETING_VERSION}" && "${ver}" != "${MARKETING_VERSION}-"* ]]; then
+              echo "::error::Release tag (${candidate_tag}) does not match version.env (v${MARKETING_VERSION}); refusing to publish to prevent an infinite client update loop." >&2
+              return 1
+            fi
+            if [[ "${ver}" == "${MARKETING_VERSION}" ]]; then
+              echo "stable"
+              return 0
+            fi
+            local suffix="${ver#"${MARKETING_VERSION}-"}"
+            if [[ "${suffix}" =~ ^(rc|beta|alpha)\.([1-9][0-9]*)$ ]]; then
+              echo "${BASH_REMATCH[1]}"
+              return 0
+            elif [[ "${suffix}" =~ ^nightly\.([0-9]{8})\.([1-9][0-9]*)$ ]]; then
+              local ymd="${BASH_REMATCH[1]}"
+              if ! python3 -c 'import datetime, sys; dt = datetime.datetime.strptime(sys.argv[1], "%Y%m%d"); sys.exit(0 if dt.year >= 2000 else 1)' "${ymd}" >/dev/null 2>&1; then
+                echo "::error::Invalid nightly calendar date '${ymd}' in tag '${candidate_tag}'." >&2
+                return 1
+              fi
+              echo "nightly"
+              return 0
+            else
+              echo "::error::Invalid release tag '${candidate_tag}'. Expected v${MARKETING_VERSION}, v${MARKETING_VERSION}-rc.<N>, v${MARKETING_VERSION}-beta.<N>, v${MARKETING_VERSION}-alpha.<N>, or v${MARKETING_VERSION}-nightly.<YYYYMMDD>.<N>." >&2
+              return 1
+            fi
+          }
+
+          next_sequence_for_prefix() {
+            local tag_prefix="$1"
+            local escaped_prefix="${tag_prefix//./\\.}"
+            local seq_regex="^${escaped_prefix}\\.([1-9][0-9]*)$"
+            local max_seq=0
+            local existing_tag=""
+            while IFS= read -r existing_tag; do
+              [[ -z "${existing_tag}" ]] && continue
+              if [[ "${existing_tag}" =~ ${seq_regex} ]]; then
+                local seq="${BASH_REMATCH[1]}"
+                if (( seq > max_seq )); then
+                  max_seq="${seq}"
+                fi
+              fi
+            done < <(git tag -l "${tag_prefix}.*")
+            echo "$(( max_seq + 1 ))"
+          }
+
           TRIMMED_TAG="${INPUT_TAG#"${INPUT_TAG%%[![:space:]]*}"}"
           TRIMMED_TAG="${TRIMMED_TAG%"${TRIMMED_TAG##*[![:space:]]}"}"
 
-          if [[ -n "${TRIMMED_TAG}" ]]; then
-            RELEASE_TAG="${TRIMMED_TAG}"
-          elif [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
-            RELEASE_TAG="${REF_NAME}"
-          else
-            RELEASE_TAG="v${MARKETING_VERSION}"
-          fi
-
-          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
-          if [[ ! "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
-            echo "::error::Invalid release tag '${RELEASE_TAG}'. Expected format matching ${TAG_REGEX} (e.g. v0.5.2 or v0.5.2-rc.1)."
-            exit 1
-          fi
-
-          if [[ "${RELEASE_TAG}" != "v${MARKETING_VERSION}" && "${RELEASE_TAG}" != "v${MARKETING_VERSION}-"* ]]; then
-            echo "::error::Release tag (${RELEASE_TAG}) does not match version.env (v${MARKETING_VERSION}); refusing to publish to prevent an infinite client update loop."
-            exit 1
-          fi
-
           if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
-            if [[ "${INPUT_PRERELEASE:-false}" == "true" ]]; then
-              IS_PRERELEASE="true"
+            SELECTED_CHANNEL="${INPUT_CHANNEL:-stable}"
+            case "${SELECTED_CHANNEL}" in
+              stable|rc|beta|alpha|nightly) ;;
+              *)
+                echo "::error::Unsupported release channel '${SELECTED_CHANNEL}'. Expected stable, rc, beta, alpha, or nightly."
+                exit 1
+                ;;
+            esac
+
+            if [[ -n "${TRIMMED_TAG}" ]]; then
+              RELEASE_TAG="${TRIMMED_TAG}"
+              TAG_CHANNEL="$(classify_release_tag "${RELEASE_TAG}")"
+              if [[ "${TAG_CHANNEL}" != "${SELECTED_CHANNEL}" ]]; then
+                echo "::error::Explicit tag '${RELEASE_TAG}' belongs to channel '${TAG_CHANNEL}', conflicting with selected channel '${SELECTED_CHANNEL}'. Refusing to publish (fail-closed)."
+                exit 1
+              fi
+              RELEASE_CHANNEL="${SELECTED_CHANNEL}"
             else
-              IS_PRERELEASE="false"
+              if [[ "${SELECTED_CHANNEL}" != "stable" ]] && git rev-parse -q --verify "refs/tags/v${MARKETING_VERSION}" >/dev/null 2>&1; then
+                echo "::error::Stable tag v${MARKETING_VERSION} already exists; bump MARKETING_VERSION in version.env before auto-computing a ${SELECTED_CHANNEL} prerelease."
+                exit 1
+              fi
+              case "${SELECTED_CHANNEL}" in
+                stable)
+                  RELEASE_TAG="v${MARKETING_VERSION}"
+                  ;;
+                rc|beta|alpha)
+                  NEXT_SEQ="$(next_sequence_for_prefix "v${MARKETING_VERSION}-${SELECTED_CHANNEL}")"
+                  RELEASE_TAG="v${MARKETING_VERSION}-${SELECTED_CHANNEL}.${NEXT_SEQ}"
+                  ;;
+                nightly)
+                  UTC_YYYYMMDD="$(date -u +"%Y%m%d")"
+                  NEXT_SEQ="$(next_sequence_for_prefix "v${MARKETING_VERSION}-nightly.${UTC_YYYYMMDD}")"
+                  RELEASE_TAG="v${MARKETING_VERSION}-nightly.${UTC_YYYYMMDD}.${NEXT_SEQ}"
+                  ;;
+              esac
+              TAG_CHANNEL="$(classify_release_tag "${RELEASE_TAG}")"
+              if [[ "${TAG_CHANNEL}" != "${SELECTED_CHANNEL}" ]]; then
+                echo "::error::Auto-computed tag '${RELEASE_TAG}' failed channel parity check against '${SELECTED_CHANNEL}'."
+                exit 1
+              fi
+              RELEASE_CHANNEL="${SELECTED_CHANNEL}"
             fi
+
             if [[ "${INPUT_DRAFT:-false}" == "true" ]]; then
               IS_DRAFT="true"
             else
               IS_DRAFT="false"
             fi
-          else
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${REF_NAME}"
+            RELEASE_CHANNEL="$(classify_release_tag "${RELEASE_TAG}")"
             IS_DRAFT="false"
-            if [[ "${RELEASE_TAG}" == *-* ]]; then
-              IS_PRERELEASE="true"
+          else
+            echo "::error::Unsupported release trigger event '${EVENT_NAME}' (ref_type='${REF_TYPE}')."
+            exit 1
+          fi
+
+          RELEASE_VERSION="${RELEASE_TAG#v}"
+          if [[ "${RELEASE_CHANNEL}" == "stable" ]]; then
+            IS_PRERELEASE="false"
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              IS_LATEST="false"
             else
-              IS_PRERELEASE="false"
+              IS_LATEST="true"
             fi
+          else
+            IS_PRERELEASE="true"
+            IS_LATEST="false"
           fi
 
           {
             echo "release_tag=${RELEASE_TAG}"
+            echo "release_version=${RELEASE_VERSION}"
+            echo "release_channel=${RELEASE_CHANNEL}"
             echo "app_name=${APP_NAME}"
             echo "marketing_version=${MARKETING_VERSION}"
             echo "build_number=${BUILD_NUMBER}"
             echo "macos_min_version=${MACOS_MIN_VERSION}"
             echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_latest=${IS_LATEST}"
             echo "is_draft=${IS_DRAFT}"
           } >> "${GITHUB_OUTPUT}"
 
           echo "Resolved release metadata:"
-          echo "  Tag:         ${RELEASE_TAG}"
-          echo "  App:         ${APP_NAME} ${MARKETING_VERSION} (build ${BUILD_NUMBER}, macOS ${MACOS_MIN_VERSION}+)"
-          echo "  Prerelease:  ${IS_PRERELEASE}"
-          echo "  Draft:       ${IS_DRAFT}"
+          echo "  Tag:             ${RELEASE_TAG}"
+          echo "  Release Version: ${RELEASE_VERSION}"
+          echo "  Channel:         ${RELEASE_CHANNEL}"
+          echo "  App:             ${APP_NAME} ${MARKETING_VERSION} (build ${BUILD_NUMBER}, macOS ${MACOS_MIN_VERSION}+)"
+          echo "  Prerelease:      ${IS_PRERELEASE}"
+          echo "  Latest:          ${IS_LATEST}"
+          echo "  Draft:           ${IS_DRAFT}"
 
       - name: Run 5-stage verification pipeline and build Universal DMG
-        run: bash scripts/verify_all.sh --dmg --universal
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.release_channel }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_VERSION="${RELEASE_TAG#v}" \
+          RELEASE_CHANNEL="${RELEASE_CHANNEL}" \
+          bash scripts/verify_all.sh --dmg --universal
+
+          INFO_PLIST="build/${APP_NAME}.app/Contents/Info.plist"
+          ACTUAL_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${INFO_PLIST}")"
+          ACTUAL_RELEASE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :HimalayaReleaseVersion" "${INFO_PLIST}")"
+          ACTUAL_RELEASE_CHANNEL="$(/usr/libexec/PlistBuddy -c "Print :HimalayaReleaseChannel" "${INFO_PLIST}")"
+
+          if [[ "${ACTUAL_SHORT_VERSION}" != "${MARKETING_VERSION}" ]]; then
+            echo "::error::Info.plist CFBundleShortVersionString (${ACTUAL_SHORT_VERSION}) != MARKETING_VERSION (${MARKETING_VERSION})"
+            exit 1
+          fi
+          if [[ "${ACTUAL_RELEASE_VERSION}" != "${RELEASE_TAG#v}" ]]; then
+            echo "::error::Info.plist HimalayaReleaseVersion (${ACTUAL_RELEASE_VERSION}) != expected ${RELEASE_TAG#v}"
+            exit 1
+          fi
+          if [[ "${ACTUAL_RELEASE_CHANNEL}" != "${RELEASE_CHANNEL}" ]]; then
+            echo "::error::Info.plist HimalayaReleaseChannel (${ACTUAL_RELEASE_CHANNEL}) != expected ${RELEASE_CHANNEL}"
+            exit 1
+          fi
 
       - name: Stage versioned release artifacts
         id: package
@@ -182,6 +312,8 @@ jobs:
         env:
           APP_NAME: ${{ steps.meta.outputs.app_name }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.release_channel }}
           MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
           BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
           MACOS_MIN_VERSION: ${{ steps.meta.outputs.macos_min_version }}
@@ -204,6 +336,8 @@ jobs:
 
           app = os.environ["APP_NAME"]
           tag = os.environ["RELEASE_TAG"]
+          release_ver = os.environ["RELEASE_VERSION"]
+          channel = os.environ["RELEASE_CHANNEL"]
           ver = os.environ["MARKETING_VERSION"]
           build_num = os.environ["BUILD_NUMBER"]
           min_os = os.environ["MACOS_MIN_VERSION"]
@@ -222,12 +356,30 @@ jobs:
           commit_url = f"{repo_url}/commit/{git_full}"
           arch_display = "macos-universal (arm64 + x86_64)" if arch == "universal" else f"macos-{arch}"
 
+          channel_names = {
+              "stable": ("Stable", "正式稳定版 / Stable Release"),
+              "rc": ("RC", "候选发布版 / Release Candidate"),
+              "beta": ("Beta", "公开测试版 / Public Beta"),
+              "alpha": ("Alpha", "早期内测版 / Early Alpha"),
+              "nightly": ("Nightly", "每日实验构建 / Nightly Build"),
+          }
+          channel_short, channel_desc = channel_names[channel]
+
+          prerelease_banner = ""
+          if channel != "stable":
+              prerelease_banner = (
+                  f"> [!WARNING]\n"
+                  f"> **试验性预发布版本提示 / Prerelease Notice (`{channel_short}`)**\n"
+                  f"> 本版本发布于 **`{channel_short}`** 预发布通道（`HimalayaReleaseVersion: {release_ver}`），仅供开启对应试验通道的用户先行验证，可能包含尚在演进中的变更；日常稳定使用请保持在 **Stable** 正式版通道。\n"
+                  f"> This build is published on the **`{channel_short}`** prerelease channel (`HimalayaReleaseVersion: {release_ver}`) for early testing and validation. For day-to-day production stability, please stay on the **Stable** channel.\n\n"
+              )
+
           def extract_changelog_section(changelog_path: str, release_tag: str, marketing_ver: str) -> str:
               if not os.path.isfile(changelog_path):
                   return ""
               with open(changelog_path, "r", encoding="utf-8") as fh:
                   text = fh.read()
-              candidates = {release_tag, marketing_ver, f"v{marketing_ver}"}
+              candidates = {release_tag, release_ver, marketing_ver, f"v{marketing_ver}"}
               pattern = re.compile(r"^##\s+\[?([^\]\s]+)\]?.*$", re.MULTILINE)
               matches = list(pattern.finditer(text))
               for idx, match in enumerate(matches):
@@ -243,11 +395,12 @@ jobs:
           if changelog_body:
               changelog_block = f"### 更新内容 / What's New\n\n{changelog_body}\n\n---\n\n"
 
-          notes = f"## {app} {tag}\n\n{changelog_block}" + textwrap.dedent(f"""\
+          notes = f"## {app} {tag}\n\n{prerelease_banner}{changelog_block}" + textwrap.dedent(f"""\
           | Item / 项目 | Value / 详情 |
           | --- | --- |
           | **Release Tag / 发布标签** | `{tag}` |
-          | **App Version / 应用版本** | `{ver}` (Build `{build_num}`) |
+          | **Release Channel / 发布通道** | **{channel_short}** ({channel_desc}) |
+          | **App Version / 应用版本** | `{release_ver}` (`CFBundleShortVersionString: {ver}`, Build `{build_num}`) |
           | **Architecture / 架构** | `{arch_display}` (macOS {min_os}+) |
           | **Artifact / 安装包** | `{dmg}` ({dmg_size}) |
           | **Commit / 提交** | [`{git_short}`]({commit_url}) |
@@ -325,10 +478,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           APP_NAME: ${{ steps.meta.outputs.app_name }}
           RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.release_channel }}
           DMG_NAME: ${{ steps.package.outputs.dmg_name }}
           SHA_NAME: ${{ steps.package.outputs.sha_name }}
           DMG_SHA256: ${{ steps.package.outputs.dmg_sha256 }}
           IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          IS_LATEST: ${{ steps.meta.outputs.is_latest }}
           IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
           TARGET_SHA: ${{ github.sha }}
         run: |
@@ -338,6 +493,17 @@ jobs:
           DMG_PATH="build/release/${DMG_NAME}"
           SHA_PATH="build/release/${SHA_NAME}"
 
+          if [[ "${RELEASE_CHANNEL}" != "stable" && ( "${IS_PRERELEASE}" != "true" || "${IS_LATEST}" != "false" ) ]]; then
+            echo "::error::Invariant violation: prerelease channel '${RELEASE_CHANNEL}' must enforce prerelease=true and latest=false."
+            exit 1
+          fi
+
+          if [[ "${IS_LATEST}" == "true" ]]; then
+            LATEST_FLAG="--latest=true"
+          else
+            LATEST_FLAG="--latest=false"
+          fi
+
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
             echo "Release ${RELEASE_TAG} already exists; uploading assets (--clobber) and updating metadata..."
             gh release upload "${RELEASE_TAG}" "${DMG_PATH}" "${SHA_PATH}" --clobber
@@ -345,7 +511,8 @@ jobs:
               --title "${RELEASE_TITLE}" \
               --notes-file build/release-notes.md \
               --prerelease="${IS_PRERELEASE}" \
-              --draft="${IS_DRAFT}"
+              --draft="${IS_DRAFT}" \
+              "${LATEST_FLAG}"
           else
             echo "Creating new GitHub Release ${RELEASE_TAG}..."
             CREATE_ARGS=(
@@ -355,6 +522,7 @@ jobs:
               --title "${RELEASE_TITLE}"
               --notes-file build/release-notes.md
               --target "${TARGET_SHA}"
+              "${LATEST_FLAG}"
             )
             if [[ "${IS_PRERELEASE}" == "true" ]]; then
               CREATE_ARGS+=(--prerelease)
@@ -372,8 +540,10 @@ jobs:
             echo "### ${RELEASE_TITLE} Published"
             echo ""
             echo "- **Release URL**: ${RELEASE_URL}"
+            echo "- **Channel**: \`${RELEASE_CHANNEL}\`"
             echo "- **DMG**: \`${DMG_NAME}\`"
             echo "- **SHA-256**: \`${DMG_SHA256}\`"
             echo "- **Prerelease**: \`${IS_PRERELEASE}\`"
+            echo "- **Latest**: \`${IS_LATEST}\`"
             echo "- **Draft**: \`${IS_DRAFT}\`"
           } >> "${GITHUB_STEP_SUMMARY}"

@@ -2,6 +2,18 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.13.0] - 2026-12-07
+
+### 新增 / Added
+- **多通道应用更新体系（正式版 / 测试版 / 抢先版）**：在「设置 → 应用更新」新增 3 档更新通道切换（`Stable` 仅正式版、`Beta` 含 Beta/RC/正式版、`Nightly` 含 Nightly/Alpha/Beta/RC/正式版），支持按通道隔离 ETag 缓存、切回严格通道自动清理不合规暂存包、更新弹窗与发布日志精准展示 `Nightly`/`Alpha`/`Beta`/`RC` 阶段徽章，并升级 5 阶段发布流水线（`release.yml` + `scripts/cut_release.sh` + `Info.plist` 内嵌 `HimalayaReleaseVersion` 防预发布版本更新死循环）。
+- **Hugging Face 自定义 GGUF 模型实时检索与凭证获取引导**：模型选择弹窗新增 250ms 防抖实时 GGUF 仓库搜索与 `org/repo` 快捷回车确认；HF / Cloudflare 凭证配置新增 5 语种分步获取指引与一键浏览器直达链接；ComfyUI 新增 `uv` 依赖加速与按选定仓库自动下载主权重文件。
+
+### 修复与优化 / Fixed & Improved
+- **根治显存溢出主线程冻结与 `SentenceFlowLayout` 崩溃**：重构 `ComputeVRAMSpectrumView` 为外层固定轨道测宽并归一化溢出段比例，同时为 `SentenceFlowLayout` 补齐 `isFinite` 防崩溃校验、单胶囊宽钳位与 `LayoutCache`，彻底消除选择超显存 GPU 后卡片无限撑宽卡顿并闪退的问题。
+- **100× Colab 运行时性能与并发尾延迟优化**：`ColabToolchainResolver` 升级为单次 JSON 探测 + Actor 缓存；解除 `ColabSlotCoordinator` 对长耗时工作负载的全局 `slotLock` 阻塞；停机验证下沉为单进程长连指数退避并禁止轮询重发 `unassign`；环境 7 项自检升级为并行扇出；多片 GGUF 支持并发 `Range` 断点续传；`.llm`/`.notebook` 改为先下载启动再挂 Drive 消除人工等待期 GPU 空转。
+- **100× 稳定性、凭据与配置安全加固**：打通 OAuth/Drive/Slot 全链路 `withTaskCancellationHandler` 可取消原语；应用退出升级为 2.5s 有界 `.terminateLater` 统一清理并支持 Keyring `pending_backup` 启动自愈；彻底移除 `colab exec --env` 本地 `argv` 明文参数并新增冷启动历史目录兜底脱敏；修复跨 FSM 死锁、双击 `Esc` 误报未计费、余额未知 Fail-Closed（附一键刷新余额）、真实 GGUF 仓无 `config.json` 退化 `.unknown`、Coding Agent 并发重入与损坏账本 Fail-Closed 保护，以及 Rich Traceback 尾部真实异常行保留。
+- **UI 交互与可访问性精修**：拆分 `@Observable ComputeLiveTelemetryModel` 隔离 1Hz 高频重绘；修复点击打开 Popover 180ms 误关与嵌套 `?` 帮助窗自杀、640pt 窄窗溢出、菜单栏停止/异常状态语义及配置中心悲观保存报错回滚。
+
 ## [v0.12.0] - 2026-12-07
 
 ### 新增 / Added

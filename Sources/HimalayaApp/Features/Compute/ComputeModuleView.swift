@@ -18,6 +18,7 @@ public struct ComputeModuleView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isBalancePopoverPresented = false
+    @State private var activeSheetWasOAuth = false
 
     public init(
         viewModel: ComputeViewModel,
@@ -60,7 +61,8 @@ public struct ComputeModuleView: View {
 
                     ComputeStaleCodingAgentsStrip(
                         viewModel: viewModel,
-                        l10n: l10n
+                        l10n: l10n,
+                        isCompact: isCompact
                     )
 
                     ComputeStageCardView(
@@ -132,6 +134,13 @@ public struct ComputeModuleView: View {
                 viewModel: viewModel,
                 l10n: l10n
             )
+        }
+        .onChange(of: viewModel.activeSheet) { _, next in
+            if case .oauth = next {
+                activeSheetWasOAuth = true
+            } else if next != nil {
+                activeSheetWasOAuth = false
+            }
         }
         .background(commandReturnHook)
         .onKeyPress { keyPress in
@@ -285,9 +294,10 @@ public struct ComputeModuleView: View {
     }
 
     private func handleSheetDismissed() {
-        if viewModel.oauthPhase != .idle {
+        if activeSheetWasOAuth && viewModel.oauthPhase != .idle {
             viewModel.cancelOAuthFlow()
         }
+        activeSheetWasOAuth = false
     }
 
     private func handleWorkspaceKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
@@ -441,6 +451,7 @@ private struct ComputeCheckAllHeaderButton: View {
 private struct ComputeStaleCodingAgentsStrip: View {
     @Bindable var viewModel: ComputeViewModel
     let l10n: L10n
+    let isCompact: Bool
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -455,7 +466,7 @@ private struct ComputeStaleCodingAgentsStrip: View {
                 Text(l10n.computeAgentsStaleBannerText)
                     .font(.system(size: 13))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
+                    .lineLimit(isCompact ? 2 : 1)
                     .truncationMode(.tail)
                 Spacer(minLength: 8)
                 HimalayaSecondaryButton(

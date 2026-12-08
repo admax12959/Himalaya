@@ -82,19 +82,48 @@ public protocol ColabCLIRunning: Sendable {
 private final class DriveMountEventCollector: @unchecked Sendable {
     enum DriveChallengeOutcome: Sendable {
         case authURL(URL)
-        case completedImmediately
+        case completedImmediately(ComputeDriveMountResult?)
     }
 
     private struct State {
         var authURL: URL?
         var completed = false
+        var driveCheck: ComputeDriveMountResult?
         var cancelled = false
+        var waitCancelledByTask = false
         var errorCode: String?
+        var errorType: String?
+        var httpStatus: Int?
         var exitResult: StreamingProcessExitResult?
         var challengeWaiter: CheckedContinuation<DriveChallengeOutcome, any Error>?
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    static func mapDriveError(code: String?, type: String?, httpStatus: Int?) -> ComputeBackendError {
+        if code == "slot_not_found" || code == "keyring_unavailable" {
+            return .keyringUnavailable
+        }
+        if httpStatus == 401 || httpStatus == 403 {
+            return .oauthAuthorizationRequired
+        }
+        if httpStatus == 404 {
+            return .sessionLost404
+        }
+        if let type {
+            let lowerType = type.lowercased()
+            if lowerType.contains("cancelled") {
+                return .cancelled
+            }
+            if lowerType.contains("timeout") || lowerType.contains("proxy") || lowerType.contains("connection") || lowerType.contains("ssl") || lowerType.contains("socks") {
+                return .proxyOffline
+            }
+        }
+        if let httpStatus, (500...599).contains(httpStatus) || httpStatus == 429 {
+            return .proxyOffline
+        }
+        return .driveMountUnverified
+    }
 
     func handleStdoutLine(_ line: String) {
         let prefix = "HIMALAYA_DRIVE_EVENT:"
@@ -107,7 +136,22 @@ private final class DriveMountEventCollector: @unchecked Sendable {
             return
         }
         let rawURL = obj["url"] as? String
-        let parsedErrorCode = (obj["error_code"] as? String) ?? (obj["error_type"] as? String) ?? "drive_mount_error"
+        let parsedErrorCode = obj["error_code"] as? String
+        let parsedErrorType = obj["error_type"] as? String
+        let parsedHTTPStatus = obj["http_status"] as? Int
+        let parsedDriveCheck: ComputeDriveMountResult? = {
+            guard let checkObj = obj["drive_check"] as? [String: Any],
+                  let mounted = checkObj["mounted"] as? Bool
+            else {
+                return nil
+            }
+            return ComputeDriveMountResult(
+                isMounted: mounted,
+                mountPoint: checkObj["mount_point"] as? String,
+                verifiedViaProcMounts: (checkObj["fuse_present"] as? Bool) ?? false,
+                hasMyDriveDirectory: (checkObj["my_drive_present"] as? Bool) ?? false
+            )
+        }()
 
         enum Action {
             case none
@@ -132,9 +176,12 @@ private final class DriveMountEventCollector: @unchecked Sendable {
                 }
             case "completed":
                 st.completed = true
+                if let parsedDriveCheck {
+                    st.driveCheck = parsedDriveCheck
+                }
                 if let waiter = st.challengeWaiter {
                     st.challengeWaiter = nil
-                    return .resumeSuccess(waiter, .completedImmediately)
+                    return .resumeSuccess(waiter, .completedImmediately(st.driveCheck))
                 }
             case "cancelled":
                 st.cancelled = true
@@ -143,10 +190,15 @@ private final class DriveMountEventCollector: @unchecked Sendable {
                     return .resumeFailure(waiter, .cancelled)
                 }
             case "error":
-                st.errorCode = parsedErrorCode
+                st.errorCode = parsedErrorCode ?? parsedErrorType ?? "drive_mount_error"
+                st.errorType = parsedErrorType
+                st.httpStatus = parsedHTTPStatus
                 if let waiter = st.challengeWaiter {
                     st.challengeWaiter = nil
-                    return .resumeFailure(waiter, .driveMountUnverified)
+                    return .resumeFailure(
+                        waiter,
+                        Self.mapDriveError(code: parsedErrorCode, type: parsedErrorType, httpStatus: parsedHTTPStatus)
+                    )
                 }
             default:
                 break
@@ -175,6 +227,9 @@ private final class DriveMountEventCollector: @unchecked Sendable {
             if st.cancelled || result.cancelled {
                 return (waiter, .cancelled)
             }
+            if st.errorCode != nil || st.httpStatus != nil || st.errorType != nil {
+                return (waiter, Self.mapDriveError(code: st.errorCode, type: st.errorType, httpStatus: st.httpStatus))
+            }
             return (waiter, .driveMountUnverified)
         }
         if let (waiter, error) = waiterToFail {
@@ -183,61 +238,90 @@ private final class DriveMountEventCollector: @unchecked Sendable {
     }
 
     func waitForChallenge(timeout: Duration) async throws -> DriveChallengeOutcome {
-        try await withThrowingTaskGroup(of: DriveChallengeOutcome.self) { group in
+        if Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        return try await withThrowingTaskGroup(of: DriveChallengeOutcome.self) { group in
             group.addTask { [self] in
-                try await withCheckedThrowingContinuation { continuation in
-                    enum Immediate {
-                        case none
-                        case succeed(DriveChallengeOutcome)
-                        case fail(ComputeBackendError)
-                    }
-                    let immediate: Immediate = self.state.withLock { st in
-                        if let url = st.authURL {
-                            return .succeed(.authURL(url))
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        if Task.isCancelled {
+                            continuation.resume(throwing: ComputeBackendError.cancelled)
+                            return
                         }
-                        if st.completed {
-                            return .succeed(.completedImmediately)
+                        enum Immediate {
+                            case none
+                            case succeed(DriveChallengeOutcome)
+                            case fail(ComputeBackendError)
                         }
-                        if st.cancelled {
-                            return .fail(.cancelled)
-                        }
-                        if st.errorCode != nil {
-                            return .fail(.driveMountUnverified)
-                        }
-                        if let exitResult = st.exitResult {
-                            if exitResult.oauthPromptDetected {
-                                return .fail(.oauthAuthorizationRequired)
+                        let immediate: Immediate = self.state.withLock { st in
+                            if st.waitCancelledByTask {
+                                return .fail(.cancelled)
                             }
-                            return .fail(.driveMountUnverified)
+                            if let url = st.authURL {
+                                return .succeed(.authURL(url))
+                            }
+                            if st.completed {
+                                return .succeed(.completedImmediately(st.driveCheck))
+                            }
+                            if st.cancelled {
+                                return .fail(.cancelled)
+                            }
+                            if st.errorCode != nil || st.httpStatus != nil || st.errorType != nil {
+                                return .fail(
+                                    Self.mapDriveError(code: st.errorCode, type: st.errorType, httpStatus: st.httpStatus)
+                                )
+                            }
+                            if let exitResult = st.exitResult {
+                                if exitResult.oauthPromptDetected {
+                                    return .fail(.oauthAuthorizationRequired)
+                                }
+                                if exitResult.cancelled {
+                                    return .fail(.cancelled)
+                                }
+                                return .fail(.driveMountUnverified)
+                            }
+                            st.challengeWaiter = continuation
+                            return .none
                         }
-                        st.challengeWaiter = continuation
-                        return .none
+                        switch immediate {
+                        case .none:
+                            break
+                        case .succeed(let outcome):
+                            continuation.resume(returning: outcome)
+                        case .fail(let error):
+                            continuation.resume(throwing: error)
+                        }
                     }
-                    switch immediate {
-                    case .none:
-                        break
-                    case .succeed(let outcome):
-                        continuation.resume(returning: outcome)
-                    case .fail(let error):
-                        continuation.resume(throwing: error)
-                    }
+                } onCancel: {
+                    self.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
                 }
             }
             group.addTask {
                 try await Task.sleep(for: timeout)
                 throw ComputeBackendError.driveMountUnverified
             }
-            guard let first = try await group.next() else {
-                throw ComputeBackendError.driveMountUnverified
+            do {
+                guard let first = try await group.next() else {
+                    throw ComputeBackendError.driveMountUnverified
+                }
+                group.cancelAll()
+                self.cancelPendingWaiter(with: .driveMountUnverified)
+                return first
+            } catch {
+                group.cancelAll()
+                let isOuterCancelled = Task.isCancelled
+                self.cancelPendingWaiter(with: isOuterCancelled ? .cancelled : .driveMountUnverified)
+                throw isOuterCancelled ? ComputeBackendError.cancelled : error
             }
-            group.cancelAll()
-            self.cancelPendingWaiter(with: .driveMountUnverified)
-            return first
         }
     }
 
-    func cancelPendingWaiter(with error: ComputeBackendError) {
+    func cancelPendingWaiter(with error: ComputeBackendError, markTaskCancelled: Bool = false) {
         let waiter: CheckedContinuation<DriveChallengeOutcome, any Error>? = state.withLock { st in
+            if markTaskCancelled {
+                st.waitCancelledByTask = true
+            }
             let w = st.challengeWaiter
             st.challengeWaiter = nil
             return w
@@ -245,8 +329,15 @@ private final class DriveMountEventCollector: @unchecked Sendable {
         waiter?.resume(throwing: error)
     }
 
-    func snapshot() -> (completed: Bool, cancelled: Bool, errorCode: String?) {
-        state.withLock { ($0.completed, $0.cancelled, $0.errorCode) }
+    func snapshot() -> (
+        completed: Bool,
+        cancelled: Bool,
+        errorCode: String?,
+        errorType: String?,
+        httpStatus: Int?,
+        driveCheck: ComputeDriveMountResult?
+    ) {
+        state.withLock { ($0.completed, $0.cancelled, $0.errorCode, $0.errorType, $0.httpStatus, $0.driveCheck) }
     }
 }
 
@@ -364,6 +455,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let collector: DriveMountEventCollector
         let drainTask: Task<Void, Never>
         let completedImmediately: Bool
+        let driveCheck: ComputeDriveMountResult?
     }
 
     public nonisolated let paths: AppSupportPaths
@@ -385,10 +477,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
+    private struct StateLockWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, any Error>
+    }
+
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
     private var pendingDriveMounts: [String: PendingDriveMountEntry] = [:]
+    private var inFlightDriveSessions: [String: StreamingProcessSession] = [:]
+    private var driveMountGenerationByKey: [String: UInt64] = [:]
+    private var tunnelOpenGenerationByEndpoint: [String: UInt64] = [:]
     private var measuredVRAMGBBySession: [String: Double] = [:]
+    private var lockedAccountStates: Set<String> = []
+    private var accountStateWaiters: [String: [StateLockWaiter]] = [:]
+    private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -467,24 +570,82 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     // MARK: - Usage & Server Sessions
 
+    private func withAccountStateLock<T: Sendable>(
+        accountID: String,
+        _ operation: @Sendable () async throws -> T
+    ) async throws -> T {
+        if Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if lockedAccountStates.contains(accountID) {
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: ComputeBackendError.cancelled)
+                        return
+                    }
+                    if !lockedAccountStates.contains(accountID) {
+                        lockedAccountStates.insert(accountID)
+                        continuation.resume()
+                        return
+                    }
+                    accountStateWaiters[accountID, default: []].append(
+                        StateLockWaiter(id: waiterID, continuation: continuation)
+                    )
+                }
+            } onCancel: {
+                Task { await self.cancelAccountStateLockWaiter(accountID: accountID, id: waiterID) }
+            }
+        } else {
+            lockedAccountStates.insert(accountID)
+        }
+        defer { releaseAccountStateLock(accountID: accountID) }
+        return try await operation()
+    }
+
+    private func cancelAccountStateLockWaiter(accountID: String, id: UUID) {
+        guard var list = accountStateWaiters[accountID],
+              let idx = list.firstIndex(where: { $0.id == id })
+        else {
+            return
+        }
+        let waiter = list.remove(at: idx)
+        accountStateWaiters[accountID] = list.isEmpty ? nil : list
+        waiter.continuation.resume(throwing: ComputeBackendError.cancelled)
+    }
+
+    private func releaseAccountStateLock(accountID: String) {
+        while var list = accountStateWaiters[accountID], !list.isEmpty {
+            let next = list.removeFirst()
+            accountStateWaiters[accountID] = list.isEmpty ? nil : list
+            next.continuation.resume()
+            return
+        }
+        lockedAccountStates.remove(accountID)
+    }
+
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
 
-        let result = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-            try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "usage"],
-                environment: env,
-                timeout: .seconds(20),
-                abortOnNonInteractiveOAuthPrompt: true
-            )
-        }
+        let result = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: ["--config", stateFileURL.path, "usage"],
+            environment: env,
+            timeout: .seconds(20),
+            abortOnNonInteractiveOAuthPrompt: true
+        )
 
         if result.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if result.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
         }
         if result.exit.timedOut {
             throw ComputeBackendError.proxyOffline
@@ -502,6 +663,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 exitCode: result.exit.exitCode
             )
             if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
                 _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             }
             throw mapped
@@ -521,21 +683,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
 
-        let (result, stateFileURL) = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-            let cmd = try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "sessions"],
-                environment: env,
-                timeout: .seconds(20),
-                abortOnNonInteractiveOAuthPrompt: true
-            )
-            return (cmd, stateFileURL)
-        }
+        let result = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: ["--config", stateFileURL.path, "sessions"],
+            environment: env,
+            timeout: .seconds(20),
+            abortOnNonInteractiveOAuthPrompt: true
+        )
 
         if result.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if result.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
         }
         if result.exit.timedOut {
             throw ComputeBackendError.proxyOffline
@@ -553,17 +717,49 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 exitCode: result.exit.exitCode
             )
             if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
                 _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             }
             throw mapped
         }
 
-        let localManagedNames = Self.readLocalManagedSessionMap(stateFileURL: stateFileURL)
+        let localManagedNames = try await withAccountStateLock(accountID: accountID) {
+            Self.readLocalManagedSessionMap(stateFileURL: stateFileURL)
+        }
         return Self.parseServerSessions(
             stdout: result.stdout,
             accountID: accountID,
             localManagedByEndpoint: localManagedNames
         )
+    }
+
+    private func reserveCollisionFreeSessionName(
+        accountID: String,
+        requested: String,
+        stateFileURL: URL
+    ) async throws -> String {
+        try await withAccountStateLock(accountID: accountID) {
+            try await self._reserveSessionNameUnlocked(
+                accountID: accountID,
+                requested: requested,
+                stateFileURL: stateFileURL
+            )
+        }
+    }
+
+    private func _reserveSessionNameUnlocked(
+        accountID: String,
+        requested: String,
+        stateFileURL: URL
+    ) throws -> String {
+        let reserved = inFlightAllocatedSessionNames[accountID] ?? []
+        let resolved = try Self.resolveCollisionFreeSessionName(
+            requested: requested,
+            stateFileURL: stateFileURL,
+            additionalReservedNames: reserved
+        )
+        inFlightAllocatedSessionNames[accountID, default: []].insert(resolved)
+        return resolved
     }
 
     // MARK: - Runtime Allocation (`COLAB_CLI_ASSIGN_RETRIES=0`, G4/H100 `--high-mem` Strip, Collision Guard)
@@ -589,106 +785,121 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let capturedLogCenter = logCenter
         let capturedLogCategory = logCategory
 
-        let allocated: (endpoint: String, sessionName: String, measuredVRAMGB: Double) =
-            try await slotCoordinator.withExclusiveAccountSlot(accountID: request.accountID) { stateFileURL in
-                let uniqueSessionName = try Self.resolveCollisionFreeSessionName(
-                    requested: request.sessionName,
-                    stateFileURL: stateFileURL
-                )
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: request.accountID)
+        let uniqueSessionName = try await reserveCollisionFreeSessionName(
+            accountID: request.accountID,
+            requested: request.sessionName,
+            stateFileURL: stateFileURL
+        )
+        defer {
+            var set = inFlightAllocatedSessionNames[request.accountID] ?? []
+            set.remove(uniqueSessionName)
+            inFlightAllocatedSessionNames[request.accountID] = set.isEmpty ? nil : set
+        }
 
-                var args: [String] = [
-                    "--config", stateFileURL.path,
-                    "new",
-                    "--gpu", request.accelerator.cliFlagValue
-                ]
-                // Hard contract: G4 and H100 NEVER emit --high-mem.
-                if effectiveHighMem && request.accelerator.supportsHighMem {
-                    args.append("--high-mem")
-                }
-                args.append(contentsOf: ["-s", uniqueSessionName])
+        var args: [String] = [
+            "--config", stateFileURL.path,
+            "new",
+            "--gpu", request.accelerator.cliFlagValue
+        ]
+        // Hard contract: G4 and H100 NEVER emit --high-mem.
+        if effectiveHighMem && request.accelerator.supportsHighMem {
+            args.append("--high-mem")
+        }
+        args.append(contentsOf: ["-s", uniqueSessionName])
 
-                let newResult = try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: args,
-                    environment: env,
-                    timeout: .seconds(60),
-                    abortOnNonInteractiveOAuthPrompt: true
-                )
+        let newResult = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: args,
+            environment: env,
+            timeout: .seconds(60),
+            abortOnNonInteractiveOAuthPrompt: true
+        )
 
-                if newResult.exit.oauthPromptDetected {
-                    throw ComputeBackendError.oauthAuthorizationRequired
-                }
-                if newResult.exit.cancelled {
-                    throw ComputeBackendError.cancelled
-                }
-                if newResult.exit.timedOut {
-                    throw ComputeBackendError.allocationCapacity503
-                }
-                guard newResult.exit.exitCode == 0 else {
-                    capturedLogCenter?.warning(
-                        category: capturedLogCategory,
-                        source: "Compute",
-                        Self.formatCLIErrorLog(
-                            command: "colab new",
-                            exitCode: newResult.exit.exitCode,
-                            stdout: newResult.stdout,
-                            stderr: newResult.stderr
-                        )
-                    )
-                    throw ColabSlotCoordinator.mapCLIError(
-                        stdout: newResult.stdout,
-                        stderr: newResult.stderr,
-                        exitCode: newResult.exit.exitCode
-                    )
-                }
-
-                let endpoint = Self.parseAllocatedEndpoint(
+        if newResult.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if newResult.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if newResult.exit.timedOut {
+            throw ComputeBackendError.allocationCapacity503
+        }
+        guard newResult.exit.exitCode == 0 else {
+            capturedLogCenter?.warning(
+                category: capturedLogCategory,
+                source: "Compute",
+                Self.formatCLIErrorLog(
+                    command: "colab new",
+                    exitCode: newResult.exit.exitCode,
                     stdout: newResult.stdout,
-                    stderr: newResult.stderr,
-                    sessionName: uniqueSessionName,
-                    stateFileURL: stateFileURL
+                    stderr: newResult.stderr
                 )
-                guard let endpoint, Self.isValidEndpoint(endpoint) else {
-                    throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed")
-                }
-
-                // Measure real GPU VRAM via nvidia-smi so A100 40GB vs 80GB is grounded in truth.
-                let vramProbeScript = """
-                import subprocess, sys
-                try:
-                    out = subprocess.check_output(
-                        ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                        text=True,
-                        timeout=15
-                    ).strip().splitlines()[0].strip()
-                    print("HIMALAYA_VRAM_MIB:" + out)
-                except Exception as exc:
-                    print("HIMALAYA_VRAM_ERR:" + type(exc).__name__)
-                    sys.exit(1)
-                """
-
-                let vramExec = try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: [
-                        "--config", stateFileURL.path,
-                        "exec",
-                        "-s", uniqueSessionName
-                    ],
-                    environment: env,
-                    timeout: .seconds(30),
-                    abortOnNonInteractiveOAuthPrompt: true,
-                    stdinPayload: vramProbeScript
-                )
-
-                if vramExec.exit.oauthPromptDetected {
-                    throw ComputeBackendError.oauthAuthorizationRequired
-                }
-
-                let measuredGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout)
-                    ?? request.accelerator.conservativeWorstCaseVRAMGB
-
-                return (endpoint: endpoint, sessionName: uniqueSessionName, measuredVRAMGB: measuredGB)
+            )
+            let mapped = ColabSlotCoordinator.mapCLIError(
+                stdout: newResult.stdout,
+                stderr: newResult.stderr,
+                exitCode: newResult.exit.exitCode
+            )
+            if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
             }
+            throw mapped
+        }
+
+        let endpoint = try await withAccountStateLock(accountID: request.accountID) {
+            Self.parseAllocatedEndpoint(
+                stdout: newResult.stdout,
+                stderr: newResult.stderr,
+                sessionName: uniqueSessionName,
+                stateFileURL: stateFileURL
+            )
+        }
+        guard let endpoint, Self.isValidEndpoint(endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed")
+        }
+
+        // Measure real GPU VRAM via nvidia-smi so A100 40GB vs 80GB is grounded in truth.
+        let vramProbeScript = """
+        import subprocess, sys
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                text=True,
+                timeout=15
+            ).strip().splitlines()[0].strip()
+            print("HIMALAYA_VRAM_MIB:" + out)
+        except Exception as exc:
+            print("HIMALAYA_VRAM_ERR:" + type(exc).__name__)
+            sys.exit(1)
+        """
+
+        let vramExec = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: [
+                "--config", stateFileURL.path,
+                "exec",
+                "-s", uniqueSessionName
+            ],
+            environment: env,
+            timeout: .seconds(30),
+            abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: vramProbeScript
+        )
+
+        if vramExec.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if vramExec.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+
+        let measuredGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout)
+            ?? request.accelerator.conservativeWorstCaseVRAMGB
+
+        let allocated = (endpoint: endpoint, sessionName: uniqueSessionName, measuredVRAMGB: measuredGB)
 
         lockedShutdownEndpoints.remove(allocated.endpoint)
         measuredVRAMGBBySession[allocated.sessionName] = allocated.measuredVRAMGB
@@ -710,19 +921,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
         }
 
-        let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         let syntheticName = try Self.makeSyntheticSessionName(for: endpoint)
 
         // Real google-colab-cli StateStore schema is top-level `{ "<session>": SessionState }`.
         // Leaving `token_expires_at` omitted causes `common.py` to refresh proxy `token`/`url` via `list_assignments()`.
-        var rootObj = Self.readRawStateJSON(at: stateFileURL)
-        rootObj[syntheticName] = [
-            "name": syntheticName,
-            "endpoint": endpoint,
-            "token": "",
-            "url": ""
-        ]
-        try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+        try await withAccountStateLock(accountID: accountID) {
+            var rootObj = Self.readRawStateJSON(at: stateFileURL)
+            rootObj[syntheticName] = [
+                "name": syntheticName,
+                "endpoint": endpoint,
+                "token": "",
+                "url": ""
+            ]
+            try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+        }
 
         lockedShutdownEndpoints.remove(endpoint)
         logInfo("Adopted external endpoint into isolated synthetic session \(syntheticName)")
@@ -732,22 +945,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
     public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async {
         // Strictly local detachment: close local tunnel and prune synthetic state entry; NEVER unassign remote VM.
         await closeLocalTunnel(endpoint: endpoint)
-        guard let stateFileURL = try? await slotCoordinator.accountStateFileURL(for: accountID) else {
+        guard let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID) else {
             return
         }
-        var rootObj = Self.readRawStateJSON(at: stateFileURL)
-        var changed = false
-        for (name, rawEntry) in rootObj {
-            if name.hasPrefix(Self.adoptedExternalSessionPrefix),
-               let entry = rawEntry as? [String: Any],
-               (entry["endpoint"] as? String) == endpoint
-            {
-                rootObj.removeValue(forKey: name)
-                changed = true
+        try? await withAccountStateLock(accountID: accountID) {
+            var rootObj = Self.readRawStateJSON(at: stateFileURL)
+            var changed = false
+            for (name, rawEntry) in rootObj {
+                if name.hasPrefix(Self.adoptedExternalSessionPrefix),
+                   let entry = rawEntry as? [String: Any],
+                   (entry["endpoint"] as? String) == endpoint
+                {
+                    rootObj.removeValue(forKey: name)
+                    changed = true
+                }
             }
-        }
-        if changed {
-            try? Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            if changed {
+                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            }
         }
     }
 
@@ -777,11 +992,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let activeAccount = try? await slotCoordinator.activeAccount()
         let isCrossAccount = activeAccount?.id != accountID
-        let useDirectBridge = (sessionName == nil) || isCrossAccount
+        let isOAuthPending = await slotCoordinator.isOAuthInProgress
+        let useDirectBridge = (sessionName == nil) || isCrossAccount || isOAuthPending
 
         // Optional Step 2: Best-effort bounded flush/save before shutdown when requested on a named session.
-        if saveToDrive, let sessionName, !isCrossAccount {
-            _ = try? await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
+        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending {
+            if let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID) {
                 _ = try? await Self.runStreamingCommand(
                     executable: colabURL,
                     arguments: [
@@ -797,66 +1013,87 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
 
-        // Step 3: Execute teardown (unnamed `[?]` or cross-account ALWAYS uses unassignEndpointBridge --account-id).
+        // Step 3: Execute teardown (unnamed `[?]`, cross-account, or active OAuth flow ALWAYS uses direct SLOT_SERVICE bridge).
         if useDirectBridge {
-            let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
+            let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
             let bridgeResult = try await runUnassignEndpointBridge(
                 cliPythonURL: cliPythonURL,
                 stateFileURL: stateFileURL,
                 endpoint: endpoint,
                 accountID: accountID,
                 environment: env,
-                skipVerify: false
+                skipUnassign: false,
+                skipVerify: false,
+                verifyTimeout: stopVerificationTimeout,
+                verifyPollInterval: stopVerificationPollInterval
             )
+            await pruneAdoptedEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL)
+            if !bridgeResult.ok {
+                throw Self.mapUnassignBridgeError(bridgeResult)
+            }
             if bridgeResult.verifiedAbsent {
-                logInfo("Verified remote endpoint stopped via isolated unassign bridge")
-                return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
+                logInfo("Verified remote endpoint stopped via isolated single-process unassign bridge")
             }
-            // Fall through to bounded verification polling loop to avoid false-green or premature failure.
-            let verified = await pollUntilEndpointAbsentViaBridge(
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                endpoint: endpoint,
-                accountID: accountID,
-                environment: env
-            )
-            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: verified)
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: bridgeResult.verifiedAbsent)
         } else if let sessionName {
-            var stopSucceededOr404 = false
-            let stopOutcome = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-                try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
-                    environment: env,
-                    timeout: .seconds(25),
-                    abortOnNonInteractiveOAuthPrompt: true
-                )
-            }
+            let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+            let stopOutcome = try await Self.runStreamingCommand(
+                executable: colabURL,
+                arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
+                environment: env,
+                timeout: .seconds(25),
+                abortOnNonInteractiveOAuthPrompt: true
+            )
 
             if stopOutcome.exit.oauthPromptDetected {
+                await slotCoordinator.invalidateActiveSlotVerification()
                 throw ComputeBackendError.oauthAuthorizationRequired
+            }
+            if stopOutcome.exit.cancelled || Task.isCancelled {
+                throw ComputeBackendError.cancelled
             }
 
             let combined = "\(stopOutcome.stdout)\n\(stopOutcome.stderr)".lowercased()
-            if stopOutcome.exit.exitCode == 0 || combined.contains("404") || combined.contains("not found") {
-                stopSucceededOr404 = true
-            }
+            let stopSucceededOr404 = stopOutcome.exit.exitCode == 0
+                || combined.contains("404")
+                || combined.contains("not found")
+
+            await pruneAdoptedEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL)
 
             if !stopSucceededOr404 {
+                let mappedCLI = ColabSlotCoordinator.mapCLIError(
+                    stdout: stopOutcome.stdout,
+                    stderr: stopOutcome.stderr,
+                    exitCode: stopOutcome.exit.exitCode
+                )
+                if mappedCLI == .oauthAuthorizationRequired {
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                    throw mappedCLI
+                }
                 // Fallback to direct Client.unassign bridge for stubborn or out-of-sync local state.
-                let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
-                _ = try? await runUnassignEndpointBridge(
+                if let fallbackOutcome = try? await runUnassignEndpointBridge(
                     cliPythonURL: cliPythonURL,
                     stateFileURL: stateFileURL,
                     endpoint: endpoint,
                     accountID: accountID,
                     environment: env,
-                    skipVerify: true
-                )
+                    skipUnassign: false,
+                    skipVerify: false,
+                    verifyTimeout: stopVerificationTimeout,
+                    verifyPollInterval: stopVerificationPollInterval
+                ), fallbackOutcome.ok {
+                    return ComputeStopVerificationResult(
+                        endpoint: endpoint,
+                        verifiedStopped: fallbackOutcome.verifiedAbsent
+                    )
+                }
+                if stopOutcome.exit.timedOut {
+                    throw ComputeBackendError.proxyOffline
+                }
             }
 
             // Step 4: Mandatory assignments verification loop — NEVER falsely report stopped on timeout.
-            let verified = await pollUntilEndpointAbsentViaSessions(
+            let verified = try await pollUntilEndpointAbsentViaSessions(
                 accountID: accountID,
                 endpoint: endpoint
             )
@@ -866,7 +1103,49 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
     }
 
+    private func pruneAdoptedEntriesForEndpoint(
+        accountID: String,
+        endpoint: String,
+        stateFileURL: URL
+    ) async {
+        try? await withAccountStateLock(accountID: accountID) {
+            var rootObj = Self.readRawStateJSON(at: stateFileURL)
+            var changed = false
+            for (name, rawEntry) in rootObj {
+                if name.hasPrefix(Self.adoptedExternalSessionPrefix),
+                   let entry = rawEntry as? [String: Any],
+                   (entry["endpoint"] as? String) == endpoint
+                {
+                    rootObj.removeValue(forKey: name)
+                    changed = true
+                }
+            }
+            if changed {
+                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            }
+        }
+    }
+
     // MARK: - Google Drive Consent & Dual Verification (`/proc/mounts` `fuse.drive` + `MyDrive`)
+
+    private static func gracefulCancelDriveSession(
+        _ session: StreamingProcessSession,
+        drainTask: Task<Void, Never>,
+        graceDuration: Duration = .milliseconds(1800)
+    ) async {
+        _ = try? session.writeStdinLine("cancel")
+        session.closeStdin()
+        let exitedCleanly = await Task.detached(priority: .userInitiated) {
+            (try? await Self.waitForExit(session, timeout: graceDuration)) != nil
+        }.value
+        if !exitedCleanly && session.isSameProcessAlive() {
+            session.terminate()
+            _ = await Task.detached(priority: .userInitiated) {
+                await session.waitUntilExited()
+            }.value
+        }
+        drainTask.cancel()
+    }
 
     public func requestDriveMount(
         accountID: String,
@@ -880,13 +1159,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
 
+        let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        driveMountGenerationByKey[key, default: 0] &+= 1
+        let generation = driveMountGenerationByKey[key] ?? 1
+
         let proxyConfig = proxyConfigProvider()
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
-        // Ensure the global active slot matches `accountID` before launching the long-lived Drive helper.
-        try await slotCoordinator.switchActiveAccount(accountID: accountID)
-        let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
+        if Task.isCancelled || driveMountGenerationByKey[key] != generation {
+            throw ComputeBackendError.cancelled
+        }
 
         let config = StreamingProcessConfiguration(
             executable: cliPythonURL,
@@ -896,7 +1180,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 "--config", stateFileURL.path,
                 "-s", sessionName,
                 "--mount-path", "/content/drive",
-                "--timeout", "120"
+                "--timeout", "120",
+                "--account-id", accountID
             ],
             environment: env,
             enableStdin: true,
@@ -909,6 +1194,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             process = try StreamingProcessSession.launch(configuration: config, inspector: processInspector)
         } catch {
             throw ComputeBackendError.toolchainMissing
+        }
+        inFlightDriveSessions[key] = process
+        defer {
+            if inFlightDriveSessions[key]?.pid == process.pid {
+                inFlightDriveSessions.removeValue(forKey: key)
+            }
         }
 
         let collector = DriveMountEventCollector()
@@ -929,35 +1220,44 @@ public actor ColabCLIRunner: ColabCLIRunning {
         do {
             outcome = try await collector.waitForChallenge(timeout: driveChallengeTimeout)
         } catch {
-            _ = try? process.writeStdinLine("cancel")
-            process.terminate()
-            _ = await process.waitUntilExited()
-            drainTask.cancel()
+            await Self.gracefulCancelDriveSession(process, drainTask: drainTask)
+            if driveMountGenerationByKey[key] != generation || Task.isCancelled {
+                throw ComputeBackendError.cancelled
+            }
             if let backendErr = error as? ComputeBackendError {
+                if backendErr == .oauthAuthorizationRequired {
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                }
                 throw backendErr
             }
             throw ComputeBackendError.driveMountUnverified
         }
 
-        let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        if Task.isCancelled || driveMountGenerationByKey[key] != generation {
+            await Self.gracefulCancelDriveSession(process, drainTask: drainTask)
+            throw ComputeBackendError.cancelled
+        }
+
         switch outcome {
         case .authURL(let url):
             pendingDriveMounts[key] = PendingDriveMountEntry(
                 session: process,
                 collector: collector,
                 drainTask: drainTask,
-                completedImmediately: false
+                completedImmediately: false,
+                driveCheck: nil
             )
             return ComputeDriveMountChallenge(
                 authorizationURL: url,
                 expiresAt: Date().addingTimeInterval(120)
             )
-        case .completedImmediately:
+        case .completedImmediately(let inlineCheck):
             pendingDriveMounts[key] = PendingDriveMountEntry(
                 session: process,
                 collector: collector,
                 drainTask: drainTask,
-                completedImmediately: true
+                completedImmediately: true,
+                driveCheck: inlineCheck
             )
             // Safe placeholder HTTPS URL representing already-authorized Drive consent ready for confirm/verify.
             guard let fallbackURL = URL(string: "https://accounts.google.com/o/oauth2/auth") else {
@@ -986,9 +1286,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 do {
                     try pending.session.writeStdinLine("continue")
                 } catch {
-                    pending.session.terminate()
-                    _ = await pending.session.waitUntilExited()
-                    pending.drainTask.cancel()
+                    await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask)
                     throw ComputeBackendError.driveMountUnverified
                 }
             }
@@ -997,54 +1295,88 @@ public actor ColabCLIRunner: ColabCLIRunning {
             do {
                 exitResult = try await Self.waitForExit(pending.session, timeout: driveConfirmTimeout)
             } catch {
-                _ = try? pending.session.writeStdinLine("cancel")
-                pending.session.terminate()
-                _ = await pending.session.waitUntilExited()
-                pending.drainTask.cancel()
+                await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask)
+                if Task.isCancelled || error is CancellationError {
+                    throw ComputeBackendError.cancelled
+                }
                 throw ComputeBackendError.driveMountUnverified
             }
 
             await pending.drainTask.value
             let snap = pending.collector.snapshot()
             if exitResult.oauthPromptDetected {
+                await slotCoordinator.invalidateActiveSlotVerification()
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
-            if snap.cancelled || exitResult.cancelled {
+            if snap.cancelled || exitResult.cancelled || Task.isCancelled {
                 throw ComputeBackendError.cancelled
             }
-            guard exitResult.exitCode == 0, snap.completed, snap.errorCode == nil else {
-                return ComputeDriveMountResult(
-                    isMounted: false,
-                    mountPoint: nil,
-                    verifiedViaProcMounts: false,
-                    hasMyDriveDirectory: false
+            if snap.errorCode != nil || snap.httpStatus != nil || snap.errorType != nil || !snap.completed || exitResult.exitCode != 0 {
+                let mapped = DriveMountEventCollector.mapDriveError(
+                    code: snap.errorCode,
+                    type: snap.errorType,
+                    httpStatus: snap.httpStatus
                 )
+                switch mapped {
+                case .oauthAuthorizationRequired:
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                    throw mapped
+                case .keyringUnavailable, .sessionLost404, .proxyOffline, .cancelled:
+                    throw mapped
+                default:
+                    return ComputeDriveMountResult(
+                        isMounted: false,
+                        mountPoint: nil,
+                        verifiedViaProcMounts: false,
+                        hasMyDriveDirectory: false
+                    )
+                }
+            }
+
+            if let inlineCheck = snap.driveCheck ?? pending.driveCheck {
+                return inlineCheck
             }
         }
 
-        // Independent anti-false-green verification via `/proc/mounts` `fuse.drive` AND `MyDrive`.
+        // Fallback verification via `/proc/mounts` `fuse.drive` AND `MyDrive` when bridge did not emit inline check.
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
 
         let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: "/content/drive")
-        let checkResult = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-            try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: [
-                    "--config", stateFileURL.path,
-                    "exec",
-                    "-s", sessionName
-                ],
-                environment: env,
-                timeout: .seconds(25),
-                abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: verifyScript
-            )
-        }
+        let checkResult = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: [
+                "--config", stateFileURL.path,
+                "exec",
+                "-s", sessionName
+            ],
+            environment: env,
+            timeout: .seconds(25),
+            abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: verifyScript
+        )
 
         if checkResult.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if checkResult.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if checkResult.exit.timedOut {
+            throw ComputeBackendError.proxyOffline
+        }
+        if checkResult.stdout.contains("HIMALAYA_DRIVE_CHECK:") {
+            return Self.parseDriveVerificationResult(stdout: checkResult.stdout)
+        }
+        if checkResult.exit.exitCode != 0 {
+            throw ColabSlotCoordinator.mapCLIError(
+                stdout: checkResult.stdout,
+                stderr: checkResult.stderr,
+                exitCode: checkResult.exit.exitCode
+            )
         }
 
         return Self.parseDriveVerificationResult(stdout: checkResult.stdout)
@@ -1052,18 +1384,27 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async {
         let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        driveMountGenerationByKey[key, default: 0] &+= 1
+
+        if let inFlight = inFlightDriveSessions.removeValue(forKey: key) {
+            _ = try? inFlight.writeStdinLine("cancel")
+            inFlight.closeStdin()
+            let exited = await Task.detached(priority: .userInitiated) {
+                (try? await Self.waitForExit(inFlight, timeout: .milliseconds(1800))) != nil
+            }.value
+            if !exited && inFlight.isSameProcessAlive() {
+                inFlight.terminate()
+                _ = await Task.detached(priority: .userInitiated) {
+                    await inFlight.waitUntilExited()
+                }.value
+            }
+        }
+
         guard let pending = pendingDriveMounts.removeValue(forKey: key) else {
             return
         }
-        pending.collector.cancelPendingWaiter(with: .cancelled)
-        _ = try? pending.session.writeStdinLine("cancel")
-        pending.session.closeStdin()
-        _ = try? await Self.waitForExit(pending.session, timeout: .seconds(2))
-        if pending.session.isSameProcessAlive() {
-            pending.session.terminate()
-            _ = await pending.session.waitUntilExited()
-        }
-        pending.drainTask.cancel()
+        pending.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
+        await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask, graceDuration: .seconds(2))
     }
 
     // MARK: - Remote Workload Bootstrap & Watchdog (Guaranteed Dual-Side Secret Redaction)
@@ -1088,23 +1429,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
-        var injectedEnvPairs: [(key: String, value: String)] = []
+        var injectedEnv: [String: String] = [:]
         if let hfToken = try? secretStore.token(for: .huggingFaceToken), !hfToken.isEmpty {
-            injectedEnvPairs.append(("HF_TOKEN", hfToken))
+            injectedEnv["HF_TOKEN"] = hfToken
         }
         if config.enableCloudflareTunnel,
            let cfToken = try? secretStore.token(for: .cloudflareTunnelToken),
            !cfToken.isEmpty
         {
-            injectedEnvPairs.append(("CF_TUNNEL_TOKEN", cfToken))
+            injectedEnv["CF_TUNNEL_TOKEN"] = cfToken
         }
 
-        let frozenEnvPairs = injectedEnvPairs
-        let secretKeys = frozenEnvPairs.map(\.key)
-        let secretValues = frozenEnvPairs.map(\.value)
+        let secretValues = Array(injectedEnv.values)
 
         let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
-            keys: secretKeys.isEmpty ? ["HF_TOKEN", "CF_TUNNEL_TOKEN"] : secretKeys
+            keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"],
+            injectedEnv: injectedEnv
         )
         let maxRunMinutes = Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL)
         let measuredVRAMGB = measuredVRAMGBBySession[sessionName]
@@ -1130,7 +1470,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 colabURL: colabURL,
                 environment: env,
                 historyFileURL: historyFileURL,
-                envPairs: frozenEnvPairs,
                 secretValues: secretValues,
                 remoteScript: remoteScript,
                 progressContinuation: progressContinuation,
@@ -1158,7 +1497,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
         colabURL: URL,
         environment: [String: String],
         historyFileURL: URL,
-        envPairs: [(key: String, value: String)],
         secretValues: [String],
         remoteScript: String,
         progressContinuation: AsyncStream<ComputeWorkloadProgress>.Continuation,
@@ -1166,41 +1504,38 @@ public actor ColabCLIRunner: ColabCLIRunning {
         logCategory: AppLogCategory
     ) async throws {
         // Mandatory contract: redact `<HOME>/.config/colab-cli/history/<session>.jsonl` across
-        // success, error, AND Task cancellation paths.
+        // success, error, AND Task cancellation paths. Never pass secrets via `colab exec --env` argv.
         try await ColabHistoryRedactor.withGuaranteedRedaction(
             historyFileURL: historyFileURL,
             secrets: secretValues
         ) {
-            let execOutcome = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-                var args: [String] = [
-                    "--config", stateFileURL.path,
-                    "exec",
-                    "-s", sessionName,
-                    "--timeout", "0"
-                ]
-                for pair in envPairs {
-                    args.append(contentsOf: ["--env", "\(pair.key)=\(pair.value)"])
-                }
+            let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+            let args: [String] = [
+                "--config", stateFileURL.path,
+                "exec",
+                "-s", sessionName,
+                "--timeout", "0"
+            ]
 
-                return try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: args,
-                    environment: environment,
-                    timeout: .seconds(600),
-                    abortOnNonInteractiveOAuthPrompt: true,
-                    stdinPayload: remoteScript,
-                    onStdoutLine: { line in
-                        if let progress = Self.parseWorkloadProgress(from: line) {
-                            progressContinuation.yield(progress)
-                        }
+            let execOutcome = try await Self.runStreamingCommand(
+                executable: colabURL,
+                arguments: args,
+                environment: environment,
+                timeout: .seconds(600),
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: remoteScript,
+                onStdoutLine: { line in
+                    if let progress = Self.parseWorkloadProgress(from: line) {
+                        progressContinuation.yield(progress)
                     }
-                )
-            }
+                }
+            )
 
             if execOutcome.exit.oauthPromptDetected {
+                await slotCoordinator.invalidateActiveSlotVerification()
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
-            if execOutcome.exit.cancelled {
+            if execOutcome.exit.cancelled || Task.isCancelled {
                 throw ComputeBackendError.cancelled
             }
             if execOutcome.exit.timedOut {
@@ -1217,11 +1552,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         stderr: execOutcome.stderr
                     )
                 )
-                throw ColabSlotCoordinator.mapCLIError(
+                let mapped = ColabSlotCoordinator.mapCLIError(
                     stdout: execOutcome.stdout,
                     stderr: execOutcome.stderr,
                     exitCode: execOutcome.exit.exitCode
                 )
+                if mapped == .oauthAuthorizationRequired {
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                }
+                throw mapped
             }
         }
     }
@@ -1245,6 +1584,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let script = """
         import json, os, time
         deadline_path = "/tmp/himalaya-watchdog.deadline"
+        heartbeat_path = "/tmp/himalaya-watchdog.heartbeat"
         config_path = "/tmp/himalaya-watchdog.json"
         now = time.time()
         try:
@@ -1255,6 +1595,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         updated = max(current, now) + \(clampedSeconds)
         with open(deadline_path, "w", encoding="utf-8") as fh:
             fh.write(f"{updated:.2f}\\n")
+        try:
+            with open(heartbeat_path, "w", encoding="utf-8") as fh:
+                fh.write(f"{now:.2f}\\n")
+        except Exception:
+            pass
         try:
             cfg = {}
             if os.path.isfile(config_path):
@@ -1272,18 +1617,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
         print(f"HIMALAYA_WATCHDOG_DEADLINE:{updated:.2f}")
         """
 
-        let result = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-            try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-                environment: env,
-                timeout: .seconds(20),
-                abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: script
-            )
-        }
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        let result = try await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+            environment: env,
+            timeout: .seconds(20),
+            abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: script
+        )
         if result.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if result.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if result.exit.timedOut {
+            throw ComputeBackendError.proxyOffline
         }
         guard result.exit.exitCode == 0 else {
             logCLIErrorSummary(
@@ -1292,11 +1643,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 stdout: result.stdout,
                 stderr: result.stderr
             )
-            throw ColabSlotCoordinator.mapCLIError(
+            let mapped = ColabSlotCoordinator.mapCLIError(
                 stdout: result.stdout,
                 stderr: result.stderr,
                 exitCode: result.exit.exitCode
             )
+            if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
+            }
+            throw mapped
         }
     }
 
@@ -1312,6 +1667,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard Self.isValidEndpoint(endpoint) else {
             throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
         }
+        if let sessionName {
+            do {
+                try ColabHistoryRedactor.validateSessionName(sessionName)
+            } catch {
+                throw ComputeBackendError.backendFailure(code: "invalid_session_name")
+            }
+        }
         guard !lockedShutdownEndpoints.contains(endpoint) else {
             throw ComputeBackendError.cancelled
         }
@@ -1322,8 +1684,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw ComputeBackendError.backendFailure(code: "forbidden_remote_port")
         }
 
+        tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
+        let openGeneration = tunnelOpenGenerationByEndpoint[endpoint] ?? 1
+
         // Close any stale local tunnel previously owned by Himalaya for this exact endpoint.
         await closeLocalTunnel(endpoint: endpoint)
+
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
+            throw ComputeBackendError.cancelled
+        }
 
         // Fail-closed local loopback port availability check.
         guard Self.isLoopbackPortAvailable(localPort) else {
@@ -1334,9 +1703,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
-        // Ensure active keyring slot matches `accountID` so `proxy_guard.py` uses the right token.
-        try await slotCoordinator.switchActiveAccount(accountID: accountID)
-        let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
+        // Read slot token directly inside `proxy_guard.py` via `--himalaya-account-id` without taking global slotLock.
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
+            throw ComputeBackendError.cancelled
+        }
 
         let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
         let targetSessionArg = sessionName ?? endpoint
@@ -1345,6 +1717,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         var proxyCommandParts: [String] = [
             Self.posixShellQuote(cliPythonURL.path),
             Self.posixShellQuote(proxyGuardScriptURL.path),
+            "--himalaya-account-id",
+            Self.posixShellQuote(accountID),
             "--config",
             Self.posixShellQuote(stateFileURL.path),
             "ssh",
@@ -1418,20 +1792,43 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
 
-        // Concurrently await either (a) local loopback port readiness (fast-path return once SSH
-        // finishes auth and binds 127.0.0.1:<localPort>) or (b) early process exit (e.g. HTTP 403,
-        // proxy_guard exit 3, 404, 429, or port-in-use) up to `tunnelStartupGracePeriod`.
-        // NEVER cancels `session.waitUntilExited()` so healthy tunnels stay alive.
         let startupOutcome = await Self.waitForTunnelStartupOutcome(
             collector: lifecycleCollector,
             localPort: localPort,
             gracePeriod: tunnelStartupGracePeriod
         )
 
+        if case .cancelled = startupOutcome {
+            lifecycleCollector.markIntentionalClose()
+            session.closeStdin()
+            session.terminate(gracePeriodMs: 200)
+            _ = await Task.detached(priority: .userInitiated) {
+                await session.waitUntilExited()
+            }.value
+            drainTask.cancel()
+            throw ComputeBackendError.cancelled
+        }
+
         if case .exited(let earlyExit) = startupOutcome {
             await drainTask.value
             let stderrText = lifecycleCollector.joinedStderr()
             throw Self.mapTunnelFailure(exitResult: earlyExit, stderr: stderrText, localPort: localPort)
+        }
+
+        if case .graceElapsed = startupOutcome, !Self.isLoopbackPortReachable(localPort) {
+            lifecycleCollector.markIntentionalClose()
+            session.closeStdin()
+            session.terminate(gracePeriodMs: 200)
+            let exitResult = await Task.detached(priority: .userInitiated) {
+                await session.waitUntilExited()
+            }.value
+            await drainTask.value
+            let stderrText = lifecycleCollector.joinedStderr()
+            let lower = stderrText.lowercased()
+            if lower.contains("403") || lower.contains("forbidden") || lower.contains("404") || lower.contains("not found") || lower.contains("429") || lower.contains("too many") || lower.contains("address already in use") || exitResult.exitCode == 3 {
+                throw Self.mapTunnelFailure(exitResult: exitResult, stderr: stderrText, localPort: localPort)
+            }
+            throw ComputeBackendError.proxyOffline
         }
 
         if !session.isSameProcessAlive() {
@@ -1441,14 +1838,20 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw Self.mapTunnelFailure(exitResult: exitResult, stderr: stderrText, localPort: localPort)
         }
 
-        // Re-check shutdown lock after startup suspension point (prevents race with concurrent stop).
-        if lockedShutdownEndpoints.contains(endpoint) {
+        // Re-check generation and shutdown lock after startup suspension points (prevents concurrent overwrite or stop races).
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
             lifecycleCollector.markIntentionalClose()
-            session.terminate()
-            _ = await session.waitUntilExited()
+            session.closeStdin()
+            session.terminate(gracePeriodMs: 200)
+            _ = await Task.detached(priority: .userInitiated) {
+                await session.waitUntilExited()
+            }.value
             drainTask.cancel()
             throw ComputeBackendError.cancelled
         }
+
+        // Close any competing tunnel that could have registered concurrently just before this point.
+        await closeLocalTunnel(endpoint: endpoint)
 
         let record = ActiveColabTunnelRecord(
             endpoint: endpoint,
@@ -1489,10 +1892,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // Close parent stdin FIRST so the FD-3 parent-death guard sends SIGTERM -> bounded SIGKILL
         // to the exact SSH TARGET_PID and `wait "$TARGET_PID"` only returns AFTER SSH has exited.
         entry.session.closeStdin()
-        let exitedCleanly = (try? await Self.waitForExit(entry.session, timeout: .seconds(2))) != nil
+        let exitedCleanly = await Task.detached(priority: .userInitiated) {
+            (try? await Self.waitForExit(entry.session, timeout: .seconds(2))) != nil
+        }.value
         if !exitedCleanly {
             entry.session.terminate(gracePeriodMs: 200)
-            _ = await entry.session.waitUntilExited()
+            _ = await Task.detached(priority: .userInitiated) {
+                await entry.session.waitUntilExited()
+            }.value
         }
         entry.drainTask.cancel()
     }
@@ -1501,15 +1908,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard let entry = activeTunnels[endpoint] else {
             return false
         }
-        if entry.session.isSameProcessAlive() {
+        if entry.session.isSameProcessAlive() && Self.isLoopbackPortReachable(entry.record.localPort) {
             return true
         }
-        activeTunnels.removeValue(forKey: endpoint)
-        entry.drainTask.cancel()
+        await closeLocalTunnel(endpoint: endpoint)
         return false
     }
 
     public func lockTunnelForShutdown(endpoint: String) async {
+        tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
         lockedShutdownEndpoints.insert(endpoint)
         await closeLocalTunnel(endpoint: endpoint)
     }
@@ -1548,9 +1955,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let cfToken = try? secretStore.token(for: .cloudflareTunnelToken)
-        let hasToken = !(cfToken?.isEmpty ?? true)
-        let injectedSecrets = cfToken.map { [$0] } ?? []
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["CF_TUNNEL_TOKEN"])
+        let trimmedCFToken = (cfToken?.isEmpty ?? true) ? nil : cfToken
+        let hasToken = trimmedCFToken != nil
+        let injectedSecrets = trimmedCFToken.map { [$0] } ?? []
+        let injectedEnv = trimmedCFToken.map { ["CF_TUNNEL_TOKEN": $0] } ?? [:]
+        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
+            keys: ["CF_TUNNEL_TOKEN"],
+            injectedEnv: injectedEnv
+        )
         let clampedMinutes = max(5, min(exposureMinutes, 720))
 
         let remoteScript = """
@@ -1624,15 +2036,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 hm = re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', log_text)
             if hm:
                 host = hm.group(1).strip().rstrip(".,;:)]}'\\"")
-                if host and host.lower() != "cloudflare.com" and not host.lower().endswith(".cloudflare.com"):
+                lower_host = host.lower()
+                if (
+                    host
+                    and lower_host != "cloudflare.com"
+                    and not lower_host.endswith(".cloudflare.com")
+                    and lower_host != "argotunnel.com"
+                    and not lower_host.endswith(".argotunnel.com")
+                    and lower_host != "github.com"
+                    and not lower_host.endswith(".github.com")
+                ):
                     return "https://" + host
-            for m in re.finditer(r"https://[A-Za-z0-9._-]+\\.[A-Za-z]{2,}(?:/[^\\s)]*)?", log_text):
-                candidate = m.group(0).rstrip(".,;:)]}'\\"")
-                parsed = urllib.parse.urlparse(candidate)
-                host = (parsed.hostname or "").lower()
-                if not host or host == "cloudflare.com" or host.endswith(".cloudflare.com"):
-                    continue
-                return candidate
             return None
 
         _stop_old_pid(PID_FILE)
@@ -1640,8 +2054,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         token = _himalaya_env.get("CF_TUNNEL_TOKEN")
         is_named = bool(token)
         cmd = [cf_bin, "tunnel", "--no-autoupdate"]
+        cf_env = dict(os.environ)
+        cf_env.pop("CF_TUNNEL_TOKEN", None)
         if is_named:
-            cmd.extend(["run", "--token", token])
+            cf_env["TUNNEL_TOKEN"] = token
+            cmd.extend(["run"])
         else:
             cmd.extend(["--url", "http://127.0.0.1:\(remotePort)"])
 
@@ -1649,6 +2066,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         try:
             proc = subprocess.Popen(
                 cmd,
+                env=cf_env,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
@@ -1662,6 +2080,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         deadline = time.monotonic() + 25.0
         found_url = None
+        registered_since = None
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 sys.exit(1)
@@ -1671,6 +2090,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 found_url = _extract_public_url(text, is_named)
                 if found_url:
                     break
+                if is_named and "Registered tunnel connection" in text:
+                    if registered_since is None:
+                        registered_since = time.monotonic()
+                    elif time.monotonic() - registered_since >= 5.0:
+                        sys.stderr.write("named_tunnel_hostname_not_logged\\n")
+                        break
             except OSError:
                 pass
             time.sleep(0.2)
@@ -1731,13 +2156,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
             colabURL: colabURL,
             environment: env,
             historyFileURL: historyFileURL,
-            cfToken: cfToken,
             injectedSecrets: injectedSecrets,
             remoteScript: remoteScript
         )
 
         if execOutcome.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if execOutcome.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if execOutcome.exit.timedOut {
+            throw ComputeBackendError.proxyOffline
         }
         guard execOutcome.exit.exitCode == 0,
               let url = Self.parseCloudflareURL(stdout: execOutcome.stdout)
@@ -1759,7 +2190,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
         colabURL: URL,
         environment: [String: String],
         historyFileURL: URL,
-        cfToken: String?,
         injectedSecrets: [String],
         remoteScript: String
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
@@ -1767,24 +2197,20 @@ public actor ColabCLIRunner: ColabCLIRunning {
             historyFileURL: historyFileURL,
             secrets: injectedSecrets
         ) {
-            try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-                var args: [String] = [
-                    "--config", stateFileURL.path,
-                    "exec",
-                    "-s", sessionName
-                ]
-                if let cfToken, !cfToken.isEmpty {
-                    args.append(contentsOf: ["--env", "CF_TUNNEL_TOKEN=\(cfToken)"])
-                }
-                return try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: args,
-                    environment: environment,
-                    timeout: .seconds(35),
-                    abortOnNonInteractiveOAuthPrompt: true,
-                    stdinPayload: remoteScript
-                )
-            }
+            let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+            let args: [String] = [
+                "--config", stateFileURL.path,
+                "exec",
+                "-s", sessionName
+            ]
+            return try await Self.runStreamingCommand(
+                executable: colabURL,
+                arguments: args,
+                environment: environment,
+                timeout: .seconds(35),
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: remoteScript
+            )
         }
     }
 
@@ -1794,7 +2220,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
         let proxyConfig = proxyConfigProvider()
         guard let (colabURL, _, certifiBundlePath) = try? await resolveValidatedToolchain(for: proxyConfig),
-              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath),
+              let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID)
         else {
             return
         }
@@ -1803,16 +2230,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
             pidFilePath: "/tmp/himalaya-cloudflared.pid",
             graceSeconds: 3.0
         )
-        _ = try? await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
-            _ = try? await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-                environment: env,
-                timeout: .seconds(15),
-                abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: stopScript
-            )
-        }
+        _ = try? await Self.runStreamingCommand(
+            executable: colabURL,
+            arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+            environment: env,
+            timeout: .seconds(15),
+            abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: stopScript
+        )
     }
 
     // MARK: - Local SSH Keys & Version Probe
@@ -1900,14 +2325,25 @@ public actor ColabCLIRunner: ColabCLIRunning {
             await closeLocalTunnel(endpoint: endpoint)
         }
 
+        let inFlightKeys = Array(inFlightDriveSessions.keys)
+        for key in inFlightKeys {
+            driveMountGenerationByKey[key, default: 0] &+= 1
+            if let proc = inFlightDriveSessions.removeValue(forKey: key) {
+                _ = try? proc.writeStdinLine("cancel")
+                proc.closeStdin()
+                let exited = (try? await Self.waitForExit(proc, timeout: .milliseconds(500))) != nil
+                if !exited && proc.isSameProcessAlive() {
+                    proc.terminate(gracePeriodMs: 200)
+                    _ = await proc.waitUntilExited()
+                }
+            }
+        }
+
         let pendingDriveEntries = Array(pendingDriveMounts.values)
         pendingDriveMounts.removeAll()
         for entry in pendingDriveEntries {
-            entry.collector.cancelPendingWaiter(with: .cancelled)
-            entry.session.closeStdin()
-            entry.session.terminate(gracePeriodMs: 200)
-            _ = await entry.session.waitUntilExited()
-            entry.drainTask.cancel()
+            entry.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
+            await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: .milliseconds(500))
         }
 
         await slotCoordinator.shutdownLocalSubprocessesOnly()
@@ -1972,10 +2408,44 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return guardURL
     }
 
+    private static func mapUnassignBridgeError(_ outcome: UnassignBridgeOutcome) -> ComputeBackendError {
+        if let code = outcome.errorCode {
+            switch code {
+            case "slot_not_found", "keyring_unavailable", "invalid_slot_payload":
+                return .keyringUnavailable
+            case "keyring_timeout":
+                return .proxyOffline
+            case "invalid_endpoint", "invalid_arguments":
+                return .backendFailure(code: code)
+            default:
+                break
+            }
+        }
+        if let status = outcome.httpStatus {
+            if status == 401 || status == 403 {
+                return .oauthAuthorizationRequired
+            }
+            if status == 429 || (500...599).contains(status) {
+                return .proxyOffline
+            }
+        }
+        if let errType = outcome.errorType?.lowercased() {
+            if errType.contains("timeout") || errType.contains("proxy") || errType.contains("connection") || errType.contains("ssl") || errType.contains("socks") || errType.contains("urlerror") {
+                return .proxyOffline
+            }
+            if errType.contains("keyring") {
+                return .keyringUnavailable
+            }
+        }
+        return .backendFailure(code: outcome.errorCode ?? outcome.errorType ?? "unassign_bridge_failed")
+    }
+
     private struct UnassignBridgeOutcome: Sendable {
         let ok: Bool
         let verifiedAbsent: Bool
         let errorCode: String?
+        let errorType: String?
+        let httpStatus: Int?
     }
 
     private func runUnassignEndpointBridge(
@@ -1984,29 +2454,47 @@ public actor ColabCLIRunner: ColabCLIRunning {
         endpoint: String,
         accountID: String,
         environment: [String: String],
-        skipVerify: Bool
+        skipUnassign: Bool,
+        skipVerify: Bool,
+        verifyTimeout: Duration,
+        verifyPollInterval: Duration
     ) async throws -> UnassignBridgeOutcome {
+        let verifyTimeoutSeconds = max(0.0, Double(verifyTimeout.components.seconds) + Double(verifyTimeout.components.attoseconds) / 1e18)
+        let pollIntervalSeconds = max(0.05, Double(verifyPollInterval.components.seconds) + Double(verifyPollInterval.components.attoseconds) / 1e18)
         var args: [String] = [
             "-c",
             ColabPythonBridgeScripts.unassignEndpointBridge,
             "--config", stateFileURL.path,
             "--endpoint", endpoint,
             "--account-id", accountID,
-            "--timeout", "10"
+            "--timeout", "10",
+            "--verify-timeout", String(format: "%.3f", verifyTimeoutSeconds),
+            "--verify-poll-interval", String(format: "%.3f", pollIntervalSeconds)
         ]
+        if skipUnassign {
+            args.append("--skip-unassign")
+        }
         if skipVerify {
             args.append("--skip-verify")
         }
 
+        let commandTimeout = Duration.seconds(Int64(max(25.0, ceil(verifyTimeoutSeconds) + 15.0)))
         let cmd = try await Self.runStreamingCommand(
             executable: cliPythonURL,
             arguments: args,
             environment: environment,
-            timeout: .seconds(25),
+            timeout: commandTimeout,
             abortOnNonInteractiveOAuthPrompt: true
         )
         if cmd.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
             throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if cmd.exit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        if cmd.exit.timedOut {
+            throw ComputeBackendError.proxyOffline
         }
 
         let trimmed = cmd.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2017,54 +2505,78 @@ public actor ColabCLIRunner: ColabCLIRunning {
             let ok = (obj["ok"] as? Bool) ?? false
             let verified = (obj["verified_absent"] as? Bool) ?? false
             let errCode = obj["error_code"] as? String
-            return UnassignBridgeOutcome(ok: ok, verifiedAbsent: ok && verified, errorCode: errCode)
-        }
-        return UnassignBridgeOutcome(ok: false, verifiedAbsent: false, errorCode: "bridge_unparsed")
-    }
-
-    private func pollUntilEndpointAbsentViaBridge(
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        endpoint: String,
-        accountID: String,
-        environment: [String: String]
-    ) async -> Bool {
-        let deadline = ContinuousClock.now.advanced(by: stopVerificationTimeout)
-        while ContinuousClock.now < deadline {
-            if Task.isCancelled { return false }
-            try? await Task.sleep(for: stopVerificationPollInterval)
-            if let outcome = try? await runUnassignEndpointBridge(
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                endpoint: endpoint,
-                accountID: accountID,
-                environment: environment,
-                skipVerify: false
-            ), outcome.verifiedAbsent {
-                return true
+            let errType = obj["error_type"] as? String
+            let httpStatus = obj["http_status"] as? Int
+            if httpStatus == 401 || httpStatus == 403 {
+                await slotCoordinator.invalidateActiveSlotVerification()
             }
+            return UnassignBridgeOutcome(
+                ok: ok,
+                verifiedAbsent: ok && verified,
+                errorCode: errCode,
+                errorType: errType,
+                httpStatus: httpStatus
+            )
         }
-        return false
+        if cmd.exit.exitCode != 0 {
+            throw ColabSlotCoordinator.mapCLIError(
+                stdout: cmd.stdout,
+                stderr: cmd.stderr,
+                exitCode: cmd.exit.exitCode
+            )
+        }
+        return UnassignBridgeOutcome(
+            ok: false,
+            verifiedAbsent: false,
+            errorCode: "bridge_unparsed",
+            errorType: nil,
+            httpStatus: nil
+        )
     }
 
     private func pollUntilEndpointAbsentViaSessions(
         accountID: String,
         endpoint: String
-    ) async -> Bool {
+    ) async throws -> Bool {
         let deadline = ContinuousClock.now.advanced(by: stopVerificationTimeout)
+        var currentDelay = max(.milliseconds(50), stopVerificationPollInterval)
         var firstAttempt = true
+        var sawSuccessfulList = false
+        var lastError: (any Error)?
+
         while firstAttempt || ContinuousClock.now < deadline {
             firstAttempt = false
-            if Task.isCancelled { return false }
-            if let sessions = try? await listServerSessions(accountID: accountID) {
+            if Task.isCancelled {
+                throw ComputeBackendError.cancelled
+            }
+            do {
+                let sessions = try await listServerSessions(accountID: accountID)
+                sawSuccessfulList = true
+                lastError = nil
                 if !sessions.contains(where: { $0.endpoint == endpoint }) {
                     return true
                 }
+            } catch let backendError as ComputeBackendError {
+                switch backendError {
+                case .cancelled, .oauthAuthorizationRequired, .keyringUnavailable:
+                    throw backendError
+                default:
+                    lastError = backendError
+                }
+            } catch is CancellationError {
+                throw ComputeBackendError.cancelled
+            } catch {
+                lastError = error
             }
             if ContinuousClock.now >= deadline {
                 break
             }
-            try? await Task.sleep(for: stopVerificationPollInterval)
+            try await Task.sleep(for: currentDelay)
+            let nextMs = min(2000, Int64(Double(currentDelay.components.seconds) * 1000.0 + Double(currentDelay.components.attoseconds) / 1e15) * 3 / 2)
+            currentDelay = .milliseconds(max(50, nextMs))
+        }
+        if !sawSuccessfulList, let lastError {
+            throw lastError
         }
         return false
     }
@@ -2098,6 +2610,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
             session.closeStdin()
         }
         return await withTaskCancellationHandler {
+            let maxStdoutRing = (onStdoutLine != nil) ? 256 : 16_384
+            let maxStderrRing = (onStdoutLine != nil) ? 512 : 16_384
             var stdoutLines: [String] = []
             var stderrLines: [String] = []
             var exitResult = StreamingProcessExitResult(exitCode: -1)
@@ -2105,12 +2619,30 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 switch event {
                 case .stdoutLine(let line):
                     stdoutLines.append(line)
+                    if stdoutLines.count > maxStdoutRing * 2 {
+                        stdoutLines.removeFirst(stdoutLines.count - maxStdoutRing)
+                    }
                     onStdoutLine?(line)
                 case .stderrLine(let line):
                     stderrLines.append(line)
+                    if stderrLines.count > maxStderrRing * 2 {
+                        stderrLines.removeFirst(stderrLines.count - maxStderrRing)
+                    }
                 case .exited(let res):
                     exitResult = res
                 }
+            }
+            if stdoutLines.count > maxStdoutRing {
+                stdoutLines.removeFirst(stdoutLines.count - maxStdoutRing)
+            }
+            if stderrLines.count > maxStderrRing {
+                stderrLines.removeFirst(stderrLines.count - maxStderrRing)
+            }
+            // Wait unconditionally for actual OS process exit so external files (e.g. colab history)
+            // are guaranteed flushed before returning to `ColabHistoryRedactor.withGuaranteedRedaction`.
+            let finalExit = await session.waitUntilExited()
+            if finalExit.exitCode != -1 || exitResult.exitCode == -1 {
+                exitResult = finalExit
             }
             return (
                 stdout: stdoutLines.joined(separator: "\n"),
@@ -2167,27 +2699,86 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return "\(command) failed (exit \(exitCode)): \(fallback)"
     }
 
-    static func sanitizeLogSummary(_ raw: String, maxChars: Int = 240) -> String {
-        let collapsed = raw
+    private static func scrubSensitiveText(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(
+                of: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#,
+                with: "Bearer [REDACTED]",
+                options: .regularExpression
+            )
+            .replacingOccurrences(
+                of: #"(?i)("[^"\r\n]*(?:token|secret|password|passwd|api_key|authorization|key)[^"\r\n]*"\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#,
+                with: "$1\"[REDACTED]\"",
+                options: .regularExpression
+            )
+            .replacingOccurrences(
+                of: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#,
+                with: "$1$2[REDACTED]",
+                options: .regularExpression
+            )
+            .replacingOccurrences(
+                of: #"\bhf_[A-Za-z0-9]{10,}\b"#,
+                with: "[REDACTED]",
+                options: .regularExpression
+            )
+    }
+
+    public static func sanitizeLogSummary(_ raw: String, maxChars: Int = 240) -> String {
+        guard maxChars > 0 else { return "" }
+        let scrubbedRaw = scrubSensitiveText(raw)
+        let boxTrimChars = CharacterSet(charactersIn: "╭╮╰╯│─━┌┐└┘┃ \t\r\n")
+        let isTraceback = scrubbedRaw.contains("Traceback (most recent call last)")
+            || scrubbedRaw.contains("╭")
+            || scrubbedRaw.contains("╰")
+
+        let collapsed = scrubbedRaw
             .replacingOccurrences(of: "\r", with: " ")
             .replacingOccurrences(of: "\n", with: " | ")
             .split(whereSeparator: { $0.isWhitespace })
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }
-        let scrubbed = collapsed
-            .replacingOccurrences(of: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#, with: "Bearer [REDACTED]", options: .regularExpression)
-            .replacingOccurrences(of: #"(?i)(token|secret|key)\s*[=:]\s*[^\s,;\"']+"#, with: "$1=[REDACTED]", options: .regularExpression)
-        if scrubbed.count <= maxChars {
-            return scrubbed
+
+        if collapsed.count <= maxChars {
+            return collapsed
         }
-        return String(scrubbed.prefix(maxChars)) + "..."
+
+        if isTraceback {
+            let cleanedLines: [String] = scrubbedRaw
+                .components(separatedBy: .newlines)
+                .compactMap { line in
+                    let stripped = line.trimmingCharacters(in: boxTrimChars)
+                        .split(whereSeparator: { $0.isWhitespace })
+                        .joined(separator: " ")
+                    return stripped.isEmpty ? nil : stripped
+                }
+            if !cleanedLines.isEmpty {
+                let tailLines = cleanedLines.suffix(2)
+                let tailText = tailLines.joined(separator: " | ")
+                if tailText.count >= maxChars {
+                    if maxChars <= 4 {
+                        return String(tailText.suffix(maxChars))
+                    }
+                    return "... " + String(tailText.suffix(maxChars - 4))
+                }
+                let headCandidate = cleanedLines.first ?? ""
+                let availableHead = maxChars - tailText.count - 5
+                if cleanedLines.count > tailLines.count, !headCandidate.isEmpty, availableHead >= 16 {
+                    let headPrefix = String(headCandidate.prefix(availableHead))
+                    return "\(headPrefix) ... \(tailText)"
+                }
+                return tailText
+            }
+        }
+
+        return String(collapsed.prefix(maxChars)) + "..."
     }
 
     private enum TunnelStartupOutcome: Sendable {
         case exited(StreamingProcessExitResult)
         case portListening
         case graceElapsed
+        case cancelled
     }
 
     private static func waitForTunnelStartupOutcome(
@@ -2195,12 +2786,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
         localPort: Int,
         gracePeriod: Duration
     ) async -> TunnelStartupOutcome {
-        await withTaskGroup(of: TunnelStartupOutcome.self) { group in
+        if Task.isCancelled {
+            return .cancelled
+        }
+        return await withTaskGroup(of: TunnelStartupOutcome.self) { group in
             group.addTask {
                 if let early = await collector.waitForEarlyExit(gracePeriod: gracePeriod) {
                     return .exited(early)
                 }
-                return .graceElapsed
+                return Task.isCancelled ? .cancelled : .graceElapsed
             }
             group.addTask {
                 while !Task.isCancelled {
@@ -2210,13 +2804,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     do {
                         try await Task.sleep(for: .milliseconds(80))
                     } catch {
-                        return .graceElapsed
+                        return .cancelled
                     }
                 }
-                return .graceElapsed
+                return .cancelled
             }
-            let first = await group.next() ?? .graceElapsed
+            let first = await group.next() ?? (Task.isCancelled ? .cancelled : .graceElapsed)
             group.cancelAll()
+            if Task.isCancelled {
+                return .cancelled
+            }
             return first
         }
     }
@@ -2227,20 +2824,32 @@ public actor ColabCLIRunner: ColabCLIRunning {
         "\(accountID)::\(sessionName)"
     }
 
-    static func isValidEndpoint(_ endpoint: String) -> Bool {
+    public static func isValidEndpoint(_ endpoint: String) -> Bool {
         let scalars = Array(endpoint.unicodeScalars)
-        guard !scalars.isEmpty, scalars.count <= 256, !endpoint.contains("..") else {
+        guard scalars.count >= 3, scalars.count <= 256, !endpoint.contains("..") else {
             return false
         }
-        return scalars.allSatisfy { s in
+        let isAlphaNum: (UnicodeScalar) -> Bool = { s in
             (s >= "a" && s <= "z")
                 || (s >= "A" && s <= "Z")
                 || (s >= "0" && s <= "9")
-                || s == "."
-                || s == "_"
-                || s == ":"
-                || s == "-"
         }
+        guard let first = scalars.first, let last = scalars.last, isAlphaNum(first), isAlphaNum(last) else {
+            return false
+        }
+        var hasSeparatorOrDigit = false
+        var allDigits = true
+        for s in scalars {
+            let validChar = isAlphaNum(s) || s == "." || s == "_" || s == ":" || s == "-"
+            guard validChar else { return false }
+            if s < "0" || s > "9" {
+                allDigits = false
+            }
+            if s == "-" || s == "_" || s == ":" || (s >= "0" && s <= "9") {
+                hasSeparatorOrDigit = true
+            }
+        }
+        return hasSeparatorOrDigit && !allDigits
     }
 
     private static func posixShellQuote(_ raw: String) -> String {
@@ -2249,9 +2858,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     private static func isLoopbackPortAvailable(_ port: Int) -> Bool {
         guard (1...65_535).contains(port) else { return false }
+        if isLoopbackPortReachable(port, timeoutMs: 15) {
+            return false
+        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { _ = Darwin.close(fd) }
+
+        var reuseAddr: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -2413,10 +3028,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     private static func resolveCollisionFreeSessionName(
         requested: String,
-        stateFileURL: URL
+        stateFileURL: URL,
+        additionalReservedNames: Set<String> = []
     ) throws -> String {
         let sanitizedBase = sanitizeSessionNameBase(requested)
-        let existingNames = Set(readExistingSessionNames(stateFileURL: stateFileURL))
+        let existingNames = Set(readExistingSessionNames(stateFileURL: stateFileURL)).union(additionalReservedNames)
         if !existingNames.contains(sanitizedBase) {
             try ColabHistoryRedactor.validateSessionName(sanitizedBase)
             return sanitizedBase
@@ -2525,7 +3141,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         )
     }
 
-    static func parseServerSessions(
+    public static func parseServerSessions(
         stdout: String,
         accountID: String,
         localManagedByEndpoint: [String: String]
@@ -2607,6 +3223,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             guard headerTokens.count >= 2 else { continue }
 
             let rawToken = headerTokens[0]
+            let allTokens = line.split(whereSeparator: { $0.isWhitespace || $0 == "|" }).map(String.init)
+            let hasStructuredRowSignal = (rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2)
+                || line.contains("|")
+                || allTokens.contains(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") })
+            guard hasStructuredRowSignal else { continue }
+
             let strippedName: String
             if rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2 {
                 strippedName = String(rawToken.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
@@ -2616,7 +3238,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
             let isUnnamed = strippedName.isEmpty || strippedName == "?"
             let parsedName: String? = isUnnamed ? nil : strippedName
 
-            let allTokens = line.split(whereSeparator: { $0.isWhitespace || $0 == "|" }).map(String.init)
             let endpoint = headerTokens.dropFirst().first(where: { isValidEndpoint($0) })
                 ?? allTokens.first(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") })
                 ?? headerTokens[1]
@@ -2683,14 +3304,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let combined = "\(stdout)\n\(stderr)"
         for line in combined.components(separatedBy: .newlines) {
-            if let range = line.range(of: "endpoint", options: .caseInsensitive) {
-                let tail = String(line[range.upperBound...])
-                    .trimmingCharacters(in: CharacterSet(charactersIn: " :=-\"'"))
-                if let token = tail.split(whereSeparator: { $0.isWhitespace }).first {
-                    let candidate = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'"))
-                    if isValidEndpoint(candidate) {
-                        return candidate
-                    }
+            if let regex = try? NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#),
+               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
+               let captureRange = Range(match.range(at: 1), in: line)
+            {
+                let candidate = String(line[captureRange]).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'"))
+                if isValidEndpoint(candidate) {
+                    return candidate
                 }
             }
             for token in line.split(whereSeparator: { $0.isWhitespace }) {
@@ -2867,7 +3487,31 @@ public actor ColabCLIRunner: ColabCLIRunning {
             measuredVRAMGB: measuredVRAMGB,
             accelerator: config.accelerator
         )
-        let safeQuant = config.quantization.rawValue
+        let builtInModel = ComputeModelCatalog.model(id: config.modelID)
+        let effectiveQuant: QuantizationPreset = {
+            if config.recipe == .llm && config.quantization == .auto {
+                let estimate = ComputeVRAMEstimator.estimate(
+                    config: config,
+                    model: builtInModel,
+                    actualMeasuredVRAMGB: measuredVRAMGB
+                )
+                if let breakdown = estimate.breakdown {
+                    return breakdown.selectedQuantization
+                }
+            }
+            return config.quantization
+        }()
+        let vramCapacityGB: Double = {
+            if let measured = measuredVRAMGB, measured.isFinite, measured > 0 {
+                return measured
+            }
+            if config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB {
+                return config.accelerator.conservativeWorstCaseVRAMGB
+            }
+            return config.accelerator.nominalVRAMGB
+        }()
+        let vramBudgetGB = max(1.0, (vramCapacityGB - ComputeVRAMEstimator.systemOverheadGB) * 0.90)
+        let safeQuant = effectiveQuant.rawValue
             .replacingOccurrences(of: "\"", with: "")
         let idleSeconds = max(300, config.idleShutdownMinutes * 60)
         let clampedMaxRunMinutes = max(15, maxRunMinutes)
@@ -2876,9 +3520,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         return """
         \(prelude)
+        import concurrent.futures
         import json
         import os
         import re
+        import shutil
         import signal
         import socket
         import subprocess
@@ -2897,6 +3543,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         WATCHDOG_SCRIPT_FILE = "/tmp/himalaya-watchdog.py"
         WATCHDOG_LOG_FILE = "/tmp/himalaya-watchdog.log"
         HEARTBEAT_FILE = "/tmp/himalaya-heartbeat"
+        WORKLOAD_READY_FILE = "/tmp/himalaya-workload.ready"
         WORKLOAD_PID_FILE = "/tmp/himalaya-workload.pid"
         WORKLOAD_LOG_FILE = "/tmp/himalaya-workload.log"
 
@@ -2905,6 +3552,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         MODEL_ALIAS = "\(safeAlias)"
         CONTEXT_WINDOW = \(contextWindow)
         QUANT_PREF = "\(safeQuant)"
+        VRAM_BUDGET_GB = \(String(format: "%.2f", vramBudgetGB))
         MOUNT_DRIVE = \(mountDriveFlag)
         PORT = \(port)
         IDLE_TIMEOUT_S = \(idleSeconds)
@@ -2912,14 +3560,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
         FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
+        _EMIT_LOCK = threading.Lock()
+
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None):
             payload = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
             if downloaded_gb is not None:
                 payload["downloaded_gb"] = round(float(downloaded_gb), 2)
             if total_gb is not None:
                 payload["total_gb"] = round(float(total_gb), 2)
-            sys.stdout.write("HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n")
-            sys.stdout.flush()
+            line = "HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n"
+            with _EMIT_LOCK:
+                sys.stdout.write(line)
+                sys.stdout.flush()
 
         def _stop_pid_file(pid_path, grace_s=3.0):
             if not os.path.isfile(pid_path):
@@ -2980,8 +3632,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
         def _install_watchdog():
             _emit("installingWatchdog", 0.08)
             _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
+            try:
+                if os.path.exists(WORKLOAD_READY_FILE):
+                    os.remove(WORKLOAD_READY_FILE)
+            except OSError:
+                pass
             now = time.time()
-            deadline_epoch = now + max(IDLE_TIMEOUT_S, MAX_RUN_SECONDS)
+            deadline_epoch = now + MAX_RUN_SECONDS
             with open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{deadline_epoch:.2f}\\n")
             with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
@@ -2992,6 +3649,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 "cancelled": False,
                 "runtime_addr": _discover_runtime_addr(),
                 "heartbeat": HEARTBEAT_FILE,
+                "ready_file": WORKLOAD_READY_FILE,
                 "deadline_file": WATCHDOG_DEADLINE_FILE,
                 "log": WATCHDOG_LOG_FILE,
                 "poll_s": 15,
@@ -3074,7 +3732,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         _unassign(_find_runtime_addr(cfg))
                         return 0
                     idle_limit = cfg.get("idle_timeout_s")
-                    if isinstance(idle_limit, (int, float)) and idle_limit > 0:
+                    ready_file = cfg.get("ready_file")
+                    if ready_file and not os.path.exists(ready_file):
+                        # Exempt download / dependency bootstrap from idle termination; MAX_RUN_SECONDS deadline still bounds runtime.
+                        last_busy = now
+                    elif isinstance(idle_limit, (int, float)) and idle_limit > 0:
                         last = float(cfg.get("started") or now)
                         hb = cfg.get("heartbeat")
                         if hb and os.path.exists(hb):
@@ -3127,7 +3789,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         def _find_llama_bindir(search_root):
             for r, _, fs in os.walk(search_root):
-                if "llama-server" in fs:
+                if "llama-server" in fs and ".himalaya-llama.ready" in fs:
                     srv = os.path.join(r, "llama-server")
                     if os.path.isfile(srv):
                         os.chmod(srv, 0o755)
@@ -3182,6 +3844,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         seen_tags.add(tag)
             except Exception:
                 pass
+
+            if candidates:
+                return candidates
 
             fallback_tags = []
             try:
@@ -3248,6 +3913,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                                 for fname in fs:
                                     if ".so" in fname and not os.path.exists(os.path.join(bindir, fname)):
                                         subprocess.run(["cp", "-a", os.path.join(r, fname), os.path.join(bindir, fname)], check=False)
+                            with open(os.path.join(bindir, ".himalaya-llama.ready"), "w", encoding="utf-8") as rfh:
+                                rfh.write("ready\\n")
                             chosen_dir = bindir
                             break
                     except Exception:
@@ -3273,7 +3940,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             upper_q = quant_token.upper()
             return [(p, s) for p, s in ggufs if upper_q in p.upper()]
 
-        def _pick_gguf_files(repo_id, hf_token, quant_pref):
+        def _pick_gguf_files(repo_id, hf_token, quant_pref, vram_budget_gb=None):
             headers = {"User-Agent": "Himalaya/Compute"}
             if hf_token:
                 headers["Authorization"] = f"Bearer {hf_token}"
@@ -3291,8 +3958,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     ggufs.append((path, size))
             if not ggufs:
                 raise RuntimeError("no_gguf_files_in_repo")
-            wanted = quant_pref.upper() if quant_pref and quant_pref.lower() != "auto" else "Q4_K_M"
-            matched = _match_quant(ggufs, wanted)
+            matched = []
+            if quant_pref and quant_pref.lower() != "auto":
+                matched = _match_quant(ggufs, quant_pref.upper())
+            elif vram_budget_gb is not None and vram_budget_gb > 0:
+                budget_bytes = vram_budget_gb * 1_073_741_824.0
+                for candidate_q in ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "Q3_K_M"):
+                    cand_rows = _match_quant(ggufs, candidate_q)
+                    if not cand_rows:
+                        continue
+                    stem_groups = {}
+                    for p, s in cand_rows:
+                        stem_groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
+                    best_stem = sorted(stem_groups.keys(), key=lambda k: (len(stem_groups[k]), len(k), k.lower()))[0]
+                    group_bytes = sum(s for _, s in stem_groups[best_stem])
+                    if group_bytes > 0 and group_bytes <= budget_bytes:
+                        matched = stem_groups[best_stem]
+                        break
             if not matched:
                 for fallback in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
                     matched = _match_quant(ggufs, fallback)
@@ -3311,39 +3993,176 @@ public actor ColabCLIRunner: ColabCLIRunning {
             chosen = sorted(groups[best_stem], key=lambda x: x[0])
             return [p for p, _ in chosen], sum(s for _, s in chosen)
 
-        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token):
-            dest = os.path.join(models_dir, filename)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
+        def _parse_content_range_total(header_val):
+            if not header_val:
+                return None
+            m = re.search(r"/(\\d+)\\s*$", str(header_val).strip())
+            if m:
+                val = int(m.group(1))
+                return val if val > 0 else None
+            return None
+
+        def _parse_content_range_start(header_val):
+            if not header_val:
+                return None
+            m = re.match(r"^bytes\\s+(\\d+)-", str(header_val).strip(), re.I)
+            return int(m.group(1)) if m else None
+
+        def _download_file_resumable(url, dest, hf_token=None, expected_size=None):
+            if os.path.isfile(dest):
+                cur_sz = os.path.getsize(dest)
+                if (expected_size and expected_size > 0 and cur_sz == expected_size) or (
+                    (not expected_size or expected_size <= 0) and cur_sz > 0
+                ):
+                    return
+            dest_dir = os.path.dirname(dest)
+            if dest_dir:
+                os.makedirs(dest_dir, exist_ok=True)
             tmp_dest = dest + ".part"
-            quoted = urllib.parse.quote(filename, safe="/")
-            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
-            headers = {"User-Agent": "Himalaya/Compute"}
+            existing = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
+            if expected_size and expected_size > 0:
+                if existing == expected_size:
+                    os.replace(tmp_dest, dest)
+                    return
+                if existing > expected_size:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                    existing = 0
+
+            base_headers = {"User-Agent": "Himalaya/Compute"}
             if hf_token:
-                headers["Authorization"] = f"Bearer {hf_token}"
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_dest, "wb") as out_fh:
-                while True:
-                    chunk = resp.read(1_048_576)
-                    if not chunk:
-                        break
-                    out_fh.write(chunk)
+                base_headers["Authorization"] = f"Bearer {hf_token}"
+
+            def _fetch(range_offset):
+                req_headers = dict(base_headers)
+                if range_offset > 0:
+                    req_headers["Range"] = f"bytes={range_offset}-"
+                req = urllib.request.Request(url, headers=req_headers)
+                return urllib.request.urlopen(req, timeout=120)
+
+            try:
+                resp_ctx = _fetch(existing)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0:
+                    cr_total = _parse_content_range_total(
+                        exc.headers.get("Content-Range") if exc.headers else None
+                    )
+                    if (cr_total and existing == cr_total) or (expected_size and existing == expected_size):
+                        os.replace(tmp_dest, dest)
+                        return
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                    existing = 0
+                    resp_ctx = _fetch(0)
+                else:
+                    raise
+
+            with resp_ctx as resp:
+                status = getattr(resp, "status", None)
+                resp_headers = getattr(resp, "headers", None)
+                cr_header = resp_headers.get("Content-Range") if resp_headers else None
+                cl_header = resp_headers.get("Content-Length") if resp_headers else None
+                cr_total = _parse_content_range_total(cr_header)
+                cr_start = _parse_content_range_start(cr_header)
+                cl_len = int(cl_header) if (cl_header and str(cl_header).isdigit()) else None
+
+                is_resuming = (
+                    existing > 0
+                    and (status == 206 or (status is None and cr_header is not None))
+                    and (cr_start is None or cr_start == existing)
+                )
+                mode = "ab" if is_resuming else "wb"
+                base_written = existing if is_resuming else 0
+                expected_total = expected_size if (expected_size and expected_size > 0) else None
+                if expected_total is None:
+                    if is_resuming and cr_total:
+                        expected_total = cr_total
+                    elif (not is_resuming) and cl_len and cl_len > 0:
+                        expected_total = cl_len
+                    elif is_resuming and cl_len and cl_len > 0:
+                        expected_total = base_written + cl_len
+
+                with open(tmp_dest, mode) as out_fh:
+                    while True:
+                        chunk = resp.read(1_048_576)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                    out_fh.flush()
+
+            final_part_size = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
+            if expected_total and expected_total > 0 and final_part_size < expected_total:
+                raise RuntimeError(f"incomplete_download:{dest}:{final_part_size}/{expected_total}")
             os.replace(tmp_dest, dest)
 
-        def _download_gguf_files(repo_id, files, models_dir, hf_token):
-            missing = [f for f in files if not (os.path.isfile(os.path.join(models_dir, f)) and os.path.getsize(os.path.join(models_dir, f)) > 0)]
+        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token, expected_size=None):
+            dest = os.path.join(models_dir, filename)
+            quoted = urllib.parse.quote(filename, safe="/")
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
+            _download_file_resumable(url, dest, hf_token=hf_token, expected_size=expected_size)
+
+        def _download_gguf_files(repo_id, files, models_dir, hf_token, file_sizes=None, on_file_complete=None):
+            size_map = dict(file_sizes or {})
+            missing = []
+            for f in files:
+                dest = os.path.join(models_dir, f)
+                exp = size_map.get(f)
+                if os.path.isfile(dest):
+                    cur_sz = os.path.getsize(dest)
+                    if (exp and exp > 0 and cur_sz == exp) or ((not exp or exp <= 0) and cur_sz > 0):
+                        continue
+                missing.append(f)
             if not missing:
                 return
-            used_hf_hub = False
+            if len(missing) == 1:
+                _download_gguf_via_urllib(repo_id, missing[0], models_dir, hf_token, expected_size=size_map.get(missing[0]))
+                if on_file_complete:
+                    on_file_complete()
+                return
+
+            pool = None
             try:
-                from huggingface_hub import hf_hub_download
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing)))
+            except (RuntimeError, OSError):
+                pool = None
+
+            if pool is None:
                 for f in missing:
-                    hf_hub_download(repo_id=repo_id, filename=f, local_dir=models_dir, token=hf_token or None)
-                used_hf_hub = True
-            except Exception:
-                used_hf_hub = False
-            if not used_hf_hub:
-                for f in missing:
-                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token)
+                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
+                    if on_file_complete:
+                        on_file_complete()
+                return
+
+            with pool:
+                futures = []
+                try:
+                    for f in missing:
+                        futures.append(
+                            pool.submit(
+                                _download_gguf_via_urllib,
+                                repo_id,
+                                f,
+                                models_dir,
+                                hf_token,
+                                size_map.get(f),
+                            )
+                        )
+                except (RuntimeError, OSError):
+                    if not futures:
+                        for f in missing:
+                            _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
+                            if on_file_complete:
+                                on_file_complete()
+                        return
+                    raise
+                for fut in concurrent.futures.as_completed(futures):
+                    fut.result()
+                    if on_file_complete:
+                        on_file_complete()
 
         def _start_llm():
             models_dir = "/content/models"
@@ -3352,19 +4171,38 @@ public actor ColabCLIRunner: ColabCLIRunning {
             hf_token = _himalaya_env.get("HF_TOKEN")
             _emit("pullingModel", 0.25)
             bindir = _install_prebuilt_llama(bin_root)
-            files, total_bytes = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF)
+            files, total_bytes = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF, VRAM_BUDGET_GB)
             total_gb = total_bytes / 1_073_741_824.0 if total_bytes > 0 else None
-            start_bytes = _dir_bytes(models_dir)
             done = threading.Event()
+            def _tracked_bytes():
+                got_bytes = 0
+                for fname in files:
+                    fp = os.path.join(models_dir, fname)
+                    if os.path.isfile(fp):
+                        try:
+                            got_bytes += os.path.getsize(fp)
+                            continue
+                        except OSError:
+                            pass
+                    part_p = fp + ".part"
+                    if os.path.isfile(part_p):
+                        try:
+                            got_bytes += os.path.getsize(part_p)
+                        except OSError:
+                            pass
+                return got_bytes
+            def _emit_dl_progress():
+                got = _tracked_bytes()
+                got_gb = got / 1_073_741_824.0
+                frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
+                _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
             def _report_dl():
-                while not done.wait(2.0):
-                    got = max(0, _dir_bytes(models_dir) - start_bytes)
-                    got_gb = got / 1_073_741_824.0
-                    frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
-                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
+                while not done.wait(1.5):
+                    _emit_dl_progress()
+            _emit("pullingModel", 0.25, downloaded_gb=_tracked_bytes() / 1_073_741_824.0, total_gb=total_gb)
             threading.Thread(target=_report_dl, daemon=True).start()
             try:
-                _download_gguf_files(MODEL_REPO, files, models_dir, hf_token)
+                _download_gguf_files(MODEL_REPO, files, models_dir, hf_token, on_file_complete=_emit_dl_progress)
             finally:
                 done.set()
             _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
@@ -3417,23 +4255,160 @@ public actor ColabCLIRunner: ColabCLIRunning {
             finally:
                 log_fh.close()
 
+        def _pick_comfyui_checkpoint(repo_id, hf_token):
+            headers = {"User-Agent": "Himalaya/Compute"}
+            if hf_token:
+                headers["Authorization"] = f"Bearer {hf_token}"
+            req = urllib.request.Request(
+                f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tree = json.loads(resp.read().decode("utf-8"))
+            candidates = []
+            for item in tree:
+                path = item.get("path", "")
+                lower = path.lower()
+                if item.get("type") == "file" and lower.endswith((".safetensors", ".ckpt")):
+                    size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
+                    candidates.append((path, size))
+            if not candidates:
+                raise RuntimeError("no_comfyui_checkpoint_in_repo")
+
+            def _is_aux(path):
+                lower = path.lower()
+                base = os.path.basename(lower)
+                aux_dirs = (
+                    "text_encoder", "tokenizer", "vae/", "unet/",
+                    "transformer/", "safety_checker", "feature_extractor", "clip/",
+                )
+                if any(part in lower for part in aux_dirs):
+                    return True
+                if base in ("ae.safetensors", "vae.safetensors") or base.startswith(("vae.", "vae_", "vae-", "clip_", "t5xxl")):
+                    return True
+                return False
+
+            def _rank(entry):
+                path, size = entry
+                lower = path.lower()
+                base = os.path.basename(lower)
+                is_aux = 1 if _is_aux(path) else 0
+                if "/" not in path:
+                    loc_rank = 0
+                elif lower.startswith(("checkpoints/", "checkpoint/")):
+                    loc_rank = 1
+                else:
+                    loc_rank = 2
+                ext_rank = 0 if lower.endswith(".safetensors") else 1
+                is_shard = 1 if re.search(r"-\\d{5}-of-\\d{5}\\.(safetensors|ckpt)$", lower) else 0
+                return (is_aux, loc_rank, ext_rank, is_shard, -(size or 0), len(base), lower)
+
+            return sorted(candidates, key=_rank)[0]
+
+        def _ensure_comfyui_model(comfy_dir, repo_id, hf_token, drive_checkpoints_dir=None):
+            repo = (repo_id or "").strip()
+            if not repo:
+                return None
+            ckpt_dir = os.path.join(comfy_dir, "models", "checkpoints")
+            os.makedirs(ckpt_dir, exist_ok=True)
+            chosen_path, expected_size = _pick_comfyui_checkpoint(repo, hf_token)
+            filename = os.path.basename(chosen_path)
+            dest = os.path.join(ckpt_dir, filename)
+
+            if os.path.isfile(dest):
+                cur_sz = os.path.getsize(dest)
+                if (expected_size > 0 and cur_sz == expected_size) or (expected_size <= 0 and cur_sz > 0):
+                    total_gb = cur_sz / 1_073_741_824.0
+                    _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+                    return dest
+
+            if drive_checkpoints_dir and os.path.isdir(drive_checkpoints_dir):
+                drive_candidate = os.path.join(drive_checkpoints_dir, filename)
+                if os.path.isfile(drive_candidate):
+                    drv_sz = os.path.getsize(drive_candidate)
+                    if (expected_size > 0 and drv_sz == expected_size) or (expected_size <= 0 and drv_sz > 0):
+                        try:
+                            if os.path.lexists(dest):
+                                os.remove(dest)
+                            os.symlink(drive_candidate, dest)
+                            total_gb = drv_sz / 1_073_741_824.0
+                            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+                            return dest
+                        except OSError:
+                            pass
+
+            total_gb = expected_size / 1_073_741_824.0 if expected_size > 0 else None
+            part_path = dest + ".part"
+            done = threading.Event()
+            def _report_comfy_dl():
+                while not done.wait(1.5):
+                    got = 0
+                    if os.path.isfile(dest):
+                        try:
+                            got = os.path.getsize(dest)
+                        except OSError:
+                            got = 0
+                    elif os.path.isfile(part_path):
+                        try:
+                            got = os.path.getsize(part_path)
+                        except OSError:
+                            got = 0
+                    got_gb = got / 1_073_741_824.0
+                    frac = 0.45 + 0.30 * (min(1.0, got / expected_size) if expected_size > 0 else 0.5)
+                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
+
+            _emit("pullingModel", 0.45, downloaded_gb=0.0, total_gb=total_gb)
+            threading.Thread(target=_report_comfy_dl, daemon=True).start()
+            quoted = urllib.parse.quote(chosen_path, safe="/")
+            url = f"https://huggingface.co/{repo}/resolve/main/{quoted}"
+            try:
+                _download_file_resumable(
+                    url,
+                    dest,
+                    hf_token=hf_token,
+                    expected_size=(expected_size if expected_size > 0 else None),
+                )
+            finally:
+                done.set()
+            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+            return dest
+
+        def _install_comfyui_requirements(req_file):
+            if not os.path.isfile(req_file):
+                return
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                uv_res = subprocess.run([uv_bin, "pip", "install", "--system", "-q", "-r", req_file])
+                if uv_res.returncode == 0:
+                    return
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=True)
+
         def _start_comfyui():
             comfy_dir = "/content/ComfyUI"
+            ready_marker = os.path.join(comfy_dir, ".himalaya-comfyui.ready")
             _emit("pullingModel", 0.35)
-            if not os.path.isdir(comfy_dir):
-                subprocess.run(
-                    ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir],
-                    check=True
-                )
-                req_file = os.path.join(comfy_dir, "requirements.txt")
-                if os.path.isfile(req_file):
-                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=False)
-            _emit("pullingModel", 0.75)
+            if not os.path.isfile(ready_marker):
+                if not os.path.isdir(os.path.join(comfy_dir, ".git")):
+                    shutil.rmtree(comfy_dir, ignore_errors=True)
+                    subprocess.run(
+                        ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir],
+                        check=True
+                    )
+                _install_comfyui_requirements(os.path.join(comfy_dir, "requirements.txt"))
+                with open(ready_marker, "w", encoding="utf-8") as fh:
+                    fh.write("ready\\n")
+            drive_my_drive = "/content/drive/MyDrive"
+            has_drive = bool(MOUNT_DRIVE and os.path.isdir(drive_my_drive))
+            drive_ckpt_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI", "checkpoints") if has_drive else None
+            hf_token = _himalaya_env.get("HF_TOKEN")
+            if MODEL_REPO.strip():
+                _ensure_comfyui_model(comfy_dir, MODEL_REPO, hf_token, drive_checkpoints_dir=drive_ckpt_dir)
+            else:
+                _emit("pullingModel", 0.75)
             _emit("startingServer", 0.82)
             _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
             cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
-            drive_my_drive = "/content/drive/MyDrive"
-            if MOUNT_DRIVE and os.path.isdir(drive_my_drive):
+            if has_drive:
                 out_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI")
                 os.makedirs(out_dir, exist_ok=True)
                 cmd.extend(["--output-directory", out_dir])
@@ -3566,6 +4541,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             sys.exit(1)
                         with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
                             fh.write(f"{time.time():.2f}\\n")
+                        with open(WORKLOAD_READY_FILE, "w", encoding="utf-8") as rfh:
+                            rfh.write("ready\\n")
                         _emit("healthChecking", 1.0)
                         return
                 except OSError:

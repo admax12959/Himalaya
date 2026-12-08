@@ -137,36 +137,43 @@ private final class OAuthSessionStreamCollector: @unchecked Sendable {
     func waitForAuthorizationURL(timeout: Duration) async throws -> URL {
         try await withThrowingTaskGroup(of: URL.self) { group in
             group.addTask { [self] in
-                try await withCheckedThrowingContinuation { continuation in
-                    enum ImmediateAction {
-                        case none
-                        case succeed(URL)
-                        case fail(ComputeBackendError)
-                    }
-                    let action: ImmediateAction = self.state.withLock { st in
-                        if let url = st.discoveredURL {
-                            return .succeed(url)
+                try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { continuation in
+                        enum ImmediateAction {
+                            case none
+                            case succeed(URL)
+                            case fail(ComputeBackendError)
                         }
-                        if let exitResult = st.exitResult {
-                            if exitResult.timedOut {
-                                return .fail(.oauthTimedOut)
-                            }
-                            if exitResult.cancelled {
+                        let action: ImmediateAction = self.state.withLock { st in
+                            if Task.isCancelled {
                                 return .fail(.cancelled)
                             }
-                            return .fail(.oauthRejected)
+                            if let url = st.discoveredURL {
+                                return .succeed(url)
+                            }
+                            if let exitResult = st.exitResult {
+                                if exitResult.timedOut {
+                                    return .fail(.oauthTimedOut)
+                                }
+                                if exitResult.cancelled {
+                                    return .fail(.cancelled)
+                                }
+                                return .fail(.oauthRejected)
+                            }
+                            st.urlWaiter = continuation
+                            return .none
                         }
-                        st.urlWaiter = continuation
-                        return .none
+                        switch action {
+                        case .none:
+                            break
+                        case .succeed(let url):
+                            continuation.resume(returning: url)
+                        case .fail(let error):
+                            continuation.resume(throwing: error)
+                        }
                     }
-                    switch action {
-                    case .none:
-                        break
-                    case .succeed(let url):
-                        continuation.resume(returning: url)
-                    case .fail(let error):
-                        continuation.resume(throwing: error)
-                    }
+                } onCancel: {
+                    self.cancelPendingURLWaiter(with: .cancelled)
                 }
             }
             group.addTask {
@@ -223,6 +230,56 @@ private final class OAuthSessionStreamCollector: @unchecked Sendable {
 public actor ColabSlotCoordinator {
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ColabSlotCoordinator")
 
+    private final class LockWaiter: Sendable {
+        let id = UUID()
+
+        private struct State {
+            var continuation: CheckedContinuation<Void, any Error>?
+            var settled = false
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func installIfNotCancelled(_ continuation: CheckedContinuation<Void, any Error>) -> Bool {
+            state.withLock { st in
+                if st.settled || Task.isCancelled {
+                    st.settled = true
+                    return false
+                }
+                st.continuation = continuation
+                return true
+            }
+        }
+
+        func resumeGranted() -> Bool {
+            let cont: CheckedContinuation<Void, any Error>? = state.withLock { st in
+                if st.settled {
+                    return nil
+                }
+                st.settled = true
+                let existing = st.continuation
+                st.continuation = nil
+                return existing
+            }
+            guard let cont else { return false }
+            cont.resume()
+            return true
+        }
+
+        func cancel() {
+            let cont: CheckedContinuation<Void, any Error>? = state.withLock { st in
+                if st.settled {
+                    return nil
+                }
+                st.settled = true
+                let existing = st.continuation
+                st.continuation = nil
+                return existing
+            }
+            cont?.resume(throwing: CancellationError())
+        }
+    }
+
     private struct PendingOAuthSession {
         let sessionToken: String
         let reauthorizingAccountID: String?
@@ -248,12 +305,19 @@ public actor ColabSlotCoordinator {
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
-    // Non-reentrant FIFO async mutex guarding the global single-slot keyring across `await` boundaries.
+    // Non-reentrant cancellable FIFO async mutex guarding the global single-slot keyring across `await` boundaries.
     private var isSlotLocked = false
-    private var slotLockWaiters: [CheckedContinuation<Void, Never>] = []
+    private var slotLockWaiters: [LockWaiter] = []
+
+    // Lightweight inner FIFO mutex guarding accounts.json reads/writes against actor reentrancy across flush().
+    private var isRegistryLocked = false
+    private var registryLockWaiters: [LockWaiter] = []
 
     private var cachedAccounts: [ComputeAccountSummary]?
+    private var verifiedActiveSlotID: String?
     private var pendingOAuth: PendingOAuthSession?
+    private var inFlightBeginCollector: OAuthSessionStreamCollector?
+    private var inFlightBeginProcess: StreamingProcessSession?
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -293,33 +357,125 @@ public actor ColabSlotCoordinator {
         self.logCategory = logCategory
     }
 
-    // MARK: - Exclusive Single-Slot Serialization
+    // MARK: - Exclusive Single-Slot Serialization (Cancellable FIFO)
 
-    private func acquireSlotLock() async {
+    private func acquireSlotLock() async throws {
+        try Task.checkCancellation()
         if !isSlotLocked {
             isSlotLocked = true
             return
         }
-        await withCheckedContinuation { continuation in
-            slotLockWaiters.append(continuation)
+        let waiter = LockWaiter()
+        slotLockWaiters.append(waiter)
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if !waiter.installIfNotCancelled(continuation) {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                }
+            } onCancel: {
+                waiter.cancel()
+            }
+        } catch {
+            slotLockWaiters.removeAll { $0.id == waiter.id }
+            throw error
         }
     }
 
     private func releaseSlotLock() {
-        if !slotLockWaiters.isEmpty {
+        while !slotLockWaiters.isEmpty {
             let next = slotLockWaiters.removeFirst()
-            next.resume()
-        } else {
-            isSlotLocked = false
+            if next.resumeGranted() {
+                return
+            }
         }
+        isSlotLocked = false
     }
 
     private func withSlotLock<T: Sendable>(
         _ body: () async throws -> T
-    ) async rethrows -> T {
-        await acquireSlotLock()
+    ) async throws -> T {
+        try await acquireSlotLock()
         defer { releaseSlotLock() }
+        try Task.checkCancellation()
         return try await body()
+    }
+
+    private func acquireRegistryLock() async throws {
+        try Task.checkCancellation()
+        if !isRegistryLocked {
+            isRegistryLocked = true
+            return
+        }
+        let waiter = LockWaiter()
+        registryLockWaiters.append(waiter)
+        do {
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if !waiter.installIfNotCancelled(continuation) {
+                        continuation.resume(throwing: CancellationError())
+                    }
+                }
+            } onCancel: {
+                waiter.cancel()
+            }
+        } catch {
+            registryLockWaiters.removeAll { $0.id == waiter.id }
+            throw error
+        }
+    }
+
+    private func releaseRegistryLock() {
+        while !registryLockWaiters.isEmpty {
+            let next = registryLockWaiters.removeFirst()
+            if next.resumeGranted() {
+                return
+            }
+        }
+        isRegistryLocked = false
+    }
+
+    private func withRegistryLock<T: Sendable>(
+        _ body: () async throws -> T
+    ) async throws -> T {
+        try await acquireRegistryLock()
+        defer { releaseRegistryLock() }
+        return try await body()
+    }
+
+    /// Whether an interactive OAuth authorization flow is currently in progress.
+    public var isOAuthInProgress: Bool {
+        pendingOAuth != nil || inFlightBeginCollector != nil
+    }
+
+    /// Invalidates the in-memory active slot verification fingerprint so the next CLI
+    /// execution re-verifies the native keyring via `switch-slot`.
+    public func invalidateActiveSlotVerification() {
+        verifiedActiveSlotID = nil
+    }
+
+    /// Switches the global keyring slot if needed under `slotLock`, prepares the account's
+    /// isolated `--config` file URL, and RELEASES `slotLock` before returning so long-running
+    /// remote workloads (e.g. `colab new` / `colab exec`) never starve concurrent read/stop calls.
+    public func prepareAccountSlot(accountID: String) async throws -> URL {
+        try await withSlotLock {
+            try await ensureActiveSlotUnlocked(accountID: accountID, forceBridgeCheck: false)
+        }
+    }
+
+    /// Validates that `accountID` exists in the managed registry and returns its isolated `--config`
+    /// file URL WITHOUT switching or locking the global `google-colab-cli` keyring slot.
+    /// Used by bridges (`proxy_guard.py`, `drive_mount.py`, `unassignEndpointBridge`) that read
+    /// `SLOT_SERVICE` directly via `--account-id`.
+    public func ensureAccountExistsAndStateFileURL(accountID: String) async throws -> URL {
+        let accounts = try await withRegistryLock {
+            try loadAccountsUnlocked()
+        }
+        guard accounts.contains(where: { $0.id == accountID }) else {
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        return try prepareAccountStateFileURL(accountID: accountID)
     }
 
     /// Executes `operation` while holding exclusive ownership of the global `google-colab-cli`
@@ -332,36 +488,61 @@ public actor ColabSlotCoordinator {
         operation: @Sendable (URL) async throws -> T
     ) async throws -> T {
         try await withSlotLock {
-            guard pendingOAuth == nil else {
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-            var accounts = try loadAccountsUnlocked()
-            guard accounts.contains(where: { $0.id == accountID }) else {
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-
-            let knownIDs = accounts.map(\.id)
-            try await runKeyringBridge(
-                action: "switch-slot",
-                accountID: accountID,
-                knownIDs: knownIDs
-            )
-
-            var activeChanged = false
-            for idx in accounts.indices {
-                let shouldBeActive = accounts[idx].id == accountID
-                if accounts[idx].isActive != shouldBeActive {
-                    accounts[idx].isActive = shouldBeActive
-                    activeChanged = true
-                }
-            }
-            if activeChanged {
-                try await persistAccountsUnlocked(accounts)
-            }
-
-            let stateURL = try prepareAccountStateFileURL(accountID: accountID)
+            let stateURL = try await ensureActiveSlotUnlocked(accountID: accountID, forceBridgeCheck: false)
             return try await operation(stateURL)
         }
+    }
+
+    private func ensureActiveSlotUnlocked(
+        accountID: String,
+        forceBridgeCheck: Bool
+    ) async throws -> URL {
+        guard pendingOAuth == nil else {
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        var accounts = try await withRegistryLock {
+            try loadAccountsUnlocked()
+        }
+        guard accounts.contains(where: { $0.id == accountID }) else {
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+
+        let alreadyVerified = !forceBridgeCheck
+            && verifiedActiveSlotID == accountID
+            && (accounts.first(where: { $0.id == accountID })?.isActive == true)
+
+        if !alreadyVerified {
+            let knownIDs = accounts.map(\.id)
+            do {
+                try await runKeyringBridge(
+                    action: "switch-slot",
+                    accountID: accountID,
+                    knownIDs: knownIDs
+                )
+            } catch {
+                verifiedActiveSlotID = nil
+                throw error
+            }
+            verifiedActiveSlotID = accountID
+
+            try await withRegistryLock {
+                var latest = try loadAccountsUnlocked()
+                var activeChanged = false
+                for idx in latest.indices {
+                    let shouldBeActive = latest[idx].id == accountID
+                    if latest[idx].isActive != shouldBeActive {
+                        latest[idx].isActive = shouldBeActive
+                        activeChanged = true
+                    }
+                }
+                if activeChanged {
+                    try await persistAccountsUnlocked(latest)
+                }
+                accounts = latest
+            }
+        }
+
+        return try prepareAccountStateFileURL(accountID: accountID)
     }
 
     // MARK: - Per-Account Isolated `--config` Path
@@ -379,15 +560,21 @@ public actor ColabSlotCoordinator {
     // MARK: - Account Registry Operations
 
     public func listAccounts() async throws -> [ComputeAccountSummary] {
-        try loadAccountsUnlocked()
+        try await withRegistryLock {
+            try loadAccountsUnlocked()
+        }
     }
 
     public func account(id: String) async throws -> ComputeAccountSummary? {
-        try loadAccountsUnlocked().first { $0.id == id }
+        try await withRegistryLock {
+            try loadAccountsUnlocked().first { $0.id == id }
+        }
     }
 
     public func activeAccount() async throws -> ComputeAccountSummary? {
-        try loadAccountsUnlocked().first { $0.isActive }
+        try await withRegistryLock {
+            try loadAccountsUnlocked().first { $0.isActive }
+        }
     }
 
     @discardableResult
@@ -397,26 +584,34 @@ public actor ColabSlotCoordinator {
         lastKnownBalanceCU: Double? = nil,
         lastSyncedAt: Date? = nil
     ) async throws -> ComputeAccountSummary? {
-        var accounts = try loadAccountsUnlocked()
-        guard let idx = accounts.firstIndex(where: { $0.id == accountID }) else {
-            return nil
+        try await withRegistryLock {
+            var accounts = try loadAccountsUnlocked()
+            guard let idx = accounts.firstIndex(where: { $0.id == accountID }) else {
+                return nil
+            }
+            if let isExpired {
+                accounts[idx].isExpired = isExpired
+            }
+            if let lastKnownBalanceCU {
+                accounts[idx].lastKnownBalanceCU = lastKnownBalanceCU
+            }
+            if let lastSyncedAt {
+                accounts[idx].lastSyncedAt = lastSyncedAt
+            }
+            try await persistAccountsUnlocked(accounts)
+            return accounts[idx]
         }
-        if let isExpired {
-            accounts[idx].isExpired = isExpired
-        }
-        if let lastKnownBalanceCU {
-            accounts[idx].lastKnownBalanceCU = lastKnownBalanceCU
-        }
-        if let lastSyncedAt {
-            accounts[idx].lastSyncedAt = lastSyncedAt
-        }
-        try await persistAccountsUnlocked(accounts)
-        return accounts[idx]
     }
 
     public func inspectKeyringStatus() async throws -> ColabKeyringBridgeStatus {
         try await withSlotLock {
-            let response = try await runKeyringBridge(action: "status")
+            var response = try await runKeyringBridge(action: "status")
+            if pendingOAuth == nil && response.hasPendingBackup == true {
+                logWarning("Detected orphaned pending OAuth backup in keyring; running automatic rollback-add recovery")
+                _ = try await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                verifiedActiveSlotID = nil
+                response = try await runKeyringBridge(action: "status", allowAutoRecovery: false)
+            }
             return ColabKeyringBridgeStatus(
                 hasActiveToken: response.hasActiveToken ?? false,
                 hasPendingBackup: response.hasPendingBackup ?? false,
@@ -433,7 +628,13 @@ public actor ColabSlotCoordinator {
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
 
-            let status = try await runKeyringBridge(action: "status")
+            var status = try await runKeyringBridge(action: "status")
+            if status.hasPendingBackup == true {
+                logWarning("Detected orphaned pending OAuth backup before adoption; running automatic rollback-add recovery")
+                _ = try await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                verifiedActiveSlotID = nil
+                status = try await runKeyringBridge(action: "status", allowAutoRecovery: false)
+            }
             if status.legacyTokenFilePresent == true {
                 throw ComputeBackendError.legacyTokenFileConflict
             }
@@ -465,17 +666,25 @@ public actor ColabSlotCoordinator {
             var stdoutLines: [String] = []
             var stderrLines: [String] = []
             var exitResult = StreamingProcessExitResult(exitCode: -1)
-            for await event in session.events {
-                switch event {
-                case .stdoutLine(let line):
-                    stdoutLines.append(line)
-                case .stderrLine(let line):
-                    stderrLines.append(line)
-                case .exited(let res):
-                    exitResult = res
+            await withTaskCancellationHandler {
+                for await event in session.events {
+                    switch event {
+                    case .stdoutLine(let line):
+                        stdoutLines.append(line)
+                    case .stderrLine(let line):
+                        stderrLines.append(line)
+                    case .exited(let res):
+                        exitResult = res
+                    }
                 }
+                exitResult = await session.waitUntilExited()
+            } onCancel: {
+                session.terminate()
             }
 
+            if exitResult.cancelled || Task.isCancelled {
+                throw ComputeBackendError.cancelled
+            }
             if exitResult.oauthPromptDetected {
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
@@ -493,32 +702,39 @@ public actor ColabSlotCoordinator {
                 throw ComputeBackendError.backendFailure(code: "whoami_email_unparsed")
             }
 
-            var accounts = try loadAccountsUnlocked()
-            let accountID = accounts.first(where: { $0.email.lowercased() == email.lowercased() })?.id
+            let existingAccounts = try await withRegistryLock {
+                try loadAccountsUnlocked()
+            }
+            let accountID = existingAccounts.first(where: { $0.email.lowercased() == email.lowercased() })?.id
                 ?? Self.makeDeterministicAccountID(for: email)
 
             _ = try await runKeyringBridge(action: "commit-add", accountID: accountID)
+            verifiedActiveSlotID = accountID
             _ = try prepareAccountStateFileURL(accountID: accountID)
 
-            let now = Date()
-            var updatedSummary = ComputeAccountSummary(
-                id: accountID,
-                email: email,
-                isActive: true,
-                isExpired: false,
-                lastKnownBalanceCU: nil,
-                lastSyncedAt: now
-            )
-            for idx in accounts.indices {
-                accounts[idx].isActive = false
+            let updatedSummary = try await withRegistryLock {
+                var accounts = try loadAccountsUnlocked()
+                let now = Date()
+                var summary = ComputeAccountSummary(
+                    id: accountID,
+                    email: email,
+                    isActive: true,
+                    isExpired: false,
+                    lastKnownBalanceCU: nil,
+                    lastSyncedAt: now
+                )
+                for idx in accounts.indices {
+                    accounts[idx].isActive = false
+                }
+                if let existingIdx = accounts.firstIndex(where: { $0.id == accountID }) {
+                    summary.lastKnownBalanceCU = accounts[existingIdx].lastKnownBalanceCU
+                    accounts[existingIdx] = summary
+                } else {
+                    accounts.append(summary)
+                }
+                try await persistAccountsUnlocked(accounts)
+                return summary
             }
-            if let existingIdx = accounts.firstIndex(where: { $0.id == accountID }) {
-                updatedSummary.lastKnownBalanceCU = accounts[existingIdx].lastKnownBalanceCU
-                accounts[existingIdx] = updatedSummary
-            } else {
-                accounts.append(updatedSummary)
-            }
-            try await persistAccountsUnlocked(accounts)
             logInfo("Adopted active keyring account into isolated slot \(accountID)")
             return updatedSummary
         }
@@ -533,6 +749,7 @@ public actor ColabSlotCoordinator {
             if pendingOAuth != nil {
                 await cleanupPendingOAuthUnlocked(runRollback: true)
             }
+            verifiedActiveSlotID = nil
 
             let toolchain = await toolchainProvider()
             let proxyConfig = proxyConfigProvider()
@@ -544,7 +761,7 @@ public actor ColabSlotCoordinator {
             do {
                 tempDir = try makeEphemeralOAuthConfigDir(prefix: "oauth")
             } catch {
-                _ = try? await runKeyringBridge(action: "rollback-add")
+                _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
                 throw ComputeBackendError.backendFailure(code: "oauth_temp_dir_failed")
             }
             let tempConfigFile = tempDir.appendingPathComponent("colab-state.json", isDirectory: false)
@@ -557,7 +774,7 @@ public actor ColabSlotCoordinator {
                 )
             } catch {
                 try? FileManager.default.removeItem(at: tempDir)
-                _ = try? await runKeyringBridge(action: "rollback-add")
+                _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
                 throw error
             }
 
@@ -575,7 +792,7 @@ public actor ColabSlotCoordinator {
                 process = try StreamingProcessSession.launch(configuration: config)
             } catch {
                 try? FileManager.default.removeItem(at: tempDir)
-                _ = try? await runKeyringBridge(action: "rollback-add")
+                _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
                 throw ComputeBackendError.toolchainMissing
             }
 
@@ -593,6 +810,13 @@ public actor ColabSlotCoordinator {
                 }
             }
 
+            inFlightBeginCollector = collector
+            inFlightBeginProcess = process
+            defer {
+                inFlightBeginCollector = nil
+                inFlightBeginProcess = nil
+            }
+
             let authURL: URL
             do {
                 authURL = try await collector.waitForAuthorizationURL(timeout: oauthURLTimeout)
@@ -601,11 +825,23 @@ public actor ColabSlotCoordinator {
                 _ = await process.waitUntilExited()
                 drainTask.cancel()
                 try? FileManager.default.removeItem(at: tempDir)
-                _ = try? await runKeyringBridge(action: "rollback-add")
+                _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                if error is CancellationError {
+                    throw ComputeBackendError.cancelled
+                }
                 if let backendErr = error as? ComputeBackendError {
                     throw backendErr
                 }
                 throw ComputeBackendError.oauthTimedOut
+            }
+
+            if Task.isCancelled {
+                process.terminate()
+                _ = await process.waitUntilExited()
+                drainTask.cancel()
+                try? FileManager.default.removeItem(at: tempDir)
+                _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                throw ComputeBackendError.cancelled
             }
 
             let token = UUID().uuidString
@@ -657,6 +893,9 @@ public actor ColabSlotCoordinator {
                 )
             } catch {
                 await cleanupPendingOAuthUnlocked(runRollback: true)
+                if error is CancellationError {
+                    throw ComputeBackendError.cancelled
+                }
                 if let backendErr = error as? ComputeBackendError {
                     throw backendErr
                 }
@@ -682,19 +921,32 @@ public actor ColabSlotCoordinator {
                 throw ComputeBackendError.oauthRejected
             }
 
-            var accounts = try loadAccountsUnlocked()
+            let existingAccounts = try await withRegistryLock {
+                try loadAccountsUnlocked()
+            }
             let targetReauthID = reauthorizingAccountID ?? pending.reauthorizingAccountID
+            let existingByEmail = existingAccounts.first(where: { $0.email.lowercased() == email.lowercased() })
             let resolvedAccountID: String
             if let targetReauthID, !targetReauthID.isEmpty {
-                resolvedAccountID = targetReauthID
-            } else if let existing = accounts.first(where: { $0.email.lowercased() == email.lowercased() }) {
-                resolvedAccountID = existing.id
+                if let targetAcct = existingAccounts.first(where: { $0.id == targetReauthID }),
+                   !targetAcct.email.isEmpty,
+                   targetAcct.email.lowercased() != email.lowercased()
+                {
+                    // Prevent overwriting a different slot's email (which would create duplicate emails across slots).
+                    resolvedAccountID = existingByEmail?.id ?? Self.makeDeterministicAccountID(for: email)
+                } else if let existingByEmail, existingByEmail.id != targetReauthID {
+                    resolvedAccountID = existingByEmail.id
+                } else {
+                    resolvedAccountID = targetReauthID
+                }
+            } else if let existingByEmail {
+                resolvedAccountID = existingByEmail.id
             } else {
                 resolvedAccountID = Self.makeDeterministicAccountID(for: email)
             }
 
             do {
-                _ = try await runKeyringBridge(action: "commit-add", accountID: resolvedAccountID)
+                _ = try await runKeyringBridge(action: "commit-add", accountID: resolvedAccountID, allowAutoRecovery: false)
             } catch {
                 await cleanupPendingOAuthUnlocked(runRollback: true)
                 throw error
@@ -702,29 +954,33 @@ public actor ColabSlotCoordinator {
 
             try? FileManager.default.removeItem(at: pending.tempConfigDir)
             pendingOAuth = nil
+            verifiedActiveSlotID = resolvedAccountID
 
             _ = try prepareAccountStateFileURL(accountID: resolvedAccountID)
 
-            let now = Date()
-            var summary = ComputeAccountSummary(
-                id: resolvedAccountID,
-                email: email,
-                isActive: true,
-                isExpired: false,
-                lastKnownBalanceCU: nil,
-                lastSyncedAt: now
-            )
-            for idx in accounts.indices {
-                accounts[idx].isActive = false
+            let summary = try await withRegistryLock {
+                var accounts = try loadAccountsUnlocked()
+                let now = Date()
+                var updated = ComputeAccountSummary(
+                    id: resolvedAccountID,
+                    email: email,
+                    isActive: true,
+                    isExpired: false,
+                    lastKnownBalanceCU: nil,
+                    lastSyncedAt: now
+                )
+                for idx in accounts.indices {
+                    accounts[idx].isActive = false
+                }
+                if let existingIdx = accounts.firstIndex(where: { $0.id == resolvedAccountID }) {
+                    updated.lastKnownBalanceCU = accounts[existingIdx].lastKnownBalanceCU
+                    accounts[existingIdx] = updated
+                } else {
+                    accounts.append(updated)
+                }
+                try await persistAccountsUnlocked(accounts)
+                return updated
             }
-            if let existingIdx = accounts.firstIndex(where: { $0.id == resolvedAccountID }) {
-                summary.lastKnownBalanceCU = accounts[existingIdx].lastKnownBalanceCU
-                accounts[existingIdx] = summary
-            } else {
-                accounts.append(summary)
-            }
-
-            try await persistAccountsUnlocked(accounts)
             logInfo("Completed OAuth authorization for isolated slot \(resolvedAccountID)")
             return summary
         }
@@ -732,7 +988,9 @@ public actor ColabSlotCoordinator {
 
     /// Cancels any in-flight interactive OAuth flow and executes `rollback-add` to restore the previous active slot.
     public func cancelAccountAuthorization() async {
-        await withSlotLock {
+        inFlightBeginCollector?.cancelPendingURLWaiter(with: .cancelled)
+        inFlightBeginProcess?.terminate()
+        _ = try? await withSlotLock {
             await cleanupPendingOAuthUnlocked(runRollback: true)
         }
     }
@@ -744,22 +1002,33 @@ public actor ColabSlotCoordinator {
             guard pendingOAuth == nil else {
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
-            var accounts = try loadAccountsUnlocked()
-            guard accounts.contains(where: { $0.id == accountID }) else {
+            let existingAccounts = try await withRegistryLock {
+                try loadAccountsUnlocked()
+            }
+            guard existingAccounts.contains(where: { $0.id == accountID }) else {
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
 
-            let knownIDs = accounts.map(\.id)
-            _ = try await runKeyringBridge(
-                action: "switch-slot",
-                accountID: accountID,
-                knownIDs: knownIDs
-            )
-
-            for idx in accounts.indices {
-                accounts[idx].isActive = (accounts[idx].id == accountID)
+            let knownIDs = existingAccounts.map(\.id)
+            do {
+                _ = try await runKeyringBridge(
+                    action: "switch-slot",
+                    accountID: accountID,
+                    knownIDs: knownIDs
+                )
+            } catch {
+                verifiedActiveSlotID = nil
+                throw error
             }
-            try await persistAccountsUnlocked(accounts)
+            verifiedActiveSlotID = accountID
+
+            try await withRegistryLock {
+                var accounts = try loadAccountsUnlocked()
+                for idx in accounts.indices {
+                    accounts[idx].isActive = (accounts[idx].id == accountID)
+                }
+                try await persistAccountsUnlocked(accounts)
+            }
             logInfo("Switched active compute slot to \(accountID)")
         }
     }
@@ -771,23 +1040,27 @@ public actor ColabSlotCoordinator {
             guard pendingOAuth == nil else {
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
-            var accounts = try loadAccountsUnlocked()
-            guard let removeIdx = accounts.firstIndex(where: { $0.id == accountID }) else {
+            let existingAccounts = try await withRegistryLock {
+                try loadAccountsUnlocked()
+            }
+            guard let removeIdx = existingAccounts.firstIndex(where: { $0.id == accountID }) else {
                 return
             }
 
-            let knownIDs = accounts.map(\.id)
-            if accounts[removeIdx].isActive,
-               let fallback = accounts.first(where: { $0.id != accountID })
+            let knownIDs = existingAccounts.map(\.id)
+            var fallbackID: String?
+            if existingAccounts[removeIdx].isActive,
+               let fallback = existingAccounts.first(where: { $0.id != accountID })
             {
                 _ = try await runKeyringBridge(
                     action: "switch-slot",
                     accountID: fallback.id,
                     knownIDs: knownIDs
                 )
-                for idx in accounts.indices {
-                    accounts[idx].isActive = (accounts[idx].id == fallback.id)
-                }
+                fallbackID = fallback.id
+                verifiedActiveSlotID = fallback.id
+            } else if verifiedActiveSlotID == accountID {
+                verifiedActiveSlotID = nil
             }
 
             _ = try await runKeyringBridge(
@@ -796,8 +1069,16 @@ public actor ColabSlotCoordinator {
                 knownIDs: knownIDs
             )
 
-            accounts.removeAll { $0.id == accountID }
-            try await persistAccountsUnlocked(accounts)
+            try await withRegistryLock {
+                var accounts = try loadAccountsUnlocked()
+                if let fallbackID {
+                    for idx in accounts.indices {
+                        accounts[idx].isActive = (accounts[idx].id == fallbackID)
+                    }
+                }
+                accounts.removeAll { $0.id == accountID }
+                try await persistAccountsUnlocked(accounts)
+            }
 
             if let dirURL = try? paths.computeAccountDirectoryURL(accountID: accountID) {
                 try? AtomicFileStore.rejectIfSymlink(at: dirURL)
@@ -811,7 +1092,9 @@ public actor ColabSlotCoordinator {
 
     /// Terminates local OAuth helper processes on App exit without touching remote Colab VMs.
     public func shutdownLocalSubprocessesOnly() async {
-        await withSlotLock {
+        inFlightBeginCollector?.cancelPendingURLWaiter(with: .cancelled)
+        inFlightBeginProcess?.terminate()
+        _ = try? await withSlotLock {
             await cleanupPendingOAuthUnlocked(runRollback: true)
         }
     }
@@ -819,6 +1102,7 @@ public actor ColabSlotCoordinator {
     // MARK: - Internal Helpers
 
     private func cleanupPendingOAuthUnlocked(runRollback: Bool) async {
+        verifiedActiveSlotID = nil
         if let pending = pendingOAuth {
             pendingOAuth = nil
             pending.collector.cancelPendingURLWaiter(with: .cancelled)
@@ -828,7 +1112,7 @@ public actor ColabSlotCoordinator {
             try? FileManager.default.removeItem(at: pending.tempConfigDir)
         }
         if runRollback {
-            _ = try? await runKeyringBridge(action: "rollback-add")
+            _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
         }
     }
 
@@ -836,7 +1120,8 @@ public actor ColabSlotCoordinator {
     private func runKeyringBridge(
         action: String,
         accountID: String? = nil,
-        knownIDs: [String] = []
+        knownIDs: [String] = [],
+        allowAutoRecovery: Bool = true
     ) async throws -> KeyringBridgeResponse {
         let toolchain = await toolchainProvider()
         guard let cliPythonURL = toolchain.cliPythonURL else {
@@ -880,6 +1165,23 @@ public actor ColabSlotCoordinator {
 
         if decoded.ok && output.exitCode == 0 {
             return decoded
+        }
+
+        if allowAutoRecovery,
+           pendingOAuth == nil,
+           decoded.errorCode == "pending_backup_exists",
+           action != "rollback-add",
+           action != "commit-add"
+        {
+            logWarning("Detected orphaned pending OAuth backup during \(action); running automatic rollback-add recovery")
+            _ = try await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+            verifiedActiveSlotID = nil
+            return try await runKeyringBridge(
+                action: action,
+                accountID: accountID,
+                knownIDs: knownIDs,
+                allowAutoRecovery: false
+            )
         }
 
         throw Self.mapBridgeError(decoded)
@@ -954,7 +1256,6 @@ public actor ColabSlotCoordinator {
     }
 
     private func persistAccountsUnlocked(_ accounts: [ComputeAccountSummary]) async throws {
-        cachedAccounts = accounts
         let targetURL = accountsRegistryURL
         let pathsCopy = paths
         let payload = ComputeAccountRegistryPayload(accounts: accounts, updatedAt: Date())
@@ -977,6 +1278,7 @@ public actor ColabSlotCoordinator {
         if let err = errorBox.withLock({ $0 }) {
             throw err
         }
+        cachedAccounts = accounts
     }
 
     private func makeEphemeralOAuthConfigDir(prefix: String) throws -> URL {
@@ -1020,6 +1322,11 @@ public actor ColabSlotCoordinator {
         logCenter?.info(category: logCategory, source: "Compute", message)
     }
 
+    private func logWarning(_ message: String) {
+        Self.logger.warning("\(message, privacy: .public)")
+        logCenter?.warning(category: logCategory, source: "Compute", message)
+    }
+
     // MARK: - Deterministic Parsers & Error Mappers
 
     private static func mapBridgeError(_ response: KeyringBridgeResponse) -> ComputeBackendError {
@@ -1028,7 +1335,7 @@ public actor ColabSlotCoordinator {
             return .legacyTokenFileConflict
         case "active_account_not_adopted":
             return .activeAccountNotAdopted
-        case "keyring_unavailable", "keyring_timeout", "keyring_error", "keyring_write_verification_failed":
+        case "pending_backup_exists", "keyring_unavailable", "keyring_timeout", "keyring_error", "keyring_write_verification_failed":
             return .keyringUnavailable
         case "slot_not_found", "active_token_missing":
             return .oauthAuthorizationRequired
@@ -1039,50 +1346,108 @@ public actor ColabSlotCoordinator {
         }
     }
 
+    private static func matchesWordToken(_ text: String, code: String) -> Bool {
+        text.range(of: "(?<!:)\\b\(code)\\b", options: .regularExpression) != nil
+    }
+
     static func mapCLIError(stdout: String, stderr: String, exitCode: Int32) -> ComputeBackendError {
         let combined = "\(stdout)\n\(stderr)".lowercased()
-        if combined.contains("to authorize colab-cli") || combined.contains("unauthorized") || combined.contains("invalid_grant") || combined.contains("401") {
+        if combined.contains("missing dependencies for socks support") || combined.contains("missing_pysocks") {
+            return .socks5MissingPySocks
+        }
+        if combined.contains("to authorize colab-cli")
+            || combined.contains("unauthorized")
+            || combined.contains("invalid_grant")
+            || matchesWordToken(combined, code: "401")
+        {
             return .oauthAuthorizationRequired
         }
-        if combined.contains("allocation refused (precondition failed)") || combined.contains("precondition failed") || combined.contains("412") {
+        if combined.contains("allocation refused (precondition failed)")
+            || combined.contains("precondition failed")
+            || matchesWordToken(combined, code: "412")
+        {
             return .allocationRefused412
         }
-        if combined.contains("backend rejected accelerator") || combined.contains("400") {
+        if combined.contains("backend rejected accelerator")
+            || matchesWordToken(combined, code: "400")
+        {
             return .acceleratorRejected400
         }
-        if combined.contains("404") {
+        if matchesWordToken(combined, code: "404")
+            || combined.contains("not_found")
+            || (combined.contains("session") && combined.contains("not found"))
+        {
             return .sessionLost404
         }
-        if combined.contains("429") {
+        if matchesWordToken(combined, code: "429")
+            || combined.contains("too many requests")
+            || combined.contains("rate limit")
+        {
             return .sshConcurrencyLimit429
         }
-        if combined.contains("503")
+        if matchesWordToken(combined, code: "503")
             || combined.contains("service unavailable")
             || combined.contains("readtimeout")
             || combined.contains("read timed out")
         {
             return .allocationCapacity503
         }
+        if combined.contains("proxyerror")
+            || combined.contains("cannot connect to proxy")
+            || combined.contains("unable to connect to proxy")
+            || combined.contains("connectionerror")
+            || combined.contains("connectionrefusederror")
+            || combined.contains("connection refused")
+            || combined.contains("connection reset")
+            || combined.contains("connecttimeout")
+            || combined.contains("connect timed out")
+            || combined.contains("sslerror")
+            || combined.contains("certificate verify failed")
+            || combined.contains("nameresolutionerror")
+            || combined.contains("failed to resolve")
+            || combined.contains("nodename nor servname")
+            || combined.contains("temporary failure in name resolution")
+            || combined.contains("network is unreachable")
+            || combined.contains("remotedisconnected")
+            || combined.contains("bad gateway")
+            || combined.contains("gateway timeout")
+            || matchesWordToken(combined, code: "502")
+            || matchesWordToken(combined, code: "504")
+        {
+            return .proxyOffline
+        }
+        if matchesWordToken(combined, code: "403") || combined.contains("forbidden") {
+            return .backendFailure(code: "http_403_forbidden")
+        }
+        if matchesWordToken(combined, code: "500") || combined.contains("internal server error") {
+            return .backendFailure(code: "http_500_internal_error")
+        }
         return .backendFailure(code: "cli_exit_\(exitCode)")
     }
 
-    static func parseEmail(stdout: String, stderr: String) -> String? {
+    static func parseEmail(stdout: String, stderr _: String) -> String? {
+        // Parse strictly from stdout (never stderr) so exception/help strings cannot hijack account identity.
         let cleanedStdout = stripColabBannerLines(stdout)
-        let cleanedStderr = stripColabBannerLines(stderr)
         if let jsonEmail = parseEmailFromJSON(cleanedStdout) {
             return jsonEmail
         }
         let emailPattern = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/
-        for line in cleanedStdout.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.lowercased().hasPrefix("email:") {
-                if let match = trimmed.firstMatch(of: emailPattern) {
+        let lines = cleanedStdout.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        for line in lines {
+            if line.lowercased().hasPrefix("email:") {
+                if let match = line.firstMatch(of: emailPattern) {
                     return String(match.output)
                 }
             }
         }
-        let combined = "\(cleanedStdout)\n\(cleanedStderr)"
-        for match in combined.matches(of: emailPattern) {
+        for line in lines {
+            if let match = line.wholeMatch(of: emailPattern) {
+                return String(match.output)
+            }
+        }
+        for match in cleanedStdout.matches(of: emailPattern) {
             let candidate = String(match.output)
             if !candidate.isEmpty {
                 return candidate

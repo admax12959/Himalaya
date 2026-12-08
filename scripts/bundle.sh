@@ -13,6 +13,54 @@ MARKETING_VERSION="${MARKETING_VERSION:-0.6.1}"
 BUILD_NUMBER="${BUILD_NUMBER:-61}"
 MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-14.0}"
 
+SEMVER_CORE_REGEX='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+if [[ ! "${MARKETING_VERSION}" =~ ${SEMVER_CORE_REGEX} ]]; then
+    echo "[bundle] ERROR: MARKETING_VERSION '${MARKETING_VERSION}' must be a strict 3-part SemVer (X.Y.Z)." >&2
+    exit 1
+fi
+
+RELEASE_VERSION="${RELEASE_VERSION:-${MARKETING_VERSION}}"
+if [[ "${RELEASE_VERSION}" != "${MARKETING_VERSION}" && "${RELEASE_VERSION}" != "${MARKETING_VERSION}-"* ]]; then
+    echo "[bundle] ERROR: RELEASE_VERSION '${RELEASE_VERSION}' must equal MARKETING_VERSION '${MARKETING_VERSION}' or start with '${MARKETING_VERSION}-'." >&2
+    exit 1
+fi
+
+INFERRED_CHANNEL=""
+if [[ "${RELEASE_VERSION}" == "${MARKETING_VERSION}" ]]; then
+    INFERRED_CHANNEL="stable"
+else
+    RELEASE_SUFFIX="${RELEASE_VERSION#"${MARKETING_VERSION}-"}"
+    if [[ "${RELEASE_SUFFIX}" =~ ^(rc|beta|alpha)\.([1-9][0-9]*)$ ]]; then
+        INFERRED_CHANNEL="${BASH_REMATCH[1]}"
+    elif [[ "${RELEASE_SUFFIX}" =~ ^nightly\.([0-9]{8})\.([1-9][0-9]*)$ ]]; then
+        NIGHTLY_YMD="${BASH_REMATCH[1]}"
+        if ! python3 -c 'import datetime, sys; dt = datetime.datetime.strptime(sys.argv[1], "%Y%m%d"); sys.exit(0 if dt.year >= 2000 else 1)' "${NIGHTLY_YMD}" >/dev/null 2>&1; then
+            echo "[bundle] ERROR: Invalid nightly calendar date '${NIGHTLY_YMD}' in RELEASE_VERSION '${RELEASE_VERSION}'." >&2
+            exit 1
+        fi
+        INFERRED_CHANNEL="nightly"
+    else
+        echo "[bundle] ERROR: RELEASE_VERSION '${RELEASE_VERSION}' does not match supported 5-stage formats (${MARKETING_VERSION}, ${MARKETING_VERSION}-rc.N, ${MARKETING_VERSION}-beta.N, ${MARKETING_VERSION}-alpha.N, ${MARKETING_VERSION}-nightly.YYYYMMDD.N)." >&2
+        exit 1
+    fi
+fi
+
+if [[ -z "${RELEASE_CHANNEL:-}" ]]; then
+    RELEASE_CHANNEL="${INFERRED_CHANNEL}"
+else
+    case "${RELEASE_CHANNEL}" in
+        stable|rc|beta|alpha|nightly) ;;
+        *)
+            echo "[bundle] ERROR: Invalid RELEASE_CHANNEL '${RELEASE_CHANNEL}'. Expected stable, rc, beta, alpha, or nightly." >&2
+            exit 1
+            ;;
+    esac
+    if [[ "${RELEASE_CHANNEL}" != "${INFERRED_CHANNEL}" ]]; then
+        echo "[bundle] ERROR: RELEASE_CHANNEL '${RELEASE_CHANNEL}' conflicts with RELEASE_VERSION '${RELEASE_VERSION}' (inferred '${INFERRED_CHANNEL}')." >&2
+        exit 1
+    fi
+fi
+
 BUILD_DIR="${ROOT_DIR}/build"
 APP_DIR="${BUILD_DIR}/${APP_NAME}.app"
 MAKE_DMG=0
@@ -130,6 +178,10 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
     <string>${MARKETING_VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${BUILD_NUMBER}</string>
+    <key>HimalayaReleaseVersion</key>
+    <string>${RELEASE_VERSION}</string>
+    <key>HimalayaReleaseChannel</key>
+    <string>${RELEASE_CHANNEL}</string>
     <key>LSMinimumSystemVersion</key>
     <string>${MACOS_MIN_VERSION}</string>
     <key>NSHighResolutionCapable</key>
@@ -165,7 +217,7 @@ codesign --force --sign - --options runtime "${APP_DIR}"
 
 codesign --verify --deep --strict "${APP_DIR}"
 
-echo "[bundle] Verified signed app: ${APP_DIR} (${MARKETING_VERSION} build ${BUILD_NUMBER}, arches: ${ACTUAL_ARCHES})"
+echo "[bundle] Verified signed app: ${APP_DIR} (${RELEASE_VERSION} [channel=${RELEASE_CHANNEL}, short=${MARKETING_VERSION}] build ${BUILD_NUMBER}, arches: ${ACTUAL_ARCHES})"
 
 if [[ "${MAKE_DMG}" -eq 1 ]]; then
     DMG_PATH="${BUILD_DIR}/${APP_NAME}.dmg"

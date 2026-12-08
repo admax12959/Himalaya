@@ -996,6 +996,80 @@ public struct L10n: Sendable, Equatable {
     public var openSettings: String { t(en: "Open Settings", zhHans: "打开设置", zhHant: "開啟設定", ja: "設定を開く", de: "Einstellungen öffnen") }
     public var sectionUpdates: String { t(en: "Updates", zhHans: "应用更新", zhHant: "應用更新", ja: "アップデート", de: "Updates") }
     public var settingsVersionLabel: String { t(en: "Version", zhHans: "版本", zhHant: "版本", ja: "バージョン", de: "Version") }
+    public var updateChannelLabel: String { t(en: "Update Channel", zhHans: "更新通道", zhHant: "更新通道", ja: "更新チャンネル", de: "Update-Kanal") }
+    public func updateChannelTitle(_ channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(en: "Stable", zhHans: "正式版", zhHant: "正式版", ja: "安定版", de: "Stabil")
+        case .beta:
+            return t(en: "Beta", zhHans: "测试版", zhHant: "測試版", ja: "ベータ版", de: "Beta")
+        case .nightly:
+            return t(en: "Nightly", zhHans: "抢先版", zhHant: "搶先版", ja: "先行版", de: "Nightly")
+        }
+    }
+    public var updateChannelHelpTitle: String { t(en: "Release Channels", zhHans: "更新通道说明", zhHant: "更新通道說明", ja: "リリースチャンネル", de: "Release-Kanäle") }
+    public var updateChannelHelpTooltip: String {
+        t(
+            en: "Choose which release stages Himalaya checks and downloads",
+            zhHans: "选择 Himalaya 检查与自动下载的版本阶段范围",
+            zhHant: "選擇 Himalaya 檢查與自動下載的版本階段範圍",
+            ja: "Himalaya が確認・取得するリリースの段階を選択します",
+            de: "Wählen Sie, welche Release-Stufen Himalaya prüft und lädt"
+        )
+    }
+    public func updateChannelScopeDescription(_ channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(en: "Stable releases only", zhHans: "仅接收稳定发行版", zhHant: "僅接收穩定發行版", ja: "安定版のみを受信", de: "Nur stabile Releases")
+        case .beta:
+            return t(en: "Beta / RC / Stable releases", zhHans: "Beta / RC / 正式版", zhHant: "Beta / RC / 正式版", ja: "Beta / RC / 安定版", de: "Beta- / RC- / stabile Releases")
+        case .nightly:
+            return t(en: "Nightly / Alpha / Beta / RC / Stable releases", zhHans: "Nightly / Alpha / Beta / RC / 正式版", zhHant: "Nightly / Alpha / Beta / RC / 正式版", ja: "Nightly / Alpha / Beta / RC / 安定版", de: "Nightly- / Alpha- / Beta- / RC- / stabile Releases")
+        }
+    }
+    public func releaseStageBadge(_ stage: AppReleaseStage) -> String {
+        switch stage {
+        case .nightly:
+            return t(en: "Nightly", zhHans: "Nightly", zhHant: "Nightly", ja: "Nightly", de: "Nightly")
+        case .alpha:
+            return t(en: "Alpha", zhHans: "Alpha", zhHant: "Alpha", ja: "Alpha", de: "Alpha")
+        case .beta:
+            return t(en: "Beta", zhHans: "Beta", zhHant: "Beta", ja: "Beta", de: "Beta")
+        case .rc:
+            return t(en: "RC", zhHans: "RC", zhHant: "RC", ja: "RC", de: "RC")
+        case .stable:
+            return updateChannelTitle(.stable)
+        }
+    }
+    public func updatePrereleaseStricterChannelNotice(for channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(
+                en: "Running a prerelease build; will update automatically when a newer stable release is published.",
+                zhHans: "当前为预发布版，将在下一更高正式版发布时自动更新。",
+                zhHant: "目前為預發佈版，將在下一更高正式版發佈時自動更新。",
+                ja: "現在はプレリリース版です。次の新しい安定版が公開され次第、自動更新されます。",
+                de: "Sie nutzen eine Vorabversion; das Update erfolgt automatisch mit der nächsten stabilen Version."
+            )
+        case .beta, .nightly:
+            return t(
+                en: "Running an early prerelease build; will update automatically when a newer matching release is published.",
+                zhHans: "当前为预发布版，将在下一更高合规版本发布时自动更新。",
+                zhHant: "目前為預發佈版，將在下一更高合規版本發佈時自動更新。",
+                ja: "現在はプレリリース版です。条件に合う新しいバージョンが公開され次第、自動更新されます。",
+                de: "Sie nutzen eine Vorabversion; das Update erfolgt automatisch mit der nächsten passenden Version."
+            )
+        }
+    }
+    public func updateChannelSwitchFailed(_ detail: String) -> String {
+        t(
+            en: "Could not switch update channel: \(detail)",
+            zhHans: "切换更新通道失败：\(detail)",
+            zhHant: "切換更新通道失敗：\(detail)",
+            ja: "更新チャンネルの切り替えに失敗しました：\(detail)",
+            de: "Update-Kanal konnte nicht gewechselt werden: \(detail)"
+        )
+    }
     public var updateCheckingShort: String { t(en: "Checking…", zhHans: "检查中…", zhHant: "檢查中…", ja: "確認中…", de: "Prüfe…") }
     public var updateUpToDateShort: String { t(en: "Up to date", zhHans: "已是最新", zhHant: "已是最新", ja: "最新", de: "Aktuell") }
     public var updateNeverCheckedShort: String { t(en: "Not checked", zhHans: "未检查", zhHant: "未檢查", ja: "未確認", de: "Nicht geprüft") }
@@ -1296,6 +1370,7 @@ public struct L10n: Sendable, Equatable {
     public var updatePromptTitle: String { t(en: "Update Available", zhHans: "发现新版本", zhHant: "發現新版本", ja: "新しいバージョン", de: "Update verfügbar") }
     public var updatePromptTrustVerified: String { t(en: "Verified & Ready", zhHans: "已核验就绪", zhHant: "已驗證就緒", ja: "検証済み・準備完了", de: "Geprüft & bereit") }
     public var updatePromptTrustAvailable: String { t(en: "New Release", zhHans: "新正式版", zhHant: "新正式版", ja: "新しい正式版", de: "Neue Version") }
+    public var updatePromptTrustPrereleaseAvailable: String { t(en: "New Prerelease", zhHans: "新预发布版", zhHant: "新預發佈版", ja: "新プレリリース", de: "Neue Vorabversion") }
     public var updatePromptTrustPopoverTitle: String { t(en: "SHA-256 & Signature", zhHans: "SHA-256 与签名校验", zhHant: "SHA-256 與簽章驗證", ja: "SHA-256・署名検証", de: "SHA-256 & Signatur") }
     public var updatePromptTrustPopoverVerifiedBody: String {
         t(
@@ -5245,7 +5320,13 @@ public struct L10n: Sendable, Equatable {
     public var computePopDriveMountSub: String { t(en: "Authorize once per new machine; caches weights and saves outputs", zhHans: "每台新机器启动时授权一次，可缓存模型并保存产物", zhHant: "每台新機器啟動時授權一次，可快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Ergebnisse") }
     public var computePopDriveSkipSub: String { t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren") }
     public var computePopModelTitle: String { t(en: "Model & Precision", zhHans: "模型与精度", zhHant: "模型與精度", ja: "モデルと量子化", de: "Modell & Präzision") }
-    public var computePopModelSearchPlaceholder: String { t(en: "Filter models or enter org/repo", zhHans: "筛选模型或输入 Hugging Face 仓库", zhHant: "篩選模型或輸入 Hugging Face 儲存庫", ja: "モデルを検索または org/repo を入力", de: "Modelle filtern oder org/repo eingeben") }
+    public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo (e.g. bartowski/Qwen2.5-14B-Instruct-GGUF)", zhHans: "搜索内置模型或输入 HF GGUF 仓库（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", zhHant: "搜尋內建模型或輸入 HF GGUF 儲存庫（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", ja: "内蔵モデル検索または HF GGUF リポジトリ入力（例: bartowski/Qwen2.5-14B-Instruct-GGUF）", de: "Modelle suchen oder HF-GGUF-Repo eingeben (z. B. bartowski/Qwen2.5-14B-Instruct-GGUF)") }
+    public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to use any custom Hugging Face GGUF model.", zhHans: "未匹配内置模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车即可使用任意自定义 GGUF 模型。", zhHant: "未符合內建模型。直接輸入「組織/儲存庫名稱」（如 Qwen/Qwen3-32B-GGUF）並按 Enter 即可使用任意自訂 GGUF 模型。", ja: "一致する内蔵モデルがありません。org/repo（例: Qwen/Qwen3-32B-GGUF）を入力して Enter で任意の GGUF モデルを使用できます。", de: "Kein integrierter Treffer. Geben Sie org/repo (z. B. Qwen/Qwen3-32B-GGUF) ein und drücken Sie Enter für jedes GGUF-Modell.") }
+    public var computePopModelSearchOnHF: String { t(en: "Browse GGUF Models on Hugging Face", zhHans: "去 Hugging Face 搜索 GGUF 模型", zhHant: "前往 Hugging Face 搜尋 GGUF 模型", ja: "Hugging Face で GGUF モデルを探す", de: "GGUF-Modelle auf Hugging Face suchen") }
+    public var computePopModelCurrentCustom: String { t(en: "Custom Repo", zhHans: "自定义仓库", zhHant: "自訂儲存庫", ja: "カスタムリポジトリ", de: "Eigenes Repo") }
+    public var computePopModelLiveHFSectionTitle: String { t(en: "Hugging Face GGUF", zhHans: "Hugging Face 实时搜索", zhHant: "Hugging Face 即時搜尋", ja: "Hugging Face GGUF 検索", de: "Hugging Face GGUF") }
+    public var computePopModelSearchingHF: String { t(en: "Searching Hugging Face…", zhHans: "正在搜索 Hugging Face…", zhHant: "正在搜尋 Hugging Face…", ja: "Hugging Face を検索中…", de: "Durchsuche Hugging Face…") }
+    public var computePopModelHFSearchNoResults: String { t(en: "No matching GGUF repos found", zhHans: "未找到匹配的 GGUF 仓库", zhHant: "找不到符合的 GGUF 儲存庫", ja: "一致する GGUF リポジトリが見つかりません", de: "Keine passenden GGUF-Repos gefunden") }
     public var computePopQuantAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
     public var computePopRequiresTokenBadge: String { t(en: "Needs Token", zhHans: "需令牌", zhHant: "需權杖", ja: "要トークン", de: "Token nötig") }
     public var computePopCustomRepoApply: String { t(en: "Use Custom Repo", zhHans: "使用自定义仓库", zhHant: "使用自訂儲存庫", ja: "カスタムリポジトリを使用", de: "Benutzerdefiniertes Repo nutzen") }
@@ -5299,6 +5380,16 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeBlockPort8080: String { t(en: "Port 8080 is reserved by Colab; choose another port", zhHans: "8080 端口被云端环境占用，请换一个端口", zhHant: "8080 連接埠被雲端環境佔用，請換一個連接埠", ja: "ポート 8080 は予約済みです。別のポートを指定してください", de: "Port 8080 ist reserviert; bitte anderen Port wählen") }
     public var computeBlockPortRange: String { t(en: "Port must be between 1024 and 65535", zhHans: "端口需在 1024 到 65535 之间", zhHant: "連接埠需在 1024 到 65535 之間", ja: "ポートは 1024〜65535 の範囲で指定してください", de: "Port muss zwischen 1024 und 65535 liegen") }
+    public func computeBlockBalanceUnknown(floor: Double) -> String {
+        let f = String(format: "%.1f", floor)
+        return t(
+            en: "Compute balance not synced yet; refresh balance before running (floor \(f) CU)",
+            zhHans: "尚未同步算力余额，为防止超支请先刷新余额（保护底线 \(f) CU）",
+            zhHant: "尚未同步算力餘額，為防止超支請先重新整理餘額（保護底線 \(f) CU）",
+            ja: "計算残高が未同期です。超過利用を防ぐため先に残高を更新してください（下限 \(f) CU）",
+            de: "Guthaben noch nicht synchronisiert; bitte zuerst aktualisieren (Schutzgrenze \(f) CU)"
+        )
+    }
     public func computeBlockBalanceFloor(balance: Double, floor: Double) -> String {
         let b = String(format: "%.1f", balance)
         let f = String(format: "%.1f", floor)
@@ -5312,6 +5403,7 @@ public struct L10n: Sendable, Equatable {
 
     // Quick-fix action titles
     public var computeFixOpenConfig: String { t(en: "Configure", zhHans: "前往配置", zhHant: "前往設定", ja: "設定へ", de: "Konfigurieren") }
+    public var computeFixRefreshBalance: String { t(en: "Refresh Balance", zhHans: "刷新余额", zhHant: "重新整理餘額", ja: "残高を更新", de: "Guthaben aktualisieren") }
     public var computeFixSignIn: String { t(en: "Sign In", zhHans: "登录账号", zhHant: "登入帳號", ja: "サインイン", de: "Anmelden") }
     public var computeFixGenerateKey: String { t(en: "Generate Ed25519 Key", zhHans: "生成密钥", zhHant: "產生金鑰", ja: "鍵を生成", de: "Schlüssel erzeugen") }
     public var computeFixAddToken: String { t(en: "Add Token", zhHans: "填写令牌", zhHant: "填寫權杖", ja: "トークンを設定", de: "Token hinzufügen") }
@@ -5320,6 +5412,52 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeFixLock80GB: String { t(en: "Require 80 GB", zhHans: "锁定 80 GB", zhHant: "鎖定 80 GB", ja: "80 GB を指定", de: "80 GB erzwingen") }
     public var computeFixUpgradeA100: String { t(en: "Switch to A100", zhHans: "换 A100", zhHant: "換 A100", ja: "A100 に変更", de: "Auf A100 wechseln") }
+    public var computeFixUpgradeG4: String { t(en: "Switch to G4 (96 GB)", zhHans: "换 G4 (96 GB)", zhHant: "換 G4 (96 GB)", ja: "G4 (96 GB) に変更", de: "Auf G4 (96 GB) wechseln") }
+    public func computeFixUpgradeGPU(_ gpuName: String) -> String {
+        t(
+            en: "Switch to \(gpuName)",
+            zhHans: "换 \(gpuName)",
+            zhHant: "換 \(gpuName)",
+            ja: "\(gpuName) に変更",
+            de: "Auf \(gpuName) wechseln"
+        )
+    }
+    public func computeFormatRunnableDuration(hours: Int, minutes: Int) -> String {
+        if hours > 0 {
+            return t(
+                en: "\(hours)h \(minutes)m",
+                zhHans: "\(hours) 小时 \(minutes) 分",
+                zhHant: "\(hours) 小時 \(minutes) 分",
+                ja: "\(hours) 時間 \(minutes) 分",
+                de: "\(hours) Std. \(minutes) Min."
+            )
+        }
+        return t(
+            en: "\(minutes)m",
+            zhHans: "\(minutes) 分钟",
+            zhHant: "\(minutes) 分鐘",
+            ja: "\(minutes) 分",
+            de: "\(minutes) Min."
+        )
+    }
+    public var computeAccountSwitchBusyError: String {
+        t(
+            en: "Stop the active compute run before switching Google Colab accounts.",
+            zhHans: "当前有云算力任务正在运行或启动中，请先停止后再切换账号。",
+            zhHant: "目前有雲算力任務正在執行或啟動中，請先停止後再切換帳號。",
+            ja: "計算タスクが稼働または起動中です。停止してからアカウントを切り替えてください。",
+            de: "Bitte stoppen Sie den laufenden Rechenauftrag, bevor Sie das Konto wechseln."
+        )
+    }
+    public var computeAccountRemoveBusyError: String {
+        t(
+            en: "Stop the active compute run before removing a Google Colab account.",
+            zhHans: "当前有云算力任务正在运行或启动中，请先停止后再移除账号。",
+            zhHant: "目前有雲算力任務正在執行或啟動中，請先停止後再移除帳號。",
+            ja: "計算タスクが稼働または起動中です。停止してからアカウントを削除してください。",
+            de: "Bitte stoppen Sie den laufenden Rechenauftrag, bevor Sie das Konto entfernen."
+        )
+    }
 
     // Primary Stage Actions & Starting Progress
     public var computeStartRun: String { t(en: "Start Running", zhHans: "开始运行", zhHant: "開始執行", ja: "実行開始", de: "Starten") }
@@ -5341,7 +5479,7 @@ public struct L10n: Sendable, Equatable {
     public var computeStageCanceling: String { t(en: "Cancelling and verifying cleanup…", zhHans: "正在取消并确认释放资源…", zhHant: "正在取消並確認釋放資源…", ja: "キャンセルおよび解放を確認中…", de: "Breche ab und prüfe Freigabe…") }
 
     // Drive Consent Inline Bar
-    public var computeDriveConsentPrompt: String { t(en: "Authorize Google Drive in your browser to persist outputs", zhHans: "请在浏览器完成 Google Drive 授权以保存产物", zhHant: "請在瀏覽器完成 Google Drive 授權以儲存產物", ja: "ブラウザで Google Drive を認可して成果物を保存", de: "Google Drive im Browser autorisieren, um Ergebnisse zu sichern") }
+    public var computeDriveConsentPrompt: String { t(en: "Google Drive is used to persistently save model weights and outputs. Click Allow in the browser, then return here to confirm—or click Skip Drive for a temporary run.", zhHans: "需要 Google Drive 授权以持久化保存模型与产出：请在浏览器点击允许后回到此处点击“我已授权”；如只需临时运行，可直接点击“跳过云盘继续”。", zhHant: "需要 Google Drive 授權以持久化儲存模型與產出：請在瀏覽器點擊允許後回到此處點擊「我已授權」；若只需臨時執行，可直接點擊「略過雲端硬碟繼續」。", ja: "モデルと成果物を永続保存するため Google Drive 認可が必要です。ブラウザで許可後に「認可しました」を押すか、一時実行なら「Drive をスキップ」を選んでください。", de: "Google Drive speichert Modellgewichte und Ergebnisse dauerhaft. Im Browser erlauben und hier bestätigen – oder für einen temporären Lauf Drive überspringen.") }
     public var computeDriveConsentExpiredPrompt: String { t(en: "Authorization link expired or Drive not mounted yet", zhHans: "授权链接已过期或尚未检测到云盘挂载", zhHant: "授權連結已過期或尚未偵測到雲端硬碟掛載", ja: "認可リンクが期限切れ、またはマウント未確認です", de: "Link abgelaufen oder Google Drive noch nicht eingebunden") }
     public var computeDriveOpenAuthPage: String { t(en: "Open Auth Page", zhHans: "打开授权页", zhHant: "開啟授權頁", ja: "認可ページを開く", de: "Freigabeseite öffnen") }
     public var computeDriveVerifyMount: String { t(en: "I've Authorized", zhHans: "我已授权", zhHant: "我已授權", ja: "認可しました", de: "Autorisiert") }
@@ -5368,6 +5506,7 @@ public struct L10n: Sendable, Equatable {
     public var computePublicLinkLabel: String { t(en: "Public temporary link", zhHans: "公网临时链接", zhHant: "公網臨時連結", ja: "一時公開リンク", de: "Temporärer öffentlicher Link") }
     public var computeClosePublicLink: String { t(en: "Close Link", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
     public var computeHealthHealthy: String { t(en: "Tunnel & machine healthy", zhHans: "通道与机器连接正常", zhHant: "通道與機器連線正常", ja: "トンネル・マシン正常", de: "Tunnel & Maschine aktiv") }
+    public var computeHealthButtonHelp: String { t(en: "Inspect tunnel health and reconnect options", zhHans: "查看通道连接状态与重连选项", zhHant: "檢視通道連線狀態與重連選項", ja: "トンネル接続状態と再接続オプションを確認", de: "Tunnelstatus und Verbindungsoptionen prüfen") }
     public func computeHealthReconnecting(attempt: Int) -> String {
         t(en: "Tunnel interrupted, auto-reconnecting (attempt \(attempt)/5)…", zhHans: "通道中断，正在自动重连（第 \(attempt) 次）…", zhHant: "通道中斷，正在自動重連（第 \(attempt) 次）…", ja: "接続が中断、自動再接続中（\(attempt)/5 回目）…", de: "Tunnel unterbrochen, verbinde neu (Versuch \(attempt)/5)…")
     }
@@ -5455,6 +5594,29 @@ public struct L10n: Sendable, Equatable {
     public var computeCheckOptionalUnset: String { t(en: "– Optional", zhHans: "– 可选", zhHant: "– 可選", ja: "– 任意", de: "– Optional") }
     public var computeCheckPassed: String { t(en: "Ready", zhHans: "正常", zhHant: "正常", ja: "正常", de: "Bereit") }
     public var computeCheckTimedOut: String { t(en: "Timed out (10s)", zhHans: "检查超时（10 秒）", zhHant: "檢查逾時（10 秒）", ja: "タイムアウト（10 秒）", de: "Zeitüberschreitung (10s)") }
+    public func computeCheckFailureLabel(_ kind: ComputeCheckFailureKind) -> String {
+        switch kind {
+        case .missing:
+            return t(en: "Not configured", zhHans: "未配置", zhHant: "未設定", ja: "未設定", de: "Nicht konfiguriert")
+        case .expired:
+            return t(en: "Expired", zhHans: "已过期", zhHant: "已過期", ja: "期限切れ", de: "Abgelaufen")
+        case .invalid:
+            return t(en: "Invalid", zhHans: "无效", zhHant: "無效", ja: "無効", de: "Ungültig")
+        case .locked:
+            return t(en: "Locked", zhHans: "已锁定", zhHant: "已鎖定", ja: "ロック中", de: "Gesperrt")
+        case .offline:
+            return t(en: "Offline", zhHans: "网络不可用", zhHant: "網路無法使用", ja: "オフライン", de: "Offline")
+        case .missingPySocks:
+            return t(en: "Missing PySocks", zhHans: "缺少 PySocks", zhHant: "缺少 PySocks", ja: "PySocks 不足", de: "PySocks fehlt")
+        case .rsaOnlyKey:
+            return t(en: "RSA-only unsupported", zhHans: "仅 RSA 不支持", zhHant: "僅 RSA 不支援", ja: "RSA のみ非対応", de: "Nur RSA nicht unterstützt")
+        case .unavailable:
+            return t(en: "Unavailable", zhHans: "不可用", zhHant: "無法使用", ja: "利用不可", de: "Nicht verfügbar")
+        case .timeout:
+            return computeCheckTimedOut
+        }
+    }
+    public var computeListSeparator: String { t(en: ", ", zhHans: "、", zhHant: "、", ja: "、", de: ", ") }
     public func computeCheckItemName(_ item: ComputeCheckItemID) -> String {
         switch item {
         case .account: return t(en: "Google Account", zhHans: "Google 账号", zhHant: "Google 帳號", ja: "Google アカウント", de: "Google-Konto")
@@ -5496,10 +5658,17 @@ public struct L10n: Sendable, Equatable {
     public var computeUnknownVRAMSheetBody: String { t(en: "VRAM metadata could not be retrieved for this model. If it exceeds GPU memory, startup may fail after billing begins.", zhHans: "未获取到该模型的显存元数据。若模型超出所选显卡容量，可能在开机计费后加载失败。确认继续启动吗？", zhHant: "未取得該模型的顯存中繼資料。若模型超出所選顯示卡容量，可能在開機計費後載入失敗。", ja: "このモデルの VRAM メタデータを取得できませんでした。容量不足で起動失敗する可能性があります。", de: "VRAM-Metadaten fehlen. Bei zu kleinem Grafikspeicher kann der Start nach Beginn der Abrechnung fehlschlagen.") }
     public var computeUnknownVRAMContinue: String { t(en: "Start Anyway", zhHans: "仍要启动", zhHant: "仍要啟動", ja: "このまま開始", de: "Trotzdem starten") }
     public var computeTokenSheetPlaceholder: String { t(en: "Paste token here", zhHans: "在此粘贴令牌", zhHant: "在此貼上權杖", ja: "トークンを貼り付け", de: "Token hier einfügen") }
+    public var computeHFTokenGuide: String { t(en: "Go to Hugging Face → Settings → Access Tokens, create a Read token, then paste it below.", zhHans: "获取步骤：前往 Hugging Face → Settings → Access Tokens 创建 Read 权限令牌，复制后粘贴到下方。", zhHant: "取得步驟：前往 Hugging Face → Settings → Access Tokens 建立 Read 權限權杖，複製後貼到下方。", ja: "取得手順：Hugging Face → Settings → Access Tokens で Read トークンを作成し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Hugging Face → Settings → Access Tokens, erstellen Sie ein Read-Token und fügen Sie es unten ein.") }
+    public var computeHFTokenOpenPage: String { t(en: "Open Hugging Face Tokens", zhHans: "打开 Hugging Face 获取令牌", zhHant: "開啟 Hugging Face 取得權杖", ja: "Hugging Face トークンページを開く", de: "Hugging Face Tokens öffnen") }
+    public var computeCFTokenGuide: String { t(en: "Go to Cloudflare Zero Trust → Networks → Tunnels, create or open a tunnel, and copy its Tunnel Token below.", zhHans: "获取步骤：前往 Cloudflare Zero Trust → Networks → Tunnels 创建或打开隧道，获取 Tunnel Token 后粘贴到下方。", zhHant: "取得步驟：前往 Cloudflare Zero Trust → Networks → Tunnels 建立或開啟通道，取得 Tunnel Token 後貼到下方。", ja: "取得手順：Cloudflare Zero Trust → Networks → Tunnels で Tunnel Token を取得し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Cloudflare Zero Trust → Networks → Tunnels, kopieren Sie das Tunnel-Token und fügen Sie es unten ein.") }
+    public var computeCFTokenOpenPage: String { t(en: "Open Cloudflare Zero Trust", zhHans: "打开 Cloudflare 控制台获取凭证", zhHant: "開啟 Cloudflare 控制台取得憑證", ja: "Cloudflare Zero Trust を開く", de: "Cloudflare Zero Trust öffnen") }
 
     // Menu Bar Pulse
     public var menuBarComputeIdle: String { t(en: "Idle", zhHans: "未运行", zhHant: "未執行", ja: "待機中", de: "Inaktiv") }
     public var menuBarComputeStarting: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
+    public var menuBarComputeStopping: String { t(en: "Stopping…", zhHans: "正在停止…", zhHant: "正在停止…", ja: "停止中…", de: "Wird gestoppt…") }
+    public var menuBarComputeSessionLost: String { t(en: "Machine reclaimed", zhHans: "机器已回收", zhHant: "機器已回收", ja: "マシン回収済み", de: "Maschine freigegeben") }
+    public var menuBarComputeFailed: String { t(en: "Launch failed", zhHans: "启动失败", zhHant: "啟動失敗", ja: "起動失敗", de: "Start fehlgeschlagen") }
     public var menuBarComputeReconnecting: String { t(en: "Reconnecting…", zhHans: "重连中…", zhHant: "重連中…", ja: "再接続中…", de: "Verbinde neu…") }
     public var computeAdoptExistingAccount: String { t(en: "Adopt Signed-In CLI Account", zhHans: "纳管本机已登录账号", zhHant: "納管本機已登入帳號", ja: "既存の CLI アカウントを取り込む", de: "Bestehendes CLI-Konto übernehmen") }
 

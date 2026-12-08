@@ -12,17 +12,19 @@ public enum ComputePreflightReadinessSummary: Sendable, Equatable, Hashable {
     }
 }
 
-/// Fail-closed sequential diagnostic check machine for the 7 Configuration Center items.
+/// Fail-closed parallel fan-out diagnostic check machine for the 7 Configuration Center items.
 ///
 /// Key invariants:
 /// 1. **Fail-closed initialization**: Required items start `.unchecked` (never `.passed`); optional
 ///    `.cfToken` starts `.optionalUnset` when not configured.
 /// 2. **Anti-vacuous green**: `.allReady` is returned ONLY when EVERY applicable item is `.passed`
 ///    and ZERO items are `.unchecked`, `.checking`, or `.failed`. `.optionalUnset` never triggers false green.
-/// 3. **Bounded 10s liveness**: Each in-flight item carries a `10s` timeout (`perItemTimeoutSeconds = 10`)
-///    that transitions `.checking` -> `.failed(.timeout)` and advances to the next queued item.
-/// 4. **Monotonic `probeGeneration`**: Stale completion/timeout callbacks from superseded or invalidated
-///    runs are dropped as no-ops (`[]`).
+/// 3. **Parallel fan-out & bounded 10s liveness**: `.startCheckAll` dispatches all applicable items concurrently
+///    under one `probeGeneration` (`inFlightItems: Set<ComputeCheckItemID>`), keeping wall-clock time bounded by
+///    `max(t_i)` (`<= 10s`) instead of `sum(t_i)`. Each in-flight item independently transitions `.checking -> .failed(.timeout)`.
+/// 4. **Monotonic `probeGeneration` & invalidation liveness**: Stale completion/timeout callbacks from superseded
+///    or invalidated items/runs are dropped as no-ops (`[]`); invalidating the last in-flight item bumps
+///    `probeGeneration` and ALWAYS emits `.cancelAllCheckTasks` so no probe task leaks.
 public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
     public static let perItemTimeoutSeconds: Int = 10
 
@@ -42,14 +44,22 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
 
     public private(set) var statuses: [ComputeCheckItemID: ComputeCheckStatus]
     public private(set) var probeGeneration: UInt64
-    public private(set) var activeItem: ComputeCheckItemID?
-    public private(set) var pendingQueue: [ComputeCheckItemID]
+    public private(set) var inFlightItems: Set<ComputeCheckItemID>
+
+    /// Backward-compatible projection of the first currently checking item (canonical case order).
+    public var activeItem: ComputeCheckItemID? {
+        ComputeCheckItemID.allCases.first { inFlightItems.contains($0) }
+    }
+
+    /// Backward-compatible projection: parallel fan-out dispatches all applicable items immediately, leaving no queued items.
+    public var pendingQueue: [ComputeCheckItemID] {
+        []
+    }
 
     public init(hasCloudflareToken: Bool = false) {
         self.statuses = Self.initialStatuses(hasCloudflareToken: hasCloudflareToken)
         self.probeGeneration = 0
-        self.activeItem = nil
-        self.pendingQueue = []
+        self.inFlightItems = []
     }
 
     public static func initialStatuses(hasCloudflareToken: Bool) -> [ComputeCheckItemID: ComputeCheckStatus] {
@@ -65,7 +75,7 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
     }
 
     public var isChecking: Bool {
-        activeItem != nil
+        !inFlightItems.isEmpty
     }
 
     public func status(for item: ComputeCheckItemID) -> ComputeCheckStatus {
@@ -108,24 +118,27 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
         return next
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         case .startCheckAll(let hasCloudflareToken):
             guard !isChecking else { return [] }
             let gen = bumpGeneration()
             statuses = Self.initialStatuses(hasCloudflareToken: hasCloudflareToken)
-            let queue = ComputeCheckItemID.allCases.filter { status(for: $0) != .optionalUnset }
-            guard let first = queue.first else {
+            let items = ComputeCheckItemID.allCases.filter { status(for: $0) != .optionalUnset }
+            guard !items.isEmpty else {
+                inFlightItems = []
                 return []
             }
-            activeItem = first
-            pendingQueue = Array(queue.dropFirst())
-            statuses[first] = .checking
-            return [.runCheckItem(generation: gen, item: first, timeoutSeconds: Self.perItemTimeoutSeconds)]
+            inFlightItems = Set(items)
+            for item in items {
+                statuses[item] = .checking
+            }
+            return items.map {
+                .runCheckItem(generation: gen, item: $0, timeoutSeconds: Self.perItemTimeoutSeconds)
+            }
 
         case .itemCompleted(let gen, let item, let reportedStatus):
-            guard gen == probeGeneration, activeItem == item else {
+            guard gen == probeGeneration, inFlightItems.contains(item) else {
                 return []
             }
             // Fail-closed: a completed check result cannot stay `.checking` or regress `.unchecked`;
@@ -142,59 +155,45 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
                 sanitized = .failed(.unavailable)
             }
             statuses[item] = sanitized
-            return advanceQueue(generation: gen)
+            inFlightItems.remove(item)
+            return []
 
         case .itemTimedOut(let gen, let item):
-            guard gen == probeGeneration, activeItem == item else {
+            guard gen == probeGeneration, inFlightItems.contains(item) else {
                 return []
             }
             statuses[item] = .failed(.timeout)
-            return advanceQueue(generation: gen)
+            inFlightItems.remove(item)
+            return []
 
         case .invalidate(let item, let hasCloudflareToken):
             let resetStatus: ComputeCheckStatus = (item == .cfToken && !hasCloudflareToken) ? .optionalUnset : .unchecked
             statuses[item] = resetStatus
-            if activeItem == item {
-                let gen = bumpGeneration()
-                return advanceQueue(generation: gen)
-            }
-            if item == .cfToken && !hasCloudflareToken {
-                pendingQueue.removeAll { $0 == .cfToken }
+            if inFlightItems.remove(item) != nil {
+                if inFlightItems.isEmpty {
+                    // When invalidating the last running check item, bump generation and explicitly cancel tasks.
+                    _ = bumpGeneration()
+                    return [.cancelAllCheckTasks]
+                }
             }
             return []
 
         case .cancelCheckAll:
             guard isChecking else { return [] }
             _ = bumpGeneration()
-            if let current = activeItem, statuses[current] == .checking {
-                statuses[current] = .unchecked
+            for item in inFlightItems where statuses[item] == .checking {
+                statuses[item] = .unchecked
             }
-            activeItem = nil
-            pendingQueue = []
+            inFlightItems = []
             return [.cancelAllCheckTasks]
 
         case .reset(let hasCloudflareToken):
             let wasChecking = isChecking
             _ = bumpGeneration()
             statuses = Self.initialStatuses(hasCloudflareToken: hasCloudflareToken)
-            activeItem = nil
-            pendingQueue = []
+            inFlightItems = []
             return wasChecking ? [.cancelAllCheckTasks] : []
         }
-    }
-
-    private mutating func advanceQueue(generation: UInt64) -> [Effect] {
-        while !pendingQueue.isEmpty {
-            let next = pendingQueue.removeFirst()
-            if status(for: next) == .optionalUnset {
-                continue
-            }
-            activeItem = next
-            statuses[next] = .checking
-            return [.runCheckItem(generation: generation, item: next, timeoutSeconds: Self.perItemTimeoutSeconds)]
-        }
-        activeItem = nil
-        return []
     }
 }
 
@@ -231,13 +230,19 @@ public enum OrphanRowPhase: Sendable, Equatable, Hashable {
 }
 
 /// Bulk stop confirmation state for stopping 2+ external instances at once.
+/// Carries the exact target snapshot armed at confirmation time to prevent TOCTOU kills of newly appeared GPUs.
 public enum OrphanBulkStopState: Sendable, Equatable, Hashable {
     case idle
-    case confirming(generation: UInt64)
+    case confirming(generation: UInt64, targetEndpoints: Set<String> = [])
 
     public var isConfirming: Bool {
         if case .confirming = self { return true }
         return false
+    }
+
+    public var targetEndpoints: Set<String> {
+        if case .confirming(_, let targets) = self { return targets }
+        return []
     }
 }
 
@@ -266,23 +271,25 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
         case scanFailed
         case toggleExpanded
         case settledHoldExpired
+        /// Generation-scoped settled dismissal so an older settled timer cannot dismiss a newer settled banner.
+        case settledHoldExpiredForGeneration(generation: UInt64)
 
         case armStop(endpoint: String)
         case confirmStopExpired(endpoint: String, generation: UInt64)
         case cancelStopConfirm(endpoint: String)
         case confirmStop(endpoint: String)
         case retryStop(endpoint: String)
-        case stopVerified(endpoint: String)
-        case stopUnverified(endpoint: String)
-        case removeStoppedRow(endpoint: String)
+        case stopVerified(endpoint: String, generation: UInt64? = nil)
+        case stopUnverified(endpoint: String, generation: UInt64? = nil)
+        case removeStoppedRow(endpoint: String, generation: UInt64? = nil)
 
         case armStopAll
         case bulkStopExpired(generation: UInt64)
         case confirmStopAll
 
         case requestAttach(endpoint: String, pipelineBusy: Bool)
-        case attachSucceeded(endpoint: String)
-        case attachCancelledOrFailed(endpoint: String)
+        case attachSucceeded(endpoint: String, generation: UInt64? = nil)
+        case attachCancelledOrFailed(endpoint: String, generation: UInt64? = nil)
         /// Surfaces a detached session (e.g. canceled `.appRestartRecovery` that wasn't originally in `endpoints`)
         /// into the external billing banner as `.idle` and expands the banner so billing stays visible.
         case surfaceDetachedSession(endpoint: String)
@@ -303,19 +310,28 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
     public private(set) var rowPhases: [String: OrphanRowPhase]
     public private(set) var bulkStop: OrphanBulkStopState
     public private(set) var nextGeneration: UInt64
+    public private(set) var stopGenerations: [String: UInt64]
+    public private(set) var attachGeneration: UInt64
+    public private(set) var settledGeneration: UInt64
 
     public init(
         bannerPhase: OrphanBannerPhase = .hidden,
         endpoints: [String] = [],
         rowPhases: [String: OrphanRowPhase] = [:],
         bulkStop: OrphanBulkStopState = .idle,
-        nextGeneration: UInt64 = 1
+        nextGeneration: UInt64 = 1,
+        stopGenerations: [String: UInt64] = [:],
+        attachGeneration: UInt64 = 0,
+        settledGeneration: UInt64 = 0
     ) {
         self.bannerPhase = bannerPhase
         self.endpoints = endpoints
         self.rowPhases = rowPhases
         self.bulkStop = bulkStop
         self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
+        self.stopGenerations = stopGenerations
+        self.attachGeneration = rowPhases.values.contains(where: { $0.isAttaching }) ? attachGeneration : 0
+        self.settledGeneration = bannerPhase == .settled ? settledGeneration : 0
     }
 
     /// `true` iff at least one external row is currently attaching.
@@ -331,6 +347,10 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
         rowPhases[endpoint]
     }
 
+    public func activeStopGeneration(for endpoint: String) -> UInt64? {
+        stopGenerations[endpoint]
+    }
+
     private mutating func allocateGeneration() -> UInt64 {
         let current = nextGeneration == 0 ? 1 : nextGeneration
         var next = current &+ 1
@@ -339,7 +359,12 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
+    private mutating func enterSettledBanner() -> [Effect] {
+        bannerPhase = .settled
+        settledGeneration = allocateGeneration()
+        return [.scheduleSettledDismiss(delayMs: Self.settledBannerHoldMs)]
+    }
+
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         case .accountSignedOut:
@@ -347,14 +372,19 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
             endpoints = []
             rowPhases = [:]
             bulkStop = .idle
+            stopGenerations = [:]
+            attachGeneration = 0
+            settledGeneration = 0
             return []
 
         case .scanFailed:
             bannerPhase = .scanFailed
             bulkStop = .idle
+            settledGeneration = 0
             return []
 
         case .sessionsRefreshed(let incoming):
+            let previousEndpoints = endpoints
             // Deduplicate preserving order
             var unique: [String] = []
             var seen = Set<String>()
@@ -363,24 +393,36 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
                 unique.append(ep)
             }
             var nextRows: [String: OrphanRowPhase] = [:]
+            var nextStopGens: [String: UInt64] = [:]
             for ep in unique {
-                nextRows[ep] = rowPhases[ep] ?? .idle
+                let phase = rowPhases[ep] ?? .idle
+                nextRows[ep] = phase
+                if (phase == .verifyingStop || phase == .stopped), let g = stopGenerations[ep] {
+                    nextStopGens[ep] = g
+                }
             }
             endpoints = unique
             rowPhases = nextRows
-            if unique.count < 2 || isAnyRowAttaching {
+            stopGenerations = nextStopGens
+            if !isAnyRowAttaching {
+                attachGeneration = 0
+            }
+            // Anti-TOCTOU: invalidate bulkStop confirmation whenever the visible endpoint list changed,
+            // fewer than 2 eligible rows remain, or any row is attaching.
+            if unique != previousEndpoints || eligibleForBulkStopCount < 2 || isAnyRowAttaching {
                 bulkStop = .idle
             }
             if unique.isEmpty {
                 if bannerPhase == .collapsed || bannerPhase == .expanded {
-                    bannerPhase = .settled
-                    return [.scheduleSettledDismiss(delayMs: Self.settledBannerHoldMs)]
+                    return enterSettledBanner()
                 } else if bannerPhase == .scanFailed {
                     bannerPhase = .hidden
+                    settledGeneration = 0
                 }
             } else {
                 if bannerPhase == .hidden || bannerPhase == .settled || bannerPhase == .scanFailed {
                     bannerPhase = .collapsed
+                    settledGeneration = 0
                 }
             }
             return []
@@ -399,7 +441,16 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
         case .settledHoldExpired:
             if bannerPhase == .settled {
                 bannerPhase = .hidden
+                settledGeneration = 0
             }
+            return []
+
+        case .settledHoldExpiredForGeneration(let gen):
+            guard bannerPhase == .settled, settledGeneration != 0, gen == settledGeneration else {
+                return []
+            }
+            bannerPhase = .hidden
+            settledGeneration = 0
             return []
 
         // MARK: Per-Row Stop Flow (locked when ANY row is attaching)
@@ -429,7 +480,9 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
             guard !isAnyRowAttaching, case .confirmingStop = rowPhases[endpoint] else {
                 return []
             }
+            let stopGen = allocateGeneration()
             rowPhases[endpoint] = .verifyingStop
+            stopGenerations[endpoint] = stopGen
             if eligibleForBulkStopCount < 2 {
                 bulkStop = .idle
             }
@@ -439,63 +492,79 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
             guard !isAnyRowAttaching, rowPhases[endpoint] == .unverifiedStop else {
                 return []
             }
+            let stopGen = allocateGeneration()
             rowPhases[endpoint] = .verifyingStop
+            stopGenerations[endpoint] = stopGen
             return [.stopExternalSession(endpoint: endpoint)]
 
-        case .stopVerified(let endpoint):
+        case .stopVerified(let endpoint, let generation):
             guard rowPhases[endpoint] == .verifyingStop else {
+                return []
+            }
+            if let generation, stopGenerations[endpoint] != generation {
                 return []
             }
             rowPhases[endpoint] = .stopped
             return []
 
-        case .stopUnverified(let endpoint):
+        case .stopUnverified(let endpoint, let generation):
             guard rowPhases[endpoint] == .verifyingStop else {
                 return []
             }
+            if let generation, stopGenerations[endpoint] != generation {
+                return []
+            }
             rowPhases[endpoint] = .unverifiedStop
+            stopGenerations.removeValue(forKey: endpoint)
             return []
 
-        case .removeStoppedRow(let endpoint):
+        case .removeStoppedRow(let endpoint, let generation):
             guard rowPhases[endpoint] == .stopped else {
+                return []
+            }
+            if let generation, stopGenerations[endpoint] != generation {
                 return []
             }
             endpoints.removeAll { $0 == endpoint }
             rowPhases.removeValue(forKey: endpoint)
+            stopGenerations.removeValue(forKey: endpoint)
             if eligibleForBulkStopCount < 2 {
                 bulkStop = .idle
             }
             if endpoints.isEmpty && bannerPhase != .hidden && bannerPhase != .scanFailed {
-                bannerPhase = .settled
-                return [.scheduleSettledDismiss(delayMs: Self.settledBannerHoldMs)]
+                return enterSettledBanner()
             }
             return []
 
         // MARK: Bulk Stop Flow (locked when ANY row is attaching)
         case .armStopAll:
-            guard !isAnyRowAttaching, endpoints.count > 1, eligibleForBulkStopCount > 1 else {
+            let eligibleTargets = Set(eligibleForBulkStopEndpoints)
+            guard !isAnyRowAttaching, endpoints.count > 1, eligibleTargets.count > 1 else {
                 return []
             }
             let gen = allocateGeneration()
-            bulkStop = .confirming(generation: gen)
+            bulkStop = .confirming(generation: gen, targetEndpoints: eligibleTargets)
             return [.scheduleBulkConfirmExpiry(generation: gen, delayMs: Self.confirmCoyoteMs)]
 
         case .bulkStopExpired(let gen):
-            guard case .confirming(let activeGen) = bulkStop, activeGen == gen else {
+            guard case .confirming(let activeGen, _) = bulkStop, activeGen == gen else {
                 return []
             }
             bulkStop = .idle
             return []
 
         case .confirmStopAll:
-            guard !isAnyRowAttaching, case .confirming = bulkStop else {
+            guard !isAnyRowAttaching, case .confirming(_, let targetSnapshot) = bulkStop else {
                 return []
             }
             bulkStop = .idle
+            let allowedTargets: Set<String> = targetSnapshot.isEmpty ? Set(endpoints) : targetSnapshot
             var effects: [Effect] = []
-            for ep in endpoints {
+            for ep in endpoints where allowedTargets.contains(ep) {
                 if let phase = rowPhases[ep], phase == .idle || phase.isConfirmingStop {
+                    let stopGen = allocateGeneration()
                     rowPhases[ep] = .verifyingStop
+                    stopGenerations[ep] = stopGen
                     effects.append(.stopExternalSession(endpoint: ep))
                 }
             }
@@ -525,26 +594,35 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
                     effects.append(.cancelRowConfirmExpiry(endpoint: ep))
                 }
             }
+            attachGeneration = allocateGeneration()
             rowPhases[endpoint] = .attaching
             effects.append(.startPipelineExternalTakeover(endpoint: endpoint))
             return effects
 
-        case .attachSucceeded(let endpoint):
+        case .attachSucceeded(let endpoint, let generation):
             guard rowPhases[endpoint] == .attaching else {
                 return []
             }
+            if let generation, (attachGeneration == 0 || generation != attachGeneration) {
+                return []
+            }
+            attachGeneration = 0
             endpoints.removeAll { $0 == endpoint }
             rowPhases.removeValue(forKey: endpoint)
+            stopGenerations.removeValue(forKey: endpoint)
             if endpoints.isEmpty && bannerPhase != .hidden && bannerPhase != .scanFailed {
-                bannerPhase = .settled
-                return [.scheduleSettledDismiss(delayMs: Self.settledBannerHoldMs)]
+                return enterSettledBanner()
             }
             return []
 
-        case .attachCancelledOrFailed(let endpoint):
+        case .attachCancelledOrFailed(let endpoint, let generation):
             guard rowPhases[endpoint] == .attaching else {
                 return []
             }
+            if let generation, (attachGeneration == 0 || generation != attachGeneration) {
+                return []
+            }
+            attachGeneration = 0
             rowPhases[endpoint] = .idle
             if bannerPhase == .collapsed {
                 bannerPhase = .expanded
@@ -556,21 +634,29 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
             if rowPhases[endpoint] == nil {
                 endpoints.append(endpoint)
                 rowPhases[endpoint] = .idle
+                // Endpoint list changed; clear any armed bulk stop to prevent TOCTOU.
+                bulkStop = .idle
             } else if rowPhases[endpoint] == .attaching {
+                attachGeneration = 0
                 rowPhases[endpoint] = .idle
             }
             if bannerPhase != .scanFailed {
                 bannerPhase = .expanded
+                settledGeneration = 0
             }
             return []
         }
     }
 
-    private var eligibleForBulkStopCount: Int {
+    private var eligibleForBulkStopEndpoints: [String] {
         endpoints.filter { ep in
             guard let phase = rowPhases[ep] else { return false }
             return phase == .idle || phase.isConfirmingStop
-        }.count
+        }
+    }
+
+    private var eligibleForBulkStopCount: Int {
+        eligibleForBulkStopEndpoints.count
     }
 }
 
@@ -646,17 +732,6 @@ public enum ComputeBalanceHoverPhase: Sendable, Equatable, Hashable {
     }
 }
 
-/// Explicit 150ms spinner reveal gate (prevents sub-150ms flash and never stacks double delays).
-public enum ComputeSpinnerGatePhase: Sendable, Equatable, Hashable {
-    case hidden
-    case delaying(generation: UInt64)
-    case visible
-
-    public var isSpinnerVisible: Bool {
-        self == .visible
-    }
-}
-
 /// Explicit transient hitstop confirmation phase (220ms load-preset flash, 2s receipt, 1.2s copy).
 public enum ComputeHitstopPhase: Sendable, Equatable, Hashable {
     case none
@@ -685,7 +760,6 @@ public enum ComputeHitstopPhase: Sendable, Equatable, Hashable {
 /// Centralizes all V9 timings and hysteresis contracts:
 /// - Popover leave Coyote Time: `180ms`
 /// - Balance hovercard open delay: `350ms` (leave Coyote: `180ms`)
-/// - Spinner reveal delay gate: `150ms`
 /// - Content width breakpoint hysteresis: `600pt ±7pt` (`< 593pt` compact, `>= 607pt` regular)
 /// - Recent-run load highlight hitstop: `220ms`
 /// - Shutdown receipt hold hitstop: `2000ms`
@@ -694,7 +768,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
     public static let popoverCoyoteMs: Int = 180
     public static let balanceHoverDelayMs: Int = 350
     public static let balanceLeaveCoyoteMs: Int = 180
-    public static let spinnerRevealDelayMs: Int = 150
     public static let loadPresetFlashHitstopMs: Int = 220
     public static let receiptHitstopMs: Int = 2_000
     public static let copyConfirmHitstopMs: Int = 1_200
@@ -718,11 +791,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         case balanceLeaveLingerExpired(generation: UInt64)
         case dismissBalanceHover
 
-        // 150ms spinner delay gate
-        case asyncWorkStarted
-        case spinnerGateExpired(generation: UInt64)
-        case asyncWorkFinished
-
         // Hitstop confirmations
         case triggerPresetLoadedFlash
         case triggerReceiptHold
@@ -740,8 +808,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         case scheduleBalanceHoverOpen(generation: UInt64, delayMs: Int)
         case scheduleBalanceHoverClose(generation: UInt64, delayMs: Int)
         case cancelBalanceHoverTimer
-        case scheduleSpinnerReveal(generation: UInt64, delayMs: Int)
-        case cancelSpinnerTimer
         case scheduleHitstopExpiry(generation: UInt64, delayMs: Int)
         case cancelHitstopTimer
     }
@@ -749,7 +815,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
     public private(set) var isCompactLayout: Bool
     public private(set) var popoverPhase: ComputePopoverPhase
     public private(set) var balanceHoverPhase: ComputeBalanceHoverPhase
-    public private(set) var spinnerGatePhase: ComputeSpinnerGatePhase
     public private(set) var hitstopPhase: ComputeHitstopPhase
     public private(set) var nextGeneration: UInt64
 
@@ -757,14 +822,12 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         isCompactLayout: Bool = false,
         popoverPhase: ComputePopoverPhase = .closed,
         balanceHoverPhase: ComputeBalanceHoverPhase = .hidden,
-        spinnerGatePhase: ComputeSpinnerGatePhase = .hidden,
         hitstopPhase: ComputeHitstopPhase = .none,
         nextGeneration: UInt64 = 1
     ) {
         self.isCompactLayout = isCompactLayout
         self.popoverPhase = popoverPhase
         self.balanceHoverPhase = balanceHoverPhase
-        self.spinnerGatePhase = spinnerGatePhase
         self.hitstopPhase = hitstopPhase
         self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
     }
@@ -777,7 +840,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         // MARK: Width hysteresis (600pt ±7pt)
@@ -832,8 +894,9 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
             popoverPhase = .closed
             return [.cancelPopoverTimer]
 
-        // MARK: Balance Hovercard (350ms open, 180ms leave)
+        // MARK: Balance Hovercard (350ms open, 180ms leave; symmetric mutex with popoverPhase)
         case .balancePointerEntered:
+            guard !popoverPhase.isVisible else { return [] }
             switch balanceHoverPhase {
             case .hidden:
                 let gen = allocateGeneration()
@@ -849,6 +912,10 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         case .balanceHoverDelayExpired(let gen):
             guard case .pendingOpen(let activeGen) = balanceHoverPhase, activeGen == gen else {
                 return []
+            }
+            if popoverPhase.isVisible {
+                balanceHoverPhase = .hidden
+                return [.cancelBalanceHoverTimer]
             }
             balanceHoverPhase = .visible
             return []
@@ -877,26 +944,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
             guard balanceHoverPhase != .hidden else { return [] }
             balanceHoverPhase = .hidden
             return [.cancelBalanceHoverTimer]
-
-        // MARK: 150ms Spinner Reveal Gate
-        case .asyncWorkStarted:
-            // Never stack double delays if already delaying or visible.
-            guard spinnerGatePhase == .hidden else { return [] }
-            let gen = allocateGeneration()
-            spinnerGatePhase = .delaying(generation: gen)
-            return [.scheduleSpinnerReveal(generation: gen, delayMs: Self.spinnerRevealDelayMs)]
-
-        case .spinnerGateExpired(let gen):
-            guard case .delaying(let activeGen) = spinnerGatePhase, activeGen == gen else {
-                return []
-            }
-            spinnerGatePhase = .visible
-            return []
-
-        case .asyncWorkFinished:
-            guard spinnerGatePhase != .hidden else { return [] }
-            spinnerGatePhase = .hidden
-            return [.cancelSpinnerTimer]
 
         // MARK: Hitstops (220ms flash, 2s receipt, 1.2s copy)
         case .triggerPresetLoadedFlash:
@@ -940,10 +987,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
             if balanceHoverPhase != .hidden {
                 balanceHoverPhase = .hidden
                 effects.append(.cancelBalanceHoverTimer)
-            }
-            if spinnerGatePhase != .hidden {
-                spinnerGatePhase = .hidden
-                effects.append(.cancelSpinnerTimer)
             }
             if hitstopPhase != .none {
                 hitstopPhase = .none

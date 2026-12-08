@@ -794,4 +794,152 @@ struct AppUpdateLaunchPromptTests {
         #expect(controller.skippedUpdateVersion == nil)
         #expect(!FileManager.default.fileExists(atPath: paths.preferencesURL.path))
     }
+
+    // MARK: - 9. Multi-Channel Launch Prompt Eligibility, Prerelease Skip Superseding & Cold-Start Channel Cleanup
+
+    @Test("AppUpdateLaunchPromptEligibility enforces channel matching and prerelease maturity skip superseding")
+    func launchPromptChannelEligibilityAndPrereleaseSkip() throws {
+        let vStable = try #require(AppSemanticVersion(parsing: "0.13.0"))
+        let vRC = try #require(AppSemanticVersion(parsing: "0.13.0-rc.1"))
+        let vBeta = try #require(AppSemanticVersion(parsing: "0.13.0-beta.1"))
+        let vNightly = try #require(AppSemanticVersion(parsing: "0.13.0-nightly.20261208.1"))
+
+        // Stable channel rejects prerelease tags and suffix-free GitHub prereleases fail-closed
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vBeta,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .stable,
+                candidateIsPrerelease: true
+            ) == .ineligible(.channelMismatch)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vStable,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .stable,
+                candidateIsPrerelease: true
+            ) == .ineligible(.channelMismatch)
+        )
+
+        // Beta channel accepts beta/rc/stable, rejects nightly
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vBeta,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .beta,
+                candidateIsPrerelease: true
+            ) == .eligible(version: vBeta)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.13.0-beta.1",
+                candidateVersion: vRC,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .beta,
+                candidateIsPrerelease: true
+            ) == .eligible(version: vRC)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vNightly,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .beta,
+                candidateIsPrerelease: true
+            ) == .ineligible(.channelMismatch)
+        )
+
+        // Nightly channel accepts nightly; skipping nightly is auto-superseded by beta (nightly < beta)
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vNightly,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .nightly,
+                candidateIsPrerelease: true
+            ) == .eligible(version: vNightly)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.12.0",
+                candidateVersion: vBeta,
+                skippedVersionRaw: "v0.13.0-nightly.20261208.1",
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                channel: .nightly,
+                candidateIsPrerelease: true
+            ) == .eligible(version: vBeta)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.isSkippedVersionStale(
+                currentVersionString: "0.13.0-beta.1",
+                skippedVersionRaw: "v0.13.0-nightly.20261208.1"
+            )
+        )
+    }
+
+    @Test("AppUpdateService.hydrateAndCleanup isolates cached releases by channel and purges channel-ineligible staged bundles on cold start")
+    func hydrateAndCleanupChannelIsolationAndStagedPurge() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-hydrate-channel")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+        let mockApp = try makeMockSwappableApp(in: tempDir)
+
+        let betaRelease = makeRelease(
+            tag: "v0.13.0-beta.1",
+            version: try #require(AppSemanticVersion(parsing: "0.13.0-beta.1"))
+        )
+        let betaCache = PersistedUpdateCheckCache(
+            repository: GitHubReleaseUpdater.defaultRepository,
+            architecture: GitHubReleaseUpdater.currentArchitecture,
+            channel: .beta,
+            etag: "\"beta-etag\"",
+            cachedRelease: betaRelease,
+            lastCheckedAt: Date(),
+            backoffUntil: nil
+        )
+        try AtomicFileStore.writeJSON(betaCache, to: paths.updateCacheURL, permissions: 0o600)
+        _ = try writeVerifiedStagedBundle(paths: paths, release: betaRelease)
+
+        // Hydrating under .beta returns both staged beta bundle and cached beta release
+        let betaService = AppUpdateService(paths: paths)
+        let hydratedBeta = await betaService.hydrateAndCleanup(
+            currentVersionString: "0.12.0",
+            currentBundleURL: mockApp,
+            channel: .beta
+        )
+        #expect(hydratedBeta.channel == .beta)
+        #expect(hydratedBeta.stagedManifest?.release.tagName == "v0.13.0-beta.1")
+        #expect(hydratedBeta.cachedAvailableRelease?.tagName == "v0.13.0-beta.1")
+
+        // Hydrating under .stable refuses cached beta release AND purges the ineligible beta staged bundle
+        let stableService = AppUpdateService(paths: paths)
+        let hydratedStable = await stableService.hydrateAndCleanup(
+            currentVersionString: "0.12.0",
+            currentBundleURL: mockApp,
+            channel: .stable
+        )
+        #expect(hydratedStable.channel == .stable)
+        #expect(hydratedStable.stagedManifest == nil)
+        #expect(hydratedStable.stagedAppURL == nil)
+        #expect(hydratedStable.cachedAvailableRelease == nil)
+        #expect(hydratedStable.lastCheckedAt == nil)
+        #expect(!FileManager.default.fileExists(atPath: paths.updateStagingDirectoryURL.path))
+    }
 }

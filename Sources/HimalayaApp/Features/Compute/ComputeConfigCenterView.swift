@@ -1,3 +1,4 @@
+import AppKit
 import HimalayaCore
 import HimalayaDesign
 import SwiftUI
@@ -25,57 +26,95 @@ struct ComputeConfigCenterView: View {
             HimalayaSegmentedOption(.costGuards, title: l10n.computeConfigPaneGuards)
         ]
 
-        if isCompact {
-            VStack(alignment: .leading, spacing: 16) {
-                readinessSummaryLine(isDark: isDark)
-
-                HimalayaSegmentedControl(
-                    options: paneOptions,
-                    selection: $viewModel.selectedConfigPane
-                )
-
-                activePaneCard(isDark: isDark)
-            }
-        } else {
-            let selectedPane = viewModel.selectedConfigPane
-            let navModels: [ComputeConfigPaneNavModel] = ComputeConfigPane.allCases.map { pane in
-                ComputeConfigPaneNavModel(
-                    pane: pane,
-                    title: paneTitle(for: pane),
-                    systemImage: paneIcon(for: pane),
-                    isSelected: selectedPane == pane,
-                    hasProblem: paneHasProblem(pane)
-                )
-            }
-            let onSelectPane: @MainActor @Sendable (ComputeConfigPane) -> Void = { [viewModel] pane in
-                HimalayaHaptics.snap()
-                viewModel.selectedConfigPane = pane
-            }
-
-            HStack(alignment: .top, spacing: 32) {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(navModels) { @Sendable item in
-                        ComputeConfigNavItem(
-                            pane: item.pane,
-                            title: item.title,
-                            systemImage: item.systemImage,
-                            isSelected: item.isSelected,
-                            hasProblem: item.hasProblem,
-                            isDark: isDark
-                        ) {
-                            onSelectPane(item.pane)
-                        }
-                    }
-                }
-                .frame(width: 184, alignment: .leading)
-
+        let bodyContent = Group {
+            if isCompact {
                 VStack(alignment: .leading, spacing: 16) {
                     readinessSummaryLine(isDark: isDark)
+
+                    HimalayaScrollView(.horizontal, indicators: .hidden) {
+                        HimalayaSegmentedControl(
+                            options: paneOptions,
+                            selection: $viewModel.selectedConfigPane
+                        )
+                    }
+
+                    if let inlineErr = viewModel.configCenterInlineError {
+                        HimalayaErrorCardView(
+                            summary: inlineErr.summary,
+                            details: inlineErr.details,
+                            showDetailsLabel: l10n.showDetails,
+                            hideDetailsLabel: l10n.hideDetails,
+                            copyHelpText: l10n.copyError
+                        )
+                    }
+
                     activePaneCard(isDark: isDark)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                let selectedPane = viewModel.selectedConfigPane
+                let navModels: [ComputeConfigPaneNavModel] = ComputeConfigPane.allCases.map { pane in
+                    ComputeConfigPaneNavModel(
+                        pane: pane,
+                        title: paneTitle(for: pane),
+                        systemImage: paneIcon(for: pane),
+                        isSelected: selectedPane == pane,
+                        hasProblem: paneHasProblem(pane)
+                    )
+                }
+                let onSelectPane: @MainActor @Sendable (ComputeConfigPane) -> Void = { [viewModel] pane in
+                    HimalayaHaptics.snap()
+                    viewModel.selectedConfigPane = pane
+                }
+
+                HStack(alignment: .top, spacing: 32) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(navModels) { @Sendable item in
+                            ComputeConfigNavItem(
+                                pane: item.pane,
+                                title: item.title,
+                                systemImage: item.systemImage,
+                                isSelected: item.isSelected,
+                                hasProblem: item.hasProblem,
+                                isDark: isDark
+                            ) {
+                                onSelectPane(item.pane)
+                            }
+                        }
+                    }
+                    .frame(width: 184, alignment: .leading)
+
+                    VStack(alignment: .leading, spacing: 16) {
+                        readinessSummaryLine(isDark: isDark)
+                        if let inlineErr = viewModel.configCenterInlineError {
+                            HimalayaErrorCardView(
+                                summary: inlineErr.summary,
+                                details: inlineErr.details,
+                                showDetailsLabel: l10n.showDetails,
+                                hideDetailsLabel: l10n.hideDetails,
+                                copyHelpText: l10n.copyError
+                            )
+                        }
+                        activePaneCard(isDark: isDark)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
         }
+
+        return bodyContent
+            .onChange(of: viewModel.selectedConfigPane) { _, _ in
+                if viewModel.secretRemovePhase != .idle {
+                    viewModel.resetSecretRemovePhase()
+                }
+                if viewModel.configCenterInlineError != nil {
+                    viewModel.clearConfigCenterInlineError()
+                }
+            }
+            .onDisappear {
+                if viewModel.secretRemovePhase != .idle {
+                    viewModel.resetSecretRemovePhase()
+                }
+            }
     }
 
     // MARK: - Single-Line Fail-Closed Readiness Summary
@@ -118,14 +157,14 @@ struct ComputeConfigCenterView: View {
                     .foregroundStyle(HimalayaColor.textSecondary(isDark))
 
             case .hasProblems(let problemItems):
-                let firstNames = problemItems.prefix(2).map { l10n.computeCheckItemName($0) }.joined(separator: "、")
+                let firstNames = problemItems.prefix(2).map { l10n.computeCheckItemName($0) }.joined(separator: l10n.computeListSeparator)
                 HimalayaIcon("exclamationmark.triangle.fill", size: 14)
                     .foregroundStyle(HimalayaColor.statusAmber(isDark))
                     .accessibilityHidden(true)
                 Text(l10n.computeConfigSummaryProblems(count: problemItems.count, firstNames: firstNames))
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                    .lineLimit(1)
+                    .lineLimit(isCompact ? 2 : 1)
                     .truncationMode(.tail)
 
                 if let firstProblem = problemItems.first, firstProblem.pane != viewModel.selectedConfigPane {
@@ -169,15 +208,13 @@ struct ComputeConfigCenterView: View {
             ConcentricCard {
                 let status = viewModel.preflightCheckMachine.status(for: .account)
                 if viewModel.accounts.isEmpty {
-                    LabeledRow(l10n.computeCheckItemName(.account)) {
-                        HStack(spacing: 8) {
-                            ComputeCheckStatusIndicator(status: status, l10n: l10n, isDark: isDark)
-                            HimalayaSecondaryButton(l10n.computeAdoptExistingAccount) {
-                                viewModel.adoptExistingKeyringAccount()
-                            }
-                            HimalayaPrimaryButton(l10n.computeFixSignIn) {
-                                viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
-                            }
+                    adaptiveRow(l10n.computeCheckItemName(.account), isDark: isDark) {
+                        ComputeCheckStatusIndicator(status: status, l10n: l10n, isDark: isDark)
+                        HimalayaSecondaryButton(l10n.computeAdoptExistingAccount) {
+                            viewModel.adoptExistingKeyringAccount()
+                        }
+                        HimalayaPrimaryButton(l10n.computeFixSignIn) {
+                            viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
                         }
                     }
                 } else {
@@ -193,17 +230,20 @@ struct ComputeConfigCenterView: View {
                         viewModel.beginOAuthAccountFlow(reauthorizingAccountID: id)
                     }
                     let onSwitchAccount: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] acct in
-                        viewModel.activeSheet = .switchAccount(acct)
+                        viewModel.presentSheet(.switchAccount(acct))
                     }
                     let onRemoveAccount: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] acct in
-                        viewModel.activeSheet = .removeAccount(acct)
+                        viewModel.presentSheet(.removeAccount(acct))
                     }
+                    let isPipelineBusy = viewModel.pipelineMachine.isBusy
 
                     ForEach(accountModels) { @Sendable row in
                         ComputeAccountRow(
                             account: row.account,
                             showLeadingDivider: row.showLeadingDivider,
                             checkStatus: row.checkStatus,
+                            isCompact: isCompact,
+                            isPipelineBusy: isPipelineBusy,
                             l10n: currentL10n,
                             isDark: isDark,
                             onReauth: { onReauthAccount(row.account.id) },
@@ -233,79 +273,96 @@ struct ComputeConfigCenterView: View {
                     helpText: l10n.computeConfigPaneKeys,
                     arrowEdge: .trailing
                 ) {
-                    Text(l10n.computeConfigKeysHelp)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(width: 240, alignment: .leading)
-                        .padding(12)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.computeHFTokenGuide)
+                        Text(l10n.computeCFTokenGuide)
+                        Text(l10n.computeConfigKeysHelp)
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    }
+                    .font(.system(size: 12))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 268, alignment: .leading)
+                    .padding(12)
                 }
                 Spacer()
             }
             .padding(.horizontal, 4)
 
             ConcentricCard {
-                LabeledRow(l10n.computeCheckItemName(.hfToken)) {
-                    HStack(spacing: 8) {
-                        ComputeCheckStatusIndicator(status: hfStatus, l10n: l10n, isDark: isDark)
-                        if let preview = hfMeta?.maskedPreview {
-                            Text(preview)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        }
-                        HimalayaSecondaryButton(hfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
-                            viewModel.activeSheet = .secretEditor(.huggingFace)
-                        }
-                        if hfMeta?.isPresent == true {
-                            let confirming = viewModel.secretRemovePhase == .confirming(.huggingFace)
-                            HimalayaDestructiveButton(
-                                confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction,
-                                prominence: confirming ? .solid : .subtle
-                            ) {
-                                viewModel.handleRemoveSecretTap(kind: .huggingFace)
-                            }
+                adaptiveRow(l10n.computeCheckItemName(.hfToken), helpText: l10n.computeHFTokenGuide, isDark: isDark) {
+                    ComputeCheckStatusIndicator(status: hfStatus, l10n: l10n, isDark: isDark)
+                    if let preview = hfMeta?.maskedPreview {
+                        Text(preview)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    }
+                    HimalayaIconButton(
+                        systemImage: "arrow.up.right.square",
+                        helpText: l10n.computeHFTokenOpenPage
+                    ) {
+                        if let url = URL(string: "https://huggingface.co/settings/tokens") {
+                            NSWorkspace.shared.open(url)
                         }
                     }
-                }
-
-                HimalayaRowDivider()
-
-                LabeledRow(l10n.computeCheckItemName(.cfToken)) {
-                    HStack(spacing: 8) {
-                        ComputeCheckStatusIndicator(status: cfStatus, l10n: l10n, isDark: isDark)
-                        if let preview = cfMeta?.maskedPreview {
-                            Text(preview)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        }
-                        HimalayaSecondaryButton(cfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
-                            viewModel.activeSheet = .secretEditor(.cloudflareTunnel)
-                        }
-                        if cfMeta?.isPresent == true {
-                            let confirming = viewModel.secretRemovePhase == .confirming(.cloudflareTunnel)
-                            HimalayaDestructiveButton(
-                                confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction,
-                                prominence: confirming ? .solid : .subtle
-                            ) {
-                                viewModel.handleRemoveSecretTap(kind: .cloudflareTunnel)
-                            }
-                        }
+                    HimalayaSecondaryButton(hfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
+                        viewModel.resetSecretRemovePhase()
+                        viewModel.presentSheet(.secretEditor(.huggingFace))
                     }
-                }
-
-                HimalayaRowDivider()
-
-                LabeledRow(l10n.computeCheckItemName(.sshKey)) {
-                    HStack(spacing: 8) {
-                        ComputeCheckStatusIndicator(status: sshStatus, l10n: l10n, isDark: isDark)
-                        HimalayaSecondaryButton(
-                            viewModel.toolchainReport?.sshKeyStatus.isSupportedByColab == true
-                                ? l10n.computeRegenerateKeyAction
-                                : l10n.computeFixGenerateKey
+                    if hfMeta?.isPresent == true {
+                        let confirming = viewModel.secretRemovePhase == .confirming(.huggingFace)
+                        HimalayaDestructiveButton(
+                            confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction,
+                            prominence: confirming ? .solid : .subtle
                         ) {
-                            let regen = viewModel.toolchainReport?.sshKeyStatus.isSupportedByColab == true
-                            viewModel.ensureEd25519SSHKey(regenerate: regen)
+                            viewModel.handleRemoveSecretTap(kind: .huggingFace)
                         }
+                    }
+                }
+
+                HimalayaRowDivider()
+
+                adaptiveRow(l10n.computeCheckItemName(.cfToken), helpText: l10n.computeCFTokenGuide, isDark: isDark) {
+                    ComputeCheckStatusIndicator(status: cfStatus, l10n: l10n, isDark: isDark)
+                    if let preview = cfMeta?.maskedPreview {
+                        Text(preview)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    }
+                    HimalayaIconButton(
+                        systemImage: "arrow.up.right.square",
+                        helpText: l10n.computeCFTokenOpenPage
+                    ) {
+                        if let url = URL(string: "https://one.dash.cloudflare.com/") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                    HimalayaSecondaryButton(cfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
+                        viewModel.resetSecretRemovePhase()
+                        viewModel.presentSheet(.secretEditor(.cloudflareTunnel))
+                    }
+                    if cfMeta?.isPresent == true {
+                        let confirming = viewModel.secretRemovePhase == .confirming(.cloudflareTunnel)
+                        HimalayaDestructiveButton(
+                            confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction,
+                            prominence: confirming ? .solid : .subtle
+                        ) {
+                            viewModel.handleRemoveSecretTap(kind: .cloudflareTunnel)
+                        }
+                    }
+                }
+
+                HimalayaRowDivider()
+
+                adaptiveRow(l10n.computeCheckItemName(.sshKey), isDark: isDark) {
+                    ComputeCheckStatusIndicator(status: sshStatus, l10n: l10n, isDark: isDark)
+                    HimalayaSecondaryButton(
+                        viewModel.toolchainReport?.sshKeyStatus.isSupportedByColab == true
+                            ? l10n.computeRegenerateKeyAction
+                            : l10n.computeFixGenerateKey
+                    ) {
+                        let regen = viewModel.toolchainReport?.sshKeyStatus.isSupportedByColab == true
+                        viewModel.ensureEd25519SSHKey(regenerate: regen)
                     }
                 }
             }
@@ -337,29 +394,26 @@ struct ComputeConfigCenterView: View {
                 HimalayaSectionHeader(l10n.computeConfigPaneNetwork)
 
                 ConcentricCard {
-                    LabeledRow(l10n.computeCheckItemName(.proxy)) {
-                        HStack(spacing: 8) {
-                            ComputeCheckStatusIndicator(status: proxyStatus, l10n: l10n, isDark: isDark)
-                            Text(viewModel.proxyHub.endpointDisplayString())
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                .lineLimit(1)
-                            HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
-                                onOpenProxySettings()
-                            }
+                    adaptiveRow(l10n.computeCheckItemName(.proxy), isDark: isDark) {
+                        ComputeCheckStatusIndicator(status: proxyStatus, l10n: l10n, isDark: isDark)
+                        Text(viewModel.proxyHub.endpointDisplayString())
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
+                            onOpenProxySettings()
                         }
                     }
 
                     HimalayaRowDivider()
 
-                    LabeledRow(l10n.computeCheckItemName(.cliToolchain)) {
-                        HStack(spacing: 8) {
-                            ComputeCheckStatusIndicator(status: cliStatus, l10n: l10n, isDark: isDark)
-                            if let version = viewModel.toolchainReport?.colabVersion {
-                                Text(version)
-                                    .font(.system(size: 12, design: .monospaced))
-                                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            }
+                    adaptiveRow(l10n.computeCheckItemName(.cliToolchain), isDark: isDark) {
+                        ComputeCheckStatusIndicator(status: cliStatus, l10n: l10n, isDark: isDark)
+                        if let version = viewModel.toolchainReport?.colabVersion {
+                            Text(version)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
                         }
                     }
 
@@ -470,21 +524,79 @@ struct ComputeConfigCenterView: View {
             HimalayaSectionHeader(l10n.computeConfigPaneGuards)
 
             ConcentricCard {
-                LabeledRow(l10n.computeGuardMaxRunLabel) {
+                adaptiveSegmentedRow(l10n.computeGuardMaxRunLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: maxRunOptions, selection: $viewModel.guardsConfig.maxRunMinutes)
                 }
                 HimalayaRowDivider()
-                LabeledRow(l10n.computeGuardFloorLabel) {
+                adaptiveSegmentedRow(l10n.computeGuardFloorLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: floorOptions, selection: $viewModel.guardsConfig.balanceFloorCU)
                 }
                 HimalayaRowDivider()
-                LabeledRow(l10n.computeGuardDefaultIdleLabel) {
+                adaptiveSegmentedRow(l10n.computeGuardDefaultIdleLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: idleOptions, selection: $viewModel.guardsConfig.defaultIdleMinutes)
                 }
                 HimalayaRowDivider()
-                LabeledRow(l10n.computeGuardDefaultCFLabel) {
+                adaptiveSegmentedRow(l10n.computeGuardDefaultCFLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: cfOptions, selection: $viewModel.guardsConfig.defaultCloudflareMinutes)
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func adaptiveRow<Controls: View>(
+        _ label: String,
+        helpText: String? = nil,
+        isDark: Bool,
+        @ViewBuilder controls: () -> Controls
+    ) -> some View {
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                let title = Text(label)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                if let helpText, !helpText.isEmpty {
+                    title.help(helpText)
+                } else {
+                    title
+                }
+                SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 6) {
+                    controls()
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 8)
+            .frame(minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
+        } else {
+            LabeledRow(label, helpText: helpText) {
+                HStack(spacing: 8) {
+                    controls()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func adaptiveSegmentedRow<Control: View>(
+        _ label: String,
+        isDark: Bool,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(label)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                HimalayaScrollView(.horizontal, indicators: .hidden) {
+                    control()
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 8)
+            .frame(minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
+        } else {
+            LabeledRow(label) {
+                control()
             }
         }
     }
@@ -723,7 +835,7 @@ private struct ComputeCheckStatusIndicator: View {
                 HimalayaIcon("xmark.circle.fill", size: 12)
                     .foregroundStyle(kind == .timeout ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusRed(isDark))
                     .accessibilityHidden(true)
-                Text(kind == .timeout ? l10n.computeCheckTimedOut : l10n.menuBarDiagnosticsBlocked)
+                Text(l10n.computeCheckFailureLabel(kind))
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(kind == .timeout ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusRed(isDark))
             }
@@ -735,6 +847,8 @@ private struct ComputeAccountRow: View {
     let account: ComputeAccountSummary
     let showLeadingDivider: Bool
     let checkStatus: ComputeCheckStatus?
+    let isCompact: Bool
+    let isPipelineBusy: Bool
     let l10n: L10n
     let isDark: Bool
     let onReauth: @MainActor @Sendable () -> Void
@@ -745,6 +859,8 @@ private struct ComputeAccountRow: View {
         account: ComputeAccountSummary,
         showLeadingDivider: Bool,
         checkStatus: ComputeCheckStatus?,
+        isCompact: Bool,
+        isPipelineBusy: Bool,
         l10n: L10n,
         isDark: Bool,
         onReauth: @escaping @MainActor @Sendable () -> Void,
@@ -754,6 +870,8 @@ private struct ComputeAccountRow: View {
         self.account = account
         self.showLeadingDivider = showLeadingDivider
         self.checkStatus = checkStatus
+        self.isCompact = isCompact
+        self.isPipelineBusy = isPipelineBusy
         self.l10n = l10n
         self.isDark = isDark
         self.onReauth = onReauth
@@ -766,36 +884,92 @@ private struct ComputeAccountRow: View {
             if showLeadingDivider {
                 HimalayaRowDivider()
             }
-            HStack(spacing: 10) {
-                Text(account.email)
-                    .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            if isCompact {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text(account.email)
+                            .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
-                if let balance = account.lastKnownBalanceCU {
-                    Text("\(String(format: "%.1f", balance)) CU")
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        Spacer(minLength: 8)
+
+                        if let balance = account.lastKnownBalanceCU {
+                            Text("\(String(format: "%.1f", balance)) CU")
+                                .font(.system(size: 12))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        }
+                    }
+
+                    SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 6) {
+                        if let checkStatus {
+                            ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark)
+                        }
+
+                        if !account.isActive {
+                            HimalayaSecondaryButton(
+                                l10n.computeSwitchAccountAction,
+                                isDisabled: isPipelineBusy,
+                                action: onSwitch
+                            )
+                        }
+
+                        HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
+
+                        HimalayaDestructiveButton(
+                            l10n.computeRemoveAction,
+                            prominence: .subtle,
+                            isDisabled: isPipelineBusy,
+                            action: onRemove
+                        )
+                    }
                 }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 8)
+                .frame(minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
+            } else {
+                HStack(spacing: 10) {
+                    Text(account.email)
+                        .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
 
-                Spacer(minLength: 8)
+                    if let balance = account.lastKnownBalanceCU {
+                        Text("\(String(format: "%.1f", balance)) CU")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    }
 
-                if let checkStatus {
-                    ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark)
+                    Spacer(minLength: 8)
+
+                    if let checkStatus {
+                        ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark)
+                    }
+
+                    if !account.isActive {
+                        HimalayaSecondaryButton(
+                            l10n.computeSwitchAccountAction,
+                            isDisabled: isPipelineBusy,
+                            action: onSwitch
+                        )
+                    }
+
+                    HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
+
+                    HimalayaDestructiveButton(
+                        l10n.computeRemoveAction,
+                        prominence: .subtle,
+                        isDisabled: isPipelineBusy,
+                        action: onRemove
+                    )
                 }
-
-                if !account.isActive {
-                    HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
-                }
-
-                HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
-
-                HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, action: onRemove)
+                .padding(.horizontal, 4)
+                .frame(minHeight: HimalayaControlHeight.rowMin)
             }
-            .padding(.horizontal, 4)
-            .frame(minHeight: HimalayaControlHeight.rowMin)
         }
     }
 }

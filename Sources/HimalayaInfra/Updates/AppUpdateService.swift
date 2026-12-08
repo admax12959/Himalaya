@@ -2,6 +2,130 @@ public import Foundation
 public import HimalayaCore
 import os
 
+extension AppSupportPaths {
+    /// Persisted update channel selection file (`updates/channel-preference.json`).
+    public var updateChannelPreferenceURL: URL {
+        updatesDirectoryURL.appendingPathComponent("channel-preference.json", isDirectory: false)
+    }
+}
+
+/// Persisted user update channel preference (`updates/channel-preference.json`).
+public struct PersistedUpdateChannelPreference: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let channel: AppUpdateChannel
+    public let updatedAt: Date
+
+    public init(
+        schemaVersion: Int = PersistedUpdateChannelPreference.currentSchemaVersion,
+        channel: AppUpdateChannel,
+        updatedAt: Date = Date()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.channel = channel
+        self.updatedAt = updatedAt
+    }
+}
+
+/// Fail-closed, FIFO-serialized store for the user's selected `AppUpdateChannel`
+/// (`updates/channel-preference.json`, `0o600` atomic writes).
+public final class AppUpdateChannelStore: Sendable {
+    private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "AppUpdateChannelStore")
+
+    public let paths: AppSupportPaths
+    private let persistenceQueue: FIFOPersistenceQueue
+    private let stateLock: OSAllocatedUnfairLock<AppUpdateChannel>
+
+    public init(
+        paths: AppSupportPaths = AppSupportPaths(),
+        persistenceQueue: FIFOPersistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.updates.channel.fifo")
+    ) {
+        self.paths = paths
+        self.persistenceQueue = persistenceQueue
+        self.stateLock = OSAllocatedUnfairLock(
+            initialState: Self.loadFromDisk(at: paths.updateChannelPreferenceURL)
+        )
+    }
+
+    /// Current committed update channel (non-blocking in-memory snapshot).
+    public var currentChannel: AppUpdateChannel {
+        stateLock.withLock { $0 }
+    }
+
+    /// Loads `updates/channel-preference.json` fail-closed: returns `.stable` when missing,
+    /// corrupted, symlinked, schema-mismatched, or carrying an unknown channel value.
+    public static func loadFromDisk(at url: URL) -> AppUpdateChannel {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return .stable
+        }
+        do {
+            let decoded = try AtomicFileStore.readJSON(PersistedUpdateChannelPreference.self, from: url)
+            guard decoded.schemaVersion == PersistedUpdateChannelPreference.currentSchemaVersion else {
+                Self.logger.warning(
+                    "Unsupported update channel preference schema \(decoded.schemaVersion); falling back to .stable"
+                )
+                return .stable
+            }
+            return decoded.channel
+        } catch {
+            Self.logger.warning(
+                "Failed decoding update channel preference; falling back to .stable: \(error.localizedDescription, privacy: .private)"
+            )
+            return .stable
+        }
+    }
+
+    /// Reloads the channel preference from disk and updates the in-memory snapshot.
+    @discardableResult
+    public func reload() -> AppUpdateChannel {
+        let loaded = Self.loadFromDisk(at: paths.updateChannelPreferenceURL)
+        stateLock.withLock { $0 = loaded }
+        return loaded
+    }
+
+    /// Pessimistically persists `channel` via `FIFOPersistenceQueue` + `AtomicFileStore` (`0o600`).
+    /// Updates `currentChannel` strictly in FIFO order after atomic disk write succeeds; leaves the
+    /// previous committed value untouched on disk error or task cancellation.
+    public func save(_ channel: AppUpdateChannel, now: Date = Date()) async throws {
+        try Task.checkCancellation()
+        let url = paths.updateChannelPreferenceURL
+        let payload = PersistedUpdateChannelPreference(channel: channel, updatedAt: now)
+        let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let lock = stateLock
+
+        let result: Result<Void, any Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                persistenceQueue.enqueue {
+                    if cancelled.withLock({ $0 }) {
+                        continuation.resume(returning: .failure(CancellationError()))
+                        return
+                    }
+                    do {
+                        try AtomicFileStore.writeJSON(payload, to: url, permissions: 0o600)
+                        lock.withLock { $0 = channel }
+                        continuation.resume(returning: .success(()))
+                    } catch {
+                        Self.logger.warning(
+                            "Failed persisting update channel preference '\(channel.rawValue, privacy: .public)': \(error.localizedDescription, privacy: .private)"
+                        )
+                        continuation.resume(returning: .failure(error))
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+
+        try result.get()
+    }
+
+    /// Waits for all previously enqueued FIFO persistence operations to complete.
+    public func flush() async {
+        await persistenceQueue.flush()
+    }
+}
+
 /// Persisted GitHub Release ETag + check-throttle metadata (`updates/release-cache.json`).
 public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
@@ -9,6 +133,7 @@ public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
     public let schemaVersion: Int
     public let repository: String
     public let architecture: String
+    public let channel: AppUpdateChannel
     public let etag: String?
     public let cachedRelease: GitHubReleaseInfo?
     public let lastCheckedAt: Date
@@ -18,6 +143,7 @@ public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
         schemaVersion: Int = PersistedUpdateCheckCache.currentSchemaVersion,
         repository: String,
         architecture: String,
+        channel: AppUpdateChannel = .stable,
         etag: String?,
         cachedRelease: GitHubReleaseInfo?,
         lastCheckedAt: Date,
@@ -26,15 +152,44 @@ public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
         self.schemaVersion = schemaVersion
         self.repository = repository
         self.architecture = architecture
+        self.channel = channel
         self.etag = etag
         self.cachedRelease = cachedRelease
         self.lastCheckedAt = lastCheckedAt
         self.backoffUntil = backoffUntil
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case schemaVersion
+        case repository
+        case architecture
+        case channel
+        case etag
+        case cachedRelease
+        case lastCheckedAt
+        case backoffUntil
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.schemaVersion = try c.decode(Int.self, forKey: .schemaVersion)
+        self.repository = try c.decode(String.self, forKey: .repository)
+        self.architecture = try c.decode(String.self, forKey: .architecture)
+        if c.contains(.channel) {
+            self.channel = try c.decode(AppUpdateChannel.self, forKey: .channel)
+        } else {
+            self.channel = .stable
+        }
+        self.etag = try c.decodeIfPresent(String.self, forKey: .etag)
+        self.cachedRelease = try c.decodeIfPresent(GitHubReleaseInfo.self, forKey: .cachedRelease)
+        self.lastCheckedAt = try c.decode(Date.self, forKey: .lastCheckedAt)
+        self.backoffUntil = try c.decodeIfPresent(Date.self, forKey: .backoffUntil)
+    }
 }
 
 /// Snapshot returned on cold-start hydration of persisted update cache & staged bundles.
 public struct HydratedUpdateState: Sendable, Equatable {
+    public let channel: AppUpdateChannel
     public let stagedManifest: StagedUpdateManifest?
     public let stagedAppURL: URL?
     public let cachedAvailableRelease: GitHubReleaseInfo?
@@ -43,6 +198,7 @@ public struct HydratedUpdateState: Sendable, Equatable {
     public let lastSwapError: String?
 
     public init(
+        channel: AppUpdateChannel = .stable,
         stagedManifest: StagedUpdateManifest?,
         stagedAppURL: URL?,
         cachedAvailableRelease: GitHubReleaseInfo? = nil,
@@ -50,6 +206,7 @@ public struct HydratedUpdateState: Sendable, Equatable {
         backoffUntil: Date?,
         lastSwapError: String? = nil
     ) {
+        self.channel = channel
         self.stagedManifest = stagedManifest
         self.stagedAppURL = stagedAppURL
         self.cachedAvailableRelease = cachedAvailableRelease
@@ -212,6 +369,7 @@ public actor AppUpdateService {
     public nonisolated let architecture: String
     public nonisolated let checkInterval: TimeInterval
     public nonisolated let defaultBackoffInterval: TimeInterval
+    public nonisolated let channelStore: AppUpdateChannelStore
 
     private let checkTransport: CheckTransport
     private let stageExecutor: StageExecutor
@@ -226,6 +384,7 @@ public actor AppUpdateService {
         architecture: String = GitHubReleaseUpdater.currentArchitecture,
         checkInterval: TimeInterval = AppUpdateService.defaultCheckInterval,
         defaultBackoffInterval: TimeInterval = AppUpdateService.defaultBackoffInterval,
+        channelStore: AppUpdateChannelStore? = nil,
         checkTransport: @escaping CheckTransport = AppUpdateService.defaultCheckTransport,
         stageExecutor: @escaping StageExecutor = AppUpdateService.defaultStageExecutor
     ) {
@@ -234,17 +393,19 @@ public actor AppUpdateService {
         self.architecture = architecture
         self.checkInterval = max(0, checkInterval)
         self.defaultBackoffInterval = max(0, defaultBackoffInterval)
+        self.channelStore = channelStore ?? AppUpdateChannelStore(paths: paths)
         self.checkTransport = checkTransport
         self.stageExecutor = stageExecutor
     }
 
     /// Hydrates persisted check metadata, consumes any previous swap error marker, sweeps orphaned
     /// work directories / expired swap scripts, and verifies any staged update bundle on disk.
-    /// Automatically purges stale (`stagedVersion <= currentVersion`), unparseable-version, orphaned,
-    /// or integrity-damaged staged bundles.
+    /// Automatically purges stale (`stagedVersion <= currentVersion`), channel-ineligible,
+    /// unparseable-version, orphaned, or integrity-damaged staged bundles.
     public func hydrateAndCleanup(
         currentVersionString: String,
         currentBundleURL: URL? = nil,
+        channel: AppUpdateChannel = .stable,
         now: Date = Date()
     ) -> HydratedUpdateState {
         hydrateCacheIfNeeded()
@@ -287,6 +448,13 @@ public actor AppUpdateService {
                             "Purging obsolete staged update \(manifest.release.tagName) (running v\(currentVersion))"
                         )
                         clearStagingDirectory()
+                    } else if !channel.accepts(manifest.release) {
+                        AppLogCenter.shared.info(
+                            category: .app,
+                            source: Self.logSource,
+                            "Purging staged update \(manifest.release.tagName) ineligible for channel '\(channel.rawValue)'"
+                        )
+                        clearStagingDirectory()
                     } else if manifest.schemaVersion == StagedUpdateManifest.currentSchemaVersion,
                               stagedAppURL.path.hasPrefix(paths.updateStagingDirectoryURL.standardizedFileURL.path + "/") {
                         try GitHubReleaseUpdater.verifyBundleIntegrityManifest(
@@ -307,11 +475,14 @@ public actor AppUpdateService {
             }
         }
 
+        let normalizedRepo = try? GitHubReleaseUpdater.validateRepository(repository)
+        let matchedCache = normalizedRepo.flatMap { matchingCache(repository: $0, channel: channel) }
+
         let validCachedAvailableRelease: GitHubReleaseInfo? = {
             guard let currentVersion,
-                  let normalizedRepo = try? GitHubReleaseUpdater.validateRepository(repository),
-                  let cache = matchingCache(repository: normalizedRepo),
+                  let cache = matchedCache,
                   let cachedRelease = cache.cachedRelease,
+                  channel.accepts(cachedRelease),
                   cachedRelease.version > currentVersion
             else {
                 return nil
@@ -320,26 +491,76 @@ public actor AppUpdateService {
         }()
 
         let activeBackoffUntil: Date? = {
-            if let until = inMemoryCache?.backoffUntil, until > now {
+            if let until = matchedCache?.backoffUntil, until > now {
                 return until
             }
             return nil
         }()
 
         return HydratedUpdateState(
+            channel: channel,
             stagedManifest: validManifest,
             stagedAppURL: validStagedAppURL,
             cachedAvailableRelease: validCachedAvailableRelease,
-            lastCheckedAt: inMemoryCache?.lastCheckedAt,
+            lastCheckedAt: matchedCache?.lastCheckedAt,
             backoffUntil: activeBackoffUntil,
             lastSwapError: lastSwapError
         )
     }
 
-    /// Returns whether an automatic background check is due under the 24h throttle & backoff window.
-    public func isAutomaticCheckDue(now: Date = Date()) -> Bool {
+    /// Discards any on-disk staged update whose release is ineligible for `channel` (or corrupted),
+    /// ensuring switching from `.nightly`/`.beta` back to `.stable` never leaves a prerelease staged
+    /// for silent swap-on-quit. Returns `true` if a staged bundle was removed.
+    @discardableResult
+    public func discardIneligibleStagedUpdate(for channel: AppUpdateChannel) -> Bool {
+        let fm = FileManager.default
+        let manifestURL = paths.updateStagedManifestURL
+        guard fm.fileExists(atPath: manifestURL.path) else {
+            return false
+        }
+        do {
+            let manifest = try AtomicFileStore.readJSON(StagedUpdateManifest.self, from: manifestURL)
+            guard !channel.accepts(manifest.release) else {
+                return false
+            }
+            AppLogCenter.shared.info(
+                category: .app,
+                source: Self.logSource,
+                "Discarding staged update \(manifest.release.tagName) ineligible for channel '\(channel.rawValue)'"
+            )
+            clearStagingDirectory()
+            return true
+        } catch {
+            Self.logger.warning(
+                "Discarding unreadable staged manifest while switching to channel '\(channel.rawValue, privacy: .public)': \(error.localizedDescription, privacy: .private)"
+            )
+            clearStagingDirectory()
+            return true
+        }
+    }
+
+    /// Pessimistically persists `newChannel` to `updates/channel-preference.json`, invalidates any
+    /// in-flight update check generation, and discards any staged bundle ineligible for `newChannel`.
+    /// Returns `true` if an ineligible staged bundle was discarded.
+    @discardableResult
+    public func switchChannel(
+        to newChannel: AppUpdateChannel,
+        now: Date = Date()
+    ) async throws -> Bool {
+        try await channelStore.save(newChannel, now: now)
+        checkGeneration &+= 1
+        return discardIneligibleStagedUpdate(for: newChannel)
+    }
+
+    /// Returns whether an automatic background check is due for `channel` under the throttle & backoff window.
+    public func isAutomaticCheckDue(
+        channel: AppUpdateChannel = .stable,
+        now: Date = Date()
+    ) -> Bool {
         hydrateCacheIfNeeded()
-        guard let cache = inMemoryCache else {
+        guard let normalizedRepo = try? GitHubReleaseUpdater.validateRepository(repository),
+              let cache = matchingCache(repository: normalizedRepo, channel: channel)
+        else {
             return true
         }
         if let backoffUntil = cache.backoffUntil, backoffUntil > now {
@@ -350,6 +571,7 @@ public actor AppUpdateService {
 
     /// Persists a backoff window after a download or staging failure so automatic retries respect cooldown.
     public func recordDownloadFailureBackoff(
+        channel: AppUpdateChannel = .stable,
         backoffSeconds: TimeInterval? = nil,
         now: Date = Date()
     ) {
@@ -363,10 +585,11 @@ public actor AppUpdateService {
             )
             normalizedRepo = repository.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        let previousCache = matchingCache(repository: normalizedRepo)
+        let previousCache = matchingCache(repository: normalizedRepo, channel: channel)
         let interval = max(0, backoffSeconds ?? defaultBackoffInterval)
         recordFailureBackoff(
             repository: normalizedRepo,
+            channel: channel,
             previousCache: previousCache,
             backoffSeconds: interval,
             now: now
@@ -374,9 +597,21 @@ public actor AppUpdateService {
     }
 
     /// Returns `true` when no active backoff window is blocking automatic checks/downloads at `now`.
-    public func isBackoffElapsed(now: Date = Date()) -> Bool {
+    public func isBackoffElapsed(
+        channel: AppUpdateChannel? = nil,
+        now: Date = Date()
+    ) -> Bool {
         hydrateCacheIfNeeded()
-        guard let backoffUntil = inMemoryCache?.backoffUntil else {
+        let relevantCache: PersistedUpdateCheckCache?
+        if let channel {
+            guard let normalizedRepo = try? GitHubReleaseUpdater.validateRepository(repository) else {
+                return true
+            }
+            relevantCache = matchingCache(repository: normalizedRepo, channel: channel)
+        } else {
+            relevantCache = inMemoryCache
+        }
+        guard let backoffUntil = relevantCache?.backoffUntil else {
             return true
         }
         return now >= backoffUntil
@@ -394,6 +629,7 @@ public actor AppUpdateService {
             schemaVersion: cache.schemaVersion,
             repository: cache.repository,
             architecture: cache.architecture,
+            channel: cache.channel,
             etag: cache.etag,
             cachedRelease: cache.cachedRelease,
             lastCheckedAt: cache.lastCheckedAt,
@@ -402,13 +638,18 @@ public actor AppUpdateService {
         persistCache(updated)
     }
 
-    /// Queries GitHub Releases `latest` endpoint with conditional `If-None-Match` (`ETag`) caching.
+    /// Queries GitHub Releases for `channel` with channel-isolated conditional `If-None-Match` (`ETag`) caching.
     ///
-    /// - `304 Not Modified` consumes zero GitHub API rate-limit quota and reuses the verified cached release.
+    /// - `.stable` queries `/releases/latest` and strictly validates `!draft && !prerelease && !version.isPrerelease`,
+    ///   falling back fail-closed to `/releases?per_page=30` if an ineligible entry or HTTP 404 is returned.
+    /// - `.beta` and `.nightly` query `/releases?per_page=30` and choose the highest compliant `AppSemanticVersion`.
+    /// - Switching `channel` immediately invalidates cache reuse (zero cross-channel ETag or release leakage).
+    /// - `304 Not Modified` consumes zero GitHub API rate-limit quota and reuses the verified channel-matched release.
     /// - `403`/`429` records `Retry-After` / `X-RateLimit-Reset` backoff to protect shared proxy IPs.
     public func checkForUpdate(
         currentVersionString: String,
         route: HTTPProxyRoute,
+        channel: AppUpdateChannel = .stable,
         now: Date = Date()
     ) async throws -> AppUpdateCheckResult {
         guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
@@ -416,41 +657,197 @@ public actor AppUpdateService {
         }
 
         let normalizedRepo = try GitHubReleaseUpdater.validateRepository(repository)
-        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepo)/releases/latest") else {
-            throw GitHubReleaseUpdaterError.invalidRepository(repository)
-        }
 
         hydrateCacheIfNeeded()
-        let previousCache = matchingCache(repository: normalizedRepo)
+        let previousCache = matchingCache(repository: normalizedRepo, channel: channel)
         checkGeneration &+= 1
         let generation = checkGeneration
 
-        var request = URLRequest(url: apiURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 20
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        if channel == .stable {
+            let apiURL = try GitHubReleaseUpdater.latestReleaseAPIURL(
+                normalizedRepository: normalizedRepo,
+                originalRepository: repository
+            )
+            var request = GitHubReleaseUpdater.makeGitHubAPIRequest(url: apiURL)
 
-        // Only attach `If-None-Match` when a matching parsed release is cached (guarantees 304 honesty).
-        if let previousCache,
-           previousCache.cachedRelease != nil,
-           let etag = previousCache.etag,
-           !etag.isEmpty {
-            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            // Only attach `If-None-Match` when a channel-matched, eligible parsed release is cached.
+            if let previousCache,
+               let cachedRelease = previousCache.cachedRelease,
+               AppUpdateChannel.stable.accepts(cachedRelease),
+               let etag = previousCache.etag,
+               !etag.isEmpty {
+                request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+            }
+
+            let response = try await executeCheckRequest(
+                request: request,
+                route: route,
+                maxBytes: GitHubReleaseUpdater.maxAPIResponseBytes,
+                normalizedRepo: normalizedRepo,
+                channel: .stable,
+                previousCache: previousCache,
+                generation: generation,
+                now: now
+            )
+
+            // Case A: 304 Not Modified (zero GitHub API rate-limit consumption)
+            if response.statusCode == 304 {
+                guard let previousCache,
+                      let cachedRelease = previousCache.cachedRelease,
+                      AppUpdateChannel.stable.accepts(cachedRelease)
+                else {
+                    throw GitHubReleaseUpdaterError.networkFailed("Unexpected HTTP 304 without cached release")
+                }
+
+                if checkGeneration == generation {
+                    let updatedCache = PersistedUpdateCheckCache(
+                        repository: normalizedRepo,
+                        architecture: architecture,
+                        channel: .stable,
+                        etag: response.etag ?? previousCache.etag,
+                        cachedRelease: cachedRelease,
+                        lastCheckedAt: now,
+                        backoffUntil: nil
+                    )
+                    persistCache(updatedCache)
+                }
+                return compare(release: cachedRelease, against: currentVersion)
+            }
+
+            // Case B: 403 / 429 Rate Limit Exceeded
+            if response.statusCode == 403 || response.statusCode == 429 {
+                let retryAfter = GitHubReleaseUpdater.computeRetryAfterSeconds(from: response, now: now)
+                let backoffSeconds = max(retryAfter ?? defaultBackoffInterval, 60)
+                if checkGeneration == generation {
+                    recordFailureBackoff(
+                        repository: normalizedRepo,
+                        channel: .stable,
+                        previousCache: matchingCache(repository: normalizedRepo, channel: .stable) ?? previousCache,
+                        backoffSeconds: backoffSeconds,
+                        now: now
+                    )
+                }
+                throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retryAfter)
+            }
+
+            // Case C: 404 on /releases/latest (e.g. repo currently only has prereleases) -> fail-closed list fallback.
+            if response.statusCode == 404 {
+                return try await checkForUpdateFromReleasesList(
+                    currentVersion: currentVersion,
+                    normalizedRepo: normalizedRepo,
+                    route: route,
+                    channel: .stable,
+                    previousCache: nil,
+                    allowConditionalETag: false,
+                    storeETag: false,
+                    generation: generation,
+                    now: now
+                )
+            }
+
+            guard (200...299).contains(response.statusCode) else {
+                if checkGeneration == generation {
+                    recordFailureBackoff(
+                        repository: normalizedRepo,
+                        channel: .stable,
+                        previousCache: matchingCache(repository: normalizedRepo, channel: .stable) ?? previousCache,
+                        backoffSeconds: defaultBackoffInterval,
+                        now: now
+                    )
+                }
+                throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
+            }
+
+            // Case D: 2xx fresh payload — validate strict stable eligibility BEFORE committing ETag/cache.
+            let validation: GitHubReleaseUpdater.LatestReleaseStableValidationResult
+            do {
+                validation = try GitHubReleaseUpdater.parseLatestReleaseCheckedForStable(
+                    from: response.data,
+                    architecture: architecture
+                )
+            } catch {
+                if checkGeneration == generation {
+                    recordFailureBackoff(
+                        repository: normalizedRepo,
+                        channel: .stable,
+                        previousCache: matchingCache(repository: normalizedRepo, channel: .stable) ?? previousCache,
+                        backoffSeconds: defaultBackoffInterval,
+                        now: now
+                    )
+                }
+                throw error
+            }
+
+            switch validation {
+            case .eligible(let release):
+                if checkGeneration == generation {
+                    let updatedCache = PersistedUpdateCheckCache(
+                        repository: normalizedRepo,
+                        architecture: architecture,
+                        channel: .stable,
+                        etag: response.etag,
+                        cachedRelease: release,
+                        lastCheckedAt: now,
+                        backoffUntil: nil
+                    )
+                    persistCache(updatedCache)
+                }
+                return compare(release: release, against: currentVersion)
+
+            case .ineligiblePrereleaseOrDraft:
+                AppLogCenter.shared.warning(
+                    category: .app,
+                    source: Self.logSource,
+                    "/releases/latest returned a draft or prerelease payload for stable channel; falling back to /releases list"
+                )
+                return try await checkForUpdateFromReleasesList(
+                    currentVersion: currentVersion,
+                    normalizedRepo: normalizedRepo,
+                    route: route,
+                    channel: .stable,
+                    previousCache: nil,
+                    allowConditionalETag: false,
+                    storeETag: false,
+                    generation: generation,
+                    now: now
+                )
+            }
         }
 
-        let response: HTTPByteResponse
+        // `.beta` / `.nightly`: query `/releases?per_page=30` with channel-isolated ETag caching.
+        return try await checkForUpdateFromReleasesList(
+            currentVersion: currentVersion,
+            normalizedRepo: normalizedRepo,
+            route: route,
+            channel: channel,
+            previousCache: previousCache,
+            allowConditionalETag: true,
+            storeETag: true,
+            generation: generation,
+            now: now
+        )
+    }
+
+    private func executeCheckRequest(
+        request: URLRequest,
+        route: HTTPProxyRoute,
+        maxBytes: Int64,
+        normalizedRepo: String,
+        channel: AppUpdateChannel,
+        previousCache: PersistedUpdateCheckCache?,
+        generation: UInt64,
+        now: Date
+    ) async throws -> HTTPByteResponse {
         do {
-            response = try await checkTransport(request, route, GitHubReleaseUpdater.maxAPIResponseBytes)
+            return try await checkTransport(request, route, maxBytes)
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPClientError {
             if checkGeneration == generation {
                 recordFailureBackoff(
                     repository: normalizedRepo,
-                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    channel: channel,
+                    previousCache: matchingCache(repository: normalizedRepo, channel: channel) ?? previousCache,
                     backoffSeconds: defaultBackoffInterval,
                     now: now
                 )
@@ -460,17 +857,60 @@ public actor AppUpdateService {
             if checkGeneration == generation {
                 recordFailureBackoff(
                     repository: normalizedRepo,
-                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    channel: channel,
+                    previousCache: matchingCache(repository: normalizedRepo, channel: channel) ?? previousCache,
                     backoffSeconds: defaultBackoffInterval,
                     now: now
                 )
             }
             throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
         }
+    }
 
-        // Case A: 304 Not Modified (zero GitHub API rate-limit consumption)
+    private func checkForUpdateFromReleasesList(
+        currentVersion: AppSemanticVersion,
+        normalizedRepo: String,
+        route: HTTPProxyRoute,
+        channel: AppUpdateChannel,
+        previousCache: PersistedUpdateCheckCache?,
+        allowConditionalETag: Bool,
+        storeETag: Bool,
+        generation: UInt64,
+        now: Date
+    ) async throws -> AppUpdateCheckResult {
+        let listURL = try GitHubReleaseUpdater.releasesListAPIURL(
+            normalizedRepository: normalizedRepo,
+            originalRepository: repository,
+            perPage: GitHubReleaseUpdater.releasesListPerPage
+        )
+        var request = GitHubReleaseUpdater.makeGitHubAPIRequest(url: listURL)
+
+        if allowConditionalETag,
+           let previousCache,
+           let cachedRelease = previousCache.cachedRelease,
+           channel.accepts(cachedRelease),
+           let etag = previousCache.etag,
+           !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let response = try await executeCheckRequest(
+            request: request,
+            route: route,
+            maxBytes: GitHubReleaseUpdater.maxAPIResponseBytes * 2,
+            normalizedRepo: normalizedRepo,
+            channel: channel,
+            previousCache: previousCache,
+            generation: generation,
+            now: now
+        )
+
         if response.statusCode == 304 {
-            guard let previousCache, let cachedRelease = previousCache.cachedRelease else {
+            guard allowConditionalETag,
+                  let previousCache,
+                  let cachedRelease = previousCache.cachedRelease,
+                  channel.accepts(cachedRelease)
+            else {
                 throw GitHubReleaseUpdaterError.networkFailed("Unexpected HTTP 304 without cached release")
             }
 
@@ -478,7 +918,8 @@ public actor AppUpdateService {
                 let updatedCache = PersistedUpdateCheckCache(
                     repository: normalizedRepo,
                     architecture: architecture,
-                    etag: response.etag ?? previousCache.etag,
+                    channel: channel,
+                    etag: storeETag ? (response.etag ?? previousCache.etag) : nil,
                     cachedRelease: cachedRelease,
                     lastCheckedAt: now,
                     backoffUntil: nil
@@ -488,14 +929,14 @@ public actor AppUpdateService {
             return compare(release: cachedRelease, against: currentVersion)
         }
 
-        // Case B: 403 / 429 Rate Limit Exceeded
         if response.statusCode == 403 || response.statusCode == 429 {
             let retryAfter = GitHubReleaseUpdater.computeRetryAfterSeconds(from: response, now: now)
             let backoffSeconds = max(retryAfter ?? defaultBackoffInterval, 60)
             if checkGeneration == generation {
                 recordFailureBackoff(
                     repository: normalizedRepo,
-                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    channel: channel,
+                    previousCache: matchingCache(repository: normalizedRepo, channel: channel) ?? previousCache,
                     backoffSeconds: backoffSeconds,
                     now: now
                 )
@@ -507,7 +948,8 @@ public actor AppUpdateService {
             if checkGeneration == generation {
                 recordFailureBackoff(
                     repository: normalizedRepo,
-                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    channel: channel,
+                    previousCache: matchingCache(repository: normalizedRepo, channel: channel) ?? previousCache,
                     backoffSeconds: defaultBackoffInterval,
                     now: now
                 )
@@ -515,36 +957,55 @@ public actor AppUpdateService {
             throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
         }
 
-        // Case C: 2xx fresh payload — parse & validate BEFORE committing ETag/cache.
-        let release: GitHubReleaseInfo
+        let bestRelease: GitHubReleaseInfo?
         do {
-            release = try GitHubReleaseUpdater.parseLatestRelease(
-                from: response.data,
+            bestRelease = try GitHubReleaseUpdater.parseBestRelease(
+                fromReleasesListJSON: response.data,
+                channel: channel,
                 architecture: architecture
             )
         } catch {
             if checkGeneration == generation {
                 recordFailureBackoff(
                     repository: normalizedRepo,
-                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    channel: channel,
+                    previousCache: matchingCache(repository: normalizedRepo, channel: channel) ?? previousCache,
                     backoffSeconds: defaultBackoffInterval,
                     now: now
                 )
             }
             throw error
         }
+
+        guard let bestRelease else {
+            if checkGeneration == generation {
+                let emptyCache = PersistedUpdateCheckCache(
+                    repository: normalizedRepo,
+                    architecture: architecture,
+                    channel: channel,
+                    etag: nil,
+                    cachedRelease: nil,
+                    lastCheckedAt: now,
+                    backoffUntil: nil
+                )
+                persistCache(emptyCache)
+            }
+            return .upToDate(current: currentVersion, latestTag: currentVersion.tagString)
+        }
+
         if checkGeneration == generation {
             let updatedCache = PersistedUpdateCheckCache(
                 repository: normalizedRepo,
                 architecture: architecture,
-                etag: response.etag,
-                cachedRelease: release,
+                channel: channel,
+                etag: storeETag ? response.etag : nil,
+                cachedRelease: bestRelease,
                 lastCheckedAt: now,
                 backoffUntil: nil
             )
             persistCache(updatedCache)
         }
-        return compare(release: release, against: currentVersion)
+        return compare(release: bestRelease, against: currentVersion)
     }
 
     public func stageUpdate(
@@ -552,8 +1013,14 @@ public actor AppUpdateService {
         currentBundleURL: URL,
         route: HTTPProxyRoute,
         origin: AppUpdateTriggerOrigin,
+        channel: AppUpdateChannel = .stable,
         onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
     ) async throws -> AppUpdateStageOutcome {
+        guard channel.accepts(release) else {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload(
+                "Release \(release.tagName) is not eligible for update channel '\(channel.rawValue)'"
+            )
+        }
         let workDirName = "work-\(UUID().uuidString)"
         activeWorkDirNames.insert(workDirName)
         defer { activeWorkDirNames.remove(workDirName) }
@@ -578,8 +1045,14 @@ public actor AppUpdateService {
         currentBundleURL: URL,
         route: HTTPProxyRoute,
         origin: AppUpdateTriggerOrigin,
+        channel: AppUpdateChannel = .stable,
         onProgress: @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
     ) async throws -> AppUpdateStageOutcome {
+        guard channel.accepts(release) else {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload(
+                "Release \(release.tagName) is not eligible for update channel '\(channel.rawValue)'"
+            )
+        }
         let workDirName = "work-\(UUID().uuidString)"
         activeWorkDirNames.insert(workDirName)
         defer { activeWorkDirNames.remove(workDirName) }
@@ -781,11 +1254,15 @@ public actor AppUpdateService {
         return .upToDate(current: currentVersion, latestTag: release.tagName)
     }
 
-    private func matchingCache(repository: String) -> PersistedUpdateCheckCache? {
+    private func matchingCache(
+        repository: String,
+        channel: AppUpdateChannel
+    ) -> PersistedUpdateCheckCache? {
         guard let cache = inMemoryCache,
               cache.schemaVersion == PersistedUpdateCheckCache.currentSchemaVersion,
               cache.repository == repository,
-              cache.architecture == architecture
+              cache.architecture == architecture,
+              cache.channel == channel
         else {
             return nil
         }
@@ -810,6 +1287,7 @@ public actor AppUpdateService {
 
     private func recordFailureBackoff(
         repository: String,
+        channel: AppUpdateChannel,
         previousCache: PersistedUpdateCheckCache?,
         backoffSeconds: TimeInterval,
         now: Date
@@ -817,6 +1295,7 @@ public actor AppUpdateService {
         let updated = PersistedUpdateCheckCache(
             repository: repository,
             architecture: architecture,
+            channel: channel,
             etag: previousCache?.etag,
             cachedRelease: previousCache?.cachedRelease,
             lastCheckedAt: previousCache?.lastCheckedAt ?? .distantPast,

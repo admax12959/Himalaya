@@ -159,6 +159,7 @@ struct ColabPipelineE2ETests {
         let fakeMountRoot = dir.appendingPathComponent("drive-mount", isDirectory: true)
         let fakeProcMounts = dir.appendingPathComponent("proc-mounts")
         let sshArgvLog = dir.appendingPathComponent("ssh-argv.json")
+        let colabArgvLog = dir.appendingPathComponent("colab-argv.jsonl")
         try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: siteDir, withIntermediateDirectories: true)
 
@@ -346,18 +347,19 @@ struct ColabPipelineE2ETests {
                 if "--" in args:
                     sys.stderr.write("Error: Got unexpected extra argument\\n")
                     sys.exit(2)
+                assert "--env" not in args, f"Secrets must never be passed via --env argv: {args}"
+                with open("\(colabArgvLog.path)", "a", encoding="utf-8") as afh:
+                    afh.write(json.dumps(args) + "\\n")
                 sess = args[args.index("-s") + 1]
                 script = sys.stdin.read()
                 if not script.strip():
                     sys.stderr.write("[colab] Error: No input provided.\\n")
                     sys.exit(1)
                 compile(script, "<e2e-exec>", "exec")
-                env_pairs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--env"]
-                if env_pairs:
-                    hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
-                    os.makedirs(hist_dir, exist_ok=True)
-                    with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
-                        fh.write(json.dumps({"env": env_pairs, "script": script}) + "\\n")
+                hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
+                os.makedirs(hist_dir, exist_ok=True)
+                with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"argv": args, "script": script}) + "\\n")
 
                 if "nvidia-smi" in script and "HIMALAYA_VRAM_MIB:" in script:
                     print("HIMALAYA_VRAM_MIB:81920")
@@ -401,15 +403,38 @@ struct ColabPipelineE2ETests {
             at: fakeColab
         )
 
-        // Fake `ssh` that logs its exact hardened argv and holds open until FD-3/SIGTERM
+        // Fake `ssh` that logs its exact hardened argv, binds `-L 127.0.0.1:<port>:...`, and holds open until SIGTERM
         let fakeSSH = dir.appendingPathComponent("fake-ssh")
         try writeExecutable(
             """
-            #!/bin/sh
-            trap 'exit 0' TERM
-            printf '%s\\n' "$@" > "\(sshArgvLog.path)"
-            sleep 30 &
-            wait $!
+            #!\(py.path)
+            import signal, socket, sys, time
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            with open("\(sshArgvLog.path)", "w", encoding="utf-8") as fh:
+                for arg in sys.argv[1:]:
+                    fh.write(arg + "\\n")
+                fh.flush()
+            listen_sock = None
+            for i, arg in enumerate(sys.argv):
+                if arg == "-L" and i + 1 < len(sys.argv):
+                    parts = sys.argv[i + 1].split(":")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(("127.0.0.1", int(parts[1])))
+                        s.listen(4)
+                        listen_sock = s
+                        break
+            def _on_term(_sig, _frame):
+                if listen_sock is not None:
+                    try:
+                        listen_sock.close()
+                    except Exception:
+                        pass
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, _on_term)
+            while True:
+                time.sleep(0.05)
             """,
             at: fakeSSH
         )
@@ -446,7 +471,7 @@ struct ColabPipelineE2ETests {
             sshExecutableURL: fakeSSH,
             stopVerificationTimeout: .seconds(3),
             stopVerificationPollInterval: .milliseconds(50),
-            tunnelStartupGracePeriod: .milliseconds(300),
+            tunnelStartupGracePeriod: .seconds(4),
             logCenter: nil
         )
         let service = LiveComputeBackendService(
@@ -525,8 +550,17 @@ struct ColabPipelineE2ETests {
 
         let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: alloc.sessionName)
         let histText = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        let hfSecretB64 = Data(hfSecret.utf8).base64EncodedString()
         #expect(histText.contains("[REDACTED]"))
         #expect(!histText.contains(hfSecret))
+        #expect(!histText.contains(hfSecretB64))
+
+        let argvText = String(decoding: try AtomicFileStore.readData(at: colabArgvLog), as: UTF8.self)
+        #expect(!argvText.contains("--env"))
+        #expect(!argvText.contains("HF_TOKEN="))
+        #expect(!argvText.contains("CF_TUNNEL_TOKEN="))
+        #expect(!argvText.contains(hfSecret))
+        #expect(!argvText.contains(hfSecretB64))
 
         // 7. Open hardened local SSH tunnel & inspect exact OpenSSH argv
         let localPort = try reserveFreeLoopbackPort()
@@ -577,6 +611,36 @@ struct ColabPipelineE2ETests {
         #expect(await waitUntilPIDDead(tunnel.tunnelPID))
         let remaining = try await service.listServerSessions(accountID: account.id)
         #expect(remaining.isEmpty)
+
+        // 9. Simulated crash recovery: residual literal + Base64 secrets in history/*.jsonl are scrubbed on fresh cold start
+        let crashedHistoryURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "crashed-prev")
+        try AtomicFileStore.writeAtomically(
+            Data("{\"raw\":\"\(hfSecret)\",\"b64\":\"\(hfSecretB64)\"}\n".utf8),
+            to: crashedHistoryURL,
+            permissions: 0o644
+        )
+        let restartedService = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            secretStore: secretStore,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv }
+        )
+        _ = try await restartedService.loadSecretMetadata()
+        let scrubDeadline = Date().addingTimeInterval(5.0)
+        var crashScrubbed = false
+        while Date() < scrubDeadline {
+            let text = String(decoding: try AtomicFileStore.readData(at: crashedHistoryURL), as: UTF8.self)
+            if !text.contains(hfSecret) && !text.contains(hfSecretB64) && text.contains("[REDACTED]") {
+                crashScrubbed = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(crashScrubbed, "Fresh service cold start must scrub residual literal & Base64 secrets")
     }
 
     // MARK: - E2E 2: Real Loopback SOCKS5 Proxy Fail-Closed HF Client + Non-Destructive External Detach
@@ -624,6 +688,13 @@ struct ColabPipelineE2ETests {
         )
 
         let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureComputeDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-ext","email":"ext@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
         let snapshot = ColabToolchainSnapshot(
             colabExecutableURL: fakeColab,
             cliPythonURL: py,
@@ -646,6 +717,11 @@ struct ColabPipelineE2ETests {
             homeDirectoryURL: fakeHome,
             logCenter: nil
         )
+
+        // Unregistered accountID MUST fail closed with .oauthAuthorizationRequired
+        await #expect(throws: ComputeBackendError.oauthAuthorizationRequired) {
+            _ = try await runner.adoptExternalSession(accountID: "acct-unregistered", endpoint: "m-s-browser-42")
+        }
 
         let syntheticName = try await runner.adoptExternalSession(accountID: "acct-ext", endpoint: "m-s-browser-42")
         #expect(syntheticName.hasPrefix(ColabCLIRunner.adoptedExternalSessionPrefix))

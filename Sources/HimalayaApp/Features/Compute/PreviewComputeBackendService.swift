@@ -18,8 +18,30 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var tunnelOpenAttempts = 0
     private var stoppedEndpoints: [String] = []
     private var closedTunnels: [String] = []
+    private var cancelledDriveMounts: [String] = []
+    private var shutdownLocalSubprocessesCount: Int = 0
     private var stopVerificationShouldSucceed: Bool = true
     private var landOrphanOnAllocateStart: Bool = false
+    private var simulatedHFSearchResults: [ComputeHFModelSearchItem] = [
+        ComputeHFModelSearchItem(repoID: "Qwen/Qwen3-32B-GGUF", downloads: 128_400, likes: 1_920, isGated: false),
+        ComputeHFModelSearchItem(repoID: "bartowski/Qwen2.5-14B-Instruct-GGUF", downloads: 94_200, likes: 840, isGated: false),
+        ComputeHFModelSearchItem(repoID: "bartowski/Llama-3.3-70B-Instruct-GGUF", downloads: 76_100, likes: 1_150, isGated: true),
+        ComputeHFModelSearchItem(repoID: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF", downloads: 61_500, likes: 730, isGated: false)
+    ]
+    private var hfSearchDelayMsByQuery: [String: Int] = [:]
+    private var hfSearchErrorToThrow: ComputeBackendError?
+    private var saveSecretErrorToThrow: ComputeBackendError?
+    private var switchAccountErrorToThrow: ComputeBackendError?
+    private var removeAccountErrorToThrow: ComputeBackendError?
+    private var fetchUsageErrorToThrow: ComputeBackendError?
+    private var listSessionsErrorToThrow: ComputeBackendError?
+    private var checkItemDelayMs: Int?
+    private var inspectToolchainCount: Int = 0
+    private var switchAccountCallCount: Int = 0
+    private var removeAccountCallCount: Int = 0
+    private var closedCloudflareCount: Int = 0
+    private var usageFetchCount: Int = 0
+    private var lifecycleOrder: [String] = []
 
     public init(
         accounts: [ComputeAccountSummary]? = nil,
@@ -65,8 +87,29 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     // Test inspection helpers
     public func recordedStoppedEndpoints() -> [String] { stoppedEndpoints }
     public func recordedClosedTunnels() -> [String] { closedTunnels }
+    public func recordedCancelledDriveMounts() -> [String] { cancelledDriveMounts }
+    public func recordedShutdownLocalSubprocessesCount() -> Int { shutdownLocalSubprocessesCount }
+    public func recordedInspectToolchainCount() -> Int { inspectToolchainCount }
+    public func recordedSwitchAccountCallCount() -> Int { switchAccountCallCount }
+    public func recordedRemoveAccountCallCount() -> Int { removeAccountCallCount }
+    public func recordedClosedCloudflareCount() -> Int { closedCloudflareCount }
+    public func recordedUsageFetchCount() -> Int { usageFetchCount }
+    public func recordedLifecycleOrder() -> [String] { lifecycleOrder }
+    public func resetRecordedLifecycleOrder() { lifecycleOrder.removeAll() }
     public func setStopVerificationShouldSucceed(_ value: Bool) { stopVerificationShouldSucceed = value }
     public func setLandOrphanOnAllocateStart(_ value: Bool) { landOrphanOnAllocateStart = value }
+    public func setSimulatedHFSearchResults(_ items: [ComputeHFModelSearchItem]) { simulatedHFSearchResults = items }
+    public func setHFSearchDelayMs(_ delayMs: Int, forQuery query: String) {
+        hfSearchDelayMsByQuery[query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = max(0, delayMs)
+    }
+    public func setHFSearchError(_ error: ComputeBackendError?) { hfSearchErrorToThrow = error }
+    public func setSaveSecretError(_ error: ComputeBackendError?) { saveSecretErrorToThrow = error }
+    public func setSwitchAccountError(_ error: ComputeBackendError?) { switchAccountErrorToThrow = error }
+    public func setRemoveAccountError(_ error: ComputeBackendError?) { removeAccountErrorToThrow = error }
+    public func setFetchUsageError(_ error: ComputeBackendError?) { fetchUsageErrorToThrow = error }
+    public func setListSessionsError(_ error: ComputeBackendError?) { listSessionsErrorToThrow = error }
+    public func setCheckItemDelayMs(_ delayMs: Int?) { checkItemDelayMs = delayMs.map { max(0, $0) } }
+    public func setAccounts(_ updated: [ComputeAccountSummary]) { accounts = updated }
 
     private func pace() async throws {
         guard simulatedDelayMs > 0 else { return }
@@ -128,6 +171,10 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func switchActiveAccount(accountID: String) async throws {
         try await pace()
+        switchAccountCallCount += 1
+        if let err = switchAccountErrorToThrow {
+            throw err
+        }
         guard accounts.contains(where: { $0.id == accountID }) else {
             throw ComputeBackendError.activeAccountNotAdopted
         }
@@ -138,6 +185,10 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func removeAccount(accountID: String) async throws {
         try await pace()
+        removeAccountCallCount += 1
+        if let err = removeAccountErrorToThrow {
+            throw err
+        }
         accounts.removeAll { $0.id == accountID }
         if !accounts.isEmpty && !accounts.contains(where: \.isActive) {
             accounts[0].isActive = true
@@ -145,7 +196,11 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
+        usageFetchCount += 1
         try await pace()
+        if let err = fetchUsageErrorToThrow {
+            throw err
+        }
         let balance = accounts.first(where: { $0.id == accountID })?.lastKnownBalanceCU ?? 92.4
         return ComputeUsageSnapshot(
             balanceCU: balance,
@@ -157,10 +212,14 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
         try await pace()
+        if let err = listSessionsErrorToThrow {
+            throw err
+        }
         return sessions.filter { $0.accountID == accountID }
     }
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
+        lifecycleOrder.append("allocate")
         if landOrphanOnAllocateStart {
             let orphan = ColabServerSession(
                 endpoint: "m-s-orphan-\(request.sessionName)",
@@ -209,6 +268,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
+        lifecycleOrder.append("requestDriveMount")
         try await pace()
         let url = URL(string: "https://accounts.google.com/o/oauth2/auth?scope=drive.preview")!
         return ComputeDriveMountChallenge(
@@ -218,6 +278,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
+        lifecycleOrder.append("confirmDriveMount")
         try await pace()
         return ComputeDriveMountResult(
             isMounted: true,
@@ -227,12 +288,17 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         )
     }
 
+    public func cancelPendingDriveMount(accountID: String, sessionName: String) async {
+        cancelledDriveMounts.append("\(accountID):\(sessionName)")
+    }
+
     public func bootstrapWorkload(
         accountID: String,
         sessionName: String,
         config: ComputeDraftConfig,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
+        lifecycleOrder.append("bootstrap")
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.15))
         try await pace()
         onProgress(ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.55, downloadedGB: 11.2, totalGB: 20.4))
@@ -253,6 +319,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         localPort: Int,
         remotePort: Int
     ) async throws -> ComputeTunnelHandle {
+        lifecycleOrder.append("openTunnel")
         tunnelOpenAttempts += 1
         try await pace()
         if shouldFailTunnelOpen {
@@ -307,7 +374,15 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         )
     }
 
-    public func closeCloudflareExposure(accountID: String, sessionName: String) async {}
+    public func closeCloudflareExposure(accountID: String, sessionName: String) async {
+        _ = accountID
+        _ = sessionName
+        closedCloudflareCount += 1
+    }
+
+    public func shutdownLocalSubprocessesOnly() async {
+        shutdownLocalSubprocessesCount += 1
+    }
 
     public func loadSecretMetadata() async throws -> [ComputeSecretMetadata] {
         try await pace()
@@ -316,6 +391,9 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
         try await pace()
+        if let err = saveSecretErrorToThrow {
+            throw err
+        }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefix = String(trimmed.prefix(3))
         let suffix = String(trimmed.suffix(4))
@@ -346,7 +424,30 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         )
     }
 
+    public func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let key = trimmed.lowercased()
+        if let customDelay = hfSearchDelayMsByQuery[key] {
+            if customDelay > 0 {
+                try await Task.sleep(for: .milliseconds(customDelay))
+            }
+        } else {
+            try await pace()
+        }
+        try Task.checkCancellation()
+        if let err = hfSearchErrorToThrow {
+            throw err
+        }
+        let clampedLimit = max(1, min(limit, 50))
+        let matches = simulatedHFSearchResults.filter {
+            $0.repoID.localizedCaseInsensitiveContains(trimmed)
+        }
+        return Array(matches.prefix(clampedLimit))
+    }
+
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+        inspectToolchainCount += 1
         try await pace()
         return ComputeToolchainReport(
             colabExecutablePath: isToolchainAvailable ? "/usr/local/bin/colab" : nil,
@@ -364,7 +465,13 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         accountID: String?,
         requiresPySocks: Bool
     ) async -> ComputeCheckStatus {
-        try? await pace()
+        if let delayMs = checkItemDelayMs {
+            if delayMs > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+            }
+        } else {
+            try? await pace()
+        }
         switch item {
         case .account:
             guard let acct = accounts.first(where: { $0.id == accountID }) ?? accounts.first(where: \.isActive) else {
