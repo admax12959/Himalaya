@@ -10,18 +10,37 @@ public struct SentenceFlowLayout: Layout, Sendable {
     public let horizontalSpacing: CGFloat
     public let lineSpacing: CGFloat
 
+    public struct Cache: Sendable {
+        var intrinsicSizes: [CGSize] = []
+    }
+
     public nonisolated init(horizontalSpacing: CGFloat = 2, lineSpacing: CGFloat = 10) {
         self.horizontalSpacing = horizontalSpacing
         self.lineSpacing = lineSpacing
     }
 
+    public nonisolated func makeCache(subviews: Subviews) -> Cache {
+        Cache(intrinsicSizes: measureIntrinsicSizes(subviews: subviews))
+    }
+
+    public nonisolated func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+    }
+
     public nonisolated func sizeThatFits(
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        let rows = computeRows(maxWidth: maxWidth, subviews: subviews)
+        if cache.intrinsicSizes.count != subviews.count {
+            cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+        }
+        let maxWidth: CGFloat = if let w = proposal.width, w.isFinite, w > 0 {
+            w
+        } else {
+            .greatestFiniteMagnitude
+        }
+        let rows = computeRows(maxWidth: maxWidth, intrinsicSizes: cache.intrinsicSizes)
         var totalHeight: CGFloat = 0
         var widestRow: CGFloat = 0
 
@@ -32,29 +51,60 @@ public struct SentenceFlowLayout: Layout, Sendable {
             totalHeight += row.height
             widestRow = max(widestRow, row.width)
         }
-        let resolvedWidth = proposal.width ?? widestRow
-        return CGSize(width: resolvedWidth, height: totalHeight)
+        let resolvedWidth: CGFloat = if let w = proposal.width, w.isFinite, w >= 0 {
+            w
+        } else {
+            widestRow
+        }
+        return CGSize(
+            width: resolvedWidth.isFinite ? max(0, resolvedWidth) : 0,
+            height: totalHeight.isFinite ? max(0, totalHeight) : 0
+        )
     }
 
     public nonisolated func placeSubviews(
         in bounds: CGRect,
         proposal: ProposedViewSize,
         subviews: Subviews,
-        cache: inout ()
+        cache: inout Cache
     ) {
-        let rows = computeRows(maxWidth: bounds.width, subviews: subviews)
+        guard bounds.minX.isFinite,
+              bounds.minY.isFinite,
+              bounds.width.isFinite,
+              bounds.height.isFinite,
+              bounds.width >= 0,
+              bounds.height >= 0
+        else { return }
+
+        if cache.intrinsicSizes.count != subviews.count {
+            cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+        }
+        let rows = computeRows(maxWidth: bounds.width, intrinsicSizes: cache.intrinsicSizes)
         var cursorY = bounds.minY
 
         for row in rows {
             var cursorX = bounds.minX
             for item in row.items {
-                let yOffset = floor((row.height - item.size.height) * 0.5)
+                let clampedWidth = min(item.size.width, bounds.width)
+                let itemHeight = item.size.height
+                let yOffset = floor(max(0, row.height - itemHeight) * 0.5)
+                let placeX = cursorX
+                let placeY = cursorY + yOffset
+
+                guard placeX.isFinite,
+                      placeY.isFinite,
+                      clampedWidth.isFinite,
+                      itemHeight.isFinite,
+                      clampedWidth >= 0,
+                      itemHeight >= 0
+                else { continue }
+
                 subviews[item.index].place(
-                    at: CGPoint(x: cursorX, y: cursorY + yOffset),
+                    at: CGPoint(x: placeX, y: placeY),
                     anchor: .topLeading,
-                    proposal: ProposedViewSize(width: item.size.width, height: item.size.height)
+                    proposal: ProposedViewSize(width: clampedWidth, height: itemHeight)
                 )
-                cursorX += item.size.width + horizontalSpacing
+                cursorX += clampedWidth + horizontalSpacing
             }
             cursorY += row.height + lineSpacing
         }
@@ -71,14 +121,29 @@ public struct SentenceFlowLayout: Layout, Sendable {
         var height: CGFloat = 0
     }
 
-    private nonisolated func computeRows(maxWidth: CGFloat, subviews: Subviews) -> [Row] {
-        guard !subviews.isEmpty else { return [] }
-        let limit = maxWidth.isFinite && maxWidth > 0 ? maxWidth : CGFloat.greatestFiniteMagnitude
+    private nonisolated func measureIntrinsicSizes(subviews: Subviews) -> [CGSize] {
+        subviews.map { subview in
+            sanitizeSize(subview.sizeThatFits(.unspecified))
+        }
+    }
+
+    private nonisolated func sanitizeSize(_ raw: CGSize) -> CGSize {
+        let width = (raw.width.isFinite && raw.width > 0) ? raw.width : 0
+        let height = (raw.height.isFinite && raw.height > 0) ? raw.height : 0
+        return CGSize(width: width, height: height)
+    }
+
+    private nonisolated func computeRows(maxWidth: CGFloat, intrinsicSizes: [CGSize]) -> [Row] {
+        guard !intrinsicSizes.isEmpty else { return [] }
+        let hasFiniteLimit = maxWidth.isFinite && maxWidth > 0 && maxWidth < .greatestFiniteMagnitude
+        let limit = hasFiniteLimit ? maxWidth : CGFloat.greatestFiniteMagnitude
         var rows: [Row] = []
         var current = Row()
 
-        for index in subviews.indices {
-            let size = subviews[index].sizeThatFits(.unspecified)
+        for (index, rawSize) in intrinsicSizes.enumerated() {
+            let clean = sanitizeSize(rawSize)
+            let clampedWidth = hasFiniteLimit ? min(clean.width, limit) : clean.width
+            let size = CGSize(width: clampedWidth, height: clean.height)
             let proposedWidth = current.items.isEmpty
                 ? size.width
                 : current.width + horizontalSpacing + size.width
@@ -374,6 +439,7 @@ private struct ComputeSentenceTokenPill: View {
 
     @State private var isHovered = false
     @State private var isPopoverShown = false
+    @State private var isClickOpened = false
 
     private var isActivePopover: Bool {
         viewModel.stageUXMachine.popoverPhase.activeToken == token
@@ -396,6 +462,7 @@ private struct ComputeSentenceTokenPill: View {
             helpText: helpText
         ) {
             HimalayaHaptics.tap()
+            isClickOpened = true
             viewModel.sendUXEvent(.openPopover(token))
         }
         .onHover { hovering in
@@ -403,7 +470,7 @@ private struct ComputeSentenceTokenPill: View {
             if isActivePopover {
                 if hovering {
                     viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(token))
-                } else {
+                } else if !isClickOpened {
                     viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
                 }
             }
@@ -417,19 +484,25 @@ private struct ComputeSentenceTokenPill: View {
             .onHover { hovering in
                 if hovering {
                     viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(token))
-                } else {
+                } else if !isClickOpened {
                     viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
                 }
             }
         }
         .onChange(of: isActivePopover) { _, active in
+            if active {
+                isClickOpened = true
+            }
             if isPopoverShown != active {
                 isPopoverShown = active
             }
         }
         .onChange(of: isPopoverShown) { _, shown in
-            if !shown && isActivePopover {
-                viewModel.sendUXEvent(.closePopover)
+            if !shown {
+                isClickOpened = false
+                if isActivePopover {
+                    viewModel.sendUXEvent(.closePopover)
+                }
             }
         }
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: visual)
@@ -465,6 +538,7 @@ private struct ComputeSentenceTokenPill: View {
                         .font(.system(size: fontSize, weight: .semibold))
                         .foregroundStyle(fgColor)
                         .lineLimit(1)
+                        .truncationMode(.middle)
                     HimalayaIcon("chevron.down", size: 9)
                         .foregroundStyle(fgColor.opacity(isHovered ? 0.90 : 0.42))
                         .accessibilityHidden(true)
@@ -482,16 +556,18 @@ private struct ComputeSentenceTokenPill: View {
             Text(title)
                 .font(.system(size: fontSize, weight: .medium))
                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .padding(.horizontal, 2)
-                .fixedSize()
 
         case .pending, .skipped:
             Text(title)
                 .font(.system(size: fontSize, weight: .semibold))
                 .foregroundStyle(visual == .skipped ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .padding(.horizontal, 3)
                 .frame(height: 28)
-                .fixedSize()
 
         case .done:
             HStack(spacing: 4) {
@@ -506,6 +582,7 @@ private struct ComputeSentenceTokenPill: View {
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .padding(.horizontal, 3)
             .frame(height: 28)
@@ -525,6 +602,7 @@ private struct ComputeSentenceTokenPill: View {
                     .font(.system(size: fontSize, weight: .semibold))
                     .foregroundStyle(activeColor)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             .padding(.horizontal, 5)
             .frame(height: 28)

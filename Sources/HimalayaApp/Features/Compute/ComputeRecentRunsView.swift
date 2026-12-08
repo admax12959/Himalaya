@@ -81,6 +81,8 @@ private struct ComputeRecentRunRowView: View {
     let onLoad: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         entry: ComputeRunHistoryEntry,
@@ -124,6 +126,7 @@ private struct ComputeRecentRunRowView: View {
             Spacer(minLength: 8)
 
             if entry.canLoadIntoComposer {
+                let buttonShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
                 Button(action: onLoad) {
                     Text(loadLabel)
                         .font(.system(size: 13, weight: .medium))
@@ -132,12 +135,22 @@ private struct ComputeRecentRunRowView: View {
                                 ? HimalayaColor.textTertiary(isDark).opacity(HimalayaOpacity.disabled)
                                 : (isHovered ? accent : HimalayaColor.textSecondary(isDark))
                         )
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 34)
+                        .padding(.horizontal, 10)
+                        .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+                        .overlay(
+                            HimalayaFocusRing(shape: buttonShape, isVisible: isKeyboardFocused)
+                        )
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(HimalayaPressButtonStyle())
+                .focusEffectDisabled()
+                .focused($isFocused)
+                .help(loadLabel)
+                .accessibilityLabel("\(loadLabel) \(entry.title)")
                 .disabled(isPipelineBusy)
+                .onChange(of: isFocused) { _, focused in
+                    isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+                }
             } else {
                 Text(takeoverBadge)
                     .font(.system(size: 11, weight: .medium))

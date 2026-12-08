@@ -685,7 +685,7 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
-        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
@@ -697,7 +697,71 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
-        case .idle, .receipt, .sessionLost, .failed:
+        case .windingDown, .canceling:
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .accent,
+                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeStopping)",
+                summaryTone: .accent,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .sessionLost:
+            let extCount = compute.externalSessionsOrdered.count
+            if extCount > 0 {
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: l10n.computeExternalSummary(count: extCount, rateCU: compute.externalTotalCUPerHour, compact: true),
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .red,
+                summaryText: l10n.menuBarComputeSessionLost,
+                summaryTone: .red,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .failed:
+            let extCount = compute.externalSessionsOrdered.count
+            if extCount > 0 {
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: l10n.computeExternalSummary(count: extCount, rateCU: compute.externalTotalCUPerHour, compact: true),
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .red,
+                summaryText: l10n.menuBarComputeFailed,
+                summaryTone: .red,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .idle, .receipt:
             let extCount = compute.externalSessionsOrdered.count
             if extCount > 0 {
                 return StatusBarModulePulseItem(

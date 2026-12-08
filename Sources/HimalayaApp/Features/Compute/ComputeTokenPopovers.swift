@@ -1,3 +1,4 @@
+import AppKit
 import HimalayaCore
 import HimalayaDesign
 import SwiftUI
@@ -39,9 +40,12 @@ private struct ComputeGPUPopoverView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+    @State private var localRequire80GB = false
+    @State private var localRequestHighMem = false
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let isBusy = viewModel.pipelineMachine.isBusy
         let accentColor = theme.accent
         let selectedGPU = viewModel.draftConfig.accelerator
         let rateUnit = l10n.computeCUPerHourUnit
@@ -69,6 +73,11 @@ private struct ComputeGPUPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: 240, alignment: .leading)
                         .padding(12)
+                        .onHover { hovering in
+                            if hovering {
+                                viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(.gpu))
+                            }
+                        }
                 }
             }
             .padding(.horizontal, 6)
@@ -92,9 +101,13 @@ private struct ComputeGPUPopoverView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     Spacer()
-                    Toggle(l10n.computePopA100StrictToggle, isOn: $viewModel.draftConfig.require80GB)
-                        .labelsHidden()
-                        .toggleStyle(HimalayaSwitchToggleStyle())
+                    Toggle(
+                        l10n.computePopA100StrictToggle,
+                        isOn: $localRequire80GB
+                    )
+                    .labelsHidden()
+                    .toggleStyle(HimalayaSwitchToggleStyle())
+                    .disabled(isBusy)
                 }
                 .padding(.horizontal, 6)
             }
@@ -105,15 +118,41 @@ private struct ComputeGPUPopoverView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     Spacer()
-                    Toggle(l10n.computePopHighMemToggle, isOn: $viewModel.draftConfig.requestHighMem)
-                        .labelsHidden()
-                        .toggleStyle(HimalayaSwitchToggleStyle())
+                    Toggle(
+                        l10n.computePopHighMemToggle,
+                        isOn: $localRequestHighMem
+                    )
+                    .labelsHidden()
+                    .toggleStyle(HimalayaSwitchToggleStyle())
+                    .disabled(isBusy)
                 }
                 .padding(.horizontal, 6)
             }
         }
         .padding(10)
         .frame(width: 280)
+        .onAppear {
+            localRequire80GB = viewModel.draftConfig.require80GB
+            localRequestHighMem = viewModel.draftConfig.requestHighMem
+        }
+        .onChange(of: viewModel.draftConfig.require80GB) { _, external in
+            if localRequire80GB != external {
+                localRequire80GB = external
+            }
+        }
+        .onChange(of: localRequire80GB) { _, next in
+            guard next != viewModel.draftConfig.require80GB else { return }
+            viewModel.setRequire80GB(next)
+        }
+        .onChange(of: viewModel.draftConfig.requestHighMem) { _, external in
+            if localRequestHighMem != external {
+                localRequestHighMem = external
+            }
+        }
+        .onChange(of: localRequestHighMem) { _, next in
+            guard next != viewModel.draftConfig.requestHighMem else { return }
+            viewModel.setRequestHighMem(next)
+        }
     }
 }
 
@@ -234,6 +273,7 @@ private struct ComputeModelPopoverView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @State private var searchText = ""
+    @State private var localQuantization: QuantizationPreset = .auto
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -248,7 +288,9 @@ private struct ComputeModelPopoverView: View {
                     || ($0.hfRepoID?.localizedCaseInsensitiveContains(query) == true)
             }
         let activeModelID = viewModel.draftConfig.modelID
-        let hasCustomRepo = viewModel.draftConfig.customModelRepoID != nil
+        let activeCustomRepo = viewModel.draftConfig.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasCustomRepo = activeCustomRepo.map { !$0.isEmpty } ?? false
+        let isValidCustomQuery = isValidHFRepoInput(query)
         let blankName = l10n.computeBlankNotebookName
         let tokenBadgeLabel = l10n.computePopRequiresTokenBadge
         let onSelectModel: @MainActor @Sendable (ComputeModelSpec) -> Void = { [viewModel] model in
@@ -256,6 +298,10 @@ private struct ComputeModelPopoverView: View {
             if recipe != .llm {
                 viewModel.sendUXEvent(.closePopover)
             }
+        }
+        let applyCustomRepo: @MainActor @Sendable (String) -> Void = { [viewModel] repo in
+            viewModel.selectCustomModelRepo(repo)
+            viewModel.sendUXEvent(.closePopover)
         }
 
         VStack(alignment: .leading, spacing: 8) {
@@ -268,27 +314,69 @@ private struct ComputeModelPopoverView: View {
                 TextField(l10n.computePopModelSearchPlaceholder, text: $searchText)
                     .himalayaInputChrome()
                     .accessibilityLabel(l10n.computePopModelSearchPlaceholder)
+                    .onSubmit {
+                        if isValidCustomQuery {
+                            applyCustomRepo(query)
+                        } else if filteredModels.count == 1, let onlyMatch = filteredModels.first {
+                            onSelectModel(onlyMatch)
+                        }
+                    }
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                ForEach(filteredModels) { @Sendable model in
-                    ComputeModelOptionRow(
-                        model: model,
-                        displayTitle: model.id == "nb-blank" ? blankName : model.displayName,
-                        tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil,
-                        isSelected: !hasCustomRepo && activeModelID == model.id,
-                        isDark: isDark,
-                        accent: accentColor
-                    ) {
-                        onSelectModel(model)
+            if let activeCustomRepo, !activeCustomRepo.isEmpty {
+                HStack(spacing: 6) {
+                    HimalayaIcon("checkmark.circle.fill", size: 11)
+                        .foregroundStyle(accentColor)
+                        .accessibilityHidden(true)
+                    Text("\(l10n.computePopModelCurrentCustom): \(activeCustomRepo)")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 6)
+            }
+
+            if !filteredModels.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(filteredModels) { @Sendable model in
+                        ComputeModelOptionRow(
+                            model: model,
+                            displayTitle: model.id == "nb-blank" ? blankName : model.displayName,
+                            tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil,
+                            isSelected: !hasCustomRepo && activeModelID == model.id,
+                            isDark: isDark,
+                            accent: accentColor
+                        ) {
+                            onSelectModel(model)
+                        }
                     }
                 }
             }
 
-            if !query.isEmpty && query.contains("/") {
+            if isValidCustomQuery {
                 HimalayaSecondaryButton(l10n.computePopCustomRepoApply, systemImage: "square.and.arrow.down", fullWidth: true) {
-                    viewModel.selectCustomModelRepo(query)
-                    viewModel.sendUXEvent(.closePopover)
+                    applyCustomRepo(query)
+                }
+                .keyboardShortcut(.defaultAction)
+            } else if !query.isEmpty && filteredModels.isEmpty && recipe != .notebook {
+                // Wave 2 hook: render live Hugging Face GGUF search results from ComputeViewModel here.
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(l10n.computePopModelCustomGuide)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 4)
+
+                    HimalayaSecondaryButton(
+                        l10n.computePopModelSearchOnHF,
+                        systemImage: "arrow.up.right.square",
+                        fullWidth: true
+                    ) {
+                        if let url = huggingFaceGGUFSearchURL(query: query) {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
                 }
             }
 
@@ -302,8 +390,9 @@ private struct ComputeModelPopoverView: View {
                 ]
                 HimalayaSegmentedControl(
                     options: quantOptions,
-                    selection: $viewModel.draftConfig.quantization
+                    selection: $localQuantization
                 )
+                .disabled(viewModel.pipelineMachine.isBusy)
 
                 if let breakdown = viewModel.currentVRAMEstimate.breakdown {
                     let req = String(format: "%.1f", breakdown.requiredGB)
@@ -322,7 +411,40 @@ private struct ComputeModelPopoverView: View {
             }
         }
         .padding(10)
-        .frame(width: 280)
+        .frame(width: 296)
+        .onAppear {
+            localQuantization = viewModel.draftConfig.quantization
+        }
+        .onChange(of: viewModel.draftConfig.quantization) { _, external in
+            if localQuantization != external {
+                localQuantization = external
+            }
+        }
+        .onChange(of: localQuantization) { _, next in
+            guard next != viewModel.draftConfig.quantization else { return }
+            viewModel.selectQuantization(next)
+        }
+    }
+
+    private func isValidHFRepoInput(_ raw: String) -> Bool {
+        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
+        return parts.count == 2
+            && !parts[0].isEmpty
+            && !parts[1].isEmpty
+            && !raw.contains(where: \.isWhitespace)
+    }
+
+    private func huggingFaceGGUFSearchURL(query: String) -> URL? {
+        var components = URLComponents(string: "https://huggingface.co/models")
+        var items = [
+            URLQueryItem(name: "library", value: "gguf"),
+            URLQueryItem(name: "sort", value: "trending")
+        ]
+        if !query.isEmpty {
+            items.append(URLQueryItem(name: "search", value: query))
+        }
+        components?.queryItems = items
+        return components?.url
     }
 }
 
@@ -402,6 +524,8 @@ private struct ComputePortPopoverView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var localPortText: String = ""
+    @State private var localCloudflareEnabled: Bool = false
+    @State private var localCloudflareMinutes: Int = 30
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -430,6 +554,11 @@ private struct ComputePortPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: 240, alignment: .leading)
                         .padding(12)
+                        .onHover { hovering in
+                            if hovering {
+                                viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(.port))
+                            }
+                        }
                 }
             }
             .padding(.horizontal, 4)
@@ -440,10 +569,21 @@ private struct ComputePortPopoverView: View {
                 .himalayaInputChrome(isError: portError != nil)
                 .accessibilityLabel(l10n.computePopPortTitle)
                 .onAppear {
-                    localPortText = viewModel.portInputDraft
+                    if localPortText != viewModel.portInputDraft {
+                        localPortText = viewModel.portInputDraft
+                    }
+                }
+                .onChange(of: viewModel.portInputDraft) { _, external in
+                    if localPortText != external {
+                        localPortText = external
+                    }
                 }
                 .onChange(of: localPortText) { _, next in
+                    guard next != viewModel.portInputDraft else { return }
                     viewModel.updatePortInputDraft(next)
+                }
+                .onSubmit {
+                    viewModel.commitPortDraft()
                 }
 
             if let portError {
@@ -465,9 +605,13 @@ private struct ComputePortPopoverView: View {
                     .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                 Spacer()
-                Toggle(l10n.computePopPublicToggle, isOn: $viewModel.draftConfig.enableCloudflareTunnel)
-                    .labelsHidden()
-                    .toggleStyle(HimalayaSwitchToggleStyle())
+                Toggle(
+                    l10n.computePopPublicToggle,
+                    isOn: $localCloudflareEnabled
+                )
+                .labelsHidden()
+                .toggleStyle(HimalayaSwitchToggleStyle())
+                .disabled(viewModel.pipelineMachine.isBusy)
             }
             .padding(.horizontal, 4)
 
@@ -479,13 +623,36 @@ private struct ComputePortPopoverView: View {
                         .padding(.horizontal, 4)
                     HimalayaSegmentedControl(
                         options: durationOptions,
-                        selection: $viewModel.draftConfig.cloudflareExposureMinutes
+                        selection: $localCloudflareMinutes
                     )
+                    .disabled(viewModel.pipelineMachine.isBusy)
                 }
             }
         }
         .padding(10)
         .frame(width: 280)
+        .onAppear {
+            localCloudflareEnabled = viewModel.draftConfig.enableCloudflareTunnel
+            localCloudflareMinutes = viewModel.draftConfig.cloudflareExposureMinutes
+        }
+        .onChange(of: viewModel.draftConfig.enableCloudflareTunnel) { _, external in
+            if localCloudflareEnabled != external {
+                localCloudflareEnabled = external
+            }
+        }
+        .onChange(of: localCloudflareEnabled) { _, next in
+            guard next != viewModel.draftConfig.enableCloudflareTunnel else { return }
+            viewModel.setCloudflareEnabled(next)
+        }
+        .onChange(of: viewModel.draftConfig.cloudflareExposureMinutes) { _, external in
+            if localCloudflareMinutes != external {
+                localCloudflareMinutes = external
+            }
+        }
+        .onChange(of: localCloudflareMinutes) { _, next in
+            guard next != viewModel.draftConfig.cloudflareExposureMinutes else { return }
+            viewModel.setCloudflareExposureMinutes(next)
+        }
     }
 }
 
@@ -705,6 +872,11 @@ private struct ComputeCodingAgentsPopoverView: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(width: 240, alignment: .leading)
                         .padding(12)
+                        .onHover { hovering in
+                            if hovering {
+                                viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(.codingAgents))
+                            }
+                        }
                 }
             }
             .padding(.horizontal, 4)

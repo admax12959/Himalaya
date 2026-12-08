@@ -169,6 +169,15 @@ struct ComputeSecretEditorSheet: View {
         let title = kind == .huggingFace
             ? l10n.computeCheckItemName(.hfToken)
             : l10n.computeCheckItemName(.cfToken)
+        let guideText = kind == .huggingFace
+            ? l10n.computeHFTokenGuide
+            : l10n.computeCFTokenGuide
+        let openPageTitle = kind == .huggingFace
+            ? l10n.computeHFTokenOpenPage
+            : l10n.computeCFTokenOpenPage
+        let openPageURL = kind == .huggingFace
+            ? URL(string: "https://huggingface.co/settings/tokens")
+            : URL(string: "https://one.dash.cloudflare.com/")
         let trimmed = tokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
 
         HimalayaSheetChrome(
@@ -192,15 +201,31 @@ struct ComputeSecretEditorSheet: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(l10n.computeConfigKeysHelp)
-                    .font(.system(size: 12.5))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Text(guideText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .fixedSize(horizontal: false, vertical: true)
+
+                if let openPageURL {
+                    HimalayaSecondaryButton(openPageTitle, systemImage: "arrow.up.right.square") {
+                        NSWorkspace.shared.open(openPageURL)
+                    }
+                }
 
                 SecureField(l10n.computeTokenSheetPlaceholder, text: $tokenValue)
                     .font(.system(size: 12.5, design: .monospaced))
                     .himalayaInputChrome()
                     .accessibilityLabel(title)
+                    .onSubmit {
+                        if !trimmed.isEmpty {
+                            viewModel.saveSecret(kind: kind, value: trimmed)
+                        }
+                    }
+
+                Text(l10n.computeConfigKeysHelp)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }

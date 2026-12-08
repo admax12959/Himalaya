@@ -5245,7 +5245,10 @@ public struct L10n: Sendable, Equatable {
     public var computePopDriveMountSub: String { t(en: "Authorize once per new machine; caches weights and saves outputs", zhHans: "每台新机器启动时授权一次，可缓存模型并保存产物", zhHant: "每台新機器啟動時授權一次，可快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Ergebnisse") }
     public var computePopDriveSkipSub: String { t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren") }
     public var computePopModelTitle: String { t(en: "Model & Precision", zhHans: "模型与精度", zhHant: "模型與精度", ja: "モデルと量子化", de: "Modell & Präzision") }
-    public var computePopModelSearchPlaceholder: String { t(en: "Filter models or enter org/repo", zhHans: "筛选模型或输入 Hugging Face 仓库", zhHant: "篩選模型或輸入 Hugging Face 儲存庫", ja: "モデルを検索または org/repo を入力", de: "Modelle filtern oder org/repo eingeben") }
+    public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo (e.g. bartowski/Qwen2.5-14B-Instruct-GGUF)", zhHans: "搜索内置模型或输入 HF GGUF 仓库（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", zhHant: "搜尋內建模型或輸入 HF GGUF 儲存庫（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", ja: "内蔵モデル検索または HF GGUF リポジトリ入力（例: bartowski/Qwen2.5-14B-Instruct-GGUF）", de: "Modelle suchen oder HF-GGUF-Repo eingeben (z. B. bartowski/Qwen2.5-14B-Instruct-GGUF)") }
+    public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to use any custom Hugging Face GGUF model.", zhHans: "未匹配内置模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车即可使用任意自定义 GGUF 模型。", zhHant: "未符合內建模型。直接輸入「組織/儲存庫名稱」（如 Qwen/Qwen3-32B-GGUF）並按 Enter 即可使用任意自訂 GGUF 模型。", ja: "一致する内蔵モデルがありません。org/repo（例: Qwen/Qwen3-32B-GGUF）を入力して Enter で任意の GGUF モデルを使用できます。", de: "Kein integrierter Treffer. Geben Sie org/repo (z. B. Qwen/Qwen3-32B-GGUF) ein und drücken Sie Enter für jedes GGUF-Modell.") }
+    public var computePopModelSearchOnHF: String { t(en: "Browse GGUF Models on Hugging Face", zhHans: "去 Hugging Face 搜索 GGUF 模型", zhHant: "前往 Hugging Face 搜尋 GGUF 模型", ja: "Hugging Face で GGUF モデルを探す", de: "GGUF-Modelle auf Hugging Face suchen") }
+    public var computePopModelCurrentCustom: String { t(en: "Custom Repo", zhHans: "自定义仓库", zhHant: "自訂儲存庫", ja: "カスタムリポジトリ", de: "Eigenes Repo") }
     public var computePopQuantAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
     public var computePopRequiresTokenBadge: String { t(en: "Needs Token", zhHans: "需令牌", zhHant: "需權杖", ja: "要トークン", de: "Token nötig") }
     public var computePopCustomRepoApply: String { t(en: "Use Custom Repo", zhHans: "使用自定义仓库", zhHant: "使用自訂儲存庫", ja: "カスタムリポジトリを使用", de: "Benutzerdefiniertes Repo nutzen") }
@@ -5341,7 +5344,7 @@ public struct L10n: Sendable, Equatable {
     public var computeStageCanceling: String { t(en: "Cancelling and verifying cleanup…", zhHans: "正在取消并确认释放资源…", zhHant: "正在取消並確認釋放資源…", ja: "キャンセルおよび解放を確認中…", de: "Breche ab und prüfe Freigabe…") }
 
     // Drive Consent Inline Bar
-    public var computeDriveConsentPrompt: String { t(en: "Authorize Google Drive in your browser to persist outputs", zhHans: "请在浏览器完成 Google Drive 授权以保存产物", zhHant: "請在瀏覽器完成 Google Drive 授權以儲存產物", ja: "ブラウザで Google Drive を認可して成果物を保存", de: "Google Drive im Browser autorisieren, um Ergebnisse zu sichern") }
+    public var computeDriveConsentPrompt: String { t(en: "Google Drive is used to persistently save model weights and outputs. Click Allow in the browser, then return here to confirm—or click Skip Drive for a temporary run.", zhHans: "需要 Google Drive 授权以持久化保存模型与产出：请在浏览器点击允许后回到此处点击“我已授权”；如只需临时运行，可直接点击“跳过云盘继续”。", zhHant: "需要 Google Drive 授權以持久化儲存模型與產出：請在瀏覽器點擊允許後回到此處點擊「我已授權」；若只需臨時執行，可直接點擊「略過雲端硬碟繼續」。", ja: "モデルと成果物を永続保存するため Google Drive 認可が必要です。ブラウザで許可後に「認可しました」を押すか、一時実行なら「Drive をスキップ」を選んでください。", de: "Google Drive speichert Modellgewichte und Ergebnisse dauerhaft. Im Browser erlauben und hier bestätigen – oder für einen temporären Lauf Drive überspringen.") }
     public var computeDriveConsentExpiredPrompt: String { t(en: "Authorization link expired or Drive not mounted yet", zhHans: "授权链接已过期或尚未检测到云盘挂载", zhHant: "授權連結已過期或尚未偵測到雲端硬碟掛載", ja: "認可リンクが期限切れ、またはマウント未確認です", de: "Link abgelaufen oder Google Drive noch nicht eingebunden") }
     public var computeDriveOpenAuthPage: String { t(en: "Open Auth Page", zhHans: "打开授权页", zhHant: "開啟授權頁", ja: "認可ページを開く", de: "Freigabeseite öffnen") }
     public var computeDriveVerifyMount: String { t(en: "I've Authorized", zhHans: "我已授权", zhHant: "我已授權", ja: "認可しました", de: "Autorisiert") }
@@ -5368,6 +5371,7 @@ public struct L10n: Sendable, Equatable {
     public var computePublicLinkLabel: String { t(en: "Public temporary link", zhHans: "公网临时链接", zhHant: "公網臨時連結", ja: "一時公開リンク", de: "Temporärer öffentlicher Link") }
     public var computeClosePublicLink: String { t(en: "Close Link", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
     public var computeHealthHealthy: String { t(en: "Tunnel & machine healthy", zhHans: "通道与机器连接正常", zhHant: "通道與機器連線正常", ja: "トンネル・マシン正常", de: "Tunnel & Maschine aktiv") }
+    public var computeHealthButtonHelp: String { t(en: "Inspect tunnel health and reconnect options", zhHans: "查看通道连接状态与重连选项", zhHant: "檢視通道連線狀態與重連選項", ja: "トンネル接続状態と再接続オプションを確認", de: "Tunnelstatus und Verbindungsoptionen prüfen") }
     public func computeHealthReconnecting(attempt: Int) -> String {
         t(en: "Tunnel interrupted, auto-reconnecting (attempt \(attempt)/5)…", zhHans: "通道中断，正在自动重连（第 \(attempt) 次）…", zhHant: "通道中斷，正在自動重連（第 \(attempt) 次）…", ja: "接続が中断、自動再接続中（\(attempt)/5 回目）…", de: "Tunnel unterbrochen, verbinde neu (Versuch \(attempt)/5)…")
     }
@@ -5455,6 +5459,29 @@ public struct L10n: Sendable, Equatable {
     public var computeCheckOptionalUnset: String { t(en: "– Optional", zhHans: "– 可选", zhHant: "– 可選", ja: "– 任意", de: "– Optional") }
     public var computeCheckPassed: String { t(en: "Ready", zhHans: "正常", zhHant: "正常", ja: "正常", de: "Bereit") }
     public var computeCheckTimedOut: String { t(en: "Timed out (10s)", zhHans: "检查超时（10 秒）", zhHant: "檢查逾時（10 秒）", ja: "タイムアウト（10 秒）", de: "Zeitüberschreitung (10s)") }
+    public func computeCheckFailureLabel(_ kind: ComputeCheckFailureKind) -> String {
+        switch kind {
+        case .missing:
+            return t(en: "Not configured", zhHans: "未配置", zhHant: "未設定", ja: "未設定", de: "Nicht konfiguriert")
+        case .expired:
+            return t(en: "Expired", zhHans: "已过期", zhHant: "已過期", ja: "期限切れ", de: "Abgelaufen")
+        case .invalid:
+            return t(en: "Invalid", zhHans: "无效", zhHant: "無效", ja: "無効", de: "Ungültig")
+        case .locked:
+            return t(en: "Locked", zhHans: "已锁定", zhHant: "已鎖定", ja: "ロック中", de: "Gesperrt")
+        case .offline:
+            return t(en: "Offline", zhHans: "网络不可用", zhHant: "網路無法使用", ja: "オフライン", de: "Offline")
+        case .missingPySocks:
+            return t(en: "Missing PySocks", zhHans: "缺少 PySocks", zhHant: "缺少 PySocks", ja: "PySocks 不足", de: "PySocks fehlt")
+        case .rsaOnlyKey:
+            return t(en: "RSA-only unsupported", zhHans: "仅 RSA 不支持", zhHant: "僅 RSA 不支援", ja: "RSA のみ非対応", de: "Nur RSA nicht unterstützt")
+        case .unavailable:
+            return t(en: "Unavailable", zhHans: "不可用", zhHant: "無法使用", ja: "利用不可", de: "Nicht verfügbar")
+        case .timeout:
+            return computeCheckTimedOut
+        }
+    }
+    public var computeListSeparator: String { t(en: ", ", zhHans: "、", zhHant: "、", ja: "、", de: ", ") }
     public func computeCheckItemName(_ item: ComputeCheckItemID) -> String {
         switch item {
         case .account: return t(en: "Google Account", zhHans: "Google 账号", zhHant: "Google 帳號", ja: "Google アカウント", de: "Google-Konto")
@@ -5496,10 +5523,17 @@ public struct L10n: Sendable, Equatable {
     public var computeUnknownVRAMSheetBody: String { t(en: "VRAM metadata could not be retrieved for this model. If it exceeds GPU memory, startup may fail after billing begins.", zhHans: "未获取到该模型的显存元数据。若模型超出所选显卡容量，可能在开机计费后加载失败。确认继续启动吗？", zhHant: "未取得該模型的顯存中繼資料。若模型超出所選顯示卡容量，可能在開機計費後載入失敗。", ja: "このモデルの VRAM メタデータを取得できませんでした。容量不足で起動失敗する可能性があります。", de: "VRAM-Metadaten fehlen. Bei zu kleinem Grafikspeicher kann der Start nach Beginn der Abrechnung fehlschlagen.") }
     public var computeUnknownVRAMContinue: String { t(en: "Start Anyway", zhHans: "仍要启动", zhHant: "仍要啟動", ja: "このまま開始", de: "Trotzdem starten") }
     public var computeTokenSheetPlaceholder: String { t(en: "Paste token here", zhHans: "在此粘贴令牌", zhHant: "在此貼上權杖", ja: "トークンを貼り付け", de: "Token hier einfügen") }
+    public var computeHFTokenGuide: String { t(en: "Go to Hugging Face → Settings → Access Tokens, create a Read token, then paste it below.", zhHans: "获取步骤：前往 Hugging Face → Settings → Access Tokens 创建 Read 权限令牌，复制后粘贴到下方。", zhHant: "取得步驟：前往 Hugging Face → Settings → Access Tokens 建立 Read 權限權杖，複製後貼到下方。", ja: "取得手順：Hugging Face → Settings → Access Tokens で Read トークンを作成し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Hugging Face → Settings → Access Tokens, erstellen Sie ein Read-Token und fügen Sie es unten ein.") }
+    public var computeHFTokenOpenPage: String { t(en: "Open Hugging Face Tokens", zhHans: "打开 Hugging Face 获取令牌", zhHant: "開啟 Hugging Face 取得權杖", ja: "Hugging Face トークンページを開く", de: "Hugging Face Tokens öffnen") }
+    public var computeCFTokenGuide: String { t(en: "Go to Cloudflare Zero Trust → Networks → Tunnels, create or open a tunnel, and copy its Tunnel Token below.", zhHans: "获取步骤：前往 Cloudflare Zero Trust → Networks → Tunnels 创建或打开隧道，获取 Tunnel Token 后粘贴到下方。", zhHant: "取得步驟：前往 Cloudflare Zero Trust → Networks → Tunnels 建立或開啟通道，取得 Tunnel Token 後貼到下方。", ja: "取得手順：Cloudflare Zero Trust → Networks → Tunnels で Tunnel Token を取得し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Cloudflare Zero Trust → Networks → Tunnels, kopieren Sie das Tunnel-Token und fügen Sie es unten ein.") }
+    public var computeCFTokenOpenPage: String { t(en: "Open Cloudflare Zero Trust", zhHans: "打开 Cloudflare 控制台获取凭证", zhHant: "開啟 Cloudflare 控制台取得憑證", ja: "Cloudflare Zero Trust を開く", de: "Cloudflare Zero Trust öffnen") }
 
     // Menu Bar Pulse
     public var menuBarComputeIdle: String { t(en: "Idle", zhHans: "未运行", zhHant: "未執行", ja: "待機中", de: "Inaktiv") }
     public var menuBarComputeStarting: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
+    public var menuBarComputeStopping: String { t(en: "Stopping…", zhHans: "正在停止…", zhHant: "正在停止…", ja: "停止中…", de: "Wird gestoppt…") }
+    public var menuBarComputeSessionLost: String { t(en: "Machine reclaimed", zhHans: "机器已回收", zhHant: "機器已回收", ja: "マシン回収済み", de: "Maschine freigegeben") }
+    public var menuBarComputeFailed: String { t(en: "Launch failed", zhHans: "启动失败", zhHant: "啟動失敗", ja: "起動失敗", de: "Start fehlgeschlagen") }
     public var menuBarComputeReconnecting: String { t(en: "Reconnecting…", zhHans: "重连中…", zhHant: "重連中…", ja: "再接続中…", de: "Verbinde neu…") }
     public var computeAdoptExistingAccount: String { t(en: "Adopt Signed-In CLI Account", zhHans: "纳管本机已登录账号", zhHant: "納管本機已登入帳號", ja: "既存の CLI アカウントを取り込む", de: "Bestehendes CLI-Konto übernehmen") }
 
@@ -5543,8 +5577,12 @@ public struct L10n: Sendable, Equatable {
             return computeBlockCLIMissing
         case .cancelled:
             return computeCancelledNoCharge
-        case .backendFailure:
-            return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
+        case .backendFailure(let code):
+            let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedCode.isEmpty {
+                return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
+            }
+            return t(en: "Cloud compute backend returned an error (\(trimmedCode)). Open Run Logs for details.", zhHans: "云算力服务返回异常（错误码：\(trimmedCode)），请打开运行日志查看详情。", zhHant: "雲算力服務返回異常（錯誤碼：\(trimmedCode)），請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました（コード：\(trimmedCode)）。実行ログを確認してください。", de: "Backend-Fehler aufgetreten (Code: \(trimmedCode)). Details finden Sie in den Laufzeitprotokollen.")
         }
     }
 
