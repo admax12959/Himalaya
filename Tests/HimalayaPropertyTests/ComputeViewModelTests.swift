@@ -16,11 +16,13 @@ struct ComputeViewModelTests {
 
     @MainActor
     private func makeFixture(
-        backend: PreviewComputeBackendService = PreviewComputeBackendService(simulatedDelayMs: 5)
+        backend: PreviewComputeBackendService = PreviewComputeBackendService(simulatedDelayMs: 5),
+        enableIO: Bool = false,
+        paths customPaths: AppSupportPaths? = nil
     ) -> (ComputeViewModel, PreviewComputeBackendService) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("himalaya-compute-vm-\(UUID().uuidString)", isDirectory: true)
-        let paths = AppSupportPaths(rootURL: dir)
+        let paths = customPaths ?? AppSupportPaths(rootURL: dir)
         let proxyHub = ProxyHubViewModel(
             paths: paths,
             enableIO: false,
@@ -36,8 +38,9 @@ struct ComputeViewModelTests {
         let vm = ComputeViewModel(
             proxyHub: proxyHub,
             backend: backend,
+            paths: paths,
             logCenter: AppLogCenter(capacity: 32),
-            enableIO: false,
+            enableIO: enableIO,
             l10nProvider: { L10n(.zhHans) }
         )
         return (vm, backend)
@@ -1171,5 +1174,183 @@ struct ComputeViewModelTests {
         }
         #expect(coarsePhaseNotified.withLock { $0 }, "Coarse Drive consent phase change MUST invalidate parent ComputeViewModel observers")
         await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("ComputeAutoRetryMachine enforces bounded liveness, stale-generation immunity, interval update, triggerNow, and cancel")
+    func autoRetryMachineContracts() {
+        var machine = ComputeAutoRetryMachine()
+        #expect(machine.state == .idle)
+
+        // Start with 10s interval and max 2 attempts
+        let startEffects = machine.transition(.start(intervalSeconds: 10, maxAttempts: 2))
+        guard case .waiting(let gen1, let attempt1, let max1, let interval1, let rem1) = machine.state else {
+            Issue.record("Expected .waiting after start, got \(machine.state)")
+            return
+        }
+        #expect(attempt1 == 1 && max1 == 2 && interval1 == 10 && rem1 == 10)
+        #expect(startEffects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen1)])
+
+        // Stale generation tick MUST be ignored
+        #expect(machine.transition(.tick(generation: gen1 + 99)) == [])
+        #expect(machine.state.remainingSeconds == 10)
+
+        // Interval update clamps remaining time and bumps generation
+        let updateEffects = machine.transition(.updateInterval(intervalSeconds: 5))
+        guard case .waiting(let gen2, 1, 2, 5, 5) = machine.state else {
+            Issue.record("Expected .waiting with updated 5s interval, got \(machine.state)")
+            return
+        }
+        #expect(gen2 != gen1)
+        #expect(updateEffects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen2)])
+
+        // Tick down 4 times -> remaining == 1, 5th tick triggers launch attempt 1
+        for expectedRemaining in [4, 3, 2, 1] {
+            #expect(machine.transition(.tick(generation: gen2)) == [])
+            #expect(machine.state.remainingSeconds == expectedRemaining)
+        }
+        let launchEffects = machine.transition(.tick(generation: gen2))
+        guard case .attempting(let launchGen1, 1, 2, 5) = machine.state else {
+            Issue.record("Expected .attempting(attempt: 1), got \(machine.state)")
+            return
+        }
+        #expect(launchEffects == [.cancelCountdownTimer, .triggerRetryLaunch(generation: launchGen1, attempt: 1)])
+
+        // Retryable failure on attempt 1 schedules attempt 2
+        let retry2Effects = machine.transition(.retryableFailureOccurred)
+        guard case .waiting(let gen3, 2, 2, 5, 5) = machine.state else {
+            Issue.record("Expected .waiting(attempt: 2), got \(machine.state)")
+            return
+        }
+        #expect(retry2Effects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen3)])
+
+        // triggerNow immediately fires attempt 2
+        let nowEffects = machine.transition(.triggerNow)
+        guard case .attempting(let launchGen2, 2, 2, 5) = machine.state else {
+            Issue.record("Expected .attempting(attempt: 2), got \(machine.state)")
+            return
+        }
+        #expect(nowEffects == [.cancelCountdownTimer, .triggerRetryLaunch(generation: launchGen2, attempt: 2)])
+
+        // Failure on attempt 2 (maxAttempts == 2) terminates cleanly in .exhausted(attempts: 2)
+        let exhaustedEffects = machine.transition(.retryableFailureOccurred)
+        #expect(machine.state == .exhausted(attempts: 2))
+        #expect(exhaustedEffects == [.cancelCountdownTimer])
+
+        // Cancel from .exhausted returns cleanly to .idle
+        #expect(machine.transition(.cancel) == [.cancelCountdownTimer])
+        #expect(machine.state == .idle)
+    }
+
+    @Test("ComputeViewModel auto-retry ('抢算力') recovers automatically from 503 GPU shortage and surfaces human-readable error without duplicate title")
+    @MainActor
+    func autoRetryRecoversFrom503ShortageAndShowsReadableError() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        await backend.setAllocateErrorQueue([.allocationCapacity503, nil])
+        let (vm, _) = makeFixture(backend: backend)
+        vm.autoRetryTickDuration = .milliseconds(5)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.setAutoRetryOnAllocationFailure(true)
+        vm.updateAutoRetryInterval(.seconds30)
+        vm.requestStartRun()
+
+        // Wait for 1st attempt to fail with 503 -> auto-retry enters .waiting
+        for _ in 0..<120 {
+            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
+               vm.autoRetryMachine.state.isWaiting
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        // Verify failure presentation shows the localized capacity reason directly (not duplicated heading)
+        let l10n = L10n(.zhHans)
+        let presentation = vm.resolvedFailureErrorPresentation(for: .allocationRefused, l10n: l10n)
+        #expect(presentation.summary == l10n.computeBackendErrorMessage(.allocationCapacity503))
+        #expect(presentation.summary != l10n.computeFailedTitle)
+        #expect(presentation.details == nil)
+        #expect(vm.sidebarBadgeTone == .amber, "Active auto-retry must surface amber status instead of red failure")
+
+        // Let the accelerated countdown trigger the 2nd attempt -> succeeds and clears auto-retry to .idle
+        for _ in 0..<300 {
+            if vm.pipelineMachine.isRunning && vm.autoRetryMachine.state == .idle {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isRunning, "2nd auto-retry attempt should allocate GPU and reach .ready")
+        #expect(vm.autoRetryMachine.state == .idle, "Successful allocation must clear auto-retry state to .idle")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Custom model add/favorite/delete persists across ComputeViewModel reload and WorkspaceModuleRegistry orders Compute before Logs")
+    @MainActor
+    func customModelFavoritesPersistenceAndSidebarOrder() async throws {
+        // 1. Sidebar module order: Compute (⌘4) before Logs (⌘5)
+        let primaryIDs = WorkspaceModuleRegistry.primaryModules.map(\.id)
+        #expect(primaryIDs == [.proxy, .antigravity, .usage, .compute, .logs])
+        let computeDesc = try #require(WorkspaceModuleRegistry.allModules.first { $0.id == .compute })
+        let logsDesc = try #require(WorkspaceModuleRegistry.allModules.first { $0.id == .logs })
+        #expect(computeDesc.shortcutKey == "4")
+        #expect(logsDesc.shortcutKey == "5")
+
+        // 2. Saved custom models & favorites round-trip via history.json
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-models-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        let (vm1, _) = makeFixture(enableIO: true, paths: paths)
+        await vm1.bootstrapIfNeeded()
+
+        // Invalid repo format must fail closed
+        #expect(vm1.addCustomModel(repoID: "not-a-valid-repo") == nil)
+        #expect(vm1.addCustomModel(repoID: "bad / repo") == nil)
+
+        // Valid custom model saves with alias and selects immediately
+        let added = try #require(
+            vm1.addCustomModel(
+                repoID: "Qwen/Qwen3-30B-A3B-GGUF",
+                displayName: "Qwen3 30B MoE",
+                recipe: .llm,
+                selectImmediately: true,
+                markFavorite: true
+            )
+        )
+        #expect(added.displayName == "Qwen3 30B MoE")
+        #expect(vm1.draftConfig.customModelRepoID == "Qwen/Qwen3-30B-A3B-GGUF")
+        #expect(vm1.currentModelSpec?.displayName == "Qwen3 30B MoE")
+        #expect(vm1.isFavoriteCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm))
+
+        // Favorite a built-in model too
+        vm1.toggleFavoriteBuiltInModel("qwen3-32b")
+        #expect(vm1.isFavoriteBuiltInModel("qwen3-32b"))
+
+        // Auto-retry preferences also persist
+        vm1.setAutoRetryOnAllocationFailure(true)
+        vm1.updateAutoRetryInterval(.minutes2)
+
+        await vm1.flushPersistenceForTesting()
+
+        // Reload in a fresh ComputeViewModel pointing to the same isolated AppSupportPaths
+        let (vm2, _) = makeFixture(enableIO: true, paths: paths)
+        await vm2.bootstrapIfNeeded()
+
+        #expect(vm2.savedCustomModels(for: .llm).count == 1)
+        #expect(vm2.savedCustomModels(for: .llm).first?.repoID == "Qwen/Qwen3-30B-A3B-GGUF")
+        #expect(vm2.savedCustomModels(for: .llm).first?.displayName == "Qwen3 30B MoE")
+        #expect(vm2.isFavoriteCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm))
+        #expect(vm2.isFavoriteBuiltInModel("qwen3-32b"))
+        #expect(vm2.autoRetryOnAllocationFailure == true)
+        #expect(vm2.autoRetryInterval == .minutes2)
+
+        // Removing active custom model clears favorite and falls back cleanly to built-in modelID
+        vm2.removeCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm)
+        #expect(vm2.savedCustomModels(for: .llm).isEmpty)
+        #expect(!vm2.isFavoriteCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm))
+        #expect(vm2.draftConfig.customModelRepoID == nil)
     }
 }

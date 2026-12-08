@@ -171,6 +171,8 @@ private struct ComputeGPUOptionRow: View {
     let onSelect: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         gpu: ColabAccelerator,
@@ -217,10 +219,16 @@ private struct ComputeGPUOptionRow: View {
                 (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
                 in: shape
             )
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 
@@ -270,7 +278,22 @@ private struct ComputeDrivePopoverView: View {
     }
 }
 
-// MARK: - 3. Model & Quantization Popover
+// MARK: - 3. Model & Quantization Popover (Favorites + Custom Models + Live HF Search)
+
+private struct ComputeModelPopoverRowItem: Identifiable, Sendable, Equatable {
+    enum Kind: Sendable, Equatable {
+        case builtIn(ComputeModelSpec)
+        case custom(ComputeCustomModelEntry)
+    }
+
+    let id: String
+    let kind: Kind
+    let title: String
+    let subtitle: String?
+    let tokenBadge: String?
+    let isSelected: Bool
+    let isFavorite: Bool
+}
 
 private struct ComputeModelPopoverView: View {
     @Bindable var viewModel: ComputeViewModel
@@ -278,43 +301,175 @@ private struct ComputeModelPopoverView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var searchText = ""
     @State private var localQuantization: QuantizationPreset = .auto
+    @State private var isAddCustomExpanded = false
+    @State private var customRepoDraft = ""
+    @State private var customAliasDraft = ""
+    @State private var showCustomRepoValidationError = false
 
     var body: some View {
         let isDark = colorScheme == .dark
         let accentColor = theme.accent
         let recipe = viewModel.draftConfig.recipe
-        let allModels = ComputeModelCatalog.models(for: recipe)
+        let allBuiltInModels = ComputeModelCatalog.models(for: recipe)
+        let savedCustoms = viewModel.savedCustomModels(for: recipe)
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredModels = query.isEmpty
-            ? allModels
-            : allModels.filter {
-                $0.displayName.localizedCaseInsensitiveContains(query)
-                    || ($0.hfRepoID?.localizedCaseInsensitiveContains(query) == true)
-            }
         let activeModelID = viewModel.draftConfig.modelID
         let activeCustomRepo = viewModel.draftConfig.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCustomRepo = activeCustomRepo.map { !$0.isEmpty } ?? false
-        let isValidCustomQuery = isValidHFRepoInput(query)
+        let isValidCustomQuery = ComputeCustomModelEntry.normalizedRepoID(query) != nil
+        let queryAlreadySaved = isValidCustomQuery && savedCustoms.contains { $0.repoID == query }
         let blankName = l10n.computeBlankNotebookName
         let tokenBadgeLabel = l10n.computePopRequiresTokenBadge
-        let onSelectModel: @MainActor @Sendable (ComputeModelSpec) -> Void = { [viewModel] model in
-            viewModel.selectBuiltInModel(model)
+
+        let matchesQuery: (String, String?) -> Bool = { title, subtitle in
+            guard !query.isEmpty else { return true }
+            if title.localizedCaseInsensitiveContains(query) { return true }
+            if let subtitle, subtitle.localizedCaseInsensitiveContains(query) { return true }
+            return false
+        }
+
+        let builtInItems: [ComputeModelPopoverRowItem] = allBuiltInModels.compactMap { model in
+            let title = model.id == "nb-blank" ? blankName : model.displayName
+            guard matchesQuery(title, model.hfRepoID) else { return nil }
+            return ComputeModelPopoverRowItem(
+                id: "builtin:\(model.id)",
+                kind: .builtIn(model),
+                title: title,
+                subtitle: nil,
+                tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil,
+                isSelected: !hasCustomRepo && activeModelID == model.id,
+                isFavorite: viewModel.isFavoriteBuiltInModel(model.id)
+            )
+        }
+
+        let customItems: [ComputeModelPopoverRowItem] = savedCustoms.compactMap { entry in
+            guard matchesQuery(entry.displayName, entry.repoID) else { return nil }
+            let subtitle: String? = entry.displayName == entry.repoID ? nil : entry.repoID
+            return ComputeModelPopoverRowItem(
+                id: "custom:\(entry.id)",
+                kind: .custom(entry),
+                title: entry.displayName,
+                subtitle: subtitle,
+                tokenBadge: nil,
+                isSelected: hasCustomRepo && activeCustomRepo == entry.repoID,
+                isFavorite: viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe)
+            )
+        }
+
+        // Partition into 3 non-overlapping groups: Favorites (custom first, then built-in) -> My Custom -> Built-in Presets
+        let favoriteItems = customItems.filter(\.isFavorite) + builtInItems.filter(\.isFavorite)
+        let nonFavoriteCustomItems = customItems.filter { !$0.isFavorite }
+        let nonFavoriteBuiltInItems = builtInItems.filter { !$0.isFavorite }
+        let hasAnyLocalMatch = !favoriteItems.isEmpty || !nonFavoriteCustomItems.isEmpty || !nonFavoriteBuiltInItems.isEmpty
+
+        let onSelectItem: @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void = { [viewModel] item in
+            switch item.kind {
+            case .builtIn(let model):
+                viewModel.selectBuiltInModel(model)
+            case .custom(let entry):
+                viewModel.selectCustomModelRepo(entry.repoID)
+            }
             if recipe != .llm {
                 viewModel.sendUXEvent(.closePopover)
             }
         }
+        let onToggleFavorite: @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void = { [viewModel] item in
+            HimalayaHaptics.tap()
+            switch item.kind {
+            case .builtIn(let model):
+                viewModel.toggleFavoriteBuiltInModel(model.id)
+            case .custom(let entry):
+                viewModel.toggleFavoriteCustomModel(repoID: entry.repoID, displayName: entry.displayName, recipe: entry.recipe)
+            }
+        }
+        let onDeleteCustom: @MainActor @Sendable (ComputeCustomModelEntry) -> Void = { [viewModel] entry in
+            HimalayaHaptics.tap()
+            viewModel.removeCustomModel(repoID: entry.repoID, recipe: entry.recipe)
+        }
         let applyCustomRepo: @MainActor @Sendable (String) -> Void = { [viewModel] repo in
-            viewModel.selectCustomModelRepo(repo)
-            viewModel.sendUXEvent(.closePopover)
+            _ = viewModel.addCustomModel(repoID: repo, displayName: nil, recipe: recipe, selectImmediately: true)
+            if recipe != .llm {
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+        let toggleFavoriteHFResult: @MainActor @Sendable (String) -> Void = { [viewModel] repo in
+            HimalayaHaptics.tap()
+            viewModel.toggleFavoriteCustomModel(repoID: repo, displayName: nil, recipe: recipe)
         }
 
         VStack(alignment: .leading, spacing: 8) {
-            Text(l10n.computePopModelTitle)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .padding(.horizontal, 4)
+            HStack(spacing: 8) {
+                Text(l10n.computePopModelTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+
+                Spacer(minLength: 4)
+
+                if recipe != .notebook {
+                    ComputeCompactHeaderPillButton(
+                        title: l10n.computePopModelAddCustomAction,
+                        systemImage: isAddCustomExpanded ? "chevron.up" : "plus",
+                        isActive: isAddCustomExpanded,
+                        isDark: isDark,
+                        accent: accentColor
+                    ) {
+                        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                            isAddCustomExpanded.toggle()
+                            showCustomRepoValidationError = false
+                            if isAddCustomExpanded && customRepoDraft.isEmpty && isValidCustomQuery {
+                                customRepoDraft = query
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if isAddCustomExpanded && recipe != .notebook {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(l10n.computePopModelRepoPlaceholder, text: $customRepoDraft)
+                        .himalayaInputChrome(isError: showCustomRepoValidationError)
+                        .accessibilityLabel(l10n.computePopModelRepoPlaceholder)
+                        .onChange(of: customRepoDraft) { _, _ in
+                            if showCustomRepoValidationError {
+                                showCustomRepoValidationError = false
+                            }
+                        }
+                        .onSubmit {
+                            submitCustomModelDraft(recipe: recipe)
+                        }
+
+                    TextField(l10n.computePopModelAliasPlaceholder, text: $customAliasDraft)
+                        .himalayaInputChrome()
+                        .accessibilityLabel(l10n.computePopModelAliasPlaceholder)
+                        .onSubmit {
+                            submitCustomModelDraft(recipe: recipe)
+                        }
+
+                    if showCustomRepoValidationError {
+                        Text(l10n.computePopModelInvalidRepoHint)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(HimalayaColor.statusRed(isDark))
+                            .padding(.horizontal, 2)
+                    }
+
+                    HimalayaPrimaryButton(
+                        l10n.computePopModelAddAndUse,
+                        systemImage: "plus.circle.fill",
+                        fullWidth: true
+                    ) {
+                        submitCustomModelDraft(recipe: recipe)
+                    }
+                }
+                .padding(8)
+                .background(
+                    HimalayaColor.segmentedTrack(isDark).opacity(isDark ? 0.50 : 0.45),
+                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                )
+            }
 
             if recipe != .notebook {
                 TextField(l10n.computePopModelSearchPlaceholder, text: $searchText)
@@ -323,9 +478,12 @@ private struct ComputeModelPopoverView: View {
                     .onSubmit {
                         if isValidCustomQuery {
                             applyCustomRepo(query)
-                        } else if filteredModels.count == 1, let onlyMatch = filteredModels.first {
-                            onSelectModel(onlyMatch)
-                        } else if filteredModels.isEmpty,
+                            searchText = ""
+                        } else if (favoriteItems.count + nonFavoriteCustomItems.count + nonFavoriteBuiltInItems.count) == 1,
+                                  let onlyMatch = (favoriteItems + nonFavoriteCustomItems + nonFavoriteBuiltInItems).first
+                        {
+                            onSelectItem(onlyMatch)
+                        } else if !hasAnyLocalMatch,
                                   viewModel.hfSearchResults.count == 1,
                                   let onlyHFMatch = viewModel.hfSearchResults.first
                         {
@@ -334,7 +492,11 @@ private struct ComputeModelPopoverView: View {
                     }
             }
 
-            if let activeCustomRepo, !activeCustomRepo.isEmpty {
+            // Show active custom repo notice only if it's somehow not in savedCustoms yet (legacy draft)
+            if let activeCustomRepo,
+               !activeCustomRepo.isEmpty,
+               !savedCustoms.contains(where: { $0.repoID == activeCustomRepo })
+            {
                 HStack(spacing: 6) {
                     HimalayaIcon("checkmark.circle.fill", size: 11)
                         .foregroundStyle(accentColor)
@@ -344,125 +506,179 @@ private struct ComputeModelPopoverView: View {
                         .foregroundStyle(HimalayaColor.textSecondary(isDark))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    ComputeRowMiniIconButton(
+                        systemImage: "star",
+                        helpText: l10n.computePopModelSaveFavoriteHelp,
+                        tint: HimalayaColor.textTertiary(isDark),
+                        isDark: isDark
+                    ) {
+                        toggleFavoriteHFResult(activeCustomRepo)
+                    }
                 }
                 .padding(.horizontal, 6)
             }
 
-            if !filteredModels.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(filteredModels) { @Sendable model in
-                        ComputeModelOptionRow(
-                            model: model,
-                            displayTitle: model.id == "nb-blank" ? blankName : model.displayName,
-                            tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil,
-                            isSelected: !hasCustomRepo && activeModelID == model.id,
+            HimalayaScrollView(.vertical, indicators: .overlay) {
+                VStack(alignment: .leading, spacing: 8) {
+                    if !favoriteItems.isEmpty {
+                        modelSectionBlock(
+                            title: l10n.computePopModelSectionFavorites,
+                            items: favoriteItems,
                             isDark: isDark,
-                            accent: accentColor
+                            accent: accentColor,
+                            onSelect: onSelectItem,
+                            onToggleFavorite: onToggleFavorite,
+                            onDeleteCustom: onDeleteCustom
+                        )
+                    }
+
+                    if !nonFavoriteCustomItems.isEmpty {
+                        modelSectionBlock(
+                            title: l10n.computePopModelSectionCustom,
+                            items: nonFavoriteCustomItems,
+                            isDark: isDark,
+                            accent: accentColor,
+                            onSelect: onSelectItem,
+                            onToggleFavorite: onToggleFavorite,
+                            onDeleteCustom: onDeleteCustom
+                        )
+                    }
+
+                    if !nonFavoriteBuiltInItems.isEmpty {
+                        modelSectionBlock(
+                            title: (!favoriteItems.isEmpty || !nonFavoriteCustomItems.isEmpty)
+                                ? l10n.computePopModelSectionRecommended
+                                : nil,
+                            items: nonFavoriteBuiltInItems,
+                            isDark: isDark,
+                            accent: accentColor,
+                            onSelect: onSelectItem,
+                            onToggleFavorite: onToggleFavorite,
+                            onDeleteCustom: onDeleteCustom
+                        )
+                    }
+
+                    if isValidCustomQuery && !queryAlreadySaved {
+                        HimalayaSecondaryButton(
+                            l10n.computePopModelAddAndUse,
+                            systemImage: "plus.circle",
+                            fullWidth: true
                         ) {
-                            onSelectModel(model)
+                            applyCustomRepo(query)
+                            searchText = ""
                         }
-                    }
-                }
-            }
+                        .keyboardShortcut(.defaultAction)
+                    } else if recipe == .llm && query.count >= 2 && !isValidCustomQuery {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if hasAnyLocalMatch {
+                                HimalayaRowDivider()
+                            }
+                            HStack(spacing: 6) {
+                                Text(l10n.computePopModelLiveHFSectionTitle)
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                if viewModel.isSearchingHFModels {
+                                    LeadingIndicatorSlot(
+                                        idleContent: .none,
+                                        isLoading: true,
+                                        isConfirmed: false,
+                                        checkmarkColor: HimalayaColor.statusGreen(isDark),
+                                        spinnerTint: accentColor
+                                    )
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .padding(.horizontal, 4)
 
-            if isValidCustomQuery {
-                HimalayaSecondaryButton(l10n.computePopCustomRepoApply, systemImage: "square.and.arrow.down", fullWidth: true) {
-                    applyCustomRepo(query)
-                }
-                .keyboardShortcut(.defaultAction)
-            } else if recipe == .llm && query.count >= 2 {
-                VStack(alignment: .leading, spacing: 6) {
-                    if !filteredModels.isEmpty {
-                        HimalayaRowDivider()
-                    }
-                    HStack(spacing: 6) {
-                        Text(l10n.computePopModelLiveHFSectionTitle)
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        if viewModel.isSearchingHFModels {
-                            LeadingIndicatorSlot(
-                                idleContent: .none,
-                                isLoading: true,
-                                isConfirmed: false,
-                                checkmarkColor: HimalayaColor.statusGreen(isDark),
-                                spinnerTint: accentColor
-                            )
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 4)
+                            if !viewModel.hfSearchResults.isEmpty {
+                                let hfResults = viewModel.hfSearchResults
+                                let favoriteHFRepoIDs = Set(
+                                    hfResults
+                                        .map(\.repoID)
+                                        .filter { viewModel.isFavoriteCustomModel(repoID: $0, recipe: recipe) }
+                                )
+                                let unfavHelpLabel = l10n.computePopModelUnfavoriteHelp
+                                let saveFavHelpLabel = l10n.computePopModelSaveFavoriteHelp
+                                VStack(alignment: .leading, spacing: 2) {
+                                    ForEach(hfResults) { @Sendable item in
+                                        let isFav = favoriteHFRepoIDs.contains(item.repoID)
+                                        ComputeHFSearchResultRow(
+                                            item: item,
+                                            isSelected: activeCustomRepo == item.repoID,
+                                            isFavorite: isFav,
+                                            tokenBadge: item.isGated ? tokenBadgeLabel : nil,
+                                            downloadsLabel: Self.formatCompactDownloads(item.downloads),
+                                            favoriteHelp: isFav ? unfavHelpLabel : saveFavHelpLabel,
+                                            isDark: isDark,
+                                            accent: accentColor,
+                                            onSelect: {
+                                                applyCustomRepo(item.repoID)
+                                            },
+                                            onToggleFavorite: {
+                                                toggleFavoriteHFResult(item.repoID)
+                                            }
+                                        )
+                                    }
+                                }
+                            } else if viewModel.isSearchingHFModels {
+                                Text(l10n.computePopModelSearchingHF)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                    .padding(.horizontal, 4)
+                            } else {
+                                if let searchError = viewModel.hfSearchError {
+                                    Text(searchError)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, 4)
+                                } else if !hasAnyLocalMatch {
+                                    Text(l10n.computePopModelCustomGuide)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .padding(.horizontal, 4)
+                                } else {
+                                    Text(l10n.computePopModelHFSearchNoResults)
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                        .padding(.horizontal, 4)
+                                }
 
-                    if !viewModel.hfSearchResults.isEmpty {
-                        let hfResults = viewModel.hfSearchResults
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(hfResults) { @Sendable item in
-                                ComputeHFSearchResultRow(
-                                    item: item,
-                                    isSelected: activeCustomRepo == item.repoID,
-                                    tokenBadge: item.isGated ? tokenBadgeLabel : nil,
-                                    downloadsLabel: Self.formatCompactDownloads(item.downloads),
-                                    isDark: isDark,
-                                    accent: accentColor
+                                HimalayaSecondaryButton(
+                                    l10n.computePopModelSearchOnHF,
+                                    systemImage: "arrow.up.right.square",
+                                    fullWidth: true
                                 ) {
-                                    applyCustomRepo(item.repoID)
+                                    if let url = huggingFaceGGUFSearchURL(query: query) {
+                                        NSWorkspace.shared.open(url)
+                                    }
                                 }
                             }
                         }
-                    } else if viewModel.isSearchingHFModels {
-                        Text(l10n.computePopModelSearchingHF)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                            .padding(.horizontal, 4)
-                    } else {
-                        if let searchError = viewModel.hfSearchError {
-                            Text(searchError)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                                .fixedSize(horizontal: false, vertical: true)
-                                .padding(.horizontal, 4)
-                        } else if filteredModels.isEmpty {
+                    } else if !query.isEmpty && !hasAnyLocalMatch && recipe != .notebook {
+                        VStack(alignment: .leading, spacing: 8) {
                             Text(l10n.computePopModelCustomGuide)
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
                                 .fixedSize(horizontal: false, vertical: true)
                                 .padding(.horizontal, 4)
-                        } else {
-                            Text(l10n.computePopModelHFSearchNoResults)
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .padding(.horizontal, 4)
-                        }
 
-                        HimalayaSecondaryButton(
-                            l10n.computePopModelSearchOnHF,
-                            systemImage: "arrow.up.right.square",
-                            fullWidth: true
-                        ) {
-                            if let url = huggingFaceGGUFSearchURL(query: query) {
-                                NSWorkspace.shared.open(url)
+                            HimalayaSecondaryButton(
+                                l10n.computePopModelSearchOnHF,
+                                systemImage: "arrow.up.right.square",
+                                fullWidth: true
+                            ) {
+                                if let url = huggingFaceGGUFSearchURL(query: query) {
+                                    NSWorkspace.shared.open(url)
+                                }
                             }
                         }
                     }
                 }
-            } else if !query.isEmpty && filteredModels.isEmpty && recipe != .notebook {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text(l10n.computePopModelCustomGuide)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 4)
-
-                    HimalayaSecondaryButton(
-                        l10n.computePopModelSearchOnHF,
-                        systemImage: "arrow.up.right.square",
-                        fullWidth: true
-                    ) {
-                        if let url = huggingFaceGGUFSearchURL(query: query) {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                }
             }
+            .frame(maxHeight: 280)
 
             if recipe == .llm {
                 HimalayaRowDivider()
@@ -495,7 +711,7 @@ private struct ComputeModelPopoverView: View {
             }
         }
         .padding(10)
-        .frame(width: 296)
+        .frame(width: 360)
         .onAppear {
             localQuantization = viewModel.draftConfig.quantization
         }
@@ -505,7 +721,7 @@ private struct ComputeModelPopoverView: View {
         .onChange(of: searchText) { _, next in
             if viewModel.draftConfig.recipe == .llm {
                 let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
-                if isValidHFRepoInput(trimmed) {
+                if ComputeCustomModelEntry.normalizedRepoID(trimmed) != nil {
                     viewModel.clearHFModelSearch()
                 } else {
                     viewModel.updateHFModelSearchQuery(trimmed)
@@ -526,6 +742,79 @@ private struct ComputeModelPopoverView: View {
         }
     }
 
+    @ViewBuilder
+    private func modelSectionBlock(
+        title: String?,
+        items: [ComputeModelPopoverRowItem],
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void,
+        onToggleFavorite: @escaping @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void,
+        onDeleteCustom: @escaping @MainActor @Sendable (ComputeCustomModelEntry) -> Void
+    ) -> some View {
+        let favHelp = l10n.computePopModelFavoriteHelp
+        let unfavHelp = l10n.computePopModelUnfavoriteHelp
+        let deleteHelp = l10n.computePopModelDeleteCustomHelp
+        let showStar = viewModel.draftConfig.recipe != .notebook
+
+        VStack(alignment: .leading, spacing: 3) {
+            if let title {
+                Text(title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .padding(.horizontal, 6)
+            }
+            ForEach(items) { @Sendable item in
+                let deleteAction: (@MainActor @Sendable () -> Void)? = {
+                    if case .custom(let entry) = item.kind {
+                        return { @MainActor @Sendable in onDeleteCustom(entry) }
+                    }
+                    return nil
+                }()
+                ComputeModelOptionRow(
+                    title: item.title,
+                    subtitle: item.subtitle,
+                    tokenBadge: item.tokenBadge,
+                    isSelected: item.isSelected,
+                    isFavorite: item.isFavorite,
+                    showsFavoriteButton: showStar,
+                    canDelete: deleteAction != nil,
+                    favoriteHelpText: item.isFavorite ? unfavHelp : favHelp,
+                    deleteHelpText: deleteHelp,
+                    isDark: isDark,
+                    accent: accent,
+                    onSelect: { @MainActor @Sendable in onSelect(item) },
+                    onToggleFavorite: { @MainActor @Sendable in onToggleFavorite(item) },
+                    onDelete: deleteAction
+                )
+            }
+        }
+    }
+
+    private func submitCustomModelDraft(recipe: ComputeRecipe) {
+        let trimmedRepo = customRepoDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ComputeCustomModelEntry.normalizedRepoID(trimmedRepo) != nil else {
+            showCustomRepoValidationError = true
+            return
+        }
+        let alias = customAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        _ = viewModel.addCustomModel(
+            repoID: trimmedRepo,
+            displayName: alias.isEmpty ? nil : alias,
+            recipe: recipe,
+            selectImmediately: true
+        )
+        customRepoDraft = ""
+        customAliasDraft = ""
+        showCustomRepoValidationError = false
+        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+            isAddCustomExpanded = false
+        }
+        if recipe != .llm {
+            viewModel.sendUXEvent(.closePopover)
+        }
+    }
+
     nonisolated private static func formatCompactDownloads(_ count: Int) -> String {
         if count >= 1_000_000 {
             return String(format: "%.1fM", Double(count) / 1_000_000.0)
@@ -534,14 +823,6 @@ private struct ComputeModelPopoverView: View {
             return String(format: "%.1fk", Double(count) / 1_000.0)
         }
         return "\(max(0, count))"
-    }
-
-    private func isValidHFRepoInput(_ raw: String) -> Bool {
-        let parts = raw.split(separator: "/", omittingEmptySubsequences: false)
-        return parts.count == 2
-            && !parts[0].isEmpty
-            && !parts[1].isEmpty
-            && !raw.contains(where: \.isWhitespace)
     }
 
     private func huggingFaceGGUFSearchURL(query: String) -> URL? {
@@ -558,144 +839,325 @@ private struct ComputeModelPopoverView: View {
     }
 }
 
-private struct ComputeHFSearchResultRow: View {
-    let item: ComputeHFModelSearchItem
-    let isSelected: Bool
-    let tokenBadge: String?
-    let downloadsLabel: String
+private struct ComputeCompactHeaderPillButton: View {
+    let title: String
+    let systemImage: String
+    let isActive: Bool
     let isDark: Bool
     let accent: Color
-    let onSelect: @MainActor @Sendable () -> Void
+    let action: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
-
-    nonisolated init(
-        item: ComputeHFModelSearchItem,
-        isSelected: Bool,
-        tokenBadge: String?,
-        downloadsLabel: String,
-        isDark: Bool,
-        accent: Color,
-        onSelect: @escaping @MainActor @Sendable () -> Void
-    ) {
-        self.item = item
-        self.isSelected = isSelected
-        self.tokenBadge = tokenBadge
-        self.downloadsLabel = downloadsLabel
-        self.isDark = isDark
-        self.accent = accent
-        self.onSelect = onSelect
-    }
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        Button(action: onSelect) {
-            HStack(spacing: 6) {
-                HimalayaIcon("checkmark", size: 11)
-                    .foregroundStyle(accent)
-                    .opacity(isSelected ? 1 : 0)
-                    .frame(width: 14)
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                HimalayaIcon(systemImage, size: 10)
                     .accessibilityHidden(true)
-
-                Text(item.repoID)
-                    .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
-                    .truncationMode(.middle)
-
-                Spacer(minLength: 4)
-
-                if let tokenBadge {
-                    Text(tokenBadge)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
-                }
-
-                Text(downloadsLabel)
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
             }
+            .foregroundStyle(isActive ? accent : HimalayaColor.textSecondary(isDark))
             .padding(.horizontal, 8)
-            .frame(minHeight: 32)
+            .frame(height: 24)
             .background(
-                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+                isActive
+                    ? accent.opacity(isDark ? 0.18 : 0.12)
+                    : (isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear),
                 in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        isActive ? accent.opacity(0.35) : HimalayaColor.borderSubtle(isDark),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(title)
+        .accessibilityLabel(title)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+private struct ComputeRowMiniIconButton: View {
+    let systemImage: String
+    let helpText: String
+    let tint: Color
+    let isDark: Bool
+    let action: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button(action: action) {
+            HimalayaIcon(systemImage, size: 12)
+                .foregroundStyle(tint)
+                .frame(width: 24, height: 24)
+                .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+private struct ComputeHFSearchResultRow: View {
+    let item: ComputeHFModelSearchItem
+    let isSelected: Bool
+    let isFavorite: Bool
+    let tokenBadge: String?
+    let downloadsLabel: String
+    let favoriteHelp: String
+    let isDark: Bool
+    let accent: Color
+    let onSelect: @MainActor @Sendable () -> Void
+    let onToggleFavorite: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    nonisolated init(
+        item: ComputeHFModelSearchItem,
+        isSelected: Bool,
+        isFavorite: Bool,
+        tokenBadge: String?,
+        downloadsLabel: String,
+        favoriteHelp: String,
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable () -> Void,
+        onToggleFavorite: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.item = item
+        self.isSelected = isSelected
+        self.isFavorite = isFavorite
+        self.tokenBadge = tokenBadge
+        self.downloadsLabel = downloadsLabel
+        self.favoriteHelp = favoriteHelp
+        self.isDark = isDark
+        self.accent = accent
+        self.onSelect = onSelect
+        self.onToggleFavorite = onToggleFavorite
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    HimalayaIcon("checkmark", size: 11)
+                        .foregroundStyle(accent)
+                        .opacity(isSelected ? 1 : 0)
+                        .frame(width: 14)
+                        .accessibilityHidden(true)
+
+                    Text(item.repoID)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 4)
+
+                    if let tokenBadge {
+                        Text(tokenBadge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
+                    }
+
+                    Text(downloadsLabel)
+                        .font(.system(size: 11))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
+                .frame(minHeight: 32)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .focused($isFocused)
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
+
+            ComputeRowMiniIconButton(
+                systemImage: isFavorite ? "star.fill" : "star",
+                helpText: favoriteHelp,
+                tint: isFavorite ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark),
+                isDark: isDark,
+                action: onToggleFavorite
+            )
+            .padding(.trailing, 4)
+        }
+        .background(
+            (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+            in: shape
+        )
+        .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
         .onHover { isHovered = $0 }
     }
 }
 
 private struct ComputeModelOptionRow: View {
-    let model: ComputeModelSpec
-    let displayTitle: String
+    let title: String
+    let subtitle: String?
     let tokenBadge: String?
     let isSelected: Bool
+    let isFavorite: Bool
+    let showsFavoriteButton: Bool
+    let canDelete: Bool
+    let favoriteHelpText: String
+    let deleteHelpText: String
     let isDark: Bool
     let accent: Color
     let onSelect: @MainActor @Sendable () -> Void
+    let onToggleFavorite: @MainActor @Sendable () -> Void
+    let onDelete: (@MainActor @Sendable () -> Void)?
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
-        model: ComputeModelSpec,
-        displayTitle: String,
+        title: String,
+        subtitle: String?,
         tokenBadge: String?,
         isSelected: Bool,
+        isFavorite: Bool,
+        showsFavoriteButton: Bool,
+        canDelete: Bool,
+        favoriteHelpText: String,
+        deleteHelpText: String,
         isDark: Bool,
         accent: Color,
-        onSelect: @escaping @MainActor @Sendable () -> Void
+        onSelect: @escaping @MainActor @Sendable () -> Void,
+        onToggleFavorite: @escaping @MainActor @Sendable () -> Void,
+        onDelete: (@MainActor @Sendable () -> Void)?
     ) {
-        self.model = model
-        self.displayTitle = displayTitle
+        self.title = title
+        self.subtitle = subtitle
         self.tokenBadge = tokenBadge
         self.isSelected = isSelected
+        self.isFavorite = isFavorite
+        self.showsFavoriteButton = showsFavoriteButton
+        self.canDelete = canDelete
+        self.favoriteHelpText = favoriteHelpText
+        self.deleteHelpText = deleteHelpText
         self.isDark = isDark
         self.accent = accent
         self.onSelect = onSelect
+        self.onToggleFavorite = onToggleFavorite
+        self.onDelete = onDelete
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        Button(action: onSelect) {
-            HStack(spacing: 8) {
-                HimalayaIcon("checkmark", size: 11)
-                    .foregroundStyle(accent)
-                    .opacity(isSelected ? 1 : 0)
-                    .frame(width: 14)
-                    .accessibilityHidden(true)
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    HimalayaIcon("checkmark", size: 11)
+                        .foregroundStyle(accent)
+                        .opacity(isSelected ? 1 : 0)
+                        .frame(width: 14)
+                        .accessibilityHidden(true)
 
-                Text(displayTitle)
-                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(title)
+                            .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
 
-                Spacer()
+                        if let subtitle, !subtitle.isEmpty {
+                            Text(subtitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
 
-                if let tokenBadge {
-                    Text(tokenBadge)
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
+                    Spacer(minLength: 4)
+
+                    if let tokenBadge {
+                        Text(tokenBadge)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
+                    }
                 }
+                .padding(.leading, 8)
+                .padding(.trailing, 4)
+                .padding(.vertical, subtitle == nil ? 0 : 4)
+                .frame(minHeight: 34)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 34)
-            .background(
-                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
-                in: shape
-            )
-            .contentShape(Rectangle())
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .focused($isFocused)
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
+
+            if showsFavoriteButton {
+                ComputeRowMiniIconButton(
+                    systemImage: isFavorite ? "star.fill" : "star",
+                    helpText: favoriteHelpText,
+                    tint: isFavorite ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark),
+                    isDark: isDark,
+                    action: onToggleFavorite
+                )
+            }
+
+            if canDelete, let onDelete {
+                ComputeRowMiniIconButton(
+                    systemImage: "trash",
+                    helpText: deleteHelpText,
+                    tint: HimalayaColor.textTertiary(isDark),
+                    isDark: isDark,
+                    action: onDelete
+                )
+            }
         }
-        .buttonStyle(.plain)
+        .padding(.trailing, (showsFavoriteButton || canDelete) ? 4 : 0)
+        .background(
+            (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+            in: shape
+        )
+        .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
         .onHover { isHovered = $0 }
     }
 }
@@ -1163,6 +1625,8 @@ private struct ComputeCodingAgentPopoverRow: View {
     let onToggle: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         agent: CodingAgentKind,
@@ -1215,10 +1679,16 @@ private struct ComputeCodingAgentPopoverRow: View {
             .padding(.horizontal, 8)
             .frame(minHeight: 34)
             .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 
@@ -1233,6 +1703,8 @@ private struct ComputeChoiceOptionRow: View {
     let onSelect: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         title: String,
@@ -1278,10 +1750,16 @@ private struct ComputeChoiceOptionRow: View {
                 (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
                 in: shape
             )
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 
@@ -1299,6 +1777,8 @@ private struct ComputeSimpleChoiceRow: View {
     let onSelect: @MainActor @Sendable () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         label: String,
@@ -1336,9 +1816,15 @@ private struct ComputeSimpleChoiceRow: View {
                 (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
                 in: shape
             )
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
         .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }

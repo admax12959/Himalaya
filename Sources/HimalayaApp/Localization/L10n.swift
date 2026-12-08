@@ -1546,6 +1546,8 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Diagnostics", zhHans: "环境检测", zhHant: "環境檢測", ja: "診断", de: "Diagnose")
         case .antigravity:
             return "Antigravity"
+        case .compute:
+            return t(en: "Cloud Compute", zhHans: "云算力", zhHant: "雲算力", ja: "クラウド計算", de: "Cloud-Rechenleistung")
         case .storage:
             return t(en: "Storage", zhHans: "存储", zhHant: "儲存", ja: "ストレージ", de: "Speicher")
         case .system:
@@ -5320,13 +5322,25 @@ public struct L10n: Sendable, Equatable {
     public var computePopDriveMountSub: String { t(en: "Authorize once per new machine; caches weights and saves outputs", zhHans: "每台新机器启动时授权一次，可缓存模型并保存产物", zhHant: "每台新機器啟動時授權一次，可快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Ergebnisse") }
     public var computePopDriveSkipSub: String { t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren") }
     public var computePopModelTitle: String { t(en: "Model & Precision", zhHans: "模型与精度", zhHant: "模型與精度", ja: "モデルと量子化", de: "Modell & Präzision") }
-    public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo (e.g. bartowski/Qwen2.5-14B-Instruct-GGUF)", zhHans: "搜索内置模型或输入 HF GGUF 仓库（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", zhHant: "搜尋內建模型或輸入 HF GGUF 儲存庫（如 bartowski/Qwen2.5-14B-Instruct-GGUF）", ja: "内蔵モデル検索または HF GGUF リポジトリ入力（例: bartowski/Qwen2.5-14B-Instruct-GGUF）", de: "Modelle suchen oder HF-GGUF-Repo eingeben (z. B. bartowski/Qwen2.5-14B-Instruct-GGUF)") }
-    public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to use any custom Hugging Face GGUF model.", zhHans: "未匹配内置模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车即可使用任意自定义 GGUF 模型。", zhHant: "未符合內建模型。直接輸入「組織/儲存庫名稱」（如 Qwen/Qwen3-32B-GGUF）並按 Enter 即可使用任意自訂 GGUF 模型。", ja: "一致する内蔵モデルがありません。org/repo（例: Qwen/Qwen3-32B-GGUF）を入力して Enter で任意の GGUF モデルを使用できます。", de: "Kein integrierter Treffer. Geben Sie org/repo (z. B. Qwen/Qwen3-32B-GGUF) ein und drücken Sie Enter für jedes GGUF-Modell.") }
+    public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo", zhHans: "搜索模型或输入 org/repo", zhHant: "搜尋模型或輸入 org/repo", ja: "モデル検索または org/repo を入力", de: "Modelle suchen oder org/repo eingeben") }
+    public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to save and use any Hugging Face model.", zhHans: "未匹配到模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车，将自动保存并使用。", zhHant: "未匹配到模型。直接輸入「組織/儲存庫名」（如 Qwen/Qwen3-32B-GGUF）並按 Enter，將自動儲存並使用。", ja: "一致するモデルがありません。「組織/リポジトリ名」を入力して Enter で保存・適用できます。", de: "Kein Treffer. Geben Sie org/repo ein und drücken Sie Enter zum Speichern und Verwenden.") }
     public var computePopModelSearchOnHF: String { t(en: "Browse GGUF Models on Hugging Face", zhHans: "去 Hugging Face 搜索 GGUF 模型", zhHant: "前往 Hugging Face 搜尋 GGUF 模型", ja: "Hugging Face で GGUF モデルを探す", de: "GGUF-Modelle auf Hugging Face suchen") }
     public var computePopModelCurrentCustom: String { t(en: "Custom Repo", zhHans: "自定义仓库", zhHant: "自訂儲存庫", ja: "カスタムリポジトリ", de: "Eigenes Repo") }
     public var computePopModelLiveHFSectionTitle: String { t(en: "Hugging Face GGUF", zhHans: "Hugging Face 实时搜索", zhHant: "Hugging Face 即時搜尋", ja: "Hugging Face GGUF 検索", de: "Hugging Face GGUF") }
     public var computePopModelSearchingHF: String { t(en: "Searching Hugging Face…", zhHans: "正在搜索 Hugging Face…", zhHant: "正在搜尋 Hugging Face…", ja: "Hugging Face を検索中…", de: "Durchsuche Hugging Face…") }
     public var computePopModelHFSearchNoResults: String { t(en: "No matching GGUF repos found", zhHans: "未找到匹配的 GGUF 仓库", zhHant: "找不到符合的 GGUF 儲存庫", ja: "一致する GGUF リポジトリが見つかりません", de: "Keine passenden GGUF-Repos gefunden") }
+    public var computePopModelAddCustomAction: String { t(en: "Add Custom", zhHans: "自定义添加", zhHant: "自訂新增", ja: "カスタム追加", de: "Hinzufügen") }
+    public var computePopModelRepoPlaceholder: String { t(en: "Hugging Face repo (e.g. Qwen/Qwen3-32B-GGUF)", zhHans: "输入 HF 仓库（如 Qwen/Qwen3-32B-GGUF）", zhHant: "輸入 HF 儲存庫（如 Qwen/Qwen3-32B-GGUF）", ja: "HF リポジトリ（例: Qwen/Qwen3-32B-GGUF）", de: "HF-Repo (z. B. Qwen/Qwen3-32B-GGUF)") }
+    public var computePopModelAliasPlaceholder: String { t(en: "Display name (optional)", zhHans: "显示名称（可选，默认取仓库名）", zhHant: "顯示名稱（選填，預設取儲存庫名）", ja: "表示名（任意）", de: "Anzeigename (optional)") }
+    public var computePopModelAddAndUse: String { t(en: "Add & Select", zhHans: "添加并使用", zhHant: "新增並使用", ja: "追加して選択", de: "Hinzufügen & wählen") }
+    public var computePopModelInvalidRepoHint: String { t(en: "Use owner/repo format without spaces", zhHans: "请输入“组织/仓库名”格式且不含空格", zhHant: "請輸入「組織/儲存庫名」格式且不含空格", ja: "スペースなしの owner/repo 形式で入力してください", de: "Format owner/repo ohne Leerzeichen verwenden") }
+    public var computePopModelSectionFavorites: String { t(en: "Favorites", zhHans: "已收藏", zhHant: "已收藏", ja: "お気に入り", de: "Favoriten") }
+    public var computePopModelSectionCustom: String { t(en: "My Custom Models", zhHans: "我的自定义模型", zhHant: "我的自訂模型", ja: "カスタムモデル", de: "Eigene Modelle") }
+    public var computePopModelSectionRecommended: String { t(en: "Built-in Presets", zhHans: "内置预设", zhHant: "內建預設", ja: "組み込みプリセット", de: "Integrierte Vorlagen") }
+    public var computePopModelFavoriteHelp: String { t(en: "Favorite model", zhHans: "收藏模型", zhHant: "收藏模型", ja: "お気に入りに追加", de: "Modell favorisieren") }
+    public var computePopModelUnfavoriteHelp: String { t(en: "Remove from favorites", zhHans: "取消收藏", zhHant: "取消收藏", ja: "お気に入りから削除", de: "Aus Favoriten entfernen") }
+    public var computePopModelDeleteCustomHelp: String { t(en: "Remove custom model", zhHans: "删除该自定义模型", zhHant: "移除此自訂模型", ja: "カスタムモデルを削除", de: "Eigenes Modell entfernen") }
+    public var computePopModelSaveFavoriteHelp: String { t(en: "Save & favorite this model", zhHans: "保存并收藏此模型", zhHant: "儲存並收藏此模型", ja: "保存してお気に入りに追加", de: "Speichern & favorisieren") }
     public var computePopQuantAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
     public var computePopRequiresTokenBadge: String { t(en: "Needs Token", zhHans: "需令牌", zhHant: "需權杖", ja: "要トークン", de: "Token nötig") }
     public var computePopCustomRepoApply: String { t(en: "Use Custom Repo", zhHans: "使用自定义仓库", zhHant: "使用自訂儲存庫", ja: "カスタムリポジトリを使用", de: "Benutzerdefiniertes Repo nutzen") }
@@ -5526,6 +5540,43 @@ public struct L10n: Sendable, Equatable {
     public var computeReturnToStandby: String { t(en: "Back to Setup", zhHans: "返回待机", zhHant: "返回待機", ja: "待機へ戻る", de: "Zurück zur Einrichtung") }
     public var computeFailedTitle: String { t(en: "Unable to complete startup", zhHans: "未能完成启动", zhHant: "未能完成啟動", ja: "起動を完了できませんでした", de: "Start konnte nicht abgeschlossen werden") }
     public var computeStopUnverifiedSummary: String { t(en: "Could not confirm remote machine stopped. Please check external billing list or retry.", zhHans: "暂时无法确认远端机器已停止计费，请重试或检查外部计费列表。", zhHant: "暫時無法確認遠端機器已停止計費，請重試或檢查外部計費列表。", ja: "課金停止を確認できませんでした。再試行または外部一覧を確認してください。", de: "Abrechnungsstopp konnte nicht bestätigt werden. Bitte erneut prüfen.") }
+
+    // GPU Allocation Auto-Retry ("抢算力")
+    public var computeAutoRetryToggleLabel: String { t(en: "Auto-retry on GPU shortage", zhHans: "缺卡自动抢算力", zhHant: "缺卡自動搶算力", ja: "GPU 不足時に自動再試行", de: "Bei GPU-Engpass automatisch wiederholen") }
+    public var computeAutoRetryHelp: String { t(en: "When Colab has no matching GPU stock or refuses allocation, Himalaya automatically retries on your chosen interval until a GPU is allocated, you stop it, or the safety limit is reached. No billing occurs while waiting.", zhHans: "云端缺卡或暂时拒绝分配时，按设定间隔自动重新发起申请，直到抢到显卡、手动终止或达到上限；等待期间完全不计费。", zhHant: "雲端缺卡或暫時拒絕分配時，依設定間隔自動重新發起申請，直到搶到顯示卡、手動終止或達到上限；等待期間完全不計費。", ja: "GPU 在庫不足や割り当て拒否時に指定間隔で自動再試行します。待機中は一切課金されません。", de: "Wiederholt GPU-Anfragen bei Engpass automatisch im gewählten Intervall. Während des Wartens fallen keine Kosten an.") }
+    public func computeAutoRetryIntervalShort(_ interval: ComputeAutoRetryInterval) -> String {
+        switch interval {
+        case .seconds30: return t(en: "30s", zhHans: "30秒", zhHant: "30秒", ja: "30秒", de: "30s")
+        case .minute1: return t(en: "1m", zhHans: "1分钟", zhHant: "1分鐘", ja: "1分", de: "1 Min.")
+        case .minutes2: return t(en: "2m", zhHans: "2分钟", zhHant: "2分鐘", ja: "2分", de: "2 Min.")
+        case .minutes5: return t(en: "5m", zhHans: "5分钟", zhHant: "5分鐘", ja: "5分", de: "5 Min.")
+        }
+    }
+    public func computeAutoRetryMaxLimitCaption(_ maxAttempts: Int) -> String {
+        t(en: "Up to \(maxAttempts) retries", zhHans: "最多 \(maxAttempts) 次", zhHant: "最多 \(maxAttempts) 次", ja: "最大 \(maxAttempts) 回", de: "Max. \(maxAttempts) Versuche")
+    }
+    public var computeAutoRetryActiveHeading: String { t(en: "Auto-retrying GPU allocation", zhHans: "正在自动抢算力", zhHant: "正在自動搶算力", ja: "GPU を自動再試行中", de: "Automatische GPU-Anfrage aktiv") }
+    public var computeAutoRetryExhaustedHeading: String { t(en: "Auto-retry stopped", zhHans: "自动抢算力已终止", zhHant: "自動搶算力已終止", ja: "自動再試行を終了しました", de: "Automatische Wiederholung beendet") }
+    public var computeAutoRetryStatusWaiting: String { t(en: "Waiting for next attempt", zhHans: "等待下一次自动申请", zhHant: "等待下一次自動申請", ja: "次の再試行を待機中", de: "Warte auf nächsten Versuch") }
+    public func computeAutoRetryAttemptBadge(current: Int, max: Int) -> String {
+        t(en: "Attempt \(current)/\(max)", zhHans: "第 \(current)/\(max) 次", zhHant: "第 \(current)/\(max) 次", ja: "\(current)/\(max) 回目", de: "Versuch \(current)/\(max)")
+    }
+    public func computeAutoRetryCountdownCaption(remaining: String, intervalLabel: String) -> String {
+        t(en: "Next request in \(remaining) · every \(intervalLabel)", zhHans: "\(remaining) 后自动发起申请 · 间隔 \(intervalLabel)", zhHant: "\(remaining) 後自動發起申請 · 間隔 \(intervalLabel)", ja: "\(remaining) 後に再試行 · 間隔 \(intervalLabel)", de: "Nächster Versuch in \(remaining) · alle \(intervalLabel)")
+    }
+    public func computeAutoRetryExhaustedSummary(_ attempts: Int) -> String {
+        t(en: "Stopped automatically after \(attempts) consecutive unsuccessful attempts. You can start auto-retry again or switch GPU.", zhHans: "已连续自动重试 \(attempts) 次均未分配到显卡，已自动终止。可重新开启抢算力或更换显卡型号。", zhHant: "已連續自動重試 \(attempts) 次均未分配到顯示卡，已自動終止。可重新開啟搶算力或更換顯示卡型號。", ja: "\(attempts) 回連続で割り当てできなかったため自動終了しました。", de: "Nach \(attempts) erfolglosen Versuchen automatisch beendet.")
+    }
+    public func computeAutoRetryStartButton(_ intervalLabel: String) -> String {
+        t(en: "Auto-Retry Every \(intervalLabel)", zhHans: "开启每 \(intervalLabel) 自动抢算力", zhHant: "開啟每 \(intervalLabel) 自動搶算力", ja: "\(intervalLabel) ごとに自動再試行", de: "Alle \(intervalLabel) automatisch wiederholen")
+    }
+    public var computeAutoRetryStopButton: String { t(en: "Stop Auto-Retry", zhHans: "终止抢算力", zhHant: "終止搶算力", ja: "自動再試行を停止", de: "Wiederholung stoppen") }
+    public var computeAutoRetryNowButton: String { t(en: "Retry Now", zhHans: "立即重试", zhHant: "立即重試", ja: "今すぐ再試行", de: "Jetzt wiederholen") }
+    public func computeAutoRetryStartingPrefix(attempt: Int, max: Int) -> String {
+        t(en: "Auto-retry \(attempt)/\(max) · ", zhHans: "抢算力第 \(attempt)/\(max) 次 · ", zhHant: "搶算力第 \(attempt)/\(max) 次 · ", ja: "自動再試行 \(attempt)/\(max) · ", de: "Versuch \(attempt)/\(max) · ")
+    }
+    public var computeAutoRetryIntervalLabel: String { t(en: "Interval", zhHans: "重试间隔", zhHant: "重試間隔", ja: "再試行間隔", de: "Intervall") }
+    public var menuBarComputeAutoRetrying: String { t(en: "Auto-retrying…", zhHans: "自动抢算力中…", zhHant: "自動搶算力中…", ja: "自動再試行中…", de: "Wiederholt…") }
 
     // External Billing Strip
     public func computeExternalSummary(count: Int, rateCU: Double, compact: Bool) -> String {

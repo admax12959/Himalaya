@@ -41,7 +41,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public init(
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
         logCenter: AppLogCenter? = .shared,
-        logCategory: AppLogCategory = .app,
+        logCategory: AppLogCategory = .compute,
         appSupportPaths: AppSupportPaths = AppSupportPaths(),
         toolchainResolver: ColabToolchainResolver = ColabToolchainResolver(),
         secretStore: ComputeSecretStore? = nil,

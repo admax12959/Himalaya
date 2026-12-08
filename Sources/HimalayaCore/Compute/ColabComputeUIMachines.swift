@@ -996,3 +996,255 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         }
     }
 }
+
+// MARK: - 4. ComputeAutoRetryMachine
+
+/// Orthogonal bounded finite state machine governing periodic GPU allocation auto-retry
+/// after transient pre-billing failures (e.g. 503 out-of-capacity, 412 allocation refused, 80GB pool miss).
+///
+/// Key invariants:
+/// 1. **Bounded liveness**: Caps consecutive auto-retries at `maxAttempts` (default 30), terminating cleanly
+///    in `.exhausted` and always accepting `.cancel` back to `.idle`.
+/// 2. **Monotonic `generation` linearizability**: Stale 1Hz ticks or superseded failure callbacks are dropped as no-ops (`[]`).
+/// 3. **Zero orphan billing**: Strictly orthogonal to `ColabPipelineMachine`; never triggers while billing or on `.stopUnverified`.
+public struct ComputeAutoRetryMachine: Sendable, Equatable, Hashable {
+    public static let defaultMaxAttempts: Int = 30
+
+    public enum State: Sendable, Equatable, Hashable {
+        case idle
+        case waiting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int, remainingSeconds: Int)
+        case attempting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int)
+        case exhausted(attempts: Int)
+
+        public var isActive: Bool {
+            switch self {
+            case .waiting, .attempting:
+                return true
+            case .idle, .exhausted:
+                return false
+            }
+        }
+
+        public var isWaiting: Bool {
+            if case .waiting = self { return true }
+            return false
+        }
+
+        public var isAttempting: Bool {
+            if case .attempting = self { return true }
+            return false
+        }
+
+        public var activeGeneration: UInt64? {
+            switch self {
+            case .waiting(let gen, _, _, _, _), .attempting(let gen, _, _, _):
+                return gen
+            case .idle, .exhausted:
+                return nil
+            }
+        }
+
+        public var remainingSeconds: Int {
+            if case .waiting(_, _, _, _, let remaining) = self {
+                return remaining
+            }
+            return 0
+        }
+
+        public var currentAttempt: Int {
+            switch self {
+            case .waiting(_, let attempt, _, _, _), .attempting(_, let attempt, _, _):
+                return attempt
+            case .exhausted(let attempts):
+                return attempts
+            case .idle:
+                return 0
+            }
+        }
+
+        public var maxAttempts: Int {
+            switch self {
+            case .waiting(_, _, let max, _, _), .attempting(_, _, let max, _):
+                return max
+            case .idle, .exhausted:
+                return ComputeAutoRetryMachine.defaultMaxAttempts
+            }
+        }
+
+        public var intervalSeconds: Int? {
+            switch self {
+            case .waiting(_, _, _, let interval, _), .attempting(_, _, _, let interval):
+                return interval
+            case .idle, .exhausted:
+                return nil
+            }
+        }
+    }
+
+    public enum Event: Sendable, Equatable, Hashable {
+        case start(intervalSeconds: Int, maxAttempts: Int = ComputeAutoRetryMachine.defaultMaxAttempts)
+        case updateInterval(intervalSeconds: Int)
+        case tick(generation: UInt64)
+        case triggerNow
+        case retryableFailureOccurred
+        case nonRetryableOutcomeOrAllocated
+        case cancel
+    }
+
+    public enum Effect: Sendable, Equatable, Hashable {
+        case startCountdownTimer(generation: UInt64)
+        case cancelCountdownTimer
+        case triggerRetryLaunch(generation: UInt64, attempt: Int)
+    }
+
+    public private(set) var state: State
+    public private(set) var nextGeneration: UInt64
+
+    public init(state: State = .idle, nextGeneration: UInt64 = 1) {
+        self.state = state
+        let minNext: UInt64
+        if let active = state.activeGeneration {
+            minNext = active &+ 1 == 0 ? 1 : active &+ 1
+        } else {
+            minNext = 1
+        }
+        self.nextGeneration = max(nextGeneration == 0 ? 1 : nextGeneration, minNext)
+    }
+
+    private mutating func allocateGeneration() -> UInt64 {
+        let current = nextGeneration == 0 ? 1 : nextGeneration
+        var next = current &+ 1
+        if next == 0 { next = 1 }
+        nextGeneration = next
+        return current
+    }
+
+    private static func clampedInterval(_ seconds: Int) -> Int {
+        max(5, min(3_600, seconds))
+    }
+
+    private static func clampedMaxAttempts(_ attempts: Int) -> Int {
+        max(1, min(120, attempts))
+    }
+
+    public mutating func transition(_ event: Event) -> [Effect] {
+        switch (state, event) {
+        case (_, .start(let rawInterval, let rawMax)):
+            let interval = Self.clampedInterval(rawInterval)
+            let maxAttempts = Self.clampedMaxAttempts(rawMax)
+            let gen = allocateGeneration()
+            state = .waiting(
+                generation: gen,
+                attempt: 1,
+                maxAttempts: maxAttempts,
+                intervalSeconds: interval,
+                remainingSeconds: interval
+            )
+            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+
+        case (.waiting(_, let attempt, let maxAttempts, _, let remaining), .updateInterval(let rawInterval)):
+            let interval = Self.clampedInterval(rawInterval)
+            let nextRemaining = min(remaining, interval)
+            let gen = allocateGeneration()
+            state = .waiting(
+                generation: gen,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                intervalSeconds: interval,
+                remainingSeconds: nextRemaining
+            )
+            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+
+        case (.attempting(let gen, let attempt, let maxAttempts, _), .updateInterval(let rawInterval)):
+            let interval = Self.clampedInterval(rawInterval)
+            state = .attempting(
+                generation: gen,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                intervalSeconds: interval
+            )
+            return []
+
+        case (.waiting(let activeGen, let attempt, let maxAttempts, let interval, let remaining), .tick(let gen)):
+            guard gen == activeGen else { return [] }
+            if remaining > 1 {
+                state = .waiting(
+                    generation: activeGen,
+                    attempt: attempt,
+                    maxAttempts: maxAttempts,
+                    intervalSeconds: interval,
+                    remainingSeconds: remaining - 1
+                )
+                return []
+            } else {
+                let launchGen = allocateGeneration()
+                state = .attempting(
+                    generation: launchGen,
+                    attempt: attempt,
+                    maxAttempts: maxAttempts,
+                    intervalSeconds: interval
+                )
+                return [
+                    .cancelCountdownTimer,
+                    .triggerRetryLaunch(generation: launchGen, attempt: attempt)
+                ]
+            }
+
+        case (.waiting(_, let attempt, let maxAttempts, let interval, _), .triggerNow):
+            let launchGen = allocateGeneration()
+            state = .attempting(
+                generation: launchGen,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                intervalSeconds: interval
+            )
+            return [
+                .cancelCountdownTimer,
+                .triggerRetryLaunch(generation: launchGen, attempt: attempt)
+            ]
+
+        case (.attempting(_, let attempt, let maxAttempts, let interval), .retryableFailureOccurred):
+            if attempt >= maxAttempts {
+                state = .exhausted(attempts: attempt)
+                return [.cancelCountdownTimer]
+            }
+            let nextAttempt = attempt + 1
+            let gen = allocateGeneration()
+            state = .waiting(
+                generation: gen,
+                attempt: nextAttempt,
+                maxAttempts: maxAttempts,
+                intervalSeconds: interval,
+                remainingSeconds: interval
+            )
+            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+
+        case (.waiting, .nonRetryableOutcomeOrAllocated),
+             (.attempting, .nonRetryableOutcomeOrAllocated),
+             (.exhausted, .nonRetryableOutcomeOrAllocated):
+            state = .idle
+            return [.cancelCountdownTimer]
+
+        case (.waiting, .cancel),
+             (.attempting, .cancel),
+             (.exhausted, .cancel):
+            state = .idle
+            return [.cancelCountdownTimer]
+
+        case (.idle, .tick),
+             (.idle, .triggerNow),
+             (.idle, .retryableFailureOccurred),
+             (.idle, .nonRetryableOutcomeOrAllocated),
+             (.idle, .cancel),
+             (.idle, .updateInterval),
+             (.waiting, .retryableFailureOccurred),
+             (.attempting, .tick),
+             (.attempting, .triggerNow),
+             (.exhausted, .tick),
+             (.exhausted, .triggerNow),
+             (.exhausted, .retryableFailureOccurred),
+             (.exhausted, .updateInterval):
+            return []
+        }
+    }
+}

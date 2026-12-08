@@ -172,6 +172,12 @@ struct ComputeStageCardView: View {
                     estimate: viewModel.currentVRAMEstimate,
                     l10n: l10n
                 )
+                ComputeAutoRetryStandbyRow(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isCompact: isCompact,
+                    isDark: isDark
+                )
             }
 
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .canceling:
@@ -595,22 +601,40 @@ struct ComputeStageCardView: View {
     }
 
     private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
-        let summaryText: String = switch reason {
-        case .stopUnverified: l10n.computeStopUnverifiedSummary
-        default: l10n.computeFailedTitle
+        let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
+        let retryState = viewModel.autoRetryMachine.state
+        let headingText: String = switch retryState {
+        case .waiting, .attempting:
+            l10n.computeAutoRetryActiveHeading
+        case .exhausted:
+            l10n.computeAutoRetryExhaustedHeading
+        case .idle:
+            l10n.computeFailedTitle
         }
+
         return VStack(alignment: .leading, spacing: 12) {
-            Text(l10n.computeFailedTitle)
+            Text(headingText)
                 .font(.system(size: 20, weight: .semibold))
                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
 
             HimalayaErrorCardView(
-                summary: summaryText,
-                details: viewModel.lastErrorDetails,
+                summary: presentation.summary,
+                details: presentation.details,
                 showDetailsLabel: l10n.showDetails,
                 hideDetailsLabel: l10n.hideDetails,
                 copyHelpText: l10n.copyError
             )
+
+            if reason.supportsAutoRetry {
+                ComputeAutoRetryPanelView(
+                    viewModel: viewModel,
+                    telemetry: viewModel.telemetry,
+                    l10n: l10n,
+                    isCompact: isCompact,
+                    isDark: isDark,
+                    reduceMotion: reduceMotion
+                )
+            }
         }
     }
 
@@ -671,7 +695,42 @@ struct ComputeStageCardView: View {
             runningFooter(isDark: isDark)
 
         case .sessionLost, .failed:
-            if isCompact {
+            let isWaitingAutoRetry = viewModel.autoRetryMachine.state.isWaiting
+            if isWaitingAutoRetry {
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HimalayaPrimaryButton(
+                            l10n.computeAutoRetryNowButton,
+                            systemImage: "arrow.clockwise",
+                            size: .hero,
+                            fullWidth: true
+                        ) {
+                            viewModel.triggerAutoRetryNow()
+                        }
+                        HStack(spacing: 8) {
+                            HimalayaSecondaryButton(l10n.computeAutoRetryStopButton, systemImage: "stop.fill", fullWidth: true) {
+                                viewModel.cancelAutoRetry()
+                            }
+                            HimalayaSecondaryButton(l10n.computeReturnToStandby, fullWidth: true) {
+                                viewModel.resetFromTerminalState()
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        HimalayaSecondaryButton(l10n.computeReturnToStandby) {
+                            viewModel.resetFromTerminalState()
+                        }
+                        HimalayaSecondaryButton(l10n.computeAutoRetryStopButton, systemImage: "stop.fill") {
+                            viewModel.cancelAutoRetry()
+                        }
+                        Spacer()
+                        HimalayaPrimaryButton(l10n.computeAutoRetryNowButton, systemImage: "arrow.clockwise", size: .hero) {
+                            viewModel.triggerAutoRetryNow()
+                        }
+                    }
+                }
+            } else if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
                     HimalayaPrimaryButton(
                         l10n.computeRerunSameConfig,
@@ -973,7 +1032,12 @@ struct ComputeStageCardView: View {
             return HimalayaColor.statusGreen(isDark).opacity(alpha)
         case .recoveringTunnel:
             return HimalayaColor.statusAmber(isDark).opacity(alpha)
-        case .sessionLost, .failed:
+        case .sessionLost:
+            return HimalayaColor.statusRed(isDark).opacity(alpha)
+        case .failed:
+            if viewModel.autoRetryMachine.state.isActive {
+                return HimalayaColor.statusAmber(isDark).opacity(alpha)
+            }
             return HimalayaColor.statusRed(isDark).opacity(alpha)
         }
     }
@@ -1067,11 +1131,18 @@ private struct ComputeStartingProgressBlockView: View {
     }
 
     private func resolvedStartingHumanText() -> String {
+        let retryPrefix: String
+        if viewModel.autoRetryMachine.state.isAttempting {
+            let state = viewModel.autoRetryMachine.state
+            retryPrefix = l10n.computeAutoRetryStartingPrefix(attempt: state.currentAttempt, max: state.maxAttempts)
+        } else {
+            retryPrefix = ""
+        }
         switch viewModel.pipelineMachine.state {
         case .preflight:
-            return l10n.computeStagePreflight
+            return retryPrefix + l10n.computeStagePreflight
         case .allocating(_, let attempt):
-            return l10n.computeStageAllocating(gpu: viewModel.draftConfig.accelerator.cliFlagValue, attempt: attempt)
+            return retryPrefix + l10n.computeStageAllocating(gpu: viewModel.draftConfig.accelerator.cliFlagValue, attempt: attempt)
         case .mountingDrive:
             return l10n.computeStageMountingDrive
         case .bootstrapping:
@@ -1302,6 +1373,339 @@ private struct ComputeDriveCountdownBadgeView: View {
             .font(.system(size: 12, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(HimalayaColor.statusAmber(isDark))
+    }
+}
+
+// MARK: - GPU Allocation Auto-Retry ("抢算力") Standby & Failed Controls
+
+private struct ComputeAutoRetryStandbyRow: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+    let isCompact: Bool
+    let isDark: Bool
+
+    @State private var localEnabled = false
+    @State private var localInterval: ComputeAutoRetryInterval = .minute1
+
+    var body: some View {
+        let intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>] = ComputeAutoRetryInterval.allCases.map { interval in
+            HimalayaSegmentedOption(interval, title: l10n.computeAutoRetryIntervalShort(interval))
+        }
+        let toggleCluster = HStack(spacing: 8) {
+            Toggle(l10n.computeAutoRetryToggleLabel, isOn: $localEnabled)
+                .labelsHidden()
+                .toggleStyle(HimalayaSwitchToggleStyle())
+                .disabled(viewModel.pipelineMachine.isBusy)
+
+            Text(l10n.computeAutoRetryToggleLabel)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+
+            HimalayaHelpPopoverTrigger(
+                accessibilityLabel: l10n.computeAutoRetryToggleLabel,
+                helpText: l10n.computeAutoRetryToggleLabel,
+                arrowEdge: .bottom
+            ) {
+                Text(l10n.computeAutoRetryHelp)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(width: 260, alignment: .leading)
+                    .padding(12)
+            }
+        }
+
+        let intervalCluster = HStack(spacing: 8) {
+            HimalayaSegmentedControl(
+                options: intervalOptions,
+                selection: $localInterval
+            )
+            .disabled(viewModel.pipelineMachine.isBusy)
+
+            Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                .font(.system(size: 11.5))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            if isCompact {
+                toggleCluster
+                if viewModel.autoRetryOnAllocationFailure {
+                    intervalCluster
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    toggleCluster
+                    if viewModel.autoRetryOnAllocationFailure {
+                        Spacer(minLength: 8)
+                        intervalCluster
+                    }
+                }
+            }
+        }
+        .padding(.top, 2)
+        .onAppear {
+            localEnabled = viewModel.autoRetryOnAllocationFailure
+            localInterval = viewModel.autoRetryInterval
+        }
+        .onChange(of: viewModel.autoRetryOnAllocationFailure) { _, external in
+            if localEnabled != external {
+                localEnabled = external
+            }
+        }
+        .onChange(of: localEnabled) { _, next in
+            guard next != viewModel.autoRetryOnAllocationFailure else { return }
+            viewModel.setAutoRetryOnAllocationFailure(next)
+            if localEnabled != viewModel.autoRetryOnAllocationFailure {
+                localEnabled = viewModel.autoRetryOnAllocationFailure
+            }
+        }
+        .onChange(of: viewModel.autoRetryInterval) { _, external in
+            if localInterval != external {
+                localInterval = external
+            }
+        }
+        .onChange(of: localInterval) { _, next in
+            guard next != viewModel.autoRetryInterval else { return }
+            viewModel.updateAutoRetryInterval(next)
+            if localInterval != viewModel.autoRetryInterval {
+                localInterval = viewModel.autoRetryInterval
+            }
+        }
+    }
+}
+
+private struct ComputeAutoRetryPanelView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
+    let l10n: L10n
+    let isCompact: Bool
+    let isDark: Bool
+    let reduceMotion: Bool
+
+    @State private var localInterval: ComputeAutoRetryInterval = .minute1
+
+    var body: some View {
+        let retryState = viewModel.autoRetryMachine.state
+        let intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>] = ComputeAutoRetryInterval.allCases.map { interval in
+            HimalayaSegmentedOption(interval, title: l10n.computeAutoRetryIntervalShort(interval))
+        }
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let amber = HimalayaColor.statusAmber(isDark)
+
+        VStack(alignment: .leading, spacing: 10) {
+            switch retryState {
+            case .waiting(_, let attempt, let maxAttempts, let intervalSeconds, _):
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(amber)
+                                .frame(width: 7, height: 7)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeAutoRetryStatusWaiting)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            HimalayaBadge(
+                                l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts),
+                                tone: .amber,
+                                monospaced: true
+                            )
+                        }
+                        ComputeAutoRetryCountdownBlockView(
+                            telemetry: telemetry,
+                            intervalSeconds: intervalSeconds,
+                            intervalLabel: l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval),
+                            l10n: l10n,
+                            isDark: isDark,
+                            reduceMotion: reduceMotion
+                        )
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 8) {
+                        Circle()
+                            .fill(amber)
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(l10n.computeAutoRetryStatusWaiting)
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        HimalayaBadge(
+                            l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts),
+                            tone: .amber,
+                            monospaced: true
+                        )
+                        Spacer(minLength: 8)
+                        Text(l10n.computeAutoRetryIntervalLabel)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        HimalayaSegmentedControl(
+                            options: intervalOptions,
+                            selection: $localInterval
+                        )
+                    }
+                    ComputeAutoRetryCountdownBlockView(
+                        telemetry: telemetry,
+                        intervalSeconds: intervalSeconds,
+                        intervalLabel: l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval),
+                        l10n: l10n,
+                        isDark: isDark,
+                        reduceMotion: reduceMotion
+                    )
+                }
+                if isCompact {
+                    HStack(spacing: 8) {
+                        Text(l10n.computeAutoRetryIntervalLabel)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        HimalayaSegmentedControl(
+                            options: intervalOptions,
+                            selection: $localInterval
+                        )
+                    }
+                }
+
+            case .exhausted(let attempts):
+                HStack(alignment: .top, spacing: 8) {
+                    HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                        .foregroundStyle(amber)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    Text(l10n.computeAutoRetryExhaustedSummary(attempts))
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                autoRetryActionStrip(intervalOptions: intervalOptions)
+
+            case .idle, .attempting:
+                autoRetryActionStrip(intervalOptions: intervalOptions)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            retryState.isWaiting
+                ? amber.opacity(isDark ? 0.11 : 0.07)
+                : HimalayaColor.segmentedTrack(isDark).opacity(isDark ? 0.55 : 0.45),
+            in: shape
+        )
+        .overlay(
+            shape.strokeBorder(
+                retryState.isWaiting ? amber.opacity(0.32) : HimalayaColor.borderSubtle(isDark),
+                lineWidth: 1
+            )
+        )
+        .onAppear {
+            localInterval = viewModel.autoRetryInterval
+        }
+        .onChange(of: viewModel.autoRetryInterval) { _, external in
+            if localInterval != external {
+                localInterval = external
+            }
+        }
+        .onChange(of: localInterval) { _, next in
+            guard next != viewModel.autoRetryInterval else { return }
+            viewModel.updateAutoRetryInterval(next)
+            if localInterval != viewModel.autoRetryInterval {
+                localInterval = viewModel.autoRetryInterval
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func autoRetryActionStrip(
+        intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>]
+    ) -> some View {
+        let intervalLabel = l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval)
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(l10n.computeAutoRetryIntervalLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    HimalayaSegmentedControl(
+                        options: intervalOptions,
+                        selection: $localInterval
+                    )
+                }
+                HimalayaSecondaryButton(
+                    l10n.computeAutoRetryStartButton(intervalLabel),
+                    systemImage: "clock.arrow.circlepath",
+                    fullWidth: true
+                ) {
+                    viewModel.startAutoRetry()
+                }
+            }
+        } else {
+            HStack(alignment: .center, spacing: 10) {
+                Text(l10n.computeAutoRetryIntervalLabel)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+
+                HimalayaSegmentedControl(
+                    options: intervalOptions,
+                    selection: $localInterval
+                )
+
+                Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+
+                Spacer(minLength: 8)
+
+                HimalayaSecondaryButton(
+                    l10n.computeAutoRetryStartButton(intervalLabel),
+                    systemImage: "clock.arrow.circlepath"
+                ) {
+                    viewModel.startAutoRetry()
+                }
+            }
+        }
+    }
+}
+
+/// Isolated 1Hz leaf view for auto-retry countdown & progress bar so 1Hz ticks never redraw `ComputeStageCardView`.
+private struct ComputeAutoRetryCountdownBlockView: View {
+    let telemetry: ComputeLiveTelemetryModel
+    let intervalSeconds: Int
+    let intervalLabel: String
+    let l10n: L10n
+    let isDark: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let remaining = max(0, telemetry.autoRetryRemainingSeconds)
+        let total = max(1, intervalSeconds)
+        let progress = max(0.03, min(1.0, Double(total - remaining) / Double(total)))
+        let amber = HimalayaColor.statusAmber(isDark)
+
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(HimalayaColor.segmentedTrack(isDark))
+                    .frame(height: 2)
+                Capsule()
+                    .fill(amber)
+                    .frame(height: 2)
+                    .scaleEffect(x: progress, y: 1.0, anchor: .leading)
+                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: progress)
+            }
+
+            Text(
+                l10n.computeAutoRetryCountdownCaption(
+                    remaining: ComputeViewModel.formatDuration(remaining),
+                    intervalLabel: intervalLabel
+                )
+            )
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(amber)
+        }
     }
 }
 

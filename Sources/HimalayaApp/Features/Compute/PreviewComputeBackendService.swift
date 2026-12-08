@@ -35,6 +35,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var removeAccountErrorToThrow: ComputeBackendError?
     private var fetchUsageErrorToThrow: ComputeBackendError?
     private var listSessionsErrorToThrow: ComputeBackendError?
+    private var allocateErrorQueue: [ComputeBackendError?] = []
     private var checkItemDelayMs: Int?
     private var inspectToolchainCount: Int = 0
     private var switchAccountCallCount: Int = 0
@@ -108,6 +109,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func setRemoveAccountError(_ error: ComputeBackendError?) { removeAccountErrorToThrow = error }
     public func setFetchUsageError(_ error: ComputeBackendError?) { fetchUsageErrorToThrow = error }
     public func setListSessionsError(_ error: ComputeBackendError?) { listSessionsErrorToThrow = error }
+    public func setAllocateErrorQueue(_ queue: [ComputeBackendError?]) { allocateErrorQueue = queue }
     public func setCheckItemDelayMs(_ delayMs: Int?) { checkItemDelayMs = delayMs.map { max(0, $0) } }
     public func setAccounts(_ updated: [ComputeAccountSummary]) { accounts = updated }
 
@@ -235,6 +237,12 @@ public actor PreviewComputeBackendService: ComputeBackendService {
             sessions.append(orphan)
         }
         try await pace()
+        if !allocateErrorQueue.isEmpty {
+            let nextError = allocateErrorQueue.removeFirst()
+            if let nextError {
+                throw nextError
+            }
+        }
         let vram = request.require80GB ? 80.0 : request.accelerator.nominalVRAMGB
         return ComputeAllocationResult(
             endpoint: "m-s-preview-\(request.accelerator.rawValue)",

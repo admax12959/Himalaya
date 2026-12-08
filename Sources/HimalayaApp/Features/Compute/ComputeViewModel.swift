@@ -117,6 +117,7 @@ public final class ComputeLiveTelemetryModel {
     public internal(set) var liveBilledCostCU: Double = 0.0
     public internal(set) var workloadProgress: ComputeWorkloadProgress?
     public internal(set) var driveRemainingSeconds: Int = 0
+    public internal(set) var autoRetryRemainingSeconds: Int = 0
 
     public init() {}
 
@@ -125,6 +126,7 @@ public final class ComputeLiveTelemetryModel {
         liveBilledCostCU = 0.0
         workloadProgress = nil
         driveRemainingSeconds = 0
+        autoRetryRemainingSeconds = 0
     }
 }
 
@@ -151,6 +153,16 @@ public final class ComputeViewModel {
     public private(set) var preflightCheckMachine = ComputePreflightCheckMachine()
     public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine()
     public private(set) var stageUXMachine = ComputeStageUXMachine()
+    @ObservationIgnored private var _autoRetryMachine = ComputeAutoRetryMachine()
+    private var autoRetryPhaseRevision: UInt64 = 0
+
+    /// Coarse-phase-tracked projection of `ComputeAutoRetryMachine`.
+    /// Pure 1Hz countdown ticks update `telemetry.autoRetryRemainingSeconds` without bumping
+    /// `autoRetryPhaseRevision`, preventing 1Hz redraws of the full Stage Card.
+    public var autoRetryMachine: ComputeAutoRetryMachine {
+        _ = autoRetryPhaseRevision
+        return _autoRetryMachine
+    }
 
     /// Coarse-phase-tracked projection of `ColabDriveConsentMachine`.
     /// Pure 1Hz `remainingSeconds` decrements update `telemetry.driveRemainingSeconds` without bumping
@@ -210,6 +222,20 @@ public final class ComputeViewModel {
             schedulePersistState()
         }
     }
+    public var autoRetryOnAllocationFailure: Bool = false {
+        didSet {
+            guard !isRestoringPersistedState, autoRetryOnAllocationFailure != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public var autoRetryInterval: ComputeAutoRetryInterval = .minute1 {
+        didSet {
+            guard !isRestoringPersistedState, autoRetryInterval != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public private(set) var savedCustomModels: [ComputeCustomModelEntry] = []
+    public private(set) var favoriteModelKeys: [String] = []
     public private(set) var codingAgentStatuses: [CodingAgentKind: CodingAgentBindingState] = [:]
     public private(set) var codingAgentActionPhase: CodingAgentActionPhase = .idle
     public private(set) var lastStopCleanedAgentCount: Int = 0
@@ -243,12 +269,14 @@ public final class ComputeViewModel {
     public var liveElapsedSeconds: Int { telemetry.liveElapsedSeconds }
     public var liveBilledCostCU: Double { telemetry.liveBilledCostCU }
     public var driveRemainingSeconds: Int { telemetry.driveRemainingSeconds }
+    public var autoRetryRemainingSeconds: Int { telemetry.autoRetryRemainingSeconds }
 
     // MARK: Managed Background Tasks (Cancelled Cleanly on Teardown)
     @ObservationIgnored private var activePipelineTask: Task<Void, Never>?
     @ObservationIgnored private var activeCheckTasks: [ComputeCheckItemID: Task<Void, Never>] = [:]
     @ObservationIgnored private var meterTimerTask: Task<Void, Never>?
     @ObservationIgnored private var driveCountdownTask: Task<Void, Never>?
+    @ObservationIgnored private var autoRetryCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var driveRequestTask: Task<Void, Never>?
     @ObservationIgnored private var cloudflareExposureTask: Task<Void, Never>?
     @ObservationIgnored private var customModelLookupTask: Task<Void, Never>?
@@ -287,6 +315,9 @@ public final class ComputeViewModel {
     @ObservationIgnored private var hasPendingPersist = false
     @ObservationIgnored private var isRestoringPersistedState = false
     @ObservationIgnored private var managedSessionCacheByEndpoint: [String: ColabServerSession] = [:]
+    @ObservationIgnored private var autoRetryConfirmedUnknownVRAM = false
+    @ObservationIgnored private var isAutoRetryLaunchInFlight = false
+    @ObservationIgnored internal var autoRetryTickDuration: Duration = .seconds(1)
 
     public init(
         proxyHub: ProxyHubViewModel,
@@ -325,10 +356,22 @@ public final class ComputeViewModel {
 
     public var currentModelSpec: ComputeModelSpec? {
         if let customRepo = draftConfig.customModelRepoID, !customRepo.isEmpty {
-            return customModelsByID[customRepo] ?? ComputeModelSpec(
+            let friendlyName = customModelEntry(repoID: customRepo, recipe: draftConfig.recipe)?.displayName ?? customRepo
+            if let fetched = customModelsByID[customRepo] {
+                return ComputeModelSpec(
+                    id: fetched.id,
+                    recipe: draftConfig.recipe,
+                    displayName: friendlyName,
+                    hfRepoID: fetched.hfRepoID ?? customRepo,
+                    requiresHFToken: fetched.requiresHFToken,
+                    weightsGBByQuant: fetched.weightsGBByQuant,
+                    kvCacheGB: fetched.kvCacheGB
+                )
+            }
+            return ComputeModelSpec(
                 id: customRepo,
                 recipe: draftConfig.recipe,
-                displayName: customRepo,
+                displayName: friendlyName,
                 hfRepoID: customRepo,
                 requiresHFToken: false,
                 weightsGBByQuant: nil,
@@ -419,8 +462,10 @@ public final class ComputeViewModel {
             return .amber
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
             return .amber
-        case .sessionLost, .failed:
+        case .sessionLost:
             return .red
+        case .failed:
+            return autoRetryMachine.state.isActive ? .amber : .red
         case .idle, .receipt:
             if !orphanBannerMachine.endpoints.isEmpty || orphanBannerMachine.bannerPhase == .scanFailed {
                 return .amber
@@ -508,24 +553,40 @@ public final class ComputeViewModel {
         var guardsConfig: ComputeGuardsConfig
         var recentRuns: [ComputeRunHistoryEntry]
         var agentPreferences: CodingAgentBindingPreferences
+        var savedCustomModels: [ComputeCustomModelEntry]
+        var favoriteModelKeys: [String]
+        var autoRetryOnAllocationFailure: Bool
+        var autoRetryInterval: ComputeAutoRetryInterval
 
         private enum CodingKeys: String, CodingKey {
             case draftConfig
             case guardsConfig
             case recentRuns
             case agentPreferences
+            case savedCustomModels
+            case favoriteModelKeys
+            case autoRetryOnAllocationFailure
+            case autoRetryInterval
         }
 
         init(
             draftConfig: ComputeDraftConfig,
             guardsConfig: ComputeGuardsConfig,
             recentRuns: [ComputeRunHistoryEntry],
-            agentPreferences: CodingAgentBindingPreferences
+            agentPreferences: CodingAgentBindingPreferences,
+            savedCustomModels: [ComputeCustomModelEntry],
+            favoriteModelKeys: [String],
+            autoRetryOnAllocationFailure: Bool,
+            autoRetryInterval: ComputeAutoRetryInterval
         ) {
             self.draftConfig = draftConfig
             self.guardsConfig = guardsConfig
             self.recentRuns = recentRuns
             self.agentPreferences = agentPreferences
+            self.savedCustomModels = savedCustomModels
+            self.favoriteModelKeys = favoriteModelKeys
+            self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure
+            self.autoRetryInterval = autoRetryInterval
         }
 
         init(from decoder: any Decoder) throws {
@@ -537,6 +598,22 @@ public final class ComputeViewModel {
                 CodingAgentBindingPreferences.self,
                 forKey: .agentPreferences
             ) ?? CodingAgentBindingPreferences()
+            self.savedCustomModels = try container.decodeIfPresent(
+                [ComputeCustomModelEntry].self,
+                forKey: .savedCustomModels
+            ) ?? []
+            self.favoriteModelKeys = try container.decodeIfPresent(
+                [String].self,
+                forKey: .favoriteModelKeys
+            ) ?? []
+            self.autoRetryOnAllocationFailure = try container.decodeIfPresent(
+                Bool.self,
+                forKey: .autoRetryOnAllocationFailure
+            ) ?? false
+            self.autoRetryInterval = try container.decodeIfPresent(
+                ComputeAutoRetryInterval.self,
+                forKey: .autoRetryInterval
+            ) ?? .minute1
         }
     }
 
@@ -635,6 +712,10 @@ public final class ComputeViewModel {
             guardsConfig = loaded.guardsConfig
             recentRuns = Array(loaded.recentRuns.prefix(12))
             agentPreferences = loaded.agentPreferences
+            savedCustomModels = Self.deduplicatedCustomModels(loaded.savedCustomModels)
+            favoriteModelKeys = Self.deduplicatedStrings(loaded.favoriteModelKeys)
+            autoRetryOnAllocationFailure = loaded.autoRetryOnAllocationFailure
+            autoRetryInterval = loaded.autoRetryInterval
             portInputDraft = String(draftConfig.localPort)
             isRestoringPersistedState = false
         case .success(nil):
@@ -663,7 +744,11 @@ public final class ComputeViewModel {
             draftConfig: draftConfig,
             guardsConfig: guardsConfig,
             recentRuns: Array(recentRuns.prefix(12)),
-            agentPreferences: agentPreferences
+            agentPreferences: agentPreferences,
+            savedCustomModels: savedCustomModels,
+            favoriteModelKeys: favoriteModelKeys,
+            autoRetryOnAllocationFailure: autoRetryOnAllocationFailure,
+            autoRetryInterval: autoRetryInterval
         )
         let targetPaths = paths
         let historyURL = paths.computeHistoryFileURL
@@ -871,6 +956,7 @@ public final class ComputeViewModel {
 
     public func selectRecipe(_ recipe: ComputeRecipe) {
         guard !pipelineMachine.isBusy else { return }
+        cancelAutoRetry()
         HimalayaHaptics.snap()
         draftConfig = ComputeDraftConfig.defaultConfig(for: recipe, guards: guardsConfig)
         portInputDraft = String(draftConfig.localPort)
@@ -879,6 +965,7 @@ public final class ComputeViewModel {
 
     public func selectAccelerator(_ gpu: ColabAccelerator) {
         guard !pipelineMachine.isBusy else { return }
+        cancelAutoRetry()
         draftConfig.accelerator = gpu
         if !gpu.supports80GBStrictFilter {
             draftConfig.require80GB = false
@@ -909,6 +996,7 @@ public final class ComputeViewModel {
 
     public func selectBuiltInModel(_ model: ComputeModelSpec) {
         guard !pipelineMachine.isBusy else { return }
+        cancelAutoRetry()
         draftConfig.modelID = model.id
         draftConfig.customModelRepoID = nil
         footerNotice = .none
@@ -918,24 +1006,170 @@ public final class ComputeViewModel {
         guard !pipelineMachine.isBusy else { return }
         let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        cancelAutoRetry()
         draftConfig.customModelRepoID = trimmed
+        if draftConfig.recipe != .notebook,
+           let entry = ComputeCustomModelEntry(recipe: draftConfig.recipe, repoID: trimmed),
+           !savedCustomModels.contains(where: { $0.recipe == entry.recipe && $0.repoID == entry.repoID })
+        {
+            savedCustomModels.insert(entry, at: 0)
+            schedulePersistState()
+        }
         footerNotice = .none
+        fetchMetadataForCustomRepo(trimmed)
+    }
+
+    // MARK: - Saved Custom Models & Favorites
+
+    public func savedCustomModels(for recipe: ComputeRecipe) -> [ComputeCustomModelEntry] {
+        savedCustomModels.filter { $0.recipe == recipe }
+    }
+
+    public func customModelEntry(repoID: String, recipe: ComputeRecipe) -> ComputeCustomModelEntry? {
+        let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return savedCustomModels.first { $0.recipe == recipe && $0.repoID == trimmed }
+    }
+
+    public func isFavoriteBuiltInModel(_ modelID: String) -> Bool {
+        favoriteModelKeys.contains(ComputeModelFavoriteKey.builtIn(modelID))
+    }
+
+    public func isFavoriteCustomModel(repoID: String, recipe: ComputeRecipe) -> Bool {
+        favoriteModelKeys.contains(ComputeModelFavoriteKey.custom(recipe: recipe, repoID: repoID))
+    }
+
+    @discardableResult
+    public func addCustomModel(
+        repoID: String,
+        displayName: String? = nil,
+        recipe: ComputeRecipe? = nil,
+        selectImmediately: Bool = true,
+        markFavorite: Bool = false
+    ) -> ComputeCustomModelEntry? {
+        let targetRecipe = recipe ?? draftConfig.recipe
+        guard let entry = ComputeCustomModelEntry(
+            recipe: targetRecipe,
+            repoID: repoID,
+            displayName: displayName
+        ) else {
+            return nil
+        }
+
+        if let existingIndex = savedCustomModels.firstIndex(where: { $0.recipe == targetRecipe && $0.repoID == entry.repoID }) {
+            let trimmedCustomName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedCustomName.isEmpty {
+                savedCustomModels[existingIndex].displayName = trimmedCustomName
+            }
+        } else {
+            savedCustomModels.insert(entry, at: 0)
+        }
+
+        if markFavorite {
+            let favKey = ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: entry.repoID)
+            if !favoriteModelKeys.contains(favKey) {
+                favoriteModelKeys.insert(favKey, at: 0)
+            }
+        }
+
+        schedulePersistState()
+
+        if selectImmediately && !pipelineMachine.isBusy && targetRecipe == draftConfig.recipe {
+            cancelAutoRetry()
+            draftConfig.customModelRepoID = entry.repoID
+            footerNotice = .none
+            fetchMetadataForCustomRepo(entry.repoID)
+        }
+
+        return customModelEntry(repoID: entry.repoID, recipe: targetRecipe) ?? entry
+    }
+
+    public func removeCustomModel(repoID: String, recipe: ComputeRecipe) {
+        let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let previousCount = savedCustomModels.count
+        savedCustomModels.removeAll { $0.recipe == recipe && $0.repoID == trimmed }
+        let favKey = ComputeModelFavoriteKey.custom(recipe: recipe, repoID: trimmed)
+        favoriteModelKeys.removeAll { $0 == favKey }
+        if !pipelineMachine.isBusy && draftConfig.recipe == recipe && draftConfig.customModelRepoID == trimmed {
+            draftConfig.customModelRepoID = nil
+        }
+        if savedCustomModels.count != previousCount {
+            schedulePersistState()
+        }
+    }
+
+    public func toggleFavoriteBuiltInModel(_ modelID: String) {
+        let key = ComputeModelFavoriteKey.builtIn(modelID)
+        if let idx = favoriteModelKeys.firstIndex(of: key) {
+            favoriteModelKeys.remove(at: idx)
+        } else {
+            favoriteModelKeys.insert(key, at: 0)
+        }
+        schedulePersistState()
+    }
+
+    public func toggleFavoriteCustomModel(
+        repoID: String,
+        displayName: String? = nil,
+        recipe: ComputeRecipe? = nil
+    ) {
+        let targetRecipe = recipe ?? draftConfig.recipe
+        guard let normalized = ComputeCustomModelEntry.normalizedRepoID(repoID),
+              targetRecipe != .notebook
+        else {
+            return
+        }
+        let key = ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: normalized)
+        if let idx = favoriteModelKeys.firstIndex(of: key) {
+            favoriteModelKeys.remove(at: idx)
+            schedulePersistState()
+        } else {
+            if !savedCustomModels.contains(where: { $0.recipe == targetRecipe && $0.repoID == normalized }),
+               let entry = ComputeCustomModelEntry(recipe: targetRecipe, repoID: normalized, displayName: displayName)
+            {
+                savedCustomModels.insert(entry, at: 0)
+            }
+            favoriteModelKeys.insert(key, at: 0)
+            schedulePersistState()
+        }
+    }
+
+    private func fetchMetadataForCustomRepo(_ repoID: String) {
+        let targetRecipe = draftConfig.recipe
         customModelLookupTask?.cancel()
         customModelLookupTask = Task { [weak self] in
             guard let self else { return }
-            if let fetched = try? await self.backend.fetchHFModelMetadata(repoID: trimmed) {
+            if let fetched = try? await self.backend.fetchHFModelMetadata(repoID: repoID) {
                 guard !Task.isCancelled else { return }
-                self.customModelsByID[trimmed] = ComputeModelSpec(
-                    id: trimmed,
-                    recipe: self.draftConfig.recipe,
-                    displayName: trimmed,
-                    hfRepoID: trimmed,
+                let friendlyName = self.customModelEntry(repoID: repoID, recipe: targetRecipe)?.displayName ?? repoID
+                self.customModelsByID[repoID] = ComputeModelSpec(
+                    id: repoID,
+                    recipe: targetRecipe,
+                    displayName: friendlyName,
+                    hfRepoID: repoID,
                     requiresHFToken: fetched.isGated,
                     weightsGBByQuant: fetched.weightsGBByQuant,
                     kvCacheGB: fetched.kvCacheGB
                 )
             }
         }
+    }
+
+    private static func deduplicatedCustomModels(_ entries: [ComputeCustomModelEntry]) -> [ComputeCustomModelEntry] {
+        var seen = Set<String>()
+        var result: [ComputeCustomModelEntry] = []
+        for entry in entries where seen.insert(entry.id).inserted {
+            result.append(entry)
+        }
+        return result
+    }
+
+    private static func deduplicatedStrings(_ items: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for item in items where !item.isEmpty && seen.insert(item).inserted {
+            result.append(item)
+        }
+        return result
     }
 
     public func selectQuantization(_ preset: QuantizationPreset) {
@@ -1054,14 +1288,23 @@ public final class ComputeViewModel {
     public func requestStartRun(confirmUnknownVRAM: Bool = false) {
         guard !pipelineMachine.isBusy else { return }
         commitPortDraft()
+        if !isAutoRetryLaunchInFlight && _autoRetryMachine.state != .idle {
+            cancelAutoRetry()
+        }
         switch launchGateVerdict {
         case .blocked:
+            if isAutoRetryLaunchInFlight {
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
             return
         case .requiresUnknownVRAMConfirmation where !confirmUnknownVRAM:
+            if isAutoRetryLaunchInFlight {
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
             presentSheet(.unknownVRAMConfirmation)
             return
         case .ready, .requiresUnknownVRAMConfirmation:
-            break
+            autoRetryConfirmedUnknownVRAM = confirmUnknownVRAM || launchGateVerdict.requiresConfirmation
         }
 
         footerNotice = .none
@@ -1086,6 +1329,7 @@ public final class ComputeViewModel {
 
     public func requestCancelActiveRun() {
         guard pipelineMachine.isStarting else { return }
+        cancelAutoRetry()
         HimalayaHaptics.tap()
         activePipelineTask?.cancel()
         stopDriveCountdown()
@@ -1112,6 +1356,7 @@ public final class ComputeViewModel {
     }
 
     public func resetFromTerminalState() {
+        cancelAutoRetry()
         let effects = pipelineMachine.transition(.resetToIdle)
         applyPipelineEffects(effects)
         clearActiveAllocationTelemetry()
@@ -1119,6 +1364,82 @@ public final class ComputeViewModel {
         lastErrorDetails = nil
         isActiveRunExternalTakeover = false
         stopMeterTimer()
+    }
+
+    // MARK: - GPU Allocation Auto-Retry ("抢算力")
+
+    public func setAutoRetryOnAllocationFailure(_ enabled: Bool) {
+        autoRetryOnAllocationFailure = enabled
+        if !enabled && _autoRetryMachine.state.isActive {
+            cancelAutoRetry()
+        }
+    }
+
+    public func updateAutoRetryInterval(_ interval: ComputeAutoRetryInterval) {
+        autoRetryInterval = interval
+        if _autoRetryMachine.state.isActive {
+            let effects = transitionAutoRetry(.updateInterval(intervalSeconds: interval.seconds))
+            applyAutoRetryEffects(effects)
+        }
+    }
+
+    public func startAutoRetry(interval: ComputeAutoRetryInterval? = nil) {
+        guard case .failed(let reason) = pipelineMachine.state, reason.supportsAutoRetry else {
+            return
+        }
+        if let interval {
+            autoRetryInterval = interval
+        }
+        autoRetryOnAllocationFailure = true
+        let effects = transitionAutoRetry(.start(intervalSeconds: autoRetryInterval.seconds))
+        applyAutoRetryEffects(effects)
+        logCompute(
+            .info,
+            "Started GPU allocation auto-retry every \(autoRetryInterval.seconds)s (max \(ComputeAutoRetryMachine.defaultMaxAttempts) attempts)"
+        )
+    }
+
+    public func triggerAutoRetryNow() {
+        guard _autoRetryMachine.state.isWaiting else {
+            rerunAfterSessionLost()
+            return
+        }
+        HimalayaHaptics.tap()
+        let effects = transitionAutoRetry(.triggerNow)
+        applyAutoRetryEffects(effects)
+    }
+
+    public func cancelAutoRetry() {
+        autoRetryCountdownTask?.cancel()
+        autoRetryCountdownTask = nil
+        telemetry.autoRetryRemainingSeconds = 0
+        guard _autoRetryMachine.state != .idle else { return }
+        let effects = transitionAutoRetry(.cancel)
+        applyAutoRetryEffects(effects)
+    }
+
+    /// Splits failure text into a human-readable summary and optional technical details
+    /// so user-facing reasons are shown immediately without duplicating the failed heading.
+    public func resolvedFailureErrorPresentation(
+        for reason: ColabPipelineFailureReason,
+        l10n: L10n
+    ) -> (summary: String, details: String?) {
+        if case .stopUnverified = reason {
+            let raw = lastErrorDetails?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let distinct = (raw != nil && !raw!.isEmpty && raw != l10n.computeStopUnverifiedSummary) ? raw : nil
+            return (l10n.computeStopUnverifiedSummary, distinct)
+        }
+        guard let raw = lastErrorDetails?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return (l10n.computeFailedTitle, nil)
+        }
+        if let codeRange = raw.range(of: " [code: ") {
+            let humanPart = String(raw[..<codeRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let techPart = String(raw[codeRange.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !humanPart.isEmpty {
+                return (humanPart, techPart)
+            }
+        }
+        return (raw, nil)
     }
 
     private func clearActiveAllocationTelemetry() {
@@ -1812,6 +2133,10 @@ public final class ComputeViewModel {
             requestCancelActiveRun()
             return true
         }
+        if _autoRetryMachine.state.isActive {
+            cancelAutoRetry()
+            return true
+        }
         return false
     }
 
@@ -1911,6 +2236,8 @@ public final class ComputeViewModel {
         meterTimerTask = nil
         driveCountdownTask?.cancel()
         driveCountdownTask = nil
+        autoRetryCountdownTask?.cancel()
+        autoRetryCountdownTask = nil
         driveRequestTask?.cancel()
         driveRequestTask = nil
         cloudflareExposureTask?.cancel()
@@ -2115,6 +2442,128 @@ public final class ComputeViewModel {
                 logCompute(.warning, "Remote session lost: reason=\(reason.rawValue)")
                 handleSessionLostCodingAgents()
             }
+        }
+        reconcileAutoRetryWithPipelineState()
+    }
+
+    // MARK: - Auto-Retry FSM Execution
+
+    private struct AutoRetryCoarsePhase: Equatable {
+        enum Kind: Equatable {
+            case idle
+            case waiting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int)
+            case attempting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int)
+            case exhausted(attempts: Int)
+        }
+        let kind: Kind
+
+        init(_ state: ComputeAutoRetryMachine.State) {
+            switch state {
+            case .idle:
+                self.kind = .idle
+            case .waiting(let gen, let attempt, let maxAttempts, let interval, _):
+                self.kind = .waiting(generation: gen, attempt: attempt, maxAttempts: maxAttempts, intervalSeconds: interval)
+            case .attempting(let gen, let attempt, let maxAttempts, let interval):
+                self.kind = .attempting(generation: gen, attempt: attempt, maxAttempts: maxAttempts, intervalSeconds: interval)
+            case .exhausted(let attempts):
+                self.kind = .exhausted(attempts: attempts)
+            }
+        }
+    }
+
+    private func transitionAutoRetry(_ event: ComputeAutoRetryMachine.Event) -> [ComputeAutoRetryMachine.Effect] {
+        let oldPhase = AutoRetryCoarsePhase(_autoRetryMachine.state)
+        let effects = _autoRetryMachine.transition(event)
+        let newRemaining = _autoRetryMachine.state.remainingSeconds
+        if telemetry.autoRetryRemainingSeconds != newRemaining {
+            telemetry.autoRetryRemainingSeconds = newRemaining
+        }
+        let newPhase = AutoRetryCoarsePhase(_autoRetryMachine.state)
+        if oldPhase != newPhase {
+            autoRetryPhaseRevision &+= 1
+        }
+        return effects
+    }
+
+    private func applyAutoRetryEffects(_ effects: [ComputeAutoRetryMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .cancelCountdownTimer:
+                autoRetryCountdownTask?.cancel()
+                autoRetryCountdownTask = nil
+
+            case .startCountdownTimer(let generation):
+                autoRetryCountdownTask?.cancel()
+                let tickDuration = autoRetryTickDuration
+                autoRetryCountdownTask = Task { [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: tickDuration)
+                        guard !Task.isCancelled, let self else { return }
+                        guard case .waiting(let activeGen, _, _, _, _) = self._autoRetryMachine.state,
+                              activeGen == generation
+                        else {
+                            return
+                        }
+                        let nextEffects = self.transitionAutoRetry(.tick(generation: generation))
+                        self.applyAutoRetryEffects(nextEffects)
+                    }
+                }
+
+            case .triggerRetryLaunch(_, let attempt):
+                logCompute(.info, "Auto-retry launching GPU allocation attempt \(attempt)/\(ComputeAutoRetryMachine.defaultMaxAttempts)")
+                isAutoRetryLaunchInFlight = true
+                requestStartRun(confirmUnknownVRAM: autoRetryConfirmedUnknownVRAM)
+                isAutoRetryLaunchInFlight = false
+            }
+        }
+    }
+
+    private func reconcileAutoRetryWithPipelineState() {
+        switch pipelineMachine.state {
+        case .mountingDrive, .bootstrapping, .exposing, .ready, .recoveringTunnel, .reattaching:
+            if _autoRetryMachine.state != .idle {
+                logCompute(.info, "GPU allocated; clearing auto-retry state")
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
+
+        case .failed(let reason):
+            if reason.supportsAutoRetry {
+                if _autoRetryMachine.state.isAttempting {
+                    let prevAttempt = _autoRetryMachine.state.currentAttempt
+                    let effects = transitionAutoRetry(.retryableFailureOccurred)
+                    applyAutoRetryEffects(effects)
+                    if case .exhausted(let total) = _autoRetryMachine.state {
+                        logCompute(.warning, "Auto-retry exhausted after \(total) consecutive attempts")
+                    } else if case .waiting(_, let nextAttempt, let maxAttempts, let interval, _) = _autoRetryMachine.state {
+                        logCompute(.info, "Auto-retry attempt \(prevAttempt) unavailable; scheduling attempt \(nextAttempt)/\(maxAttempts) in \(interval)s")
+                    }
+                } else if autoRetryOnAllocationFailure && _autoRetryMachine.state == .idle {
+                    let effects = transitionAutoRetry(.start(intervalSeconds: autoRetryInterval.seconds))
+                    applyAutoRetryEffects(effects)
+                    logCompute(.info, "GPU capacity unavailable; auto-retry armed every \(autoRetryInterval.seconds)s")
+                }
+            } else if _autoRetryMachine.state.isActive {
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
+
+        case .idle, .sessionLost, .windingDown, .receipt:
+            if _autoRetryMachine.state.isActive {
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
+
+        case .canceling(_, let kind):
+            // Preserve auto-retry across automatic cleanup of a rejected 3rd 40GB A100 VM leading to .allocationExhausted.
+            if case .newRunBilled(_, let failureAfterCleanup) = kind,
+               failureAfterCleanup?.supportsAutoRetry == true
+            {
+                break
+            }
+            if _autoRetryMachine.state.isActive {
+                applyAutoRetryEffects(transitionAutoRetry(.nonRetryableOutcomeOrAllocated))
+            }
+
+        case .preflight, .allocating:
+            break
         }
     }
 
@@ -3242,7 +3691,7 @@ public final class ComputeViewModel {
 
     private func logCompute(_ level: AppLogLevel, _ message: String) {
         guard enableIO else { return }
-        logCenter.log(level, category: .app, source: "Compute", message)
+        logCenter.log(level, category: .compute, source: "Compute", message)
     }
 
     public func localizedBackendError(_ error: any Error) -> String {

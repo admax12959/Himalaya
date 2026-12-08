@@ -318,6 +318,107 @@ public enum ComputeModelCatalog {
     }
 }
 
+/// User-saved custom Hugging Face model entry persisted across sessions.
+public struct ComputeCustomModelEntry: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let recipe: ComputeRecipe
+    public let repoID: String
+    public var displayName: String
+    public let addedAt: Date
+
+    public var id: String { "\(recipe.rawValue):\(repoID)" }
+
+    /// Validates and normalizes a Hugging Face `org/repo` identifier.
+    public static func normalizedRepoID(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2,
+              !parts[0].isEmpty,
+              !parts[1].isEmpty,
+              !trimmed.contains(where: \.isWhitespace)
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    public static func defaultDisplayName(for repoID: String) -> String {
+        let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let slash = trimmed.lastIndex(of: "/") {
+            let suffix = String(trimmed[trimmed.index(after: slash)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !suffix.isEmpty {
+                return suffix
+            }
+        }
+        return trimmed
+    }
+
+    public init?(
+        recipe: ComputeRecipe,
+        repoID: String,
+        displayName: String? = nil,
+        addedAt: Date = Date()
+    ) {
+        guard recipe != .notebook, let normalized = Self.normalizedRepoID(repoID) else {
+            return nil
+        }
+        let trimmedName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.recipe = recipe
+        self.repoID = normalized
+        self.displayName = trimmedName.isEmpty ? Self.defaultDisplayName(for: normalized) : trimmedName
+        self.addedAt = addedAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case recipe
+        case repoID
+        case displayName
+        case addedAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let recipe = try container.decode(ComputeRecipe.self, forKey: .recipe)
+        let rawRepo = try container.decode(String.self, forKey: .repoID)
+        let rawName = try container.decodeIfPresent(String.self, forKey: .displayName)
+        let addedAt = try container.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
+        guard let normalized = Self.normalizedRepoID(rawRepo), recipe != .notebook else {
+            throw DecodingError.dataCorruptedError(
+                forKey: .repoID,
+                in: container,
+                debugDescription: "Invalid custom model entry"
+            )
+        }
+        let trimmedName = rawName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.recipe = recipe
+        self.repoID = normalized
+        self.displayName = trimmedName.isEmpty ? Self.defaultDisplayName(for: normalized) : trimmedName
+        self.addedAt = addedAt
+    }
+}
+
+/// Stable identifier keys for favorited built-in and custom compute models.
+public enum ComputeModelFavoriteKey {
+    public static func builtIn(_ modelID: String) -> String {
+        "builtin:\(modelID.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+
+    public static func custom(recipe: ComputeRecipe, repoID: String) -> String {
+        "custom:\(recipe.rawValue):\(repoID.trimmingCharacters(in: .whitespacesAndNewlines))"
+    }
+}
+
+/// Supported automatic GPU allocation retry intervals after transient capacity/refusal failures.
+public enum ComputeAutoRetryInterval: Int, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case seconds30 = 30
+    case minute1 = 60
+    case minutes2 = 120
+    case minutes5 = 300
+
+    public var id: Int { rawValue }
+    public var seconds: Int { rawValue }
+}
+
 // MARK: - Port & Cost Guard Configuration
 
 /// Port validation errors for local/remote tunnel forwarding.

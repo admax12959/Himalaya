@@ -564,6 +564,8 @@ private struct GUISmokeRootView: View {
                     viewModel: state.computeViewModel,
                     l10n: l10n,
                     onOpenLogs: {
+                        state.logsViewModel.selectedCategory = .compute
+                        state.logsViewModel.searchQuery = ""
                         navigation.select(.logs)
                     },
                     onOpenProxySettings: {

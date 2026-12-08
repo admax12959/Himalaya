@@ -36,6 +36,7 @@ public enum AppLogCategory: String, Codable, CaseIterable, Sendable, Equatable, 
     case proxy
     case diagnostics
     case antigravity
+    case compute
     case storage
     case system
 
@@ -47,6 +48,7 @@ public enum AppLogCategory: String, Codable, CaseIterable, Sendable, Equatable, 
         case .proxy: return "Proxy"
         case .diagnostics: return "Diagnostics"
         case .antigravity: return "Antigravity"
+        case .compute: return "Compute"
         case .storage: return "Storage"
         case .system: return "System"
         }

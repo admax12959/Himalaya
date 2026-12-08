@@ -4,9 +4,9 @@ import HimalayaDesign
 import SwiftUI
 
 /// Root view of the V9 Cloud Compute ("云算力") workspace module.
-/// - Uses `HimalayaPageScaffold` with `.reading` (`960pt` max width).
+/// - Uses `HimalayaPageScaffold` with `.workbench` full-width layout aligned with the header rail.
 /// - Supports Push navigation to `ComputeConfigCenterView` (`G` to enter, `Esc` to return).
-/// - Zero terminal black boxes on the primary screen; delegates logs to `.logs` (`⌘4`).
+/// - Zero terminal black boxes on the primary screen; delegates logs to `.logs` (`⌘5`).
 public struct ComputeModuleView: View {
     @Bindable public var viewModel: ComputeViewModel
     public let l10n: L10n
@@ -39,7 +39,7 @@ public struct ComputeModuleView: View {
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.compute.rawValue,
             title: isConfigRoute ? l10n.computeConfigTitle : l10n.moduleCompute,
-            widthPolicy: .reading
+            widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .compute, size: 20)
         } content: {

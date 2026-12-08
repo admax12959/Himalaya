@@ -947,10 +947,12 @@ struct CorePropertyTests {
 
     @Test("CircularLogBuffer capacity bound, FIFO overwrite, filtering, .diagnostics category & v1 category fallback (1,200 cases)")
     func circularLogBufferProperties() throws {
-        // Exact v2 6-category set (no .singBox, no .runtime; includes .diagnostics)
-        #expect(AppLogCategory.allCases == [.app, .proxy, .diagnostics, .antigravity, .storage, .system])
+        // Exact 7-category set (no .singBox, no .runtime; includes .diagnostics and .compute)
+        #expect(AppLogCategory.allCases == [.app, .proxy, .diagnostics, .antigravity, .compute, .storage, .system])
         #expect(AppLogCategory.diagnostics.rawValue == "diagnostics")
         #expect(AppLogCategory.diagnostics.displayName == "Diagnostics")
+        #expect(AppLogCategory.compute.rawValue == "compute")
+        #expect(AppLogCategory.compute.displayName == "Compute")
 
         // Codable round-trip for all 6 v2 categories + deterministic v1 legacy deserialization mapping
         let encoder = JSONEncoder()

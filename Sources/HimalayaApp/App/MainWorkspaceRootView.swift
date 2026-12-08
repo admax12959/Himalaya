@@ -148,8 +148,8 @@ struct MainWorkspaceRootView: View {
                     viewModel: computeViewModel,
                     l10n: l10n,
                     onOpenLogs: {
-                        logsViewModel.selectedCategory = nil
-                        logsViewModel.searchQuery = "Compute"
+                        logsViewModel.selectedCategory = .compute
+                        logsViewModel.searchQuery = ""
                         navigationState.select(.logs)
                     },
                     onOpenProxySettings: {

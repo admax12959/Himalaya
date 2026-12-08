@@ -510,7 +510,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         driveChallengeTimeout: Duration = .seconds(20),
         driveConfirmTimeout: Duration = .seconds(60),
         logCenter: AppLogCenter? = .shared,
-        logCategory: AppLogCategory = .app
+        logCategory: AppLogCategory = .compute
     ) {
         self.paths = paths
         self.slotCoordinator = slotCoordinator

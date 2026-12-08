@@ -113,7 +113,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         cliSearchPaths: [String]? = nil,
         cliDetectionCacheTTL: Duration = .seconds(5),
         logCenter: AppLogCenter? = .shared,
-        logCategory: AppLogCategory = .app
+        logCategory: AppLogCategory = .compute
     ) {
         self.appSupportPaths = appSupportPaths
         self.homeDirectoryURL = homeDirectoryURL.standardizedFileURL

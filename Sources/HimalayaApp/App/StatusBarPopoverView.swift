@@ -736,6 +736,21 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         case .failed:
+            if compute.autoRetryMachine.state.isActive {
+                let retryState = compute.autoRetryMachine.state
+                let retryDetail = "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying) (\(retryState.currentAttempt)/\(retryState.maxAttempts))"
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: retryDetail,
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
             let extCount = compute.externalSessionsOrdered.count
             if extCount > 0 {
                 return StatusBarModulePulseItem(

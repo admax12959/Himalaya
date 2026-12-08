@@ -239,10 +239,9 @@ public struct HimalayaErrorCardView: View {
         let isExpandedInPlace = detailsPhase == .expanded && resolution.mode == .expandSummaryInPlace
 
         VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
                 HimalayaIcon("exclamationmark.triangle.fill", size: 13)
                     .foregroundStyle(red)
-                    .padding(.top, 2)
                     .accessibilityHidden(true)
 
                 VStack(alignment: .leading, spacing: 3) {
@@ -254,7 +253,7 @@ public struct HimalayaErrorCardView: View {
                     }
                     if isExpandedInPlace {
                         Text(summary)
-                            .font(.system(size: 12))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(HimalayaColor.textPrimary(isDark))
                             .lineSpacing(2)
                             .lineLimit(nil)
@@ -262,7 +261,7 @@ public struct HimalayaErrorCardView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     } else {
                         Text(summary)
-                            .font(.system(size: 12))
+                            .font(.system(size: 12.5))
                             .foregroundStyle(HimalayaColor.textPrimary(isDark))
                             .lineSpacing(2)
                             .lineLimit(3)
@@ -322,7 +321,8 @@ public struct HimalayaErrorCardView: View {
                 )
             }
         }
-        .padding(12)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(red.opacity(isDark ? 0.12 : 0.06), in: cardShape)
         .overlay(

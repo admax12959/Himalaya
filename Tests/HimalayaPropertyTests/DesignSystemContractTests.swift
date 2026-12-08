@@ -1991,14 +1991,20 @@ struct DesignSystemContractTests {
             )
         }
 
-        // AntigravityModuleView must also use widthPolicy: .workbench so Hero Stage aligns with top-right Params button
-        let agURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
-        let agSource = try String(contentsOf: agURL, encoding: .utf8)
-        let agCode = nonCommentLines(in: agSource).map(\.text).joined(separator: "\n")
-        #expect(
-            agCode.contains("widthPolicy: .workbench"),
-            "AntigravityModuleView must use widthPolicy: .workbench so hero stage aligns with header right rail"
-        )
+        // AntigravityModuleView, ComputeModuleView & SettingsModuleView must all use widthPolicy: .workbench
+        for (relPath, desc) in [
+            ("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift", "AntigravityModuleView"),
+            ("Sources/HimalayaApp/Features/Compute/ComputeModuleView.swift", "ComputeModuleView"),
+            ("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift", "SettingsModuleView")
+        ] {
+            let url = repoRoot.appendingPathComponent(relPath)
+            let viewSource = try String(contentsOf: url, encoding: .utf8)
+            let viewCode = nonCommentLines(in: viewSource).map(\.text).joined(separator: "\n")
+            #expect(
+                viewCode.contains("widthPolicy: .workbench"),
+                "\(desc) must use widthPolicy: .workbench so body cards align with the full-width header rail"
+            )
+        }
     }
 
     @Test("Leak Security Unified ConcentricCard contract: single card wrapping Hero+Ledger, zero floating footer, explicit layout enum, zero Canvas/brightness/subpixel offset, Equatable boundaries, LeadingIndicatorSlot, Coyote popover, HimalayaSheetChrome, a11y, reduceMotion, and single CTA")

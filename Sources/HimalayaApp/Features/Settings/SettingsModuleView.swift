@@ -20,7 +20,8 @@ public struct SettingsModuleView: View {
     public var body: some View {
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.settings.rawValue,
-            title: l10n.moduleSettings
+            title: l10n.moduleSettings,
+            widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .settings, size: 20)
         } content: {

@@ -338,7 +338,7 @@ public actor ColabSlotCoordinator {
         oauthCompleteTimeout: Duration = .seconds(30),
         persistenceQueue: FIFOPersistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.compute.accounts.fifo"),
         logCenter: AppLogCenter? = .shared,
-        logCategory: AppLogCategory = .app
+        logCategory: AppLogCategory = .compute
     ) {
         self.paths = paths
         self.accountsRegistryURL = paths.computeAccountsDirectoryURL

@@ -5,8 +5,8 @@ public enum WorkspaceModuleID: String, CaseIterable, Identifiable, Sendable, Has
     case proxy
     case antigravity
     case usage
-    case logs
     case compute
+    case logs
     case settings
 
     public var id: String { rawValue }
@@ -98,8 +98,8 @@ public enum WorkspaceModuleRegistry {
         WorkspaceModuleDescriptor(id: .proxy, shortcutKey: "1", isPrimary: true),
         WorkspaceModuleDescriptor(id: .antigravity, shortcutKey: "2", isPrimary: true),
         WorkspaceModuleDescriptor(id: .usage, shortcutKey: "3", isPrimary: true),
-        WorkspaceModuleDescriptor(id: .logs, shortcutKey: "4", isPrimary: true),
-        WorkspaceModuleDescriptor(id: .compute, shortcutKey: "5", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .compute, shortcutKey: "4", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .logs, shortcutKey: "5", isPrimary: true),
         WorkspaceModuleDescriptor(id: .settings, shortcutKey: ",", isPrimary: false)
     ]
 

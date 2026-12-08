@@ -262,7 +262,7 @@ struct ComputeSentenceComposerView: View {
             ComputeSentenceTokenPill(
                 token: .model,
                 title: modelLabel,
-                helpText: l10n.computeHelpModel,
+                helpText: modelHelpText(config: config),
                 visual: tokenVisual(for: .model, skipped: false),
                 fontSize: fontSize,
                 isInvalid: false,
@@ -339,7 +339,7 @@ struct ComputeSentenceComposerView: View {
                 connectorText(l10n.computeSentencePeriod, size: fontSize, color: connectorColor, isReceipt: false)
             }
         }
-        .frame(maxWidth: 780, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: mode)
     }
 
@@ -384,7 +384,8 @@ struct ComputeSentenceComposerView: View {
     private func formattedModelLabel(config: ComputeDraftConfig) -> String {
         let name: String
         if let custom = config.customModelRepoID, !custom.isEmpty {
-            name = custom
+            name = viewModel.customModelEntry(repoID: custom, recipe: config.recipe)?.displayName
+                ?? ComputeCustomModelEntry.defaultDisplayName(for: custom)
         } else if config.modelID == "nb-blank" {
             name = l10n.computeBlankNotebookName
         } else {
@@ -402,6 +403,13 @@ struct ComputeSentenceComposerView: View {
             return "\(name) · \(quantText)"
         }
         return name
+    }
+
+    private func modelHelpText(config: ComputeDraftConfig) -> String {
+        if let custom = config.customModelRepoID, !custom.isEmpty {
+            return "\(custom) · \(l10n.computeHelpModel)"
+        }
+        return l10n.computeHelpModel
     }
 
     private func recipeVerb(for recipe: ComputeRecipe) -> String {
@@ -440,6 +448,8 @@ private struct ComputeSentenceTokenPill: View {
     @State private var isHovered = false
     @State private var isPopoverShown = false
     @State private var isClickOpened = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     private var isActivePopover: Bool {
         viewModel.stageUXMachine.popoverPhase.activeToken == token
@@ -546,9 +556,17 @@ private struct ComputeSentenceTokenPill: View {
                 .padding(.horizontal, 6)
                 .frame(height: 30)
                 .background(bgColor, in: shape)
+                .overlay(
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                )
                 .contentShape(Rectangle())
             }
             .buttonStyle(HimalayaPressButtonStyle())
+            .focusEffectDisabled()
+            .focused($isFocused)
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
             .help(helpText)
             .accessibilityLabel("\(title), \(helpText)")
 

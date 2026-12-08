@@ -43,6 +43,16 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
     case bootstrapFailed
     case exposeFailed
     case stopUnverified(endpoint: String)
+
+    /// Only pre-billing GPU allocation failures are safe and meaningful to schedule for periodic auto-retry.
+    public var supportsAutoRetry: Bool {
+        switch self {
+        case .allocationRefused, .allocationExhausted:
+            return true
+        case .preflightRejected, .driveMountTimedOut, .bootstrapFailed, .exposeFailed, .stopUnverified:
+            return false
+        }
+    }
 }
 
 /// Explicit 14-state `Sendable` finite state machine governing the entire Colab Pipeline stage lifecycle.
