@@ -469,33 +469,40 @@ public enum ColabHistoryRedactor {
 
     /// Generates all redaction needle variants for a set of secret strings, ordered longest-first
     /// so nested escapes are scrubbed cleanly before shorter substrings.
+    /// Includes each secret's literal form, Base64-encoded UTF-8 form, Python `repr()` forms,
+    /// and single/double JSON-escaped forms (including `\/`).
     /// Secrets shorter than `minimumSecretLengthBytes` (4 UTF-8 bytes) are skipped so short tokens
     /// cannot corrupt JSONL structure or key names.
     public static func redactionVariants(for secrets: [String]) -> [String] {
         var unique = Set<String>()
         for secret in secrets {
             guard secret.utf8.count >= minimumSecretLengthBytes else { continue }
-            unique.insert(secret)
+            let base64Form = Data(secret.utf8).base64EncodedString()
+            let primaryForms = base64Form.isEmpty ? [secret] : [secret, base64Form]
 
-            let reprSingle = pythonReprInner(secret, quote: "'")
-            let reprDouble = pythonReprInner(secret, quote: "\"")
-            unique.insert(reprSingle)
-            unique.insert(reprDouble)
+            for form in primaryForms {
+                unique.insert(form)
 
-            let baseInputs = [secret, reprSingle, reprDouble]
-            for input in baseInputs {
-                let singleVariants = [
-                    jsonStringBody(input, ensureASCII: false, escapeForwardSlashes: false),
-                    jsonStringBody(input, ensureASCII: true, escapeForwardSlashes: false),
-                    jsonStringBody(input, ensureASCII: false, escapeForwardSlashes: true),
-                    jsonStringBody(input, ensureASCII: true, escapeForwardSlashes: true)
-                ]
-                for single in singleVariants {
-                    unique.insert(single)
-                    unique.insert(jsonStringBody(single, ensureASCII: false, escapeForwardSlashes: false))
-                    unique.insert(jsonStringBody(single, ensureASCII: true, escapeForwardSlashes: false))
-                    unique.insert(jsonStringBody(single, ensureASCII: false, escapeForwardSlashes: true))
-                    unique.insert(jsonStringBody(single, ensureASCII: true, escapeForwardSlashes: true))
+                let reprSingle = pythonReprInner(form, quote: "'")
+                let reprDouble = pythonReprInner(form, quote: "\"")
+                unique.insert(reprSingle)
+                unique.insert(reprDouble)
+
+                let baseInputs = [form, reprSingle, reprDouble]
+                for input in baseInputs {
+                    let singleVariants = [
+                        jsonStringBody(input, ensureASCII: false, escapeForwardSlashes: false),
+                        jsonStringBody(input, ensureASCII: true, escapeForwardSlashes: false),
+                        jsonStringBody(input, ensureASCII: false, escapeForwardSlashes: true),
+                        jsonStringBody(input, ensureASCII: true, escapeForwardSlashes: true)
+                    ]
+                    for single in singleVariants {
+                        unique.insert(single)
+                        unique.insert(jsonStringBody(single, ensureASCII: false, escapeForwardSlashes: false))
+                        unique.insert(jsonStringBody(single, ensureASCII: true, escapeForwardSlashes: false))
+                        unique.insert(jsonStringBody(single, ensureASCII: false, escapeForwardSlashes: true))
+                        unique.insert(jsonStringBody(single, ensureASCII: true, escapeForwardSlashes: true))
+                    }
                 }
             }
         }
@@ -510,17 +517,18 @@ public enum ColabHistoryRedactor {
             }
     }
 
-    /// Scrubs all secret escape forms from an in-memory string in a single linear `O(N)` UTF-8 streaming pass,
-    /// avoiding multi-pass scanning and `O(N)` `replaceSubrange` memory shifts.
-    public static func redactText(
-        _ text: String,
+    private struct CompiledRedactor {
+        let trie: ByteTrie
+        let placeholderBytes: [UInt8]
+        let placeholder: String
+    }
+
+    private static func compileRedactor(
         secrets: [String],
-        placeholder: String = defaultPlaceholder
-    ) -> (text: String, replacements: Int) {
+        placeholder: String
+    ) -> CompiledRedactor? {
         let variants = redactionVariants(for: secrets).filter { $0 != placeholder }
-        guard !variants.isEmpty, !text.isEmpty else {
-            return (text, 0)
-        }
+        guard !variants.isEmpty else { return nil }
 
         var trie = ByteTrie()
         for variant in variants {
@@ -534,6 +542,29 @@ public enum ColabHistoryRedactor {
         var placeholderCopy = placeholder
         placeholderCopy.makeContiguousUTF8()
         let placeholderBytes = Array(placeholderCopy.utf8)
+        return CompiledRedactor(trie: trie, placeholderBytes: placeholderBytes, placeholder: placeholder)
+    }
+
+    /// Scrubs all secret escape forms from an in-memory string in a single linear `O(N)` UTF-8 streaming pass,
+    /// avoiding multi-pass scanning and `O(N)` `replaceSubrange` memory shifts.
+    public static func redactText(
+        _ text: String,
+        secrets: [String],
+        placeholder: String = defaultPlaceholder
+    ) -> (text: String, replacements: Int) {
+        guard let compiled = compileRedactor(secrets: secrets, placeholder: placeholder) else {
+            return (text, 0)
+        }
+        return redactText(text, compiled: compiled)
+    }
+
+    private static func redactText(
+        _ text: String,
+        compiled: CompiledRedactor
+    ) -> (text: String, replacements: Int) {
+        guard !text.isEmpty else {
+            return (text, 0)
+        }
 
         var contiguous = text
         contiguous.makeContiguousUTF8()
@@ -546,7 +577,7 @@ public enum ColabHistoryRedactor {
             var replacements = 0
 
             while idx < totalBytes {
-                let matchedLen = trie.longestMatchLength(in: buf, from: idx)
+                let matchedLen = compiled.trie.longestMatchLength(in: buf, from: idx)
                 if matchedLen > 0 {
                     if replacements == 0 {
                         output.reserveCapacity(totalBytes)
@@ -554,7 +585,7 @@ public enum ColabHistoryRedactor {
                     if copyStart < idx {
                         output.append(contentsOf: UnsafeBufferPointer(rebasing: buf[copyStart..<idx]))
                     }
-                    output.append(contentsOf: placeholderBytes)
+                    output.append(contentsOf: compiled.placeholderBytes)
                     replacements += 1
                     idx += matchedLen
                     copyStart = idx
@@ -614,6 +645,96 @@ public enum ColabHistoryRedactor {
         return try await operation()
     }
 
+    /// Scans `<homeDirectory>/.config/colab-cli/history/*.jsonl` regular files (resolving user-UID
+    /// dotfiles ancestor symlinks while skipping leaf symlinks) and scrubs all literal, Base64, and
+    /// JSON-escaped representations of `secrets` in place (`0o600`).
+    /// Returns the total number of secret occurrences replaced across all history files.
+    @discardableResult
+    public static func scrubAllHistoryFiles(
+        homeDirectory: URL,
+        secrets: [String],
+        onRedactionFailure: (@Sendable (any Error) -> Void)? = nil
+    ) -> Int {
+        guard let compiled = compileRedactor(secrets: secrets, placeholder: defaultPlaceholder) else {
+            return 0
+        }
+
+        let historyDir = homeDirectory
+            .appendingPathComponent(".config", isDirectory: true)
+            .appendingPathComponent("colab-cli", isDirectory: true)
+            .appendingPathComponent("history", isDirectory: true)
+            .standardizedFileURL
+
+        let currentUID = getuid()
+        let resolvedHistoryDir: URL
+        do {
+            guard let dir = try resolveUserOwnedDirectoryIfPresent(historyDir, expectedUID: currentUID) else {
+                return 0
+            }
+            resolvedHistoryDir = dir
+        } catch {
+            logger.error("CRITICAL: Failed resolving Colab CLI history directory during startup scrub: \(error.localizedDescription, privacy: .public)")
+            onRedactionFailure?(error)
+            return 0
+        }
+
+        let entries: [URL]
+        do {
+            entries = try FileManager.default.contentsOfDirectory(
+                at: resolvedHistoryDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsSubdirectoryDescendants]
+            )
+        } catch {
+            logger.error("CRITICAL: Failed listing Colab CLI history directory during startup scrub: \(error.localizedDescription, privacy: .public)")
+            onRedactionFailure?(error)
+            return 0
+        }
+
+        var totalReplacements = 0
+        for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+            guard entry.pathExtension == "jsonl" else { continue }
+            var st = stat()
+            if lstat(entry.path, &st) != 0 {
+                let err = errno
+                if err == ENOENT { continue }
+                let fsErr = AtomicFileStoreError.openFailed(err, entry.path)
+                logger.error("CRITICAL: Failed stating Colab CLI history file \(entry.lastPathComponent, privacy: .public): \(fsErr.localizedDescription, privacy: .public)")
+                onRedactionFailure?(fsErr)
+                continue
+            }
+
+            let mode = st.st_mode & S_IFMT
+            if mode == S_IFLNK {
+                logger.warning("Skipping leaf symlink in Colab CLI history directory during startup scrub: \(entry.lastPathComponent, privacy: .public)")
+                continue
+            }
+            guard mode == S_IFREG else {
+                let nonRegErr = AtomicFileStoreError.nonRegularFileRejected(entry.path)
+                logger.error("CRITICAL: Non-regular entry in Colab CLI history directory \(entry.lastPathComponent, privacy: .public): \(nonRegErr.localizedDescription, privacy: .public)")
+                onRedactionFailure?(nonRegErr)
+                continue
+            }
+            guard st.st_uid == currentUID else {
+                let permErr = AtomicFileStoreError.openFailed(EPERM, entry.path)
+                logger.error("CRITICAL: Foreign-UID history file skipped \(entry.lastPathComponent, privacy: .public): \(permErr.localizedDescription, privacy: .public)")
+                onRedactionFailure?(permErr)
+                continue
+            }
+
+            do {
+                let outcome = try redactRegularFile(at: entry, compiled: compiled)
+                if case .redacted(let replacements) = outcome {
+                    totalReplacements += replacements
+                }
+            } catch {
+                logger.error("CRITICAL: Failed scrubbing Colab CLI history file \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                onRedactionFailure?(error)
+            }
+        }
+        return totalReplacements
+    }
+
     // MARK: - User-UID Safe Path Resolution & Atomic Redaction
 
     private static func redactInternal(
@@ -629,14 +750,22 @@ public enum ColabHistoryRedactor {
         guard let targetURL = resolvedURL else {
             return .notFound
         }
+        guard let compiled = compileRedactor(secrets: secrets, placeholder: placeholder) else {
+            if chmod(targetURL.path, 0o600) != 0 {
+                throw AtomicFileStoreError.writeFailed(errno, targetURL.path)
+            }
+            return .unchanged
+        }
+        return try redactRegularFile(at: targetURL, compiled: compiled)
+    }
 
+    private static func redactRegularFile(
+        at targetURL: URL,
+        compiled: CompiledRedactor
+    ) throws -> ColabHistoryRedactionResult {
         let rawData = try AtomicFileStore.readData(at: targetURL)
         let originalText = String(decoding: rawData, as: UTF8.self)
-        let (scrubbedText, replacements) = redactText(
-            originalText,
-            secrets: secrets,
-            placeholder: placeholder
-        )
+        let (scrubbedText, replacements) = redactText(originalText, compiled: compiled)
 
         if replacements == 0 {
             if chmod(targetURL.path, 0o600) != 0 {

@@ -1268,12 +1268,57 @@ if __name__ == "__main__":
     }
 
     /// Builds a remote VM prelude snippet that immediately pops sensitive environment variables
-    /// from `os.environ` after capturing them into process-local bindings.
-    public static func remotePopSensitiveEnvPrelude(keys: [String] = ["HF_TOKEN", "CF_TUNNEL_TOKEN"]) -> String {
-        let lines = keys.map { key in
-            let safeKey = key.replacingOccurrences(of: "\"", with: "")
-            return "_himalaya_env[\"\(safeKey)\"] = os.environ.pop(\"\(safeKey)\", None)"
+    /// from `os.environ` into `_himalaya_env` and optionally injects Base64-encoded secrets via a
+    /// short-lived local dictionary that is immediately `del`'d (never placed on `colab exec` argv
+    /// or retained in remote `os.environ`).
+    public static func remotePopSensitiveEnvPrelude(
+        keys: [String] = ["HF_TOKEN", "CF_TUNNEL_TOKEN"],
+        injectedEnv: [String: String] = [:]
+    ) -> String {
+        var sanitizedInjected: [String: String] = [:]
+        for (rawKey, rawValue) in injectedEnv {
+            let safeKey = rawKey
+                .replacingOccurrences(of: "\\", with: "")
+                .replacingOccurrences(of: "\"", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "\r", with: "")
+            guard !safeKey.isEmpty, !rawValue.isEmpty else { continue }
+            sanitizedInjected[safeKey] = rawValue
         }
-        return (["import os", "_himalaya_env = {}"] + lines).joined(separator: "\n")
+
+        var orderedKeys: [String] = []
+        var seenKeys = Set<String>()
+        for rawKey in keys + sanitizedInjected.keys.sorted() {
+            let safeKey = rawKey
+                .replacingOccurrences(of: "\\", with: "")
+                .replacingOccurrences(of: "\"", with: "")
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "\r", with: "")
+            guard !safeKey.isEmpty, seenKeys.insert(safeKey).inserted else { continue }
+            orderedKeys.append(safeKey)
+        }
+
+        var lines: [String] = [
+            "import base64",
+            "import os",
+            "_himalaya_env = {}"
+        ]
+        for safeKey in orderedKeys {
+            lines.append("_himalaya_env[\"\(safeKey)\"] = os.environ.pop(\"\(safeKey)\", None)")
+        }
+
+        let encodedPairs: [(key: String, b64: String)] = orderedKeys.compactMap { safeKey in
+            guard let rawValue = sanitizedInjected[safeKey], !rawValue.isEmpty else { return nil }
+            return (safeKey, Data(rawValue.utf8).base64EncodedString())
+        }
+        if !encodedPairs.isEmpty {
+            let entries = encodedPairs
+                .map { "\"\($0.key)\": \"\($0.b64)\"" }
+                .joined(separator: ", ")
+            lines.append("_himalaya_b64 = {\(entries)}")
+            lines.append("_himalaya_env.update({_k: base64.b64decode(_v).decode(\"utf-8\") for _k, _v in _himalaya_b64.items() if _v})")
+            lines.append("del _himalaya_b64")
+        }
+        return lines.joined(separator: "\n")
     }
 }

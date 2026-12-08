@@ -599,4 +599,189 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         #expect(lstat(acctDir.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o700)
     }
+
+    // MARK: - 8. Base64 Redaction Variants, Batch `scrubAllHistoryFiles` & Startup Scrub
+
+    @Test("ColabHistoryRedactor scrubs Base64 and JSON-escaped Base64 variants, scrubAllHistoryFiles handles dotfiles symlinks/failures, and LiveComputeBackendService scrubs once on cold start")
+    func base64VariantsAndStartupHistoryScrub() async throws {
+        let dir = try makeTempDir("b64-startup-scrub")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Base64 variant + JSON forward-slash escape redaction
+        let secretWithSlashB64 = "hf_Base64/Test+Secret?99_密钥"
+        let b64 = Data(secretWithSlashB64.utf8).base64EncodedString()
+        #expect(b64.contains("/") || b64.contains("+"))
+        let b64EscapedSlash = b64.replacingOccurrences(of: "/", with: "\\/")
+
+        let variants = ColabHistoryRedactor.redactionVariants(for: [secretWithSlashB64])
+        #expect(variants.contains(secretWithSlashB64))
+        #expect(variants.contains(b64))
+        #expect(variants.contains(b64EscapedSlash))
+
+        let mixedScriptHistory = """
+        {"stdin":"_himalaya_b64 = {\\"HF_TOKEN\\": \\"\(b64)\\"}"}
+        {"escaped_b64":"\(b64EscapedSlash)","literal":"\(secretWithSlashB64)"}
+        """
+        let (scrubbedText, replacements) = ColabHistoryRedactor.redactText(
+            mixedScriptHistory,
+            secrets: [secretWithSlashB64]
+        )
+        #expect(replacements >= 3)
+        #expect(!scrubbedText.contains(secretWithSlashB64))
+        #expect(!scrubbedText.contains(b64))
+        #expect(!scrubbedText.contains(b64EscapedSlash))
+
+        // 2. scrubAllHistoryFiles: dotfiles symlink directory, multiple .jsonl, leaf symlink skip, non-jsonl ignore, non-regular failure callback
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let dotfilesConfig = dir.appendingPathComponent("dotfiles/config", isDirectory: true)
+        let historyDir = dotfilesConfig.appendingPathComponent("colab-cli/history", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: fakeHome.appendingPathComponent(".config"),
+            withDestinationURL: dotfilesConfig
+        )
+
+        let cfToken = "eyJ_CF_Startup_Secret_Token_ABC+123/XYZ=="
+        let cfB64 = Data(cfToken.utf8).base64EncodedString()
+        let histA = historyDir.appendingPathComponent("sess-a.jsonl")
+        let histB = historyDir.appendingPathComponent("sess-b.jsonl")
+        let nonJSONL = historyDir.appendingPathComponent("keep-notes.txt")
+        let outsideTarget = dir.appendingPathComponent("outside-secret.txt")
+        let leafLink = historyDir.appendingPathComponent("leaf-link.jsonl")
+        let bogusDir = historyDir.appendingPathComponent("bogus-dir.jsonl", isDirectory: true)
+
+        try AtomicFileStore.writeAtomically(
+            Data("{\"raw\":\"\(secretWithSlashB64)\",\"b64\":\"\(b64)\"}\n".utf8),
+            to: histA,
+            permissions: 0o644
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("{\"cf_b64\":\"\(cfB64)\"}\n".utf8),
+            to: histB,
+            permissions: 0o644
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("do_not_touch \(secretWithSlashB64)\n".utf8),
+            to: nonJSONL,
+            permissions: 0o644
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("external \(cfToken)\n".utf8),
+            to: outsideTarget,
+            permissions: 0o644
+        )
+        try FileManager.default.createSymbolicLink(at: leafLink, withDestinationURL: outsideTarget)
+        try FileManager.default.createDirectory(at: bogusDir, withIntermediateDirectories: true)
+
+        // Empty secrets / absent home dir -> 0 replacements, no errors
+        #expect(ColabHistoryRedactor.scrubAllHistoryFiles(homeDirectory: dir.appendingPathComponent("missing-home"), secrets: [secretWithSlashB64]) == 0)
+        #expect(ColabHistoryRedactor.scrubAllHistoryFiles(homeDirectory: fakeHome, secrets: []) == 0)
+
+        let failureCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let totalScrubbed = ColabHistoryRedactor.scrubAllHistoryFiles(
+            homeDirectory: fakeHome,
+            secrets: [secretWithSlashB64, cfToken],
+            onRedactionFailure: { _ in
+                failureCount.withLock { $0 += 1 }
+            }
+        )
+        #expect(totalScrubbed == 3)
+        #expect(failureCount.withLock { $0 } == 1, "Non-regular bogus-dir.jsonl must trigger callback without blocking other files")
+
+        let scrubbedA = String(decoding: try AtomicFileStore.readData(at: histA), as: UTF8.self)
+        let scrubbedB = String(decoding: try AtomicFileStore.readData(at: histB), as: UTF8.self)
+        #expect(!scrubbedA.contains(secretWithSlashB64))
+        #expect(!scrubbedA.contains(b64))
+        #expect(scrubbedA.contains("[REDACTED]"))
+        #expect(!scrubbedB.contains(cfB64))
+        #expect(scrubbedB.contains("[REDACTED]"))
+
+        var stA = stat()
+        #expect(lstat(histA.path, &stA) == 0)
+        #expect((stA.st_mode & 0o777) == 0o600)
+
+        // Non-.jsonl and symlink targets must remain untouched
+        #expect(String(decoding: try AtomicFileStore.readData(at: nonJSONL), as: UTF8.self).contains(secretWithSlashB64))
+        #expect(String(decoding: try AtomicFileStore.readData(at: outsideTarget), as: UTF8.self).contains(cfToken))
+        try? FileManager.default.removeItem(at: bogusDir)
+
+        // 3. LiveComputeBackendService cold-start scrub (loadSecretMetadata + inspectToolchain + once-only guard)
+        let supportPaths = AppSupportPaths(rootURL: dir.appendingPathComponent("app-support", isDirectory: true))
+        let store = ComputeSecretStore(paths: supportPaths)
+        try await store.setToken(secretWithSlashB64, for: .huggingFaceToken)
+        try await store.setToken(cfToken, for: .cloudflareTunnelToken)
+
+        let crashedByMetadata = historyDir.appendingPathComponent("crashed-meta.jsonl")
+        try AtomicFileStore.writeAtomically(
+            Data("{\"script\":\"\(b64)\",\"cf\":\"\(cfToken)\"}\n".utf8),
+            to: crashedByMetadata,
+            permissions: 0o644
+        )
+
+        let serviceA = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: supportPaths,
+            secretStore: store,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        _ = try await serviceA.loadSecretMetadata()
+
+        let metaDeadline = Date().addingTimeInterval(5.0)
+        var metaCleaned = false
+        while Date() < metaDeadline {
+            let content = String(decoding: try AtomicFileStore.readData(at: crashedByMetadata), as: UTF8.self)
+            if !content.contains(b64) && !content.contains(cfToken) && content.contains("[REDACTED]") {
+                metaCleaned = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(metaCleaned, "loadSecretMetadata must asynchronously scrub residual secrets on cold start")
+
+        // Subsequent calls on the same LiveComputeBackendService instance must not re-scan (once-only guard)
+        let postStartupFile = historyDir.appendingPathComponent("post-startup.jsonl")
+        try AtomicFileStore.writeAtomically(
+            Data("{\"late\":\"\(secretWithSlashB64)\"}\n".utf8),
+            to: postStartupFile,
+            permissions: 0o644
+        )
+        _ = try await serviceA.loadSecretMetadata()
+        try await Task.sleep(for: .milliseconds(100))
+        let postStartupContent = String(decoding: try AtomicFileStore.readData(at: postStartupFile), as: UTF8.self)
+        #expect(postStartupContent.contains(secretWithSlashB64), "hasScrubbedResidualHistoryOnStartup should gate scrub to once per service lifecycle")
+
+        // Second fresh service instance cold-starting via concurrent inspectToolchain + loadSecretMetadata
+        let crashedByToolchain = historyDir.appendingPathComponent("crashed-toolchain.jsonl")
+        try AtomicFileStore.writeAtomically(
+            Data("{\"hf\":\"\(secretWithSlashB64)\",\"cf_b64\":\"\(cfB64)\"}\n".utf8),
+            to: crashedByToolchain,
+            permissions: 0o644
+        )
+        let serviceB = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: supportPaths,
+            secretStore: store,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { ["PATH": "/usr/bin:/bin"] }
+        )
+        async let tcReport = serviceB.inspectToolchain(requiresPySocks: false)
+        async let metaAgain = serviceB.loadSecretMetadata()
+        _ = try await (tcReport, metaAgain)
+
+        let tcDeadline = Date().addingTimeInterval(5.0)
+        var tcCleaned = false
+        while Date() < tcDeadline {
+            let content = String(decoding: try AtomicFileStore.readData(at: crashedByToolchain), as: UTF8.self)
+            if !content.contains(secretWithSlashB64) && !content.contains(cfB64) && content.contains("[REDACTED]") {
+                tcCleaned = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(tcCleaned, "inspectToolchain cold start must scrub residual history files without blocking")
+    }
 }

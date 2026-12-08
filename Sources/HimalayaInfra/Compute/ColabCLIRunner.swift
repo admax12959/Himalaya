@@ -1429,23 +1429,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
-        var injectedEnvPairs: [(key: String, value: String)] = []
+        var injectedEnv: [String: String] = [:]
         if let hfToken = try? secretStore.token(for: .huggingFaceToken), !hfToken.isEmpty {
-            injectedEnvPairs.append(("HF_TOKEN", hfToken))
+            injectedEnv["HF_TOKEN"] = hfToken
         }
         if config.enableCloudflareTunnel,
            let cfToken = try? secretStore.token(for: .cloudflareTunnelToken),
            !cfToken.isEmpty
         {
-            injectedEnvPairs.append(("CF_TUNNEL_TOKEN", cfToken))
+            injectedEnv["CF_TUNNEL_TOKEN"] = cfToken
         }
 
-        let frozenEnvPairs = injectedEnvPairs
-        let secretKeys = frozenEnvPairs.map(\.key)
-        let secretValues = frozenEnvPairs.map(\.value)
+        let secretValues = Array(injectedEnv.values)
 
         let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
-            keys: secretKeys.isEmpty ? ["HF_TOKEN", "CF_TUNNEL_TOKEN"] : secretKeys
+            keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"],
+            injectedEnv: injectedEnv
         )
         let maxRunMinutes = Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL)
         let measuredVRAMGB = measuredVRAMGBBySession[sessionName]
@@ -1471,7 +1470,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 colabURL: colabURL,
                 environment: env,
                 historyFileURL: historyFileURL,
-                envPairs: frozenEnvPairs,
                 secretValues: secretValues,
                 remoteScript: remoteScript,
                 progressContinuation: progressContinuation,
@@ -1499,7 +1497,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
         colabURL: URL,
         environment: [String: String],
         historyFileURL: URL,
-        envPairs: [(key: String, value: String)],
         secretValues: [String],
         remoteScript: String,
         progressContinuation: AsyncStream<ComputeWorkloadProgress>.Continuation,
@@ -1507,21 +1504,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
         logCategory: AppLogCategory
     ) async throws {
         // Mandatory contract: redact `<HOME>/.config/colab-cli/history/<session>.jsonl` across
-        // success, error, AND Task cancellation paths.
+        // success, error, AND Task cancellation paths. Never pass secrets via `colab exec --env` argv.
         try await ColabHistoryRedactor.withGuaranteedRedaction(
             historyFileURL: historyFileURL,
             secrets: secretValues
         ) {
             let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-            var args: [String] = [
+            let args: [String] = [
                 "--config", stateFileURL.path,
                 "exec",
                 "-s", sessionName,
                 "--timeout", "0"
             ]
-            for pair in envPairs {
-                args.append(contentsOf: ["--env", "\(pair.key)=\(pair.value)"])
-            }
 
             let execOutcome = try await Self.runStreamingCommand(
                 executable: colabURL,
@@ -1961,9 +1955,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let cfToken = try? secretStore.token(for: .cloudflareTunnelToken)
-        let hasToken = !(cfToken?.isEmpty ?? true)
-        let injectedSecrets = cfToken.map { [$0] } ?? []
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["CF_TUNNEL_TOKEN"])
+        let trimmedCFToken = (cfToken?.isEmpty ?? true) ? nil : cfToken
+        let hasToken = trimmedCFToken != nil
+        let injectedSecrets = trimmedCFToken.map { [$0] } ?? []
+        let injectedEnv = trimmedCFToken.map { ["CF_TUNNEL_TOKEN": $0] } ?? [:]
+        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
+            keys: ["CF_TUNNEL_TOKEN"],
+            injectedEnv: injectedEnv
+        )
         let clampedMinutes = max(5, min(exposureMinutes, 720))
 
         let remoteScript = """
@@ -2157,7 +2156,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
             colabURL: colabURL,
             environment: env,
             historyFileURL: historyFileURL,
-            cfToken: cfToken,
             injectedSecrets: injectedSecrets,
             remoteScript: remoteScript
         )
@@ -2192,7 +2190,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
         colabURL: URL,
         environment: [String: String],
         historyFileURL: URL,
-        cfToken: String?,
         injectedSecrets: [String],
         remoteScript: String
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
@@ -2201,14 +2198,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
             secrets: injectedSecrets
         ) {
             let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-            var args: [String] = [
+            let args: [String] = [
                 "--config", stateFileURL.path,
                 "exec",
                 "-s", sessionName
             ]
-            if let cfToken, !cfToken.isEmpty {
-                args.append(contentsOf: ["--env", "CF_TUNNEL_TOKEN=\(cfToken)"])
-            }
             return try await Self.runStreamingCommand(
                 executable: colabURL,
                 arguments: args,
@@ -3526,6 +3520,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         return """
         \(prelude)
+        import concurrent.futures
         import json
         import os
         import re
@@ -3565,14 +3560,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
         FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
+        _EMIT_LOCK = threading.Lock()
+
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None):
             payload = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
             if downloaded_gb is not None:
                 payload["downloaded_gb"] = round(float(downloaded_gb), 2)
             if total_gb is not None:
                 payload["total_gb"] = round(float(total_gb), 2)
-            sys.stdout.write("HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n")
-            sys.stdout.flush()
+            line = "HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n"
+            with _EMIT_LOCK:
+                sys.stdout.write(line)
+                sys.stdout.flush()
 
         def _stop_pid_file(pid_path, grace_s=3.0):
             if not os.path.isfile(pid_path):
@@ -3994,39 +3993,176 @@ public actor ColabCLIRunner: ColabCLIRunning {
             chosen = sorted(groups[best_stem], key=lambda x: x[0])
             return [p for p, _ in chosen], sum(s for _, s in chosen)
 
-        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token):
-            dest = os.path.join(models_dir, filename)
-            os.makedirs(os.path.dirname(dest), exist_ok=True)
+        def _parse_content_range_total(header_val):
+            if not header_val:
+                return None
+            m = re.search(r"/(\\d+)\\s*$", str(header_val).strip())
+            if m:
+                val = int(m.group(1))
+                return val if val > 0 else None
+            return None
+
+        def _parse_content_range_start(header_val):
+            if not header_val:
+                return None
+            m = re.match(r"^bytes\\s+(\\d+)-", str(header_val).strip(), re.I)
+            return int(m.group(1)) if m else None
+
+        def _download_file_resumable(url, dest, hf_token=None, expected_size=None):
+            if os.path.isfile(dest):
+                cur_sz = os.path.getsize(dest)
+                if (expected_size and expected_size > 0 and cur_sz == expected_size) or (
+                    (not expected_size or expected_size <= 0) and cur_sz > 0
+                ):
+                    return
+            dest_dir = os.path.dirname(dest)
+            if dest_dir:
+                os.makedirs(dest_dir, exist_ok=True)
             tmp_dest = dest + ".part"
-            quoted = urllib.parse.quote(filename, safe="/")
-            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
-            headers = {"User-Agent": "Himalaya/Compute"}
+            existing = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
+            if expected_size and expected_size > 0:
+                if existing == expected_size:
+                    os.replace(tmp_dest, dest)
+                    return
+                if existing > expected_size:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                    existing = 0
+
+            base_headers = {"User-Agent": "Himalaya/Compute"}
             if hf_token:
-                headers["Authorization"] = f"Bearer {hf_token}"
-            req = urllib.request.Request(url, headers=headers)
-            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_dest, "wb") as out_fh:
-                while True:
-                    chunk = resp.read(1_048_576)
-                    if not chunk:
-                        break
-                    out_fh.write(chunk)
+                base_headers["Authorization"] = f"Bearer {hf_token}"
+
+            def _fetch(range_offset):
+                req_headers = dict(base_headers)
+                if range_offset > 0:
+                    req_headers["Range"] = f"bytes={range_offset}-"
+                req = urllib.request.Request(url, headers=req_headers)
+                return urllib.request.urlopen(req, timeout=120)
+
+            try:
+                resp_ctx = _fetch(existing)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 416 and existing > 0:
+                    cr_total = _parse_content_range_total(
+                        exc.headers.get("Content-Range") if exc.headers else None
+                    )
+                    if (cr_total and existing == cr_total) or (expected_size and existing == expected_size):
+                        os.replace(tmp_dest, dest)
+                        return
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                    existing = 0
+                    resp_ctx = _fetch(0)
+                else:
+                    raise
+
+            with resp_ctx as resp:
+                status = getattr(resp, "status", None)
+                resp_headers = getattr(resp, "headers", None)
+                cr_header = resp_headers.get("Content-Range") if resp_headers else None
+                cl_header = resp_headers.get("Content-Length") if resp_headers else None
+                cr_total = _parse_content_range_total(cr_header)
+                cr_start = _parse_content_range_start(cr_header)
+                cl_len = int(cl_header) if (cl_header and str(cl_header).isdigit()) else None
+
+                is_resuming = (
+                    existing > 0
+                    and (status == 206 or (status is None and cr_header is not None))
+                    and (cr_start is None or cr_start == existing)
+                )
+                mode = "ab" if is_resuming else "wb"
+                base_written = existing if is_resuming else 0
+                expected_total = expected_size if (expected_size and expected_size > 0) else None
+                if expected_total is None:
+                    if is_resuming and cr_total:
+                        expected_total = cr_total
+                    elif (not is_resuming) and cl_len and cl_len > 0:
+                        expected_total = cl_len
+                    elif is_resuming and cl_len and cl_len > 0:
+                        expected_total = base_written + cl_len
+
+                with open(tmp_dest, mode) as out_fh:
+                    while True:
+                        chunk = resp.read(1_048_576)
+                        if not chunk:
+                            break
+                        out_fh.write(chunk)
+                    out_fh.flush()
+
+            final_part_size = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
+            if expected_total and expected_total > 0 and final_part_size < expected_total:
+                raise RuntimeError(f"incomplete_download:{dest}:{final_part_size}/{expected_total}")
             os.replace(tmp_dest, dest)
 
-        def _download_gguf_files(repo_id, files, models_dir, hf_token):
-            missing = [f for f in files if not (os.path.isfile(os.path.join(models_dir, f)) and os.path.getsize(os.path.join(models_dir, f)) > 0)]
+        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token, expected_size=None):
+            dest = os.path.join(models_dir, filename)
+            quoted = urllib.parse.quote(filename, safe="/")
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
+            _download_file_resumable(url, dest, hf_token=hf_token, expected_size=expected_size)
+
+        def _download_gguf_files(repo_id, files, models_dir, hf_token, file_sizes=None, on_file_complete=None):
+            size_map = dict(file_sizes or {})
+            missing = []
+            for f in files:
+                dest = os.path.join(models_dir, f)
+                exp = size_map.get(f)
+                if os.path.isfile(dest):
+                    cur_sz = os.path.getsize(dest)
+                    if (exp and exp > 0 and cur_sz == exp) or ((not exp or exp <= 0) and cur_sz > 0):
+                        continue
+                missing.append(f)
             if not missing:
                 return
-            used_hf_hub = False
+            if len(missing) == 1:
+                _download_gguf_via_urllib(repo_id, missing[0], models_dir, hf_token, expected_size=size_map.get(missing[0]))
+                if on_file_complete:
+                    on_file_complete()
+                return
+
+            pool = None
             try:
-                from huggingface_hub import hf_hub_download
+                pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing)))
+            except (RuntimeError, OSError):
+                pool = None
+
+            if pool is None:
                 for f in missing:
-                    hf_hub_download(repo_id=repo_id, filename=f, local_dir=models_dir, token=hf_token or None)
-                used_hf_hub = True
-            except Exception:
-                used_hf_hub = False
-            if not used_hf_hub:
-                for f in missing:
-                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token)
+                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
+                    if on_file_complete:
+                        on_file_complete()
+                return
+
+            with pool:
+                futures = []
+                try:
+                    for f in missing:
+                        futures.append(
+                            pool.submit(
+                                _download_gguf_via_urllib,
+                                repo_id,
+                                f,
+                                models_dir,
+                                hf_token,
+                                size_map.get(f),
+                            )
+                        )
+                except (RuntimeError, OSError):
+                    if not futures:
+                        for f in missing:
+                            _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
+                            if on_file_complete:
+                                on_file_complete()
+                        return
+                    raise
+                for fut in concurrent.futures.as_completed(futures):
+                    fut.result()
+                    if on_file_complete:
+                        on_file_complete()
 
         def _start_llm():
             models_dir = "/content/models"
@@ -4037,17 +4173,36 @@ public actor ColabCLIRunner: ColabCLIRunning {
             bindir = _install_prebuilt_llama(bin_root)
             files, total_bytes = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF, VRAM_BUDGET_GB)
             total_gb = total_bytes / 1_073_741_824.0 if total_bytes > 0 else None
-            start_bytes = _dir_bytes(models_dir)
             done = threading.Event()
+            def _tracked_bytes():
+                got_bytes = 0
+                for fname in files:
+                    fp = os.path.join(models_dir, fname)
+                    if os.path.isfile(fp):
+                        try:
+                            got_bytes += os.path.getsize(fp)
+                            continue
+                        except OSError:
+                            pass
+                    part_p = fp + ".part"
+                    if os.path.isfile(part_p):
+                        try:
+                            got_bytes += os.path.getsize(part_p)
+                        except OSError:
+                            pass
+                return got_bytes
+            def _emit_dl_progress():
+                got = _tracked_bytes()
+                got_gb = got / 1_073_741_824.0
+                frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
+                _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
             def _report_dl():
-                while not done.wait(2.0):
-                    got = max(0, _dir_bytes(models_dir) - start_bytes)
-                    got_gb = got / 1_073_741_824.0
-                    frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
-                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
+                while not done.wait(1.5):
+                    _emit_dl_progress()
+            _emit("pullingModel", 0.25, downloaded_gb=_tracked_bytes() / 1_073_741_824.0, total_gb=total_gb)
             threading.Thread(target=_report_dl, daemon=True).start()
             try:
-                _download_gguf_files(MODEL_REPO, files, models_dir, hf_token)
+                _download_gguf_files(MODEL_REPO, files, models_dir, hf_token, on_file_complete=_emit_dl_progress)
             finally:
                 done.set()
             _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
@@ -4100,6 +4255,134 @@ public actor ColabCLIRunner: ColabCLIRunning {
             finally:
                 log_fh.close()
 
+        def _pick_comfyui_checkpoint(repo_id, hf_token):
+            headers = {"User-Agent": "Himalaya/Compute"}
+            if hf_token:
+                headers["Authorization"] = f"Bearer {hf_token}"
+            req = urllib.request.Request(
+                f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tree = json.loads(resp.read().decode("utf-8"))
+            candidates = []
+            for item in tree:
+                path = item.get("path", "")
+                lower = path.lower()
+                if item.get("type") == "file" and lower.endswith((".safetensors", ".ckpt")):
+                    size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
+                    candidates.append((path, size))
+            if not candidates:
+                raise RuntimeError("no_comfyui_checkpoint_in_repo")
+
+            def _is_aux(path):
+                lower = path.lower()
+                base = os.path.basename(lower)
+                aux_dirs = (
+                    "text_encoder", "tokenizer", "vae/", "unet/",
+                    "transformer/", "safety_checker", "feature_extractor", "clip/",
+                )
+                if any(part in lower for part in aux_dirs):
+                    return True
+                if base in ("ae.safetensors", "vae.safetensors") or base.startswith(("vae.", "vae_", "vae-", "clip_", "t5xxl")):
+                    return True
+                return False
+
+            def _rank(entry):
+                path, size = entry
+                lower = path.lower()
+                base = os.path.basename(lower)
+                is_aux = 1 if _is_aux(path) else 0
+                if "/" not in path:
+                    loc_rank = 0
+                elif lower.startswith(("checkpoints/", "checkpoint/")):
+                    loc_rank = 1
+                else:
+                    loc_rank = 2
+                ext_rank = 0 if lower.endswith(".safetensors") else 1
+                is_shard = 1 if re.search(r"-\\d{5}-of-\\d{5}\\.(safetensors|ckpt)$", lower) else 0
+                return (is_aux, loc_rank, ext_rank, is_shard, -(size or 0), len(base), lower)
+
+            return sorted(candidates, key=_rank)[0]
+
+        def _ensure_comfyui_model(comfy_dir, repo_id, hf_token, drive_checkpoints_dir=None):
+            repo = (repo_id or "").strip()
+            if not repo:
+                return None
+            ckpt_dir = os.path.join(comfy_dir, "models", "checkpoints")
+            os.makedirs(ckpt_dir, exist_ok=True)
+            chosen_path, expected_size = _pick_comfyui_checkpoint(repo, hf_token)
+            filename = os.path.basename(chosen_path)
+            dest = os.path.join(ckpt_dir, filename)
+
+            if os.path.isfile(dest):
+                cur_sz = os.path.getsize(dest)
+                if (expected_size > 0 and cur_sz == expected_size) or (expected_size <= 0 and cur_sz > 0):
+                    total_gb = cur_sz / 1_073_741_824.0
+                    _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+                    return dest
+
+            if drive_checkpoints_dir and os.path.isdir(drive_checkpoints_dir):
+                drive_candidate = os.path.join(drive_checkpoints_dir, filename)
+                if os.path.isfile(drive_candidate):
+                    drv_sz = os.path.getsize(drive_candidate)
+                    if (expected_size > 0 and drv_sz == expected_size) or (expected_size <= 0 and drv_sz > 0):
+                        try:
+                            if os.path.lexists(dest):
+                                os.remove(dest)
+                            os.symlink(drive_candidate, dest)
+                            total_gb = drv_sz / 1_073_741_824.0
+                            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+                            return dest
+                        except OSError:
+                            pass
+
+            total_gb = expected_size / 1_073_741_824.0 if expected_size > 0 else None
+            part_path = dest + ".part"
+            done = threading.Event()
+            def _report_comfy_dl():
+                while not done.wait(1.5):
+                    got = 0
+                    if os.path.isfile(dest):
+                        try:
+                            got = os.path.getsize(dest)
+                        except OSError:
+                            got = 0
+                    elif os.path.isfile(part_path):
+                        try:
+                            got = os.path.getsize(part_path)
+                        except OSError:
+                            got = 0
+                    got_gb = got / 1_073_741_824.0
+                    frac = 0.45 + 0.30 * (min(1.0, got / expected_size) if expected_size > 0 else 0.5)
+                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
+
+            _emit("pullingModel", 0.45, downloaded_gb=0.0, total_gb=total_gb)
+            threading.Thread(target=_report_comfy_dl, daemon=True).start()
+            quoted = urllib.parse.quote(chosen_path, safe="/")
+            url = f"https://huggingface.co/{repo}/resolve/main/{quoted}"
+            try:
+                _download_file_resumable(
+                    url,
+                    dest,
+                    hf_token=hf_token,
+                    expected_size=(expected_size if expected_size > 0 else None),
+                )
+            finally:
+                done.set()
+            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+            return dest
+
+        def _install_comfyui_requirements(req_file):
+            if not os.path.isfile(req_file):
+                return
+            uv_bin = shutil.which("uv")
+            if uv_bin:
+                uv_res = subprocess.run([uv_bin, "pip", "install", "--system", "-q", "-r", req_file])
+                if uv_res.returncode == 0:
+                    return
+            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=True)
+
         def _start_comfyui():
             comfy_dir = "/content/ComfyUI"
             ready_marker = os.path.join(comfy_dir, ".himalaya-comfyui.ready")
@@ -4111,17 +4394,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir],
                         check=True
                     )
-                req_file = os.path.join(comfy_dir, "requirements.txt")
-                if os.path.isfile(req_file):
-                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=True)
+                _install_comfyui_requirements(os.path.join(comfy_dir, "requirements.txt"))
                 with open(ready_marker, "w", encoding="utf-8") as fh:
                     fh.write("ready\\n")
-            _emit("pullingModel", 0.75)
+            drive_my_drive = "/content/drive/MyDrive"
+            has_drive = bool(MOUNT_DRIVE and os.path.isdir(drive_my_drive))
+            drive_ckpt_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI", "checkpoints") if has_drive else None
+            hf_token = _himalaya_env.get("HF_TOKEN")
+            if MODEL_REPO.strip():
+                _ensure_comfyui_model(comfy_dir, MODEL_REPO, hf_token, drive_checkpoints_dir=drive_ckpt_dir)
+            else:
+                _emit("pullingModel", 0.75)
             _emit("startingServer", 0.82)
             _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
             cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
-            drive_my_drive = "/content/drive/MyDrive"
-            if MOUNT_DRIVE and os.path.isdir(drive_my_drive):
+            if has_drive:
                 out_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI")
                 os.makedirs(out_dir, exist_ok=True)
                 cmd.extend(["--output-directory", out_dir])

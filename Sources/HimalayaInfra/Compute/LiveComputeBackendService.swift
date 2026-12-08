@@ -14,6 +14,10 @@ import os
 public final class LiveComputeBackendService: ComputeBackendService, @unchecked Sendable {
     public typealias ProxyProber = @Sendable (ProxyConfig) async -> ProxyHealthReport
 
+    private struct StartupHistoryScrubState: Sendable {
+        var hasScrubbedResidualHistoryOnStartup: Bool = false
+    }
+
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "LiveComputeBackendService")
 
     public let appSupportPaths: AppSupportPaths
@@ -22,6 +26,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public let secretStore: ComputeSecretStore
     public let hfCatalogClient: HuggingFaceCatalogClient
 
+    private let homeDirectoryURL: URL
     private let proxyConfigProvider: @Sendable () -> ProxyConfig
     private let toolchainResolver: ColabToolchainResolver
     private let proxyProber: ProxyProber
@@ -31,6 +36,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let checkTimeout: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
+    private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: StartupHistoryScrubState())
 
     public init(
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
@@ -58,6 +64,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.logCenter = logCenter
         self.logCategory = logCategory
         self.appSupportPaths = appSupportPaths
+        self.homeDirectoryURL = homeDirectoryURL
         self.toolchainResolver = toolchainResolver
         self.hfCatalogClient = hfCatalogClient
         self.baseEnvironmentProvider = baseEnvironmentProvider
@@ -289,6 +296,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func loadSecretMetadata() async throws -> [ComputeSecretMetadata] {
         do {
             let payload = try await secretStore.loadAsync()
+            triggerStartupHistoryScrubIfNeeded(preloadedPayload: payload)
             return ComputeSecretKind.allCases.map { kind in
                 let key = Self.secretKey(for: kind)
                 let raw = payload.token(for: key)
@@ -404,6 +412,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+        triggerStartupHistoryScrubIfNeeded()
         await toolchainResolver.invalidateCache()
         async let sshStatusProbe = cliRunner.inspectSSHKeyStatus()
         let snapshot = await resolveToolchainSnapshot()
@@ -601,6 +610,66 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     // MARK: - Helpers
+
+    private func triggerStartupHistoryScrubIfNeeded(preloadedPayload: ComputeSecretsPayload? = nil) {
+        let shouldRun = startupHistoryScrubLock.withLock { state -> Bool in
+            guard !state.hasScrubbedResidualHistoryOnStartup else { return false }
+            state.hasScrubbedResidualHistoryOnStartup = true
+            return true
+        }
+        guard shouldRun else { return }
+
+        if let preloadedPayload, Self.extractNonEmptySecrets(from: preloadedPayload).isEmpty {
+            return
+        }
+
+        let capturedHome = homeDirectoryURL
+        let capturedSecretStore = secretStore
+        let capturedLogCenter = logCenter
+        let capturedLogCategory = logCategory
+        Task.detached(priority: .utility) {
+            let payload: ComputeSecretsPayload? = if let preloadedPayload {
+                preloadedPayload
+            } else {
+                try? await capturedSecretStore.loadAsync()
+            }
+            guard let payload else { return }
+            let secrets = Self.extractNonEmptySecrets(from: payload)
+            guard !secrets.isEmpty else { return }
+            Self.runStartupHistoryScrub(
+                homeDirectory: capturedHome,
+                secrets: secrets,
+                logCenter: capturedLogCenter,
+                logCategory: capturedLogCategory
+            )
+        }
+    }
+
+    private static func runStartupHistoryScrub(
+        homeDirectory: URL,
+        secrets: [String],
+        logCenter: AppLogCenter?,
+        logCategory: AppLogCategory
+    ) {
+        let scrubbedCount = ColabHistoryRedactor.scrubAllHistoryFiles(
+            homeDirectory: homeDirectory,
+            secrets: secrets
+        ) { error in
+            logger.warning("Startup history scrub encountered file error: \(error.localizedDescription, privacy: .public)")
+        }
+        if scrubbedCount > 0 {
+            let message = "Scrubbed \(scrubbedCount) residual secret occurrence(s) from Colab CLI history on startup"
+            logger.info("\(message, privacy: .public)")
+            logCenter?.info(category: logCategory, source: "Compute", message)
+        }
+    }
+
+    private static func extractNonEmptySecrets(from payload: ComputeSecretsPayload) -> [String] {
+        ComputeSecretKey.allCases.compactMap { key in
+            guard let value = payload.token(for: key), !value.isEmpty else { return nil }
+            return value
+        }
+    }
 
     private func resolveToolchainSnapshot() async -> ColabToolchainSnapshot {
         await toolchainResolver.resolve(
