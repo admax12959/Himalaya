@@ -67,6 +67,7 @@ public struct L10n: Sendable, Equatable {
     public var moduleAntigravity: String { "Antigravity" }
     public var moduleUsage: String { t(en: "Usage", zhHans: "用量", zhHant: "用量", ja: "使用量", de: "Nutzung") }
     public var moduleLogs: String { t(en: "Logs", zhHans: "日志", zhHant: "日誌", ja: "ログ", de: "Protokolle") }
+    public var moduleCompute: String { t(en: "Cloud Compute", zhHans: "云算力", zhHant: "雲算力", ja: "クラウド計算", de: "Cloud-Rechenleistung") }
     public var moduleSettings: String { t(en: "Settings", zhHans: "设置", zhHant: "設定", ja: "設定", de: "Einstellungen") }
     public var toggleSidebar: String { t(en: "Toggle Sidebar", zhHans: "展开 / 收起侧边栏", zhHant: "展開 / 收合側邊欄", ja: "サイドバーを切替", de: "Seitenleiste umschalten") }
     public var navigateBack: String { t(en: "Back", zhHans: "后退", zhHant: "返回", ja: "戻る", de: "Zurück") }
@@ -5171,4 +5172,443 @@ public struct L10n: Sendable, Equatable {
     public var proxyChannelInterfacePrefix: String { t(en: "Interface", zhHans: "本机网卡", zhHant: "本機網卡", ja: "インターフェース", de: "Schnittstelle") }
     public var proxyChannelTUNTitle: String { t(en: "TUN Virtual NIC", zhHans: "TUN 虚拟网卡", zhHant: "TUN 虛擬網卡", ja: "TUN 仮想 NIC", de: "TUN-Netzwerk") }
     public var proxyChannelSystemProxyTitle: String { t(en: "System Proxy", zhHans: "系统代理", zhHant: "系統代理", ja: "システムプロキシ", de: "System-Proxy") }
+
+    // MARK: - Compute (V9 One Sentence, One Machine)
+    public var computeHeaderConfigButton: String { t(en: "Configure", zhHans: "配置", zhHant: "設定", ja: "設定", de: "Konfigurieren") }
+    public var computeHeaderConfigHelp: String { t(en: "Open Compute Configuration & Credentials (G)", zhHans: "打开配置与凭证中心（快捷键 G）", zhHant: "開啟設定與憑證中心（快速鍵 G）", ja: "設定と認証情報センターを開く（G）", de: "Konfiguration & Zugangsdaten öffnen (G)") }
+    public var computeViewLogsAction: String { t(en: "View Run Logs (⌘4)", zhHans: "查看运行日志", zhHant: "檢視執行日誌", ja: "実行ログを表示", de: "Laufzeitprotokolle anzeigen") }
+    public var computeCopySummaryAction: String { t(en: "Copy Config Summary", zhHans: "复制配置摘要", zhHant: "複製設定摘要", ja: "設定サマリーをコピー", de: "Konfigurationsübersicht kopieren") }
+    public var computeSummaryCopiedToast: String { t(en: "Config summary copied", zhHans: "已复制配置摘要", zhHant: "已複製設定摘要", ja: "設定サマリーをコピーしました", de: "Konfigurationsübersicht kopiert") }
+    public var computeBalanceUnavailable: String { t(en: "Not Signed In", zhHans: "未登录", zhHant: "未登入", ja: "未サインイン", de: "Nicht angemeldet") }
+    public var computeBalanceExpired: String { t(en: "Expired", zhHans: "已过期", zhHant: "已過期", ja: "期限切れ", de: "Abgelaufen") }
+    public var computeBalanceTooltip: String { t(en: "Account & compute unit balance", zhHans: "账号与算力余额", zhHant: "帳號與算力餘額", ja: "アカウントと残高", de: "Konto & Guthaben") }
+    public var computeBalanceFloorLabel: String { t(en: "Protection floor", zhHans: "余额保护底线", zhHant: "餘額保護底線", ja: "残高保護ライン", de: "Schutzgrenze") }
+    public var computeBalanceLastSynced: String { t(en: "Last synced", zhHans: "上次同步", zhHant: "上次同步", ja: "最終同期", de: "Zuletzt synchronisiert") }
+    public var computeBalanceManageLink: String { t(en: "Manage accounts", zhHans: "管理账号", zhHant: "管理帳號", ja: "アカウントを管理", de: "Konten verwalten") }
+
+    // Recipes
+    public var computeRecipeLLM: String { t(en: "LLM Inference", zhHans: "LLM 推理", zhHant: "LLM 推理", ja: "LLM 推論", de: "LLM-Inferenz") }
+    public var computeRecipeComfyUI: String { "ComfyUI" }
+    public var computeRecipeNotebook: String { "Notebook" }
+
+    // Billing Truth Slot
+    public var computeTruthNotBilling: String { t(en: "Not billing", zhHans: "未在计费", zhHant: "未在計費", ja: "課金なし", de: "Keine Abrechnung") }
+    public var computeTruthPreparing: String { t(en: "Preparing · not billing yet", zhHans: "准备中 · 尚未计费", zhHant: "準備中 · 尚未計費", ja: "準備中 · 未課金", de: "Vorbereitung · noch keine Kosten") }
+    public var computeTruthBillingApproxPrefix: String { t(en: "Billing · approx", zhHans: "计费中 · 约", zhHant: "計費中 · 約", ja: "課金中 · 約", de: "Abrechnung · ca.") }
+    public var computeTruthBillingLivePrefix: String { t(en: "Billing", zhHans: "计费中", zhHant: "計費中", ja: "課金中", de: "Abrechnung") }
+    public var computeTruthStopped: String { t(en: "Billing stopped", zhHans: "已停止计费", zhHant: "已停止計費", ja: "課金停止済み", de: "Abrechnung gestoppt") }
+    public var computeTruthReconnecting: String { t(en: "Billing · reconnecting tunnel", zhHans: "计费中 · 通道恢复中", zhHant: "計費中 · 通道恢復中", ja: "課金中 · 再接続中", de: "Abrechnung · Verbindung wird wiederhergestellt") }
+    public var computeCUPerHourUnit: String { t(en: "CU/hr", zhHans: "CU/小时", zhHant: "CU/小時", ja: "CU/時", de: "CU/Std.") }
+
+    // Sentence Connectors & Tokens
+    public var computeSentenceUse: String { t(en: "Use", zhHans: "用", zhHant: "用", ja: "使用", de: "Mit") }
+    public var computeSentenceNo40GB: String { t(en: ", reject 40 GB pool", zhHans: "，不接受 40 GB 版本", zhHant: "，不接受 40 GB 版本", ja: "、40 GB 版は除外", de: ", ohne 40-GB-Variante") }
+    public var computeSentenceComma: String { t(en: ", ", zhHans: "，", zhHant: "，", ja: "、", de: ", ") }
+    public var computeSentenceRunLLM: String { t(en: "run", zhHans: "运行", zhHant: "執行", ja: "実行", de: "starte") }
+    public var computeSentenceOpenComfy: String { t(en: "open ComfyUI with", zhHans: "打开 ComfyUI 并预载", zhHant: "開啟 ComfyUI 並預載", ja: "ComfyUI で事前読込", de: "öffne ComfyUI mit") }
+    public var computeSentenceOpenNotebook: String { t(en: "open", zhHans: "打开", zhHant: "開啟", ja: "開く", de: "öffne") }
+    public var computeSentenceViaPortPrefix: String { t(en: "via", zhHans: "通过", zhHant: "透過", ja: "経由", de: "über") }
+    public var computeSentenceViaPortSuffix: String { t(en: ".", zhHans: "访问。", zhHant: "存取。", ja: "でアクセス。", de: ".") }
+    public var computeSentenceIdlePrefix: String { t(en: "After", zhHans: "闲置", zhHant: "閒置", ja: "アイドル", de: "Nach") }
+    public var computeSentenceIdleMid: String { t(en: "idle,", zhHans: "后", zhHant: "後", ja: "後に", de: "Leerlauf") }
+    public var computeSentencePeriod: String { t(en: ".", zhHans: "。", zhHant: "。", ja: "。", de: ".") }
+    public var computeTokenMountDrive: String { t(en: "mount Google Drive", zhHans: "挂载 Google Drive", zhHant: "掛載 Google Drive", ja: "Google Drive をマウント", de: "Google Drive einbinden") }
+    public var computeTokenNoDrive: String { t(en: "skip Google Drive", zhHans: "不挂载云盘", zhHant: "不掛載雲端硬碟", ja: "Drive をマウントしない", de: "ohne Google Drive") }
+    public func computeTokenLocalPort(_ port: Int) -> String {
+        t(en: "local port \(port)", zhHans: "本机 \(port) 端口", zhHant: "本機 \(port) 連接埠", ja: "ローカルポート \(port)", de: "lokalen Port \(port)")
+    }
+    public func computeTokenPublicLinkAddon(_ minutes: Int) -> String {
+        t(en: "+ \(minutes)m public link", zhHans: "及 \(minutes) 分钟公网链接", zhHant: "及 \(minutes) 分鐘公網連結", ja: "・\(minutes)分公開リンク", de: "+ \(minutes) Min. öffentlicher Link")
+    }
+    public func computeTokenIdleMinutes(_ minutes: Int) -> String {
+        t(en: "\(minutes) min", zhHans: "\(minutes) 分钟", zhHant: "\(minutes) 分鐘", ja: "\(minutes) 分", de: "\(minutes) Min.")
+    }
+    public var computeTokenSaveAndStop: String { t(en: "save and shut down", zhHans: "保存并关机", zhHant: "儲存並關機", ja: "保存して終了", de: "sichern und beenden") }
+    public var computeTokenSaveWorksAndStop: String { t(en: "save outputs and shut down", zhHans: "保存作品并关机", zhHant: "儲存作品並關機", ja: "作品を保存して終了", de: "Ergebnisse sichern und beenden") }
+    public var computeTokenStopDirect: String { t(en: "shut down directly", zhHans: "直接关机", zhHant: "直接關機", ja: "そのまま終了", de: "direkt beenden") }
+    public var computeBlankNotebookName: String { t(en: "Blank Notebook", zhHans: "空白 Notebook", zhHant: "空白 Notebook", ja: "空白 Notebook", de: "Leeres Notebook") }
+
+    // Token Help Texts
+    public var computeHelpGPU: String { t(en: "Change GPU accelerator", zhHans: "更换显卡", zhHant: "更換顯示卡", ja: "GPU を変更", de: "GPU wechseln") }
+    public var computeHelpDrive: String { t(en: "Choose whether to mount Google Drive", zhHans: "选择是否挂载 Google Drive", zhHant: "選擇是否掛載 Google Drive", ja: "Google Drive マウント設定", de: "Google-Drive-Einbindung wählen") }
+    public var computeHelpModel: String { t(en: "Change model and quantization", zhHans: "更换模型与精度", zhHant: "更換模型與精度", ja: "モデルと量子化を変更", de: "Modell und Quantisierung ändern") }
+    public var computeHelpPort: String { t(en: "Change local port and public link", zhHans: "更改本机端口与公网链接", zhHant: "變更本機連接埠與公網連結", ja: "ローカルポートと公開リンクを変更", de: "Lokalen Port & öffentlichen Link ändern") }
+    public var computeHelpIdle: String { t(en: "Change idle auto-shutdown delay", zhHans: "更改闲置自动关机时长", zhHant: "變更閒置自動關機時長", ja: "アイドル自動終了時間を変更", de: "Leerlauf-Abschaltzeit ändern") }
+    public var computeHelpShutdown: String { t(en: "Change action before shutdown", zhHans: "更改关机前保存方式", zhHant: "變更關機前儲存方式", ja: "終了前の動作を変更", de: "Aktion vor dem Beenden ändern") }
+
+    // Popover Titles & Controls
+    public var computePopGPUTitle: String { t(en: "Select GPU", zhHans: "选择显卡", zhHant: "選擇顯示卡", ja: "GPU を選択", de: "GPU auswählen") }
+    public var computePopA100StrictToggle: String { t(en: "Reject 40 GB pool (80 GB only)", zhHans: "不接受 40 GB 版本", zhHant: "不接受 40 GB 版本", ja: "40 GB 版を除外（80 GB 限定）", de: "Nur 80-GB-Pool akzeptieren") }
+    public var computePopHighMemToggle: String { t(en: "Request High-RAM host", zhHans: "申请高内存主机", zhHant: "申請高記憶體主機", ja: "大容量 RAM を要求", de: "High-RAM-Host anfordern") }
+    public var computePopGPUTip: String { t(en: "A100 may allocate 40 GB or 80 GB. Turning on strict 80 GB automatically releases 40 GB instances and retries up to 3 times.", zhHans: "A100 可能分配到 40 GB 或 80 GB。开启后若拿到 40 GB 会自动释放并重新申请，最多重试 3 次。", zhHant: "A100 可能分配到 40 GB 或 80 GB。開啟後若拿到 40 GB 會自動釋放並重新申請，最多重試 3 次。", ja: "A100 は 40 GB または 80 GB が割り当てられます。有効にすると 40 GB を自動解放し最大 3 回再試行します。", de: "A100 kann 40 GB oder 80 GB zuweisen. Bei aktivierter Option werden 40-GB-Instanzen automatisch freigegeben (max. 3 Versuche).") }
+    public var computePopDriveTitle: String { t(en: "Google Drive", zhHans: "Google Drive 云盘", zhHant: "Google Drive 雲端硬碟", ja: "Google Drive", de: "Google Drive") }
+    public var computePopDriveMountSub: String { t(en: "Authorize once per new machine; caches weights and saves outputs", zhHans: "每台新机器启动时授权一次，可缓存模型并保存产物", zhHant: "每台新機器啟動時授權一次，可快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Ergebnisse") }
+    public var computePopDriveSkipSub: String { t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren") }
+    public var computePopModelTitle: String { t(en: "Model & Precision", zhHans: "模型与精度", zhHant: "模型與精度", ja: "モデルと量子化", de: "Modell & Präzision") }
+    public var computePopModelSearchPlaceholder: String { t(en: "Filter models or enter org/repo", zhHans: "筛选模型或输入 Hugging Face 仓库", zhHant: "篩選模型或輸入 Hugging Face 儲存庫", ja: "モデルを検索または org/repo を入力", de: "Modelle filtern oder org/repo eingeben") }
+    public var computePopQuantAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
+    public var computePopRequiresTokenBadge: String { t(en: "Needs Token", zhHans: "需令牌", zhHant: "需權杖", ja: "要トークン", de: "Token nötig") }
+    public var computePopCustomRepoApply: String { t(en: "Use Custom Repo", zhHans: "使用自定义仓库", zhHant: "使用自訂儲存庫", ja: "カスタムリポジトリを使用", de: "Benutzerdefiniertes Repo nutzen") }
+    public var computePopPortTitle: String { t(en: "Local Access & Public Link", zhHans: "本机访问与公网链接", zhHant: "本機存取與公網連結", ja: "ローカルアクセスと公開リンク", de: "Lokaler Zugriff & Öffentlicher Link") }
+    public var computePopPortPlaceholder: String { t(en: "1024-65535 (not 8080)", zhHans: "1024-65535（不可用 8080）", zhHant: "1024-65535（不可用 8080）", ja: "1024-65535（8080 不可）", de: "1024-65535 (nicht 8080)") }
+    public var computePopPortExplain: String { t(en: "Traffic is forwarded locally over SSH without exposing your machine. Port 8080 is reserved by the cloud runtime.", zhHans: "服务通过本机加密通道映射到本地端口，无需暴露公网。8080 端口被云端运行环境占用，不可使用。", zhHant: "服務透過本機加密通道對應到本地連接埠，無需暴露公網。8080 連接埠被雲端環境佔用，不可使用。", ja: "ローカルポートへ安全に転送されます。8080 はクラウド環境で予約済みのため使用できません。", de: "Der Dienst wird sicher lokal weitergeleitet. Port 8080 ist von der Cloud-Laufzeit reserviert.") }
+    public var computePopPublicToggle: String { t(en: "Also open a temporary public link", zhHans: "同时开一个公网临时链接", zhHant: "同時開啟公網臨時連結", ja: "一時的な公開リンクも開く", de: "Zusätzlich temporären öffentlichen Link öffnen") }
+    public var computePopPublicDuration: String { t(en: "Auto-close link after", zhHans: "链接自动关闭时长", zhHant: "連結自動關閉時長", ja: "自動終了までの時間", de: "Link automatisch schließen nach") }
+    public var computePopIdleTitle: String { t(en: "Idle Auto-Shutdown", zhHans: "闲置自动关机", zhHant: "閒置自動關機", ja: "アイドル自動終了", de: "Automatische Abschaltung bei Leerlauf") }
+    public var computePopShutdownTitle: String { t(en: "Before Shutdown", zhHans: "关机前动作", zhHant: "關機前動作", ja: "終了前の動作", de: "Vor dem Beenden") }
+    public var computePopShutdownNeedsDrive: String { t(en: "Mount Google Drive first to enable saving before shutdown.", zhHans: "未挂载 Google Drive 时，仅支持直接关机。", zhHant: "未掛載 Google Drive 時，僅支援直接關機。", ja: "Google Drive 未マウント時は直接終了のみ選択できます。", de: "Ohne Google Drive ist nur direktes Beenden möglich.") }
+
+    // VRAM Fit Bar
+    public var computeVRAMWeights: String { t(en: "Model", zhHans: "模型", zhHant: "模型", ja: "モデル", de: "Modell") }
+    public var computeVRAMContext: String { t(en: "Context", zhHans: "上下文", zhHant: "上下文", ja: "コンテキスト", de: "Kontext") }
+    public var computeVRAMSystem: String { t(en: "System", zhHans: "系统", zhHant: "系統", ja: "システム", de: "System") }
+    public var computeVRAMFree: String { t(en: "Free", zhHans: "剩余", zhHant: "剩餘", ja: "空き", de: "Frei") }
+    public var computeVRAMOverflow: String { t(en: "Exceeds by", zhHans: "超出", zhHant: "超出", ja: "超過", de: "Überschritten um") }
+    public var computeVRAMConservativeNote: String { t(en: "Estimated for 40 GB pool", zhHans: "按 40 GB 版本估算", zhHant: "按 40 GB 版本估算", ja: "40 GB 版で保守的に見積もり", de: "Für 40-GB-Pool geschätzt") }
+    public var computeVRAMUnknownLegend: String { t(en: "Model VRAM metadata unavailable · confirm before launching", zhHans: "缺少模型显存元数据 · 启动前需二次确认", zhHant: "缺少模型顯存中繼資料 · 啟動前需二次確認", ja: "VRAM メタデータ不足 · 起動前に確認が必要", de: "VRAM-Metadaten fehlen · Bestätigung vor Start nötig") }
+
+    // Reason Slot & Blockers
+    public func computeEstimateReadyText(rate: Double, runnableDuration: String?) -> String {
+        let rateText = String(format: "%.1f", rate)
+        if let runnableDuration {
+            return t(
+                en: "Approx \(rateText) CU/hr · balance covers ~\(runnableDuration)",
+                zhHans: "约 \(rateText) CU/小时 · 余额够跑约 \(runnableDuration)",
+                zhHant: "約 \(rateText) CU/小時 · 餘額夠跑約 \(runnableDuration)",
+                ja: "約 \(rateText) CU/時 · 残高で約 \(runnableDuration) 稼働可能",
+                de: "Ca. \(rateText) CU/Std. · Guthaben reicht für ~\(runnableDuration)"
+            )
+        }
+        return t(
+            en: "Approx \(rateText) CU/hr",
+            zhHans: "约 \(rateText) CU/小时",
+            zhHant: "約 \(rateText) CU/小時",
+            ja: "約 \(rateText) CU/時",
+            de: "Ca. \(rateText) CU/Std."
+        )
+    }
+    public var computeBlockOffline: String { t(en: "Network or proxy unavailable", zhHans: "网络或代理不可用", zhHant: "網路或代理無法使用", ja: "ネットワークまたはプロキシが利用不可", de: "Netzwerk oder Proxy nicht erreichbar") }
+    public var computeBlockPySocks: String { t(en: "SOCKS5 mode needs PySocks in the CLI Python environment", zhHans: "当前仅 SOCKS5 代理需要为命令行环境安装 PySocks 依赖", zhHant: "目前僅 SOCKS5 代理需要安裝 PySocks 依賴", ja: "SOCKS5 専用モードには PySocks が必要です", de: "SOCKS5-Modus erfordert PySocks in der CLI-Umgebung") }
+    public var computeBlockCLIMissing: String { t(en: "Colab command-line tool not found", zhHans: "未检测到 Colab 命令行工具", zhHant: "未偵測到 Colab 命令列工具", ja: "Colab コマンドラインツールが見つかりません", de: "Colab-Befehlszeilentool nicht gefunden") }
+    public var computeBlockKeyringLocked: String { t(en: "System Keychain is locked", zhHans: "系统钥匙串已锁定，请先解锁", zhHant: "系統鑰匙圈已鎖定，請先解鎖", ja: "キーチェーンがロックされています", de: "Schlüsselbund ist gesperrt") }
+    public var computeBlockNoAccount: String { t(en: "Sign in to a Google Colab account first", zhHans: "请先登录 Google 账号", zhHant: "請先登入 Google 帳號", ja: "先に Google アカウントへサインインしてください", de: "Bitte zuerst mit einem Google-Konto anmelden") }
+    public var computeBlockAccountExpired: String { t(en: "Account authorization expired; re-authorize to continue", zhHans: "账号授权已过期，请重新授权", zhHant: "帳號授權已過期，請重新授權", ja: "アカウントの認可期限が切れています", de: "Kontoautorisierung abgelaufen, bitte neu anmelden") }
+    public var computeBlockSSHKey: String { t(en: "Local Ed25519 SSH key is required (RSA keys are rejected)", zhHans: "本机缺少可用的 Ed25519 密钥（仅 RSA 密钥无法连接）", zhHant: "本機缺少可用的 Ed25519 金鑰（僅 RSA 金鑰無法連線）", ja: "Ed25519 SSH 鍵が必要です（RSA のみは不可）", de: "Lokaler Ed25519-SSH-Schlüssel erforderlich (RSA nicht unterstützt)") }
+    public func computeBlockMissingHFToken(_ modelName: String) -> String {
+        t(en: "\(modelName) requires a Hugging Face token", zhHans: "\(modelName) 需要配置 Hugging Face 令牌", zhHant: "\(modelName) 需要設定 Hugging Face 權杖", ja: "\(modelName) には Hugging Face トークンが必要です", de: "\(modelName) benötigt ein Hugging-Face-Token")
+    }
+    public var computeBlockPort8080: String { t(en: "Port 8080 is reserved by Colab; choose another port", zhHans: "8080 端口被云端环境占用，请换一个端口", zhHant: "8080 連接埠被雲端環境佔用，請換一個連接埠", ja: "ポート 8080 は予約済みです。別のポートを指定してください", de: "Port 8080 ist reserviert; bitte anderen Port wählen") }
+    public var computeBlockPortRange: String { t(en: "Port must be between 1024 and 65535", zhHans: "端口需在 1024 到 65535 之间", zhHant: "連接埠需在 1024 到 65535 之間", ja: "ポートは 1024〜65535 の範囲で指定してください", de: "Port muss zwischen 1024 und 65535 liegen") }
+    public func computeBlockBalanceFloor(balance: Double, floor: Double) -> String {
+        let b = String(format: "%.1f", balance)
+        let f = String(format: "%.1f", floor)
+        return t(en: "Balance \(b) CU is at or below the \(f) CU floor", zhHans: "余额 \(b) CU 低于保护底线 \(f) CU", zhHant: "餘額 \(b) CU 低於保護底線 \(f) CU", ja: "残高 \(b) CU が保護ライン \(f) CU 以下です", de: "Guthaben \(b) CU unter Schutzgrenze \(f) CU")
+    }
+    public func computeBlockVRAMInsufficient(required: Double, capacity: Double) -> String {
+        let req = String(format: "%.1f", required)
+        let cap = String(format: "%.0f", capacity)
+        return t(en: "Needs ~\(req) GB VRAM, exceeding \(cap) GB capacity", zhHans: "预计需要 \(req) GB 显存，超出 \(cap) GB 上限", zhHant: "預計需要 \(req) GB 顯存，超出 \(cap) GB 上限", ja: "推定 \(req) GB の VRAM が必要（上限 \(cap) GB 超過）", de: "Benötigt ca. \(req) GB VRAM (Limit \(cap) GB überschritten)")
+    }
+
+    // Quick-fix action titles
+    public var computeFixOpenConfig: String { t(en: "Configure", zhHans: "前往配置", zhHant: "前往設定", ja: "設定へ", de: "Konfigurieren") }
+    public var computeFixSignIn: String { t(en: "Sign In", zhHans: "登录账号", zhHant: "登入帳號", ja: "サインイン", de: "Anmelden") }
+    public var computeFixGenerateKey: String { t(en: "Generate Ed25519 Key", zhHans: "生成密钥", zhHant: "產生金鑰", ja: "鍵を生成", de: "Schlüssel erzeugen") }
+    public var computeFixAddToken: String { t(en: "Add Token", zhHans: "填写令牌", zhHant: "填寫權杖", ja: "トークンを設定", de: "Token hinzufügen") }
+    public func computeFixSwitchQuant(_ quant: String) -> String {
+        t(en: "Use \(quant)", zhHans: "改用 \(quant)", zhHant: "改用 \(quant)", ja: "\(quant) に変更", de: "\(quant) nutzen")
+    }
+    public var computeFixLock80GB: String { t(en: "Require 80 GB", zhHans: "锁定 80 GB", zhHant: "鎖定 80 GB", ja: "80 GB を指定", de: "80 GB erzwingen") }
+    public var computeFixUpgradeA100: String { t(en: "Switch to A100", zhHans: "换 A100", zhHant: "換 A100", ja: "A100 に変更", de: "Auf A100 wechseln") }
+
+    // Primary Stage Actions & Starting Progress
+    public var computeStartRun: String { t(en: "Start Running", zhHans: "开始运行", zhHant: "開始執行", ja: "実行開始", de: "Starten") }
+    public var computeCancelRun: String { t(en: "Cancel", zhHans: "取消", zhHant: "取消", ja: "キャンセル", de: "Abbrechen") }
+    public var computeCancelledNoCharge: String { t(en: "Cancelled · no charges incurred", zhHans: "已取消 · 没有产生费用", zhHant: "已取消 · 沒有產生費用", ja: "キャンセル済み · 課金なし", de: "Abgebrochen · keine Kosten entstanden") }
+    public var computeCancelledReattachNote: String { t(en: "Detached locally · remote machine continues running", zhHans: "已取消接管 · 远端机器保持运行且未计入本次花费", zhHant: "已取消接管 · 遠端機器保持執行且未計入本次花費", ja: "接続を解除しました · リモートマシンは稼働継続", de: "Lokal getrennt · Remote-Maschine läuft weiter") }
+    public var computeStagePreflight: String { t(en: "Checking network, credentials, and environment…", zhHans: "正在检查网络、账号与运行环境…", zhHant: "正在檢查網路、帳號與執行環境…", ja: "ネットワークと環境を確認中…", de: "Prüfe Netzwerk, Zugangsdaten und Umgebung…") }
+    public func computeStageAllocating(gpu: String, attempt: Int) -> String {
+        if attempt > 1 {
+            return t(en: "Re-requesting \(gpu) machine (attempt \(attempt)/3)…", zhHans: "正在重新申请 \(gpu) 机器（第 \(attempt)/3 次）…", zhHant: "正在重新申請 \(gpu) 機器（第 \(attempt)/3 次）…", ja: "\(gpu) を再割り当て中（\(attempt)/3 回目）…", de: "Fordere \(gpu) erneut an (Versuch \(attempt)/3)…")
+        }
+        return t(en: "Requesting \(gpu) machine from Colab…", zhHans: "正在向云端申请 \(gpu) 机器…", zhHant: "正在向雲端申請 \(gpu) 機器…", ja: "クラウドに \(gpu) マシンを要求中…", de: "Fordere \(gpu)-Maschine in der Cloud an…")
+    }
+    public var computeStageMountingDrive: String { t(en: "Waiting for Google Drive authorization…", zhHans: "等待完成 Google Drive 授权并验证挂载…", zhHant: "等待完成 Google Drive 授權並驗證掛載…", ja: "Google Drive の認可とマウント確認を待機中…", de: "Warte auf Google-Drive-Freigabe und Prüfung…") }
+    public var computeStagePullingModel: String { t(en: "Downloading and preparing model weights…", zhHans: "正在拉取并准备模型权重…", zhHant: "正在拉取並準備模型權重…", ja: "モデル重みをダウンロード中…", de: "Lade Modellgewichte herunter…") }
+    public var computeStageStartingService: String { t(en: "Starting inference service and verifying GPU…", zhHans: "正在启动服务并检查显存就绪…", zhHant: "正在啟動服務並檢查顯存就緒…", ja: "サービスを起動し GPU 準備を確認中…", de: "Starte Dienst und prüfe GPU-Bereitschaft…") }
+    public var computeStageExposingTunnel: String { t(en: "Opening encrypted local port tunnel…", zhHans: "正在建立本机加密访问通道…", zhHant: "正在建立本機加密存取通道…", ja: "ローカル暗号化トンネルを構築中…", de: "Öffne verschlüsselten lokalen Tunnel…") }
+    public var computeStageReattaching: String { t(en: "Reconnecting to running cloud machine…", zhHans: "正在重新接管运行中的云端机器…", zhHant: "正在重新接管執行中的雲端機器…", ja: "稼働中のクラウドマシンへ再接続中…", de: "Verbinde erneut mit laufender Cloud-Maschine…") }
+    public var computeStageCanceling: String { t(en: "Cancelling and verifying cleanup…", zhHans: "正在取消并确认释放资源…", zhHant: "正在取消並確認釋放資源…", ja: "キャンセルおよび解放を確認中…", de: "Breche ab und prüfe Freigabe…") }
+
+    // Drive Consent Inline Bar
+    public var computeDriveConsentPrompt: String { t(en: "Authorize Google Drive in your browser to persist outputs", zhHans: "请在浏览器完成 Google Drive 授权以保存产物", zhHant: "請在瀏覽器完成 Google Drive 授權以儲存產物", ja: "ブラウザで Google Drive を認可して成果物を保存", de: "Google Drive im Browser autorisieren, um Ergebnisse zu sichern") }
+    public var computeDriveConsentExpiredPrompt: String { t(en: "Authorization link expired or Drive not mounted yet", zhHans: "授权链接已过期或尚未检测到云盘挂载", zhHant: "授權連結已過期或尚未偵測到雲端硬碟掛載", ja: "認可リンクが期限切れ、またはマウント未確認です", de: "Link abgelaufen oder Google Drive noch nicht eingebunden") }
+    public var computeDriveOpenAuthPage: String { t(en: "Open Auth Page", zhHans: "打开授权页", zhHant: "開啟授權頁", ja: "認可ページを開く", de: "Freigabeseite öffnen") }
+    public var computeDriveVerifyMount: String { t(en: "I've Authorized", zhHans: "我已授权", zhHant: "我已授權", ja: "認可しました", de: "Autorisiert") }
+    public var computeDriveRenewLink: String { t(en: "Get New Link", zhHans: "获取新链接", zhHant: "取得新連結", ja: "新しいリンクを取得", de: "Neuen Link anfordern") }
+    public var computeDriveSkipContinue: String { t(en: "Skip Drive", zhHans: "跳过云盘继续", zhHant: "略過雲端硬碟繼續", ja: "Drive をスキップ", de: "Drive überspringen") }
+    public func computeDriveAutoCancelCountdown(_ formatted: String) -> String {
+        t(en: "Auto-cancels in \(formatted)", zhHans: "\(formatted) 后自动取消", zhHant: "\(formatted) 後自動取消", ja: "\(formatted) 後に自動キャンセル", de: "Abbruch in \(formatted)")
+    }
+
+    // Running Stage
+    public var computeRunningReadyKicker: String { t(en: "Ready · Local endpoint", zhHans: "已就绪 · 本机访问地址", zhHant: "已就緒 · 本機存取位址", ja: "準備完了 · ローカル接続先", de: "Bereit · Lokaler Endpunkt") }
+    public var computeRunningLocalKicker: String { t(en: "Local access address", zhHans: "本机访问地址", zhHant: "本機存取位址", ja: "ローカルアクセス先", de: "Lokale Zugriffsadresse") }
+    public var computeCopyAddress: String { t(en: "Copy Address", zhHans: "复制地址", zhHant: "複製位址", ja: "アドレスをコピー", de: "Adresse kopieren") }
+    public var computeCopiedShort: String { t(en: "Copied", zhHans: "已复制", zhHant: "已複製", ja: "コピー済み", de: "Kopiert") }
+    public var computeCopyCurl: String { t(en: "Copy curl", zhHans: "复制 curl", zhHant: "複製 curl", ja: "curl をコピー", de: "curl kopieren") }
+    public var computeOpenInBrowser: String { t(en: "Open in Browser", zhHans: "在浏览器打开", zhHant: "在瀏覽器開啟", ja: "ブラウザで開く", de: "Im Browser öffnen") }
+    public var computeMeterElapsed: String { t(en: "Elapsed", zhHans: "已运行", zhHant: "已執行", ja: "稼働時間", de: "Laufzeit") }
+    public var computeMeterCost: String { t(en: "Session Cost", zhHans: "本次花费", zhHant: "本次花費", ja: "今回の消費", de: "Bisherige Kosten") }
+    public var computeMeterVRAM: String { t(en: "VRAM", zhHans: "显存", zhHant: "顯存", ja: "VRAM", de: "VRAM") }
+    public var computeMeterRemaining: String { t(en: "Remaining", zhHans: "剩余", zhHant: "剩餘", ja: "残り", de: "Verbleibend") }
+    public var computeRenewAction: String { t(en: "Renew", zhHans: "续期", zhHant: "續期", ja: "延長", de: "Verlängern") }
+    public var computeRenew2Hours: String { t(en: "Extend by 2 Hours", zhHans: "续期 2 小时", zhHant: "續期 2 小時", ja: "2 時間延長", de: "Um 2 Stunden verlängern") }
+    public var computeRenewedShort: String { t(en: "+2h", zhHans: "已续期", zhHant: "已續期", ja: "延長済み", de: "+2 Std.") }
+    public var computePublicLinkLabel: String { t(en: "Public temporary link", zhHans: "公网临时链接", zhHant: "公網臨時連結", ja: "一時公開リンク", de: "Temporärer öffentlicher Link") }
+    public var computeClosePublicLink: String { t(en: "Close Link", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
+    public var computeHealthHealthy: String { t(en: "Tunnel & machine healthy", zhHans: "通道与机器连接正常", zhHant: "通道與機器連線正常", ja: "トンネル・マシン正常", de: "Tunnel & Maschine aktiv") }
+    public func computeHealthReconnecting(attempt: Int) -> String {
+        t(en: "Tunnel interrupted, auto-reconnecting (attempt \(attempt)/5)…", zhHans: "通道中断，正在自动重连（第 \(attempt) 次）…", zhHant: "通道中斷，正在自動重連（第 \(attempt) 次）…", ja: "接続が中断、自動再接続中（\(attempt)/5 回目）…", de: "Tunnel unterbrochen, verbinde neu (Versuch \(attempt)/5)…")
+    }
+    public var computeReconnectTunnel: String { t(en: "Reconnect Tunnel", zhHans: "重新连接", zhHant: "重新連線", ja: "再接続", de: "Neu verbinden") }
+    public var computeStopAndSave: String { t(en: "Stop & Save", zhHans: "停止并保存", zhHant: "停止並儲存", ja: "保存して停止", de: "Stoppen & sichern") }
+    public var computeStopDirectButton: String { t(en: "Stop Machine", zhHans: "停止机器", zhHant: "停止機器", ja: "マシンを停止", de: "Maschine stoppen") }
+
+    // Ending / Winding Down / Receipt / Session Lost / Failed
+    public var computeWindingDownSaving: String { t(en: "Saving outputs to Google Drive…", zhHans: "正在保存产物到云盘…", zhHant: "正在儲存產物到雲端硬碟…", ja: "成果物を Google Drive へ保存中…", de: "Sichere Ergebnisse auf Google Drive…") }
+    public var computeWindingDownStopping: String { t(en: "Shutting down and verifying billing stopped…", zhHans: "正在关机并确认停止计费…", zhHant: "正在關機並確認停止計費…", ja: "終了して課金停止を確認中…", de: "Fahre herunter und prüfe Abrechnungsstopp…") }
+    public func computeReceiptSummary(duration: String, costCU: Double) -> String {
+        let cost = String(format: "%.2f", costCU)
+        return t(en: "Billing stopped · \(duration) · \(cost) CU", zhHans: "已停止计费 · 共 \(duration) · 花费 \(cost) CU", zhHant: "已停止計費 · 共 \(duration) · 花費 \(cost) CU", ja: "課金停止済み · \(duration) · 消費 \(cost) CU", de: "Abrechnung gestoppt · \(duration) · \(cost) CU")
+    }
+    public var computeSessionLostTitle: String { t(en: "Cloud machine was reclaimed", zhHans: "云端机器已被回收", zhHant: "雲端機器已被回收", ja: "クラウドマシンが回収されました", de: "Cloud-Maschine wurde freigegeben") }
+    public var computeRerunSameConfig: String { t(en: "Run Again with Same Config", zhHans: "用同一配置重新运行", zhHant: "用同一設定重新執行", ja: "同じ設定で再実行", de: "Mit gleicher Konfiguration neu starten") }
+    public var computeReturnToStandby: String { t(en: "Back to Setup", zhHans: "返回待机", zhHant: "返回待機", ja: "待機へ戻る", de: "Zurück zur Einrichtung") }
+    public var computeFailedTitle: String { t(en: "Unable to complete startup", zhHans: "未能完成启动", zhHant: "未能完成啟動", ja: "起動を完了できませんでした", de: "Start konnte nicht abgeschlossen werden") }
+    public var computeStopUnverifiedSummary: String { t(en: "Could not confirm remote machine stopped. Please check external billing list or retry.", zhHans: "暂时无法确认远端机器已停止计费，请重试或检查外部计费列表。", zhHant: "暫時無法確認遠端機器已停止計費，請重試或檢查外部計費列表。", ja: "課金停止を確認できませんでした。再試行または外部一覧を確認してください。", de: "Abrechnungsstopp konnte nicht bestätigt werden. Bitte erneut prüfen.") }
+
+    // External Billing Strip
+    public func computeExternalSummary(count: Int, rateCU: Double, compact: Bool) -> String {
+        let rate = String(format: "%.1f", rateCU)
+        if compact {
+            return t(en: "\(count) external billing · \(rate) CU/hr", zhHans: "另有 \(count) 台在计费 · \(rate) CU/小时", zhHant: "另有 \(count) 台在計費 · \(rate) CU/小時", ja: "他に \(count) 台課金中 · \(rate) CU/時", de: "\(count) extern aktiv · \(rate) CU/Std.")
+        }
+        return t(en: "\(count) other machine(s) billing under your account · approx \(rate) CU/hr", zhHans: "另有 \(count) 台机器在你的账号下计费 · 合计约 \(rate) CU/小时", zhHant: "另有 \(count) 台機器在你的帳號下計費 · 合計約 \(rate) CU/小時", ja: "あなたのアカウントで他に \(count) 台が課金中 · 合計約 \(rate) CU/時", de: "\(count) weitere Maschine(n) unter Ihrem Konto aktiv · ca. \(rate) CU/Std.")
+    }
+    public var computeExternalInspect: String { t(en: "Inspect", zhHans: "查看", zhHant: "檢視", ja: "確認", de: "Ansehen") }
+    public var computeExternalCollapse: String { t(en: "Collapse", zhHans: "收起", zhHant: "收合", ja: "閉じる", de: "Einklappen") }
+    public var computeExternalTakeover: String { t(en: "Take Over", zhHans: "接管", zhHant: "接管", ja: "引き継ぐ", de: "Übernehmen") }
+    public var computeExternalTakeoverHelp: String { t(en: "Attach local tunnel to this existing machine without opening a new GPU", zhHans: "直接接管此机器并建立本地隧道，不会新开计费机器", zhHant: "直接接管此機器並建立本地隧道，不會新開計費機器", ja: "新しい GPU を開かず既存マシンへローカル接続を引き継ぎます", de: "Lokalen Tunnel ohne neue GPU an diese Maschine anhängen") }
+    public var computeExternalStop: String { t(en: "Stop", zhHans: "停止", zhHant: "停止", ja: "停止", de: "Stoppen") }
+    public var computeExternalConfirmStop: String { t(en: "Confirm Stop", zhHans: "确认停止", zhHant: "確認停止", ja: "停止を確定", de: "Stopp bestätigen") }
+    public var computeExternalVerifyingStop: String { t(en: "Verifying stop…", zhHans: "正在确认已停止…", zhHant: "正在確認已停止…", ja: "停止を確認中…", de: "Prüfe Stopp…") }
+    public var computeExternalStoppedBilling: String { t(en: "Billing stopped", zhHans: "已停止计费", zhHant: "已停止計費", ja: "課金停止済み", de: "Abrechnung gestoppt") }
+    public var computeExternalStopUnverified: String { t(en: "Unverified · retry", zhHans: "未能确认已停", zhHant: "未能確認已停", ja: "停止未確認", de: "Unbestätigt") }
+    public var computeExternalStopAll: String { t(en: "Stop All", zhHans: "全部停止", zhHant: "全部停止", ja: "すべて停止", de: "Alle stoppen") }
+    public var computeExternalConfirmStopAll: String { t(en: "Confirm Stop All", zhHans: "确认全部停止", zhHant: "確認全部停止", ja: "全停止を確定", de: "Alle Stopps bestätigen") }
+    public var computeExternalSettled: String { t(en: "No other billing machines remain", zhHans: "已没有其他计费机器", zhHant: "已沒有其他計費機器", ja: "他の課金マシンはありません", de: "Keine weiteren aktiven Maschinen") }
+    public var computeExternalScanFailed: String { t(en: "Cannot confirm whether other machines are billing", zhHans: "无法确认是否有其他计费机器", zhHant: "無法確認是否有其他計費機器", ja: "他の課金マシンの有無を確認できません", de: "Kann nicht prüfen, ob weitere Maschinen aktiv sind") }
+    public var computeExternalOriginBrowser: String { t(en: "Colab Web", zhHans: "网页端启动", zhHant: "網頁端啟動", ja: "ブラウザ起動", de: "Colab-Web") }
+    public var computeExternalOriginTerminal: String { t(en: "CLI Session", zhHans: "终端启动", zhHant: "終端啟動", ja: "端末起動", de: "CLI-Sitzung") }
+    public var computeExternalOriginUnnamed: String { t(en: "Unnamed Runtime", zhHans: "未命名实例", zhHant: "未命名執行個體", ja: "無名ランタイム", de: "Unbenannte Instanz") }
+
+    // Recent Runs
+    public var computeRecentRunsTitle: String { t(en: "Recent Runs", zhHans: "最近运行", zhHant: "最近執行", ja: "最近の実行", de: "Letzte Läufe") }
+    public var computeRecentLoad: String { t(en: "Load", zhHans: "载入", zhHant: "載入", ja: "読込", de: "Laden") }
+    public var computeRecentTakeoverBadge: String { t(en: "Takeover record", zhHans: "接管记录", zhHant: "接管紀錄", ja: "引継ぎ記録", de: "Übernahme") }
+    public var computeRecentEmpty: String { t(en: "No recent compute sessions yet. Configure the sentence above and start when ready.", zhHans: "还没有运行记录。改好上面这句话里的参数即可随时启动。", zhHant: "還沒有執行紀錄。改好上面這句話裡的參數即可隨時啟動。", ja: "実行履歴はまだありません。上の設定を整えていつでも開始できます。", de: "Noch keine Läufe vorhanden. Konfigurieren Sie den Satz oben und starten Sie.") }
+    public func computeOutcomeLabel(_ outcome: ComputeRunOutcome) -> String {
+        switch outcome {
+        case .stoppedAndSaved: return t(en: "Saved & stopped", zhHans: "已保存并关机", zhHant: "已儲存並關機", ja: "保存して終了", de: "Gesichert & gestoppt")
+        case .stoppedWithoutSaving: return t(en: "Stopped", zhHans: "已直接关机", zhHant: "已直接關機", ja: "直接終了", de: "Gestoppt")
+        case .idleAutoStoppedAndSaved: return t(en: "Idle auto-saved", zhHans: "闲置自动保存关机", zhHant: "閒置自動儲存關機", ja: "アイドル自動保存終了", de: "Leerlauf-Autosicherung")
+        case .idleAutoStoppedWithoutSaving: return t(en: "Idle auto-stopped", zhHans: "闲置自动关机", zhHant: "閒置自動關機", ja: "アイドル自動終了", de: "Leerlauf-Stopp")
+        case .balanceFloorStopped: return t(en: "Balance floor stop", zhHans: "触及余额底线关机", zhHant: "觸及餘額底線關機", ja: "残高底線で停止", de: "Guthabengrenze erreicht")
+        case .maxRunLimitStopped: return t(en: "Time limit stop", zhHans: "到达时长上限关机", zhHant: "到達時長上限關機", ja: "上限時間で停止", de: "Zeitlimit erreicht")
+        case .sessionLost: return t(en: "Reclaimed", zhHans: "远端已回收", zhHant: "遠端已回收", ja: "回収済み", de: "Freigegeben")
+        case .cancelled: return t(en: "Cancelled", zhHans: "已取消", zhHant: "已取消", ja: "キャンセル", de: "Abgebrochen")
+        }
+    }
+
+    // Config & Credentials Center
+    public var computeConfigTitle: String { t(en: "Configuration & Credentials", zhHans: "配置与凭证", zhHant: "設定與憑證", ja: "設定と認証情報", de: "Konfiguration & Zugangsdaten") }
+    public var computeConfigBack: String { t(en: "Cloud Compute", zhHans: "云算力", zhHant: "雲算力", ja: "クラウド計算", de: "Cloud-Rechenleistung") }
+    public var computeConfigCheckAll: String { t(en: "Check All", zhHans: "检查全部", zhHant: "檢查全部", ja: "すべて確認", de: "Alle prüfen") }
+    public var computeConfigCancelCheck: String { t(en: "Stop Check", zhHans: "停止检查", zhHant: "停止檢查", ja: "確認を中止", de: "Prüfung stoppen") }
+    public var computeConfigPaneAccount: String { t(en: "Account", zhHans: "账号", zhHant: "帳號", ja: "アカウント", de: "Konto") }
+    public var computeConfigPaneKeys: String { t(en: "Keys & Public Link", zhHans: "密钥与外网", zhHant: "金鑰與外網", ja: "鍵と公開リンク", de: "Schlüssel & Public Link") }
+    public var computeConfigPaneNetwork: String { t(en: "Network & Runtime", zhHans: "网络与环境", zhHant: "網路與環境", ja: "ネットワークと環境", de: "Netzwerk & Umgebung") }
+    public var computeConfigPaneGuards: String { t(en: "Cost Guards", zhHans: "费用护栏", zhHant: "費用護欄", ja: "課金ガード", de: "Kostenschutz") }
+    public var computeConfigSummaryAllReady: String { t(en: "Everything is ready to launch", zhHans: "一切就绪，可以开始运行", zhHant: "一切就緒，可以開始執行", ja: "すべて準備完了です", de: "Alles bereit zum Starten") }
+    public func computeConfigSummaryUnchecked(_ count: Int) -> String {
+        t(en: "Setup looks complete · \(count) item(s) not checked yet", zhHans: "设置看起来完整 · 还有 \(count) 项未检查", zhHant: "設定看起來完整 · 還有 \(count) 項未檢查", ja: "設定は揃っています · 未確認が \(count) 件", de: "Einrichtung wirkt vollständig · \(count) ungeprüft")
+    }
+    public func computeConfigSummaryChecking(completed: Int, total: Int) -> String {
+        t(en: "Checking environment (\(completed)/\(total))…", zhHans: "正在逐项检查（\(completed)/\(total)）…", zhHant: "正在逐項檢查（\(completed)/\(total)）…", ja: "環境を確認中（\(completed)/\(total)）…", de: "Prüfe Umgebung (\(completed)/\(total))…")
+    }
+    public func computeConfigSummaryProblems(count: Int, firstNames: String) -> String {
+        t(en: "\(count) item(s) need attention: \(firstNames)", zhHans: "还差 \(count) 项：\(firstNames)", zhHant: "還差 \(count) 項：\(firstNames)", ja: "要対応 \(count) 件：\(firstNames)", de: "\(count) Punkt(e) offen: \(firstNames)")
+    }
+    public var computeConfigGoToFix: String { t(en: "Go to", zhHans: "前往", zhHant: "前往", ja: "移動", de: "Öffnen") }
+    public var computeCheckUnchecked: String { t(en: "Not checked", zhHans: "未检查", zhHant: "未檢查", ja: "未確認", de: "Ungeprüft") }
+    public var computeCheckOptionalUnset: String { t(en: "– Optional", zhHans: "– 可选", zhHant: "– 可選", ja: "– 任意", de: "– Optional") }
+    public var computeCheckPassed: String { t(en: "Ready", zhHans: "正常", zhHant: "正常", ja: "正常", de: "Bereit") }
+    public var computeCheckTimedOut: String { t(en: "Timed out (10s)", zhHans: "检查超时（10 秒）", zhHant: "檢查逾時（10 秒）", ja: "タイムアウト（10 秒）", de: "Zeitüberschreitung (10s)") }
+    public func computeCheckItemName(_ item: ComputeCheckItemID) -> String {
+        switch item {
+        case .account: return t(en: "Google Account", zhHans: "Google 账号", zhHant: "Google 帳號", ja: "Google アカウント", de: "Google-Konto")
+        case .hfToken: return t(en: "Hugging Face Token", zhHans: "Hugging Face 令牌", zhHant: "Hugging Face 權杖", ja: "Hugging Face トークン", de: "Hugging-Face-Token")
+        case .cfToken: return t(en: "Cloudflare Credentials", zhHans: "Cloudflare 凭证", zhHant: "Cloudflare 憑證", ja: "Cloudflare 認証情報", de: "Cloudflare-Zugangsdaten")
+        case .sshKey: return t(en: "Local SSH Key", zhHans: "本机 SSH 密钥", zhHant: "本機 SSH 金鑰", ja: "ローカル SSH 鍵", de: "Lokaler SSH-Schlüssel")
+        case .proxy: return t(en: "Proxy Route", zhHans: "网络代理", zhHant: "網路代理", ja: "プロキシ経路", de: "Proxy-Route")
+        case .cliToolchain: return t(en: "Colab CLI Toolchain", zhHans: "Colab 命令行工具", zhHant: "Colab 命令列工具", ja: "Colab CLI ツール", de: "Colab-CLI-Toolchain")
+        case .keyring: return t(en: "System Keychain", zhHans: "系统钥匙串", zhHant: "系統鑰匙圈", ja: "システムキーチェーン", de: "System-Schlüsselbund")
+        }
+    }
+    public var computeAddAccountAction: String { t(en: "Add Account", zhHans: "添加账号", zhHant: "新增帳號", ja: "アカウント追加", de: "Konto hinzufügen") }
+    public var computeReauthAccountAction: String { t(en: "Re-authorize", zhHans: "重新授权", zhHant: "重新授權", ja: "再認可", de: "Neu autorisieren") }
+    public var computeSwitchAccountAction: String { t(en: "Switch", zhHans: "切换", zhHant: "切換", ja: "切替", de: "Wechseln") }
+    public var computeRemoveAction: String { t(en: "Remove", zhHans: "移除", zhHant: "移除", ja: "削除", de: "Entfernen") }
+    public var computeConfirmRemoveAction: String { t(en: "Confirm Remove", zhHans: "确认移除", zhHant: "確認移除", ja: "削除を確定", de: "Entfernen bestätigen") }
+    public var computeReplaceTokenAction: String { t(en: "Replace", zhHans: "更换", zhHant: "更換", ja: "変更", de: "Ersetzen") }
+    public var computeSetTokenAction: String { t(en: "Configure", zhHans: "设置", zhHant: "設定", ja: "設定", de: "Einrichten") }
+    public var computeRegenerateKeyAction: String { t(en: "Regenerate", zhHans: "重新生成", zhHant: "重新產生", ja: "再生成", de: "Neu erzeugen") }
+    public var computeOpenProxySettings: String { t(en: "Open Proxy Hub", zhHans: "前往代理设置", zhHant: "前往代理設定", ja: "プロキシ設定を開く", de: "Proxy-Einstellungen öffnen") }
+    public var computeGuardMaxRunLabel: String { t(en: "Max single run duration", zhHans: "单次最长运行时间", zhHant: "單次最長執行時間", ja: "1 回の最大稼働時間", de: "Max. Laufzeit pro Sitzung") }
+    public var computeGuardFloorLabel: String { t(en: "Balance protection floor", zhHans: "余额保护底线", zhHant: "餘額保護底線", ja: "残高保護ライン", de: "Guthaben-Schutzgrenze") }
+    public var computeGuardDefaultIdleLabel: String { t(en: "Default idle shutdown", zhHans: "默认闲置关机", zhHant: "預設閒置關機", ja: "既定のアイドル終了", de: "Standard-Leerlaufstopp") }
+    public var computeGuardDefaultCFLabel: String { t(en: "Default public link duration", zhHans: "默认公网链接时长", zhHant: "預設公網連結時長", ja: "既定の公開リンク時間", de: "Standard-Linkdauer") }
+    public var computeConfigKeysHelp: String { t(en: "Tokens are saved atomically with 0600 permissions inside Himalaya's private support directory and scrubbed after remote injection.", zhHans: "令牌以 0600 私有权限原子保存在应用目录，注入云端后立即清除明文记录，不会触发系统钥匙串弹窗。", zhHant: "權杖以 0600 私有權限原子儲存在應用目錄，注入雲端後立即清除明文紀錄。", ja: "トークンは 0600 権限でアプリ専用領域に安全保存され、注入後ただちに消去されます。", de: "Tokens werden mit 0600-Rechten privat gespeichert und nach der Injektion gelöscht.") }
+
+    // Sheets (OAuth Copy-Paste, Secrets, Stop Confirm, Unknown VRAM)
+    public var computeOAuthSheetTitle: String { t(en: "Authorize Google Colab Account", zhHans: "授权 Google Colab 账号", zhHant: "授權 Google Colab 帳號", ja: "Google Colab アカウントを認可", de: "Google-Colab-Konto autorisieren") }
+    public var computeOAuthStep1: String { t(en: "1. Open Google sign-in page in your browser and approve access.", zhHans: "1. 点击下方按钮在浏览器打开 Google 授权页并同意访问。", zhHant: "1. 點擊下方按鈕在瀏覽器開啟 Google 授權頁並同意存取。", ja: "1. ブラウザで Google 認可ページを開きアクセスを許可してください。", de: "1. Öffnen Sie die Google-Freigabeseite im Browser und stimmen Sie zu.") }
+    public var computeOAuthStep2: String { t(en: "2. Copy the authorization code shown by Google and paste it below.", zhHans: "2. 复制页面返回的授权码并粘贴到下方输入框，点击完成授权。", zhHant: "2. 複製頁面返回的授權碼並貼到下方輸入框，點擊完成授權。", ja: "2. 表示された認可コードをコピーして下に貼り付け、確定してください。", de: "2. Kopieren Sie den angezeigten Autorisierungscode und fügen Sie ihn unten ein.") }
+    public var computeOAuthCodePlaceholder: String { t(en: "Paste authorization code (4/0A…)", zhHans: "粘贴 Google 返回的授权码", zhHant: "貼上 Google 返回的授權碼", ja: "認可コードを貼り付け", de: "Autorisierungscode einfügen") }
+    public var computeOAuthCodeLabel: String { t(en: "Authorization code", zhHans: "授权码", zhHant: "授權碼", ja: "認可コード", de: "Autorisierungscode") }
+    public var computeOAuthSubmit: String { t(en: "Complete Authorization", zhHans: "完成授权", zhHant: "完成授權", ja: "認可を完了", de: "Autorisierung abschließen") }
+    public var computeStopSheetTitle: String { t(en: "Stop Cloud Machine?", zhHans: "停止当前云端机器？", zhHant: "停止目前雲端機器？", ja: "クラウドマシンを停止しますか？", de: "Cloud-Maschine stoppen?") }
+    public var computeStopSheetKeepRunning: String { t(en: "Keep Running", zhHans: "继续运行", zhHant: "繼續執行", ja: "稼働を続ける", de: "Weiterlaufen lassen") }
+    public var computeStopSheetBodySave: String { t(en: "Outputs will be flushed to Google Drive before shutting down the GPU and confirming billing has stopped.", zhHans: "停止前会先将产物保存到 Google Drive，随后释放云端显卡并复查确认停止计费。", zhHant: "停止前會先將產物儲存到 Google Drive，隨後釋放雲端顯示卡並複查確認停止計費。", ja: "終了前に成果物を Google Drive に保存し、GPU 解放と課金停止を確認します。", de: "Ergebnisse werden zuerst auf Google Drive gesichert, danach wird die GPU freigegeben.") }
+    public var computeStopSheetBodyDirect: String { t(en: "Google Drive is not mounted. Files inside the cloud machine will be discarded once billing stops.", zhHans: "当前未挂载 Google Drive，停止后云端机器内尚未导出的文件将被清空。", zhHant: "目前未掛載 Google Drive，停止後雲端機器內尚未匯出的檔案將被清空。", ja: "Google Drive 未マウントのため、未出力ファイルは停止時に破棄されます。", de: "Google Drive ist nicht eingebunden. Ungesicherte Dateien gehen beim Stopp verloren.") }
+    public var computeUnknownVRAMSheetTitle: String { t(en: "Unverified Model VRAM Size", zhHans: "无法预估该模型显存占用", zhHant: "無法預估該模型顯存佔用", ja: "モデル VRAM 容量が未確認です", de: "Unbekannter VRAM-Bedarf") }
+    public var computeUnknownVRAMSheetBody: String { t(en: "VRAM metadata could not be retrieved for this model. If it exceeds GPU memory, startup may fail after billing begins.", zhHans: "未获取到该模型的显存元数据。若模型超出所选显卡容量，可能在开机计费后加载失败。确认继续启动吗？", zhHant: "未取得該模型的顯存中繼資料。若模型超出所選顯示卡容量，可能在開機計費後載入失敗。", ja: "このモデルの VRAM メタデータを取得できませんでした。容量不足で起動失敗する可能性があります。", de: "VRAM-Metadaten fehlen. Bei zu kleinem Grafikspeicher kann der Start nach Beginn der Abrechnung fehlschlagen.") }
+    public var computeUnknownVRAMContinue: String { t(en: "Start Anyway", zhHans: "仍要启动", zhHant: "仍要啟動", ja: "このまま開始", de: "Trotzdem starten") }
+    public var computeTokenSheetPlaceholder: String { t(en: "Paste token here", zhHans: "在此粘贴令牌", zhHant: "在此貼上權杖", ja: "トークンを貼り付け", de: "Token hier einfügen") }
+
+    // Menu Bar Pulse
+    public var menuBarComputeIdle: String { t(en: "Idle", zhHans: "未运行", zhHant: "未執行", ja: "待機中", de: "Inaktiv") }
+    public var menuBarComputeStarting: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
+    public var menuBarComputeReconnecting: String { t(en: "Reconnecting…", zhHans: "重连中…", zhHant: "重連中…", ja: "再接続中…", de: "Verbinde neu…") }
+    public var computeAdoptExistingAccount: String { t(en: "Adopt Signed-In CLI Account", zhHans: "纳管本机已登录账号", zhHant: "納管本機已登入帳號", ja: "既存の CLI アカウントを取り込む", de: "Bestehendes CLI-Konto übernehmen") }
+
+    public func computeBackendErrorMessage(_ error: ComputeBackendError) -> String {
+        switch error {
+        case .keyringUnavailable:
+            return computeBlockKeyringLocked
+        case .activeAccountNotAdopted:
+            return t(en: "Account is not managed by Himalaya yet; adopt or re-authorize first.", zhHans: "当前系统登录槽尚未由 Himalaya 纳管，请先纳管或重新授权。", zhHant: "目前系統登入槽尚未由 Himalaya 納管，請先納管或重新授權。", ja: "現在のログインスロットは未管理です。取り込みまたは再認可してください。", de: "Konto wird noch nicht von Himalaya verwaltet; bitte zuerst übernehmen oder neu anmelden.")
+        case .legacyTokenFileConflict:
+            return t(en: "A legacy colab-cli token file exists on disk; remove it before adding a new account.", zhHans: "检测到旧版令牌文件残留，为防串号已中止操作，请清理后重试。", zhHant: "偵測到舊版權杖檔案殘留，為防串號已中止操作，請清理後重試。", ja: "旧形式のトークンファイルが検出されました。競合防止のため削除後に再試行してください。", de: "Eine veraltete Token-Datei wurde gefunden; bitte vor dem Hinzufügen entfernen.")
+        case .oauthAuthorizationRequired:
+            return computeBlockAccountExpired
+        case .oauthTimedOut:
+            return t(en: "Authorization timed out; please try again.", zhHans: "授权等待超时，请重新发起授权。", zhHant: "授權等待逾時，請重新發起授權。", ja: "認可がタイムアウトしました。再度お試しください。", de: "Autorisierung abgelaufen; bitte erneut versuchen.")
+        case .oauthRejected:
+            return t(en: "Authorization code was rejected; please verify and paste again.", zhHans: "授权码无效或已被拒绝，请重新获取并粘贴。", zhHant: "授權碼無效或已被拒絕，請重新取得並貼上。", ja: "認可コードが無効です。再度取得して貼り付けてください。", de: "Autorisierungscode abgelehnt; bitte erneut prüfen.")
+        case .allocationRefused412:
+            return t(en: "Colab refused GPU allocation for this account right now.", zhHans: "云端暂时拒绝了当前账号的显卡申请，请检查额度或稍后重试。", zhHant: "雲端暫時拒絕了目前帳號的顯示卡申請，請檢查額度或稍後重試。", ja: "現在このアカウントへの GPU 割り当てが拒否されました。", de: "GPU-Zuweisung wurde für dieses Konto abgelehnt.")
+        case .acceleratorRejected400:
+            return t(en: "Selected GPU configuration is not supported by Colab.", zhHans: "所选显卡规格参数不被云端接受，请更换规格重试。", zhHant: "所選顯示卡規格參數不被雲端接受，請更換規格重試。", ja: "選択した GPU 構成はサポートされていません。", de: "Ausgewählte GPU-Konfiguration wird nicht unterstützt.")
+        case .allocationCapacity503:
+            return t(en: "No matching GPU capacity is available right now; try again later or pick another GPU.", zhHans: "云端当前缺少该型号显卡库存，请稍后重试或更换显卡。", zhHant: "雲端目前缺少該型號顯示卡庫存，請稍後重試或更換顯示卡。", ja: "現在この GPU の空きがありません。別の GPU を選ぶか後ほどお試しください。", de: "Derzeit keine passende GPU-Kapazität verfügbar.")
+        case .sessionLost404:
+            return computeSessionLostTitle
+        case .sshConcurrencyLimit429:
+            return t(en: "Too many concurrent tunnel connections to this machine; wait a moment and retry.", zhHans: "该机器的通道连接数已达上限，请稍候片刻再重试。", zhHant: "該機器的通道連線數已達上限，請稍候片刻再重試。", ja: "トンネル同時接続数が上限に達しました。しばらくしてから再試行してください。", de: "Zu viele gleichzeitige Tunnelverbindungen; bitte kurz warten.")
+        case .localPortInUse(let port):
+            return t(en: "Local port \(port) is already in use; pick another port.", zhHans: "本机 \(port) 端口已被占用，请更换其他端口。", zhHant: "本機 \(port) 連接埠已被佔用，請更換其他連接埠。", ja: "ローカルポート \(port) は使用中です。別のポートを指定してください。", de: "Lokaler Port \(port) ist bereits belegt.")
+        case .proxyGuardBlockedAssign:
+            return t(en: "Blocked an unexpected remote GPU re-allocation during tunnel reconnect to prevent extra billing.", zhHans: "通道重连时拦截到异常的新开机器请求，已自动中止以防重复计费。", zhHant: "通道重連時攔截到異常的新開機器請求，已自動中止以防重複計費。", ja: "再接続時の意図しない新規 GPU 課金を自動遮断しました。", de: "Unerwartete GPU-Neuzuweisung beim Neuverbinden blockiert.")
+        case .socks5MissingPySocks:
+            return computeBlockPySocks
+        case .proxyOffline:
+            return computeBlockOffline
+        case .driveMountUnverified:
+            return computeDriveConsentExpiredPrompt
+        case .stopUnverified:
+            return computeStopUnverifiedSummary
+        case .toolchainMissing:
+            return computeBlockCLIMissing
+        case .cancelled:
+            return computeCancelledNoCharge
+        case .backendFailure:
+            return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
+        }
+    }
+
+    // Coding Agent One-Click Import & Auto-Cleanup
+    public var computeAgentsSectionTitle: String { t(en: "Coding Agent Integration", zhHans: "编码工具接入", zhHant: "編碼工具接入", ja: "コーディングエージェント連携", de: "Coding-Agent-Integration") }
+    public var computeAgentsHelpText: String {
+        t(
+            en: "Automatically registers this Colab endpoint into selected coding CLIs (Pi, OpenCode, Codex, Claude Code) when ready, and safely restores their configs on shutdown without overwriting your own providers or edits.",
+            zhHans: "模型就绪时自动将当前 Colab 端点写入已勾选的本机编码工具（Pi / OpenCode / Codex / Claude Code），关机或掉线时自动清理并无损还原原配置，绝不覆盖你原有的其他 Provider 或手改内容。",
+            zhHant: "模型就緒時自動將目前 Colab 端點寫入已勾選的本機編碼工具（Pi / OpenCode / Codex / Claude Code），關機或斷線時自動清理並無損還原原設定，絕不覆蓋你原有的其他 Provider 或手改內容。",
+            ja: "モデル起動時に選択したローカルツール（Pi / OpenCode / Codex / Claude Code）へエンドポイントを自動登録し、停止や切断時に元の設定を安全に復元します。",
+            de: "Registriert den Colab-Endpunkt beim Start automatisch in ausgewählten CLIs (Pi, OpenCode, Codex, Claude Code) und stellt beim Stoppen oder Verbindungsverlust die vorherige Konfiguration verlustfrei wieder her."
+        )
+    }
+    public var computeAgentsToolsLabel: String { t(en: "Enabled Tools", zhHans: "接入工具", zhHant: "接入工具", ja: "対象ツール", de: "Aktivierte Tools") }
+    public var computeAgentsAutoImportLabel: String { t(en: "Auto-import when LLM is ready", zhHans: "开机自动导入", zhHant: "開機自動匯入", ja: "起動時に自動インポート", de: "Beim Start automatisch importieren") }
+    public var computeAgentsAutoCleanupLabel: String { t(en: "Auto-cleanup on stop or disconnect", zhHans: "关机自动清理", zhHant: "關機自動清理", ja: "停止・切断時に自動クリーンアップ", de: "Beim Stoppen automatisch bereinigen") }
+    public var computeAgentsImportAction: String { t(en: "Import", zhHans: "一键导入", zhHant: "一鍵匯入", ja: "一括インポート", de: "Importieren") }
+    public var computeAgentsCleanupAction: String { t(en: "Clean Up", zhHans: "一键清理", zhHant: "一鍵清理", ja: "一括クリーンアップ", de: "Bereinigen") }
+    public var computeAgentsManageAction: String { t(en: "Coding Tools", zhHans: "编码工具", zhHant: "編碼工具", ja: "開発ツール", de: "Coding-Tools") }
+    public var computeAgentsInstalledLabel: String { t(en: "Installed", zhHans: "已安装", zhHant: "已安裝", ja: "検出済み", de: "Installiert") }
+    public var computeAgentsNotInstalledLabel: String { t(en: "Not installed", zhHans: "未安装", zhHant: "未安裝", ja: "未検出", de: "Nicht installiert") }
+    public var computeAgentsPhaseImported: String { t(en: "Imported", zhHans: "已接入", zhHant: "已接入", ja: "連携中", de: "Importiert") }
+    public var computeAgentsPhaseReady: String { t(en: "Ready", zhHans: "可导入", zhHant: "可匯入", ja: "待機中", de: "Bereit") }
+    public var computeAgentsPhaseStale: String { t(en: "Needs cleanup", zhHans: "待清理", zhHant: "待清理", ja: "要クリーンアップ", de: "Bereinigung nötig") }
+    public var computeAgentsPhaseModified: String { t(en: "Kept user edit", zhHans: "保留手改", zhHant: "保留手改", ja: "手動変更を保持", de: "Manuell geändert") }
+    public var computeAgentsPhaseFailed: String { t(en: "Failed", zhHans: "写入失败", zhHant: "寫入失敗", ja: "失敗", de: "Fehlgeschlagen") }
+    public func computeAgentsImportedSummary(names: String, count: Int) -> String {
+        t(
+            en: "Connected: \(names) (\(count))",
+            zhHans: "已接入 \(names) · \(count) 个工具",
+            zhHant: "已接入 \(names) · \(count) 個工具",
+            ja: "連携済み：\(names)（\(count) 件）",
+            de: "Verbunden: \(names) (\(count))"
+        )
+    }
+    public var computeAgentsNoneImportedSummary: String {
+        t(
+            en: "Coding tools not imported yet",
+            zhHans: "本机编码工具尚未导入",
+            zhHant: "本機編碼工具尚未匯入",
+            ja: "ローカル開発ツールは未インポートです",
+            de: "Coding-Tools noch nicht importiert"
+        )
+    }
+    public var computeAgentsStaleBannerText: String {
+        t(
+            en: "Leftover coding tool configuration detected from a previous session",
+            zhHans: "检测到上次残留的编码工具配置，建议清理以免影响正常使用",
+            zhHant: "偵測到上次殘留的編碼工具設定，建議清理以免影響正常使用",
+            ja: "前回のセッションから残った開発ツール設定を検出しました",
+            de: "Verbliebene Coding-Tool-Konfiguration aus vorheriger Sitzung erkannt"
+        )
+    }
+    public var computeAgentsCodexHintTitle: String { t(en: "Codex launch command", zhHans: "Codex 启动命令", zhHant: "Codex 啟動命令", ja: "Codex 起動コマンド", de: "Codex-Startbefehl") }
+    public var computeAgentsCopyCommandAction: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }
+    public func computeAgentsReceiptCleaned(_ count: Int) -> String {
+        t(
+            en: "Cleaned up \(count) coding tool config(s)",
+            zhHans: "已清理 \(count) 个编码工具配置",
+            zhHant: "已清理 \(count) 個編碼工具設定",
+            ja: "\(count) 件の開発ツール設定をクリーンアップしました",
+            de: "\(count) Coding-Tool-Konfiguration(en) bereinigt"
+        )
+    }
+    public var computeAgentsPopoverTitle: String { t(en: "Local Coding Tools", zhHans: "本机编码工具", zhHant: "本機編碼工具", ja: "ローカル開発ツール", de: "Lokale Coding-Tools") }
 }

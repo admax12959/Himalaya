@@ -46,13 +46,16 @@ CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 if [[ -d "${CLT_FRAMEWORKS}" ]]; then
     TEST_FLAGS+=(-Xswiftc "-F${CLT_FRAMEWORKS}" -Xlinker "-F${CLT_FRAMEWORKS}")
 fi
-# Partition Stage 3 into three disjoint, exhaustive passes (A ∪ B ∪ ¬(A∪B) = 100% of tests)
-# so CPU-bound BFS/Core benchmarks never starve async I/O & timer tests on 3-vCPU CI runners.
+# Partition Stage 3 into four disjoint, exhaustive passes (A ∪ B ∪ C ∪ ¬(A∪B∪C) = 100% of tests)
+# so CPU-bound BFS/Core benchmarks and subprocess-heavy Compute suites never starve FSEvents/timer
+# tests on 3-vCPU CI runners.
 FORMAL_FILTER='^HimalayaFormalTests\.'
 CORE_CPU_FILTER='^HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/'
-COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/)'
+COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)|HimalayaE2ETests\.ColabPipelineE2ETests)/'
+COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)/|HimalayaE2ETests\.ColabPipelineE2ETests/)'
 swift test "${TEST_FLAGS[@]}" --filter "${FORMAL_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
+swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
 
 echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
@@ -150,7 +153,7 @@ failures = report.get("failures")
 assert not failures, f"guiSmoke failures: {failures}"
 assert report.get("allOverlayScrollersOK") is True, f"allOverlayScrollersOK != True: {report}"
 assert report.get("narrow640OverflowOK") is True, f"narrow640OverflowOK != True: {report}"
-assert report.get("narrow640Audits", 0) >= 10, f"narrow640Audits < 10: {report}"
+assert report.get("narrow640Audits", 0) >= 12, f"narrow640Audits < 12: {report}"
 '
 fi
 

@@ -71,6 +71,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var antigravityViewModel: AntigravityViewModel
     @Bindable var usageViewModel: UsageViewModel
     @Bindable var logsViewModel: LogsViewModel
+    @Bindable var computeViewModel: ComputeViewModel
     @Bindable var appUpdateViewModel: AppUpdateViewModel
     @Bindable var navigationState: WorkspaceNavigationState
 
@@ -98,6 +99,9 @@ struct MainWorkspaceRootView: View {
             }
             if let usageBadge = usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
+            }
+            if let computeBadge = computeViewModel.sidebarBadgeTone {
+                badges[.compute] = computeBadge
             }
             if let updateBadge = appUpdateViewModel.sidebarBadgeTone {
                 badges[.settings] = updateBadge
@@ -139,6 +143,19 @@ struct MainWorkspaceRootView: View {
                     l10n: l10n,
                     searchFocusToken: navigationState.searchFocusToken
                 )
+            case .compute:
+                ComputeModuleView(
+                    viewModel: computeViewModel,
+                    l10n: l10n,
+                    onOpenLogs: {
+                        logsViewModel.selectedCategory = nil
+                        logsViewModel.searchQuery = "Compute"
+                        navigationState.select(.logs)
+                    },
+                    onOpenProxySettings: {
+                        navigationState.select(.proxy)
+                    }
+                )
             case .settings:
                 SettingsModuleView(
                     preferencesController: preferencesController,
@@ -161,7 +178,7 @@ struct MainWorkspaceRootView: View {
             switch newModule {
             case .usage:
                 usageViewModel.activateIfNeeded()
-            case .proxy, .antigravity, .logs, .settings:
+            case .proxy, .antigravity, .logs, .compute, .settings:
                 break
             }
         }

@@ -402,6 +402,13 @@ public enum SnapshotRenderer {
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyVM,
+            backend: PreviewComputeBackendService(simulatedDelayMs: 0),
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            enableIO: false,
+            l10nProvider: { prefsCtrl.l10n }
+        )
         let updateVM = AppUpdateViewModel(
             proxyHub: proxyVM,
             preferencesController: prefsCtrl,
@@ -426,6 +433,9 @@ public enum SnapshotRenderer {
         if let usageBadge = usageVM.sidebarBadgeTone {
             moduleBadges[.usage] = usageBadge
         }
+        if let computeBadge = computeVM.sidebarBadgeTone {
+            moduleBadges[.compute] = computeBadge
+        }
         if let updateBadge = updateVM.sidebarBadgeTone {
             moduleBadges[.settings] = updateBadge
         }
@@ -447,6 +457,8 @@ public enum SnapshotRenderer {
                 UsageModuleView(viewModel: usageVM, l10n: l10n)
             case .logs:
                 LogsModuleView(viewModel: logsVM, l10n: l10n)
+            case .compute:
+                ComputeModuleView(viewModel: computeVM, l10n: l10n)
             case .settings:
                 SettingsModuleView(
                     preferencesController: prefsCtrl,

@@ -3,6 +3,7 @@ import Foundation
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import os
 import SwiftUI
 
 // MARK: - AppDelegate (Explicit AppPresentationPolicyMachine + Native StatusBarController)
@@ -18,6 +19,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private weak var proxySentinelViewModel: ProxySentinelViewModel?
     private weak var antigravityViewModel: AntigravityViewModel?
+    private weak var computeViewModel: ComputeViewModel?
     private weak var appUpdateViewModel: AppUpdateViewModel?
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
@@ -63,9 +65,11 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let isPoweringOff = (terminationPowerState == .poweringOff)
-        // Only cancels pending Himalaya diagnostics/installer/sentinel tasks; NEVER terminates user's original Antigravity.app.
+        // Only cancels pending Himalaya diagnostics/installer/sentinel tasks and local compute tunnels;
+        // NEVER terminates user's original Antigravity.app or remote billing Colab VMs.
         proxySentinelViewModel?.shutdown()
         antigravityViewModel?.handleApplicationWillTerminate()
+        computeViewModel?.handleApplicationWillTerminate()
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
             category: .app,
@@ -102,6 +106,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         antigravityViewModel: AntigravityViewModel,
         usageViewModel: UsageViewModel,
         logsViewModel: LogsViewModel,
+        computeViewModel: ComputeViewModel,
         appUpdateViewModel: AppUpdateViewModel,
         onReopenMainWindow: @escaping () -> Void,
         onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
@@ -109,6 +114,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         self.onReopenMainWindow = onReopenMainWindow
         self.proxySentinelViewModel = proxySentinelViewModel
         self.antigravityViewModel = antigravityViewModel
+        self.computeViewModel = computeViewModel
         self.appUpdateViewModel = appUpdateViewModel
         guard !isConfigured else { return }
         isConfigured = true
@@ -124,6 +130,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             antigravityViewModel: antigravityViewModel,
             usageViewModel: usageViewModel,
             logsViewModel: logsViewModel,
+            computeViewModel: computeViewModel,
             onOpenMainWindow: { [weak self] in
                 self?.requestReopenMainWindow()
             },
@@ -255,9 +262,11 @@ public struct HimalayaDesktopApp: App {
     @State private var antigravityViewModel: AntigravityViewModel
     @State private var usageViewModel: UsageViewModel
     @State private var logsViewModel: LogsViewModel
+    @State private var computeViewModel: ComputeViewModel
     @State private var appUpdateViewModel: AppUpdateViewModel
     @State private var navigationState = WorkspaceNavigationState()
     @State private var hasBootstrapped = false
+    private let computeProxyConfigMirror: OSAllocatedUnfairLock<ProxyConfig>
 
     @Environment(\.openWindow) private var openWindow
 
@@ -295,6 +304,19 @@ public struct HimalayaDesktopApp: App {
             enableIO: true
         )
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
+        let proxyConfigMirror = OSAllocatedUnfairLock(initialState: proxyVM.config)
+        let computeBackend = ComputeBackendFactory.makeDefaultService(paths: paths) {
+            proxyConfigMirror.withLock { $0 }
+        }
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyVM,
+            backend: computeBackend,
+            codingAgentManager: CodingAgentConfigManager(appSupportPaths: paths, logCenter: .shared),
+            paths: paths,
+            logCenter: .shared,
+            enableIO: true,
+            l10nProvider: l10nProvider
+        )
         let updateVM = AppUpdateViewModel(
             proxyHub: proxyVM,
             preferencesController: prefs,
@@ -305,10 +327,14 @@ public struct HimalayaDesktopApp: App {
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
         }
-        proxyVM.onConfigChanged = { [weak agVM, weak sentinelVM] in
+        proxyVM.onConfigChanged = { [weak proxyVM, weak agVM, weak sentinelVM] in
+            if let latestConfig = proxyVM?.config {
+                proxyConfigMirror.withLock { $0 = latestConfig }
+            }
             agVM?.handleProxyConfigChanged()
             sentinelVM?.handleProxyConfigChanged()
         }
+        self.computeProxyConfigMirror = proxyConfigMirror
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
             updateVM?.handleUpdatePreferencesChanged()
         }
@@ -330,6 +356,7 @@ public struct HimalayaDesktopApp: App {
         _antigravityViewModel = State(initialValue: agVM)
         _usageViewModel = State(initialValue: usageVM)
         _logsViewModel = State(initialValue: logsVM)
+        _computeViewModel = State(initialValue: computeVM)
         _appUpdateViewModel = State(initialValue: updateVM)
     }
 
@@ -342,6 +369,7 @@ public struct HimalayaDesktopApp: App {
                 antigravityViewModel: antigravityViewModel,
                 usageViewModel: usageViewModel,
                 logsViewModel: logsViewModel,
+                computeViewModel: computeViewModel,
                 appUpdateViewModel: appUpdateViewModel,
                 navigationState: navigationState
             )
@@ -353,6 +381,7 @@ public struct HimalayaDesktopApp: App {
                     antigravityViewModel: antigravityViewModel,
                     usageViewModel: usageViewModel,
                     logsViewModel: logsViewModel,
+                    computeViewModel: computeViewModel,
                     appUpdateViewModel: appUpdateViewModel,
                     onReopenMainWindow: {
                         openWindow(id: "main")
@@ -367,6 +396,11 @@ public struct HimalayaDesktopApp: App {
                 hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
+                    let bootstrappedConfig = proxyHubViewModel.config
+                    computeProxyConfigMirror.withLock { $0 = bootstrappedConfig }
+                    Task {
+                        await computeViewModel.bootstrapIfNeeded()
+                    }
                     await proxySentinelViewModel.bootstrap()
                     await antigravityViewModel.bootstrap()
                     appUpdateViewModel.handleAppBootstrapFinished()

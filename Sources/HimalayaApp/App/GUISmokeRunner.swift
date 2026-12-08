@@ -147,6 +147,7 @@ private final class GUISmokeState {
     let antigravityViewModel: AntigravityViewModel
     let usageViewModel: UsageViewModel
     let logsViewModel: LogsViewModel
+    let computeViewModel: ComputeViewModel
     let appUpdateViewModel: AppUpdateViewModel
     let navigation: WorkspaceNavigationState
 
@@ -407,6 +408,13 @@ private final class GUISmokeState {
             logsVM?.handleExternalLogLevelChanged(level)
         }
         self.logsViewModel = logsVM
+        self.computeViewModel = ComputeViewModel(
+            proxyHub: proxyVM,
+            backend: PreviewComputeBackendService(simulatedDelayMs: 0),
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            enableIO: false,
+            l10nProvider: { prefsController.l10n }
+        )
         self.appUpdateViewModel = AppUpdateViewModel(
             proxyHub: proxyVM,
             preferencesController: prefsController,
@@ -502,6 +510,9 @@ private struct GUISmokeRootView: View {
             if let usageBadge = state.usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
             }
+            if let computeBadge = state.computeViewModel.sidebarBadgeTone {
+                badges[.compute] = computeBadge
+            }
             if let updateBadge = state.appUpdateViewModel.sidebarBadgeTone {
                 badges[.settings] = updateBadge
             }
@@ -546,6 +557,17 @@ private struct GUISmokeRootView: View {
                     searchFocusToken: navigation.searchFocusToken,
                     onOpenSettings: {
                         navigation.select(.settings)
+                    }
+                )
+            case .compute:
+                ComputeModuleView(
+                    viewModel: state.computeViewModel,
+                    l10n: l10n,
+                    onOpenLogs: {
+                        navigation.select(.logs)
+                    },
+                    onOpenProxySettings: {
+                        navigation.select(.proxy)
                     }
                 )
             case .settings:
@@ -1058,6 +1080,19 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         win.displayIfNeeded()
     }
 
+    private func visitCompute() async {
+        state.navigation.selectModule(.compute)
+        modulesVisited.append("compute")
+        await settle(220)
+        auditOverlayScrollers(context: "compute")
+        recordHeaderTitleMinX(for: .compute)
+        state.computeViewModel.openConfigCenter()
+        await settle(160)
+        auditOverlayScrollers(context: "compute-config")
+        state.computeViewModel.returnToStageFromConfigCenter()
+        await settle(140)
+    }
+
     private func runSmokeSequence() async {
         // 1. Visit all 5 modules at 900x680 (expanded sidebar): audit overlay scrollers & record Gate 1 headerTitle minX
         await settle(220)
@@ -1091,6 +1126,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
 
         // Gate 4: Logs scroll-pinning (> 2pt) & 24pt scroll-to-top pill
         await verifyLogsScrollPinning()
+
+        await visitCompute()
 
         state.navigation.selectModule(.settings)
         modulesVisited.append("settings")
@@ -2695,9 +2732,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !logsScrollPinningOK {
             failures.append(contentsOf: logsScrollPinningFailures)
         }
-        if narrow640Audits < 10 {
+        if narrow640Audits < 12 {
             narrow640OverflowOK = false
-            failures.append("Expected >= 10 narrow 640x560 module audits (5 collapsed + 5 expanded), got \(narrow640Audits)")
+            failures.append("Expected >= 12 narrow 640x560 module audits (6 collapsed + 6 expanded), got \(narrow640Audits)")
         }
         if !narrow640OverflowOK {
             failures.append(contentsOf: narrow640OverflowFailures)
