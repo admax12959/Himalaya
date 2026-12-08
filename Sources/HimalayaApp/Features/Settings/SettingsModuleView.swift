@@ -431,13 +431,15 @@ private struct SettingsUpdatesCardView: View {
     let viewModel: AppUpdateViewModel
     let l10n: L10n
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var releaseNotesSheetPhase: ReleaseNotesSheetPhase = .hidden
 
     private var visibleUpdateError: String? {
         guard !viewModel.isChecking,
               !viewModel.isDownloading,
               !viewModel.isLaunchingRelaunchSwap,
-              !viewModel.isRelaunchScheduled else {
+              !viewModel.isRelaunchScheduled,
+              !viewModel.isSwitchingChannel else {
             return nil
         }
         if let message = viewModel.errorMessage, !message.isEmpty {
@@ -452,6 +454,7 @@ private struct SettingsUpdatesCardView: View {
     }
 
     var body: some View {
+        let isDark = colorScheme == .dark
         VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(l10n.sectionUpdates)
             ConcentricCard {
@@ -462,6 +465,29 @@ private struct SettingsUpdatesCardView: View {
                         releaseNotesSheetPhase = .presented
                     }
                 )
+
+                HimalayaRowDivider()
+
+                SettingsUpdateChannelRowView(
+                    viewModel: viewModel,
+                    l10n: l10n
+                )
+
+                if viewModel.isRunningPrereleaseOnStricterChannel {
+                    HStack(spacing: 6) {
+                        HimalayaIcon("info.circle", size: 11.5)
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .accessibilityHidden(true)
+                        Text(l10n.updatePrereleaseStricterChannelNotice(for: viewModel.updateChannel))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 8)
+                }
 
                 HimalayaRowDivider()
 
@@ -592,11 +618,21 @@ private struct SettingsUpdateStatusRowView: View {
 
         HStack(alignment: .center, spacing: isCompactWidth ? 6 : 12) {
             if !isCompactWidth {
-                Text(l10n.settingsVersionLabel)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .layoutPriority(1)
+                HStack(spacing: 8) {
+                    Text(l10n.settingsVersionLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .layoutPriority(1)
+
+                    if viewModel.currentReleaseStage.isPrerelease {
+                        HimalayaBadge(
+                            l10n.releaseStageBadge(viewModel.currentReleaseStage),
+                            tone: Self.stageBadgeTone(for: viewModel.currentReleaseStage),
+                            monospaced: true
+                        )
+                    }
+                }
 
                 Spacer(minLength: 8)
             }
@@ -605,6 +641,14 @@ private struct SettingsUpdateStatusRowView: View {
                 statusTextView(presentation: statusPresentation, isCompactWidth: isCompactWidth)
                     .accessibilityIdentifier("settings.updates.versionText")
                     .smokeLayoutReport(.settingsUpdateVersion, using: smokeLayoutProbe)
+
+                if isCompactWidth && viewModel.currentReleaseStage.isPrerelease {
+                    HimalayaBadge(
+                        l10n.releaseStageBadge(viewModel.currentReleaseStage),
+                        tone: Self.stageBadgeTone(for: viewModel.currentReleaseStage),
+                        monospaced: true
+                    )
+                }
 
                 if isCompactWidth {
                     Spacer(minLength: 4)
@@ -615,7 +659,7 @@ private struct SettingsUpdateStatusRowView: View {
                         HimalayaIconButton(
                             systemImage: "arrow.clockwise.circle",
                             helpText: l10n.restartToUpdateVersion(stagedTag),
-                            isDisabled: viewModel.isBusy
+                            isDisabled: viewModel.isBusy || viewModel.isSwitchingChannel
                         ) {
                             viewModel.relaunchToApplyStagedUpdate()
                         }
@@ -633,7 +677,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 systemImage: "arrow.triangle.2.circlepath",
                                 helpText: l10n.checkForUpdates,
                                 isLoading: viewModel.isChecking,
-                                isDisabled: viewModel.isBusy && !viewModel.isChecking
+                                isDisabled: (viewModel.isBusy && !viewModel.isChecking) || viewModel.isSwitchingChannel
                             ) {
                                 if viewModel.isChecking {
                                     viewModel.cancelActiveUpdate()
@@ -670,7 +714,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 l10n.downloadAndUpdate,
                                 systemImage: "arrow.down.circle",
                                 size: .standard,
-                                isDisabled: viewModel.isBusy
+                                isDisabled: viewModel.isBusy || viewModel.isSwitchingChannel
                             ) {
                                 viewModel.installAvailableUpdate()
                             }
@@ -679,7 +723,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 l10n.restartToUpdate,
                                 systemImage: "arrow.clockwise.circle",
                                 size: .standard,
-                                isDisabled: viewModel.isBusy
+                                isDisabled: viewModel.isBusy || viewModel.isSwitchingChannel
                             ) {
                                 viewModel.relaunchToApplyStagedUpdate()
                             }
@@ -688,7 +732,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 l10n.downloadAndUpdate,
                                 systemImage: "arrow.down.circle",
                                 size: .standard,
-                                isDisabled: viewModel.isBusy
+                                isDisabled: viewModel.isBusy || viewModel.isSwitchingChannel
                             ) {
                                 viewModel.installAvailableUpdate()
                             }
@@ -700,7 +744,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 cancelAccessibilityLabel: l10n.cancelUpdate,
                                 isChecking: viewModel.isChecking,
                                 isCancelingMode: showCheckingCancel,
-                                isDisabled: viewModel.isBusy && !viewModel.isChecking,
+                                isDisabled: (viewModel.isBusy && !viewModel.isChecking) || viewModel.isSwitchingChannel,
                                 onTrigger: { viewModel.checkForUpdates() },
                                 onCancel: { viewModel.cancelActiveUpdate() }
                             )
@@ -712,7 +756,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 cancelAccessibilityLabel: l10n.cancelUpdate,
                                 isChecking: viewModel.isChecking,
                                 isCancelingMode: showCheckingCancel,
-                                isDisabled: viewModel.isBusy && !viewModel.isChecking,
+                                isDisabled: (viewModel.isBusy && !viewModel.isChecking) || viewModel.isSwitchingChannel,
                                 onTrigger: { viewModel.checkForUpdates() },
                                 onCancel: { viewModel.cancelActiveUpdate() }
                             )
@@ -928,6 +972,189 @@ private struct SettingsUpdateStatusRowView: View {
             color: HimalayaColor.textTertiary(isDark),
             helpText: l10n.updateLastCheckedNever
         )
+    }
+
+    private static func stageBadgeTone(for stage: AppReleaseStage) -> HimalayaBadgeTone {
+        switch stage {
+        case .nightly, .alpha:
+            return .amber
+        case .beta, .rc:
+            return .accent
+        case .stable:
+            return .neutral
+        }
+    }
+}
+
+private struct SettingsUpdateChannelRowView: View {
+    let viewModel: AppUpdateViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var pickerSelection: AppUpdateChannel
+    @State private var widthTier: SettingsUpdateRowWidthTier = .regular
+    @State private var hasMeasuredWidth = false
+
+    init(viewModel: AppUpdateViewModel, l10n: L10n) {
+        self.viewModel = viewModel
+        self.l10n = l10n
+        self._pickerSelection = State(initialValue: viewModel.updateChannel)
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let isCompactWidth = widthTier == .compact
+        let isInteractionDisabled = viewModel.isSwitchingChannel
+            || viewModel.isLaunchingRelaunchSwap
+            || viewModel.isRelaunchScheduled
+        let channelOptions: [HimalayaSegmentedOption<AppUpdateChannel>] = [
+            HimalayaSegmentedOption(.stable, title: l10n.updateChannelTitle(.stable)),
+            HimalayaSegmentedOption(.beta, title: l10n.updateChannelTitle(.beta)),
+            HimalayaSegmentedOption(.nightly, title: l10n.updateChannelTitle(.nightly))
+        ]
+
+        let headerView = HStack(spacing: 2) {
+            Text(l10n.updateChannelLabel)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .layoutPriority(1)
+
+            HimalayaHelpPopoverTrigger(
+                accessibilityLabel: l10n.updateChannelHelpTitle,
+                helpText: l10n.updateChannelHelpTooltip,
+                arrowEdge: .trailing
+            ) {
+                UpdateChannelHelpPopoverContent(l10n: l10n)
+            }
+        }
+
+        let controlView = HimalayaSegmentedControl(
+            options: channelOptions,
+            selection: $pickerSelection
+        )
+        .disabled(isInteractionDisabled)
+
+        channelRowContainer(
+            isCompactWidth: isCompactWidth,
+            headerView: headerView,
+            controlView: controlView
+        )
+        .padding(.horizontal, 4)
+        .frame(minHeight: HimalayaControlHeight.rowMin)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let next: SettingsUpdateRowWidthTier
+            if hasMeasuredWidth {
+                next = SettingsUpdateRowWidthTier.classify(width: width, current: widthTier)
+            } else {
+                hasMeasuredWidth = true
+                next = SettingsUpdateRowWidthTier.classify(width: width)
+            }
+            if widthTier != next {
+                widthTier = next
+            }
+        }
+        .onChange(of: pickerSelection) { _, newChannel in
+            guard newChannel != viewModel.updateChannel else { return }
+            viewModel.selectUpdateChannel(newChannel)
+            if !viewModel.isSwitchingChannel && pickerSelection != viewModel.updateChannel {
+                pickerSelection = viewModel.updateChannel
+            }
+        }
+        .onChange(of: viewModel.isSwitchingChannel) { _, switching in
+            if !switching && pickerSelection != viewModel.updateChannel {
+                pickerSelection = viewModel.updateChannel
+            }
+        }
+        .onChange(of: viewModel.updateChannel) { _, committed in
+            if pickerSelection != committed {
+                pickerSelection = committed
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelRowContainer<Header: View, Control: View>(
+        isCompactWidth: Bool,
+        headerView: Header,
+        controlView: Control
+    ) -> some View {
+        if isCompactWidth {
+            VStack(alignment: .leading, spacing: 6) {
+                headerView
+                controlView
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 6)
+        } else {
+            HStack(spacing: 12) {
+                headerView
+                Spacer(minLength: 8)
+                controlView
+            }
+        }
+    }
+}
+
+private struct UpdateChannelHelpPopoverContent: View {
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private struct ChannelScopeItem: Identifiable, Sendable {
+        let id: AppUpdateChannel
+        let title: String
+        let description: String
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let items: [ChannelScopeItem] = [
+            ChannelScopeItem(
+                id: .stable,
+                title: l10n.updateChannelTitle(.stable),
+                description: l10n.updateChannelScopeDescription(.stable)
+            ),
+            ChannelScopeItem(
+                id: .beta,
+                title: l10n.updateChannelTitle(.beta),
+                description: l10n.updateChannelScopeDescription(.beta)
+            ),
+            ChannelScopeItem(
+                id: .nightly,
+                title: l10n.updateChannelTitle(.nightly),
+                description: l10n.updateChannelScopeDescription(.nightly)
+            )
+        ]
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.updateChannelHelpTitle)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+            Rectangle()
+                .fill(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast))
+                .frame(height: 1)
+
+            ForEach(items) { @Sendable item in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: item.title)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    Text(verbatim: item.description)
+                        .font(.system(size: 11))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 280, alignment: .leading)
     }
 }
 

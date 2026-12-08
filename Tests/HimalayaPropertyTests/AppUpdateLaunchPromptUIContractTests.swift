@@ -225,4 +225,85 @@ struct AppUpdateLaunchPromptUIContractTests {
         #expect(seenTitles.count >= 4, "Expected distinct localized prompt titles across languages")
         #expect(seenSkipLabels.count == 5, "Expected distinct localized skip labels across all 5 languages")
     }
+
+    // MARK: - 5. Multi-Channel UI Contracts, Stage Badges & 5-Language Coverage
+
+    @Test("SettingsModuleView, AppUpdateLaunchPromptSheet, and ReleaseNotesSheet enforce release stage badges, channel selector progressive disclosure, and zero banned APIs")
+    func verifyMultiChannelAndStageBadgeUIContracts() throws {
+        let settingsURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift")
+        let settingsSource = try String(contentsOf: settingsURL, encoding: .utf8)
+        let settingsCodeOnly = nonCommentLines(in: settingsSource).map(\.text).joined(separator: "\n")
+
+        #expect(settingsCodeOnly.contains("SettingsUpdateChannelRowView"), "Settings Card 04 must mount SettingsUpdateChannelRowView")
+        #expect(settingsCodeOnly.contains("HimalayaHelpPopoverTrigger("), "Channel selector must pair with HimalayaHelpPopoverTrigger progressive disclosure")
+        #expect(settingsCodeOnly.contains("isRunningPrereleaseOnStricterChannel"), "Settings Card 04 must surface gentle notice when running prerelease on stricter channel")
+        #expect(settingsCodeOnly.contains("currentReleaseStage.isPrerelease"), "Settings version row must render stage badge for prerelease builds")
+        #expect(!settingsCodeOnly.contains("Binding("), "SettingsModuleView must never construct inline Binding(get:set:)")
+        #expect(!settingsCodeOnly.contains("ViewThatFits"), "SettingsModuleView must never use ViewThatFits")
+
+        let promptURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/AppUpdateLaunchPromptSheet.swift")
+        let promptSource = try String(contentsOf: promptURL, encoding: .utf8)
+        let promptCodeOnly = nonCommentLines(in: promptSource).map(\.text).joined(separator: "\n")
+        #expect(promptCodeOnly.contains("release.releaseStage.isPrerelease"), "Launch prompt must display precise stage badge for prereleases")
+        #expect(promptCodeOnly.contains("l10n.releaseStageBadge("), "Launch prompt must localize stage badge via L10n")
+        #expect(promptCodeOnly.contains("l10n.updatePromptTrustPrereleaseAvailable"), "Launch prompt trust pill must distinguish prereleases")
+
+        let notesURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/ReleaseNotesSheet.swift")
+        let notesSource = try String(contentsOf: notesURL, encoding: .utf8)
+        let notesCodeOnly = nonCommentLines(in: notesSource).map(\.text).joined(separator: "\n")
+        #expect(notesCodeOnly.contains("entry.releaseStage"), "ReleaseNotesSheet must render per-stage badges via entry.releaseStage")
+        #expect(notesCodeOnly.contains("l10n.releaseStageBadge("), "ReleaseNotesSheet must source stage badge labels from L10n")
+        #expect(!notesCodeOnly.contains("Binding("), "ReleaseNotesSheet must never construct inline Binding(get:set:)")
+        #expect(!notesCodeOnly.contains(".brightness("), "ReleaseNotesSheet must never use .brightness(")
+    }
+
+    @Test("All 5 resolved languages return non-empty localized strings for update channels, stage badges, and stricter-channel notice")
+    func verifyFiveLanguageChannelAndStageLocalizationCoverage() {
+        let allLanguages: [ResolvedLanguage] = [.en, .zhHans, .zhHant, .ja, .de]
+        var seenChannelLabels: Set<String> = []
+        var seenStableTitles: Set<String> = []
+        var seenNotices: Set<String> = []
+
+        for resolved in allLanguages {
+            let l10n = L10n(resolved: resolved)
+            let channelLabel = l10n.updateChannelLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(!channelLabel.isEmpty, "updateChannelLabel must be non-empty for \(resolved.rawValue)")
+            seenChannelLabels.insert(channelLabel)
+
+            let helpTitle = l10n.updateChannelHelpTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+            let helpTooltip = l10n.updateChannelHelpTooltip.trimmingCharacters(in: .whitespacesAndNewlines)
+            let preTrust = l10n.updatePromptTrustPrereleaseAvailable.trimmingCharacters(in: .whitespacesAndNewlines)
+            #expect(!helpTitle.isEmpty, "updateChannelHelpTitle must be non-empty for \(resolved.rawValue)")
+            #expect(!helpTooltip.isEmpty, "updateChannelHelpTooltip must be non-empty for \(resolved.rawValue)")
+            #expect(!preTrust.isEmpty, "updatePromptTrustPrereleaseAvailable must be non-empty for \(resolved.rawValue)")
+
+            for channel in AppUpdateChannel.allCases {
+                let title = l10n.updateChannelTitle(channel).trimmingCharacters(in: .whitespacesAndNewlines)
+                let scope = l10n.updateChannelScopeDescription(channel).trimmingCharacters(in: .whitespacesAndNewlines)
+                let notice = l10n.updatePrereleaseStricterChannelNotice(for: channel).trimmingCharacters(in: .whitespacesAndNewlines)
+                #expect(!title.isEmpty, "updateChannelTitle(\(channel.rawValue)) must be non-empty for \(resolved.rawValue)")
+                #expect(!scope.isEmpty, "updateChannelScopeDescription(\(channel.rawValue)) must be non-empty for \(resolved.rawValue)")
+                #expect(!notice.isEmpty, "updatePrereleaseStricterChannelNotice(\(channel.rawValue)) must be non-empty for \(resolved.rawValue)")
+            }
+
+            seenStableTitles.insert(l10n.updateChannelTitle(.stable))
+            seenNotices.insert(l10n.updatePrereleaseStricterChannelNotice(for: .stable))
+
+            for stage in AppReleaseStage.allCases {
+                let badge = l10n.releaseStageBadge(stage).trimmingCharacters(in: .whitespacesAndNewlines)
+                #expect(!badge.isEmpty, "releaseStageBadge(\(stage.rawValue)) must be non-empty for \(resolved.rawValue)")
+            }
+            #expect(l10n.releaseStageBadge(.nightly) == "Nightly")
+            #expect(l10n.releaseStageBadge(.alpha) == "Alpha")
+            #expect(l10n.releaseStageBadge(.beta) == "Beta")
+            #expect(l10n.releaseStageBadge(.rc) == "RC")
+
+            let switchError = l10n.updateChannelSwitchFailed("disk-error")
+            #expect(switchError.contains("disk-error"), "updateChannelSwitchFailed must interpolate detail for \(resolved.rawValue)")
+        }
+
+        #expect(seenChannelLabels.count >= 4, "Expected distinct localized channel labels across 5 languages")
+        #expect(seenStableTitles.count >= 4, "Expected distinct localized stable channel names across 5 languages")
+        #expect(seenNotices.count == 5, "Expected distinct localized stricter-channel notices across all 5 languages")
+    }
 }

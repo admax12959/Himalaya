@@ -27,7 +27,12 @@ internal struct ReleaseNotesSheet: View {
         // Precompute L10n strings outside @Sendable ForEach for Universal x86_64 DisplayLink safety
         let currentBadgeText = l10n.releaseNotesCurrentBadge
         let latestBadgeText = l10n.releaseNotesLatestBadge
-        let prereleaseBadgeText = l10n.releaseNotesPrereleaseBadge
+        let stageBadges = ReleaseNotesStageBadges(
+            nightly: l10n.releaseStageBadge(.nightly),
+            alpha: l10n.releaseStageBadge(.alpha),
+            beta: l10n.releaseStageBadge(.beta),
+            rc: l10n.releaseStageBadge(.rc)
+        )
         let openVersionHelp = l10n.releaseNotesOpenVersionHelp
         let noDetailsText = l10n.releaseNotesNoDetails
         let openURLAction: @MainActor @Sendable (URL) -> Void = { url in
@@ -58,6 +63,14 @@ internal struct ReleaseNotesSheet: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
                             .background(accent.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+
+                        if viewModel.currentReleaseStage.isPrerelease {
+                            HimalayaBadge(
+                                l10n.releaseStageBadge(viewModel.currentReleaseStage),
+                                tone: Self.stageBadgeTone(for: viewModel.currentReleaseStage),
+                                monospaced: true
+                            )
+                        }
                     }
 
                     if !entries.isEmpty {
@@ -145,7 +158,7 @@ internal struct ReleaseNotesSheet: View {
                             isLatestVersion: latestVersion == entry.version,
                             currentBadgeText: currentBadgeText,
                             latestBadgeText: latestBadgeText,
-                            prereleaseBadgeText: prereleaseBadgeText,
+                            stageBadges: stageBadges,
                             openVersionHelp: openVersionHelp,
                             noDetailsText: noDetailsText,
                             accent: accent,
@@ -163,6 +176,34 @@ internal struct ReleaseNotesSheet: View {
             viewModel.cancelReleaseNotesLoad()
         }
     }
+
+    private static func stageBadgeTone(for stage: AppReleaseStage) -> HimalayaBadgeTone {
+        switch stage {
+        case .nightly, .alpha:
+            return .amber
+        case .beta, .rc:
+            return .accent
+        case .stable:
+            return .neutral
+        }
+    }
+}
+
+private struct ReleaseNotesStageBadges: Sendable {
+    let nightly: String
+    let alpha: String
+    let beta: String
+    let rc: String
+
+    nonisolated func label(for stage: AppReleaseStage) -> String? {
+        switch stage {
+        case .nightly: return nightly
+        case .alpha: return alpha
+        case .beta: return beta
+        case .rc: return rc
+        case .stable: return nil
+        }
+    }
 }
 
 private struct ReleaseNoteEntryCardView: View {
@@ -171,7 +212,7 @@ private struct ReleaseNoteEntryCardView: View {
     let isLatestVersion: Bool
     let currentBadgeText: String
     let latestBadgeText: String
-    let prereleaseBadgeText: String
+    let stageBadges: ReleaseNotesStageBadges
     let openVersionHelp: String
     let noDetailsText: String
     let accent: Color
@@ -184,7 +225,7 @@ private struct ReleaseNoteEntryCardView: View {
         isLatestVersion: Bool,
         currentBadgeText: String,
         latestBadgeText: String,
-        prereleaseBadgeText: String,
+        stageBadges: ReleaseNotesStageBadges,
         openVersionHelp: String,
         noDetailsText: String,
         accent: Color,
@@ -196,7 +237,7 @@ private struct ReleaseNoteEntryCardView: View {
         self.isLatestVersion = isLatestVersion
         self.currentBadgeText = currentBadgeText
         self.latestBadgeText = latestBadgeText
-        self.prereleaseBadgeText = prereleaseBadgeText
+        self.stageBadges = stageBadges
         self.openVersionHelp = openVersionHelp
         self.noDetailsText = noDetailsText
         self.accent = accent
@@ -221,8 +262,11 @@ private struct ReleaseNoteEntryCardView: View {
                         badgePill(latestBadgeText, tint: accent)
                     }
 
-                    if entry.isPrerelease {
-                        badgePill(prereleaseBadgeText, tint: HimalayaColor.statusAmber(isDark))
+                    if let stageLabel = stageBadges.label(for: entry.releaseStage) {
+                        badgePill(
+                            stageLabel,
+                            tint: Self.stageBadgeTint(for: entry.releaseStage, isDark: isDark, accent: accent)
+                        )
                     }
 
                     Spacer(minLength: 6)
@@ -269,6 +313,21 @@ private struct ReleaseNoteEntryCardView: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
             .background(tint.opacity(isDark ? 0.18 : 0.11), in: Capsule())
+    }
+
+    private nonisolated static func stageBadgeTint(
+        for stage: AppReleaseStage,
+        isDark: Bool,
+        accent: Color
+    ) -> Color {
+        switch stage {
+        case .nightly, .alpha:
+            return HimalayaColor.statusAmber(isDark)
+        case .beta, .rc:
+            return accent
+        case .stable:
+            return HimalayaColor.textSecondary(isDark)
+        }
     }
 }
 

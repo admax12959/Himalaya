@@ -996,6 +996,80 @@ public struct L10n: Sendable, Equatable {
     public var openSettings: String { t(en: "Open Settings", zhHans: "打开设置", zhHant: "開啟設定", ja: "設定を開く", de: "Einstellungen öffnen") }
     public var sectionUpdates: String { t(en: "Updates", zhHans: "应用更新", zhHant: "應用更新", ja: "アップデート", de: "Updates") }
     public var settingsVersionLabel: String { t(en: "Version", zhHans: "版本", zhHant: "版本", ja: "バージョン", de: "Version") }
+    public var updateChannelLabel: String { t(en: "Update Channel", zhHans: "更新通道", zhHant: "更新通道", ja: "更新チャンネル", de: "Update-Kanal") }
+    public func updateChannelTitle(_ channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(en: "Stable", zhHans: "正式版", zhHant: "正式版", ja: "安定版", de: "Stabil")
+        case .beta:
+            return t(en: "Beta", zhHans: "测试版", zhHant: "測試版", ja: "ベータ版", de: "Beta")
+        case .nightly:
+            return t(en: "Nightly", zhHans: "抢先版", zhHant: "搶先版", ja: "先行版", de: "Nightly")
+        }
+    }
+    public var updateChannelHelpTitle: String { t(en: "Release Channels", zhHans: "更新通道说明", zhHant: "更新通道說明", ja: "リリースチャンネル", de: "Release-Kanäle") }
+    public var updateChannelHelpTooltip: String {
+        t(
+            en: "Choose which release stages Himalaya checks and downloads",
+            zhHans: "选择 Himalaya 检查与自动下载的版本阶段范围",
+            zhHant: "選擇 Himalaya 檢查與自動下載的版本階段範圍",
+            ja: "Himalaya が確認・取得するリリースの段階を選択します",
+            de: "Wählen Sie, welche Release-Stufen Himalaya prüft und lädt"
+        )
+    }
+    public func updateChannelScopeDescription(_ channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(en: "Stable releases only", zhHans: "仅接收稳定发行版", zhHant: "僅接收穩定發行版", ja: "安定版のみを受信", de: "Nur stabile Releases")
+        case .beta:
+            return t(en: "Beta / RC / Stable releases", zhHans: "Beta / RC / 正式版", zhHant: "Beta / RC / 正式版", ja: "Beta / RC / 安定版", de: "Beta- / RC- / stabile Releases")
+        case .nightly:
+            return t(en: "Nightly / Alpha / Beta / RC / Stable releases", zhHans: "Nightly / Alpha / Beta / RC / 正式版", zhHant: "Nightly / Alpha / Beta / RC / 正式版", ja: "Nightly / Alpha / Beta / RC / 安定版", de: "Nightly- / Alpha- / Beta- / RC- / stabile Releases")
+        }
+    }
+    public func releaseStageBadge(_ stage: AppReleaseStage) -> String {
+        switch stage {
+        case .nightly:
+            return t(en: "Nightly", zhHans: "Nightly", zhHant: "Nightly", ja: "Nightly", de: "Nightly")
+        case .alpha:
+            return t(en: "Alpha", zhHans: "Alpha", zhHant: "Alpha", ja: "Alpha", de: "Alpha")
+        case .beta:
+            return t(en: "Beta", zhHans: "Beta", zhHant: "Beta", ja: "Beta", de: "Beta")
+        case .rc:
+            return t(en: "RC", zhHans: "RC", zhHant: "RC", ja: "RC", de: "RC")
+        case .stable:
+            return updateChannelTitle(.stable)
+        }
+    }
+    public func updatePrereleaseStricterChannelNotice(for channel: AppUpdateChannel) -> String {
+        switch channel {
+        case .stable:
+            return t(
+                en: "Running a prerelease build; will update automatically when a newer stable release is published.",
+                zhHans: "当前为预发布版，将在下一更高正式版发布时自动更新。",
+                zhHant: "目前為預發佈版，將在下一更高正式版發佈時自動更新。",
+                ja: "現在はプレリリース版です。次の新しい安定版が公開され次第、自動更新されます。",
+                de: "Sie nutzen eine Vorabversion; das Update erfolgt automatisch mit der nächsten stabilen Version."
+            )
+        case .beta, .nightly:
+            return t(
+                en: "Running an early prerelease build; will update automatically when a newer matching release is published.",
+                zhHans: "当前为预发布版，将在下一更高合规版本发布时自动更新。",
+                zhHant: "目前為預發佈版，將在下一更高合規版本發佈時自動更新。",
+                ja: "現在はプレリリース版です。条件に合う新しいバージョンが公開され次第、自動更新されます。",
+                de: "Sie nutzen eine Vorabversion; das Update erfolgt automatisch mit der nächsten passenden Version."
+            )
+        }
+    }
+    public func updateChannelSwitchFailed(_ detail: String) -> String {
+        t(
+            en: "Could not switch update channel: \(detail)",
+            zhHans: "切换更新通道失败：\(detail)",
+            zhHant: "切換更新通道失敗：\(detail)",
+            ja: "更新チャンネルの切り替えに失敗しました：\(detail)",
+            de: "Update-Kanal konnte nicht gewechselt werden: \(detail)"
+        )
+    }
     public var updateCheckingShort: String { t(en: "Checking…", zhHans: "检查中…", zhHant: "檢查中…", ja: "確認中…", de: "Prüfe…") }
     public var updateUpToDateShort: String { t(en: "Up to date", zhHans: "已是最新", zhHant: "已是最新", ja: "最新", de: "Aktuell") }
     public var updateNeverCheckedShort: String { t(en: "Not checked", zhHans: "未检查", zhHant: "未檢查", ja: "未確認", de: "Nicht geprüft") }
@@ -1296,6 +1370,7 @@ public struct L10n: Sendable, Equatable {
     public var updatePromptTitle: String { t(en: "Update Available", zhHans: "发现新版本", zhHant: "發現新版本", ja: "新しいバージョン", de: "Update verfügbar") }
     public var updatePromptTrustVerified: String { t(en: "Verified & Ready", zhHans: "已核验就绪", zhHant: "已驗證就緒", ja: "検証済み・準備完了", de: "Geprüft & bereit") }
     public var updatePromptTrustAvailable: String { t(en: "New Release", zhHans: "新正式版", zhHant: "新正式版", ja: "新しい正式版", de: "Neue Version") }
+    public var updatePromptTrustPrereleaseAvailable: String { t(en: "New Prerelease", zhHans: "新预发布版", zhHant: "新預發佈版", ja: "新プレリリース", de: "Neue Vorabversion") }
     public var updatePromptTrustPopoverTitle: String { t(en: "SHA-256 & Signature", zhHans: "SHA-256 与签名校验", zhHant: "SHA-256 與簽章驗證", ja: "SHA-256・署名検証", de: "SHA-256 & Signatur") }
     public var updatePromptTrustPopoverVerifiedBody: String {
         t(

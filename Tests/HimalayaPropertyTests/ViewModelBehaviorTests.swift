@@ -4269,4 +4269,217 @@ struct ViewModelBehaviorTests {
         #expect(failedWithFallback)
         #expect(updateVM.displayedReleaseNotes.map(\.tagName) == ["v0.11.1", "v0.11.0"])
     }
+
+    // MARK: - 11. AppUpdateViewModel Release Channels, Bundle Version Resolution & Pessimistic Switching
+
+    @Test("AppUpdateViewModel resolves HimalayaReleaseVersion prerelease metadata and computes isRunningPrereleaseOnStricterChannel")
+    @MainActor
+    func appUpdateResolvesBundleVersionAndStricterChannelState() throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-update-bundle-version")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        let nightlyInfo: [String: Any] = [
+            "CFBundleShortVersionString": "0.13.0",
+            "HimalayaReleaseVersion": "v0.13.0-nightly.20261208.1",
+            "CFBundleVersion": "130"
+        ]
+        let nightlyVM = AppUpdateViewModel(
+            paths: paths,
+            enableIO: false,
+            infoDictionary: nightlyInfo
+        )
+        #expect(nightlyVM.currentVersion == "0.13.0-nightly.20261208.1")
+        #expect(nightlyVM.currentReleaseStage == .nightly)
+        #expect(nightlyVM.currentBuild == "130")
+        #expect(nightlyVM.updateChannel == .stable)
+        #expect(nightlyVM.isRunningPrereleaseOnStricterChannel, "Nightly build on default .stable channel must report stricter channel")
+
+        let betaChannelStore = AppUpdateChannelStore(paths: paths)
+        let betaPaths = try makeIsolatedTempDirectory(prefix: "himalaya-update-beta-version")
+        defer { try? FileManager.default.removeItem(at: betaPaths) }
+        let betaSupportPaths = AppSupportPaths(rootURL: betaPaths)
+        try AtomicFileStore.writeJSON(
+            PersistedUpdateChannelPreference(channel: .beta),
+            to: betaSupportPaths.updateChannelPreferenceURL,
+            permissions: 0o600
+        )
+        _ = betaChannelStore
+        let betaService = AppUpdateService(paths: betaSupportPaths)
+        let betaVM = AppUpdateViewModel(
+            paths: betaSupportPaths,
+            enableIO: false,
+            service: betaService,
+            infoDictionary: [
+                "CFBundleShortVersionString": "0.13.0",
+                "HimalayaReleaseVersion": "0.13.0-beta.2",
+                "CFBundleVersion": "131"
+            ]
+        )
+        #expect(betaVM.currentVersion == "0.13.0-beta.2")
+        #expect(betaVM.currentReleaseStage == .beta)
+        #expect(betaVM.updateChannel == .beta)
+        #expect(!betaVM.isRunningPrereleaseOnStricterChannel, "Beta build on .beta channel is covered")
+
+        let stableVM = AppUpdateViewModel(
+            paths: paths,
+            enableIO: false,
+            infoDictionary: [
+                "CFBundleShortVersionString": "0.13.0",
+                "CFBundleVersion": "132"
+            ]
+        )
+        #expect(stableVM.currentVersion == "0.13.0")
+        #expect(stableVM.currentReleaseStage == .stable)
+        #expect(!stableVM.isRunningPrereleaseOnStricterChannel, "Stable build never triggers stricter-channel warning")
+    }
+
+    @Test("AppUpdateViewModel selectUpdateChannel switches pessimistically, purges ineligible staged bundle, triggers re-check, and rolls back on disk failure")
+    @MainActor
+    func appUpdatePessimisticChannelSwitchPurgeAndRollback() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-update-channel-switch")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        // Isolate currentBundleURL to a writable MockTarget.app
+        let currentAppURL = tempDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: currentAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+
+        // Persist initial .nightly channel preference and a verified staged nightly bundle
+        try AtomicFileStore.writeJSON(
+            PersistedUpdateChannelPreference(channel: .nightly),
+            to: paths.updateChannelPreferenceURL,
+            permissions: 0o600
+        )
+        let stagedAppURL = paths.updateStagingDirectoryURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let stagedMacOSDir = stagedAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: stagedMacOSDir, withIntermediateDirectories: true)
+        let stagedInfoPlistURL = stagedAppURL.appendingPathComponent("Contents/Info.plist")
+        try AtomicFileStore.writeAtomically(
+            Data("<plist><dict><key>CFBundleShortVersionString</key><string>0.14.0</string></dict></plist>".utf8),
+            to: stagedInfoPlistURL,
+            permissions: 0o644
+        )
+        let stagedBinaryURL = stagedMacOSDir.appendingPathComponent("Himalaya")
+        let binaryData = Data("mock-nightly-binary".utf8)
+        try AtomicFileStore.writeAtomically(binaryData, to: stagedBinaryURL, permissions: 0o755)
+        let criticalHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedAppURL)
+
+        let nightlyRelease = GitHubReleaseInfo(
+            tagName: "v0.14.0-nightly.1",
+            version: AppSemanticVersion(major: 0, minor: 14, patch: 0, prerelease: "nightly.1"),
+            title: "Himalaya v0.14.0-nightly.1",
+            notes: "Nightly build",
+            htmlURL: URL(string: "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-nightly.1")!,
+            dmgAsset: GitHubReleaseAsset(
+                name: "Himalaya-0.14.0-nightly.1-arm64.dmg",
+                downloadURL: URL(string: "https://github.com/admax12959/Himalaya/releases/download/v0.14.0-nightly.1/Himalaya-0.14.0-nightly.1-arm64.dmg")!,
+                size: 1024
+            ),
+            isPrerelease: true
+        )
+        let stagedManifest = StagedUpdateManifest(
+            release: nightlyRelease,
+            dmgSHA256: String(repeating: "a", count: 64),
+            stagedAppRelativePath: "Himalaya.app",
+            criticalFileHashes: criticalHashes
+        )
+        try AtomicFileStore.writeJSON(stagedManifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+
+        let requestedPathsLock = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let stableReleaseJSON = """
+        {
+          "tag_name": "v0.13.5",
+          "name": "Himalaya v0.13.5",
+          "body": "- Stable hotfix",
+          "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.5",
+          "published_at": "2026-12-07T00:00:00Z",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "Himalaya-0.13.5-arm64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.5/Himalaya-0.13.5-arm64.dmg",
+              "size": 2048
+            },
+            {
+              "name": "Himalaya-0.13.5-x86_64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.5/Himalaya-0.13.5-x86_64.dmg",
+              "size": 2048
+            }
+          ]
+        }
+        """
+
+        let service = AppUpdateService(
+            paths: paths,
+            checkTransport: { request, _, _ in
+                requestedPathsLock.withLock { $0.append(request.url?.path ?? "") }
+                return HTTPByteResponse(statusCode: 200, etag: "\"stable-etag\"", data: Data(stableReleaseJSON.utf8))
+            }
+        )
+        let prefs = AppPreferencesController(
+            paths: paths,
+            enableDiskPersistence: false,
+            overridePreferences: AppPreferences(
+                autoCheckForUpdates: false,
+                autoDownloadUpdates: false,
+                updateProxyPolicy: .systemDirect
+            )
+        )
+        let vm = AppUpdateViewModel(
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: true,
+            service: service,
+            currentBundleURL: currentAppURL,
+            infoDictionary: [
+                "CFBundleShortVersionString": "0.13.0",
+                "HimalayaReleaseVersion": "0.13.0-nightly.1",
+                "CFBundleVersion": "130"
+            ]
+        )
+        #expect(vm.updateChannel == .nightly)
+        #expect(!vm.isRunningPrereleaseOnStricterChannel)
+
+        // Hydrate staged nightly update
+        vm.handleAppBootstrapFinished()
+        let hydratedOK = await waitUntil(timeoutMs: 3_000) {
+            vm.isStagedReady && vm.stagedManifest?.release.tagName == "v0.14.0-nightly.1"
+        }
+        #expect(hydratedOK, "Cold start on .nightly must hydrate staged nightly bundle")
+
+        // 1. Switch from .nightly -> .stable: must invalidate staged nightly bundle and immediately re-check .stable
+        vm.selectUpdateChannel(.stable)
+        let switchedToStable = await waitUntil(timeoutMs: 3_000) {
+            !vm.isSwitchingChannel
+                && vm.updateChannel == .stable
+                && !vm.isChecking
+                && vm.availableRelease?.tagName == "v0.13.5"
+        }
+        #expect(switchedToStable, "Switching from .nightly to .stable must persist channel and check stable release")
+        #expect(vm.stagedManifest == nil, "Ineligible nightly staged manifest must be cleared on switch to .stable")
+        #expect(vm.stagedAppURL == nil, "Ineligible nightly stagedAppURL must be cleared on switch to .stable")
+        #expect(!vm.machine.baseline.isStagedReady, "FSM must exit .stagedReady via .invalidateStaged")
+        #expect(vm.isRunningPrereleaseOnStricterChannel, "Running 0.13.0-nightly.1 after switching to .stable must expose stricter-channel notice")
+        #expect(requestedPathsLock.withLock { $0.contains { $0.hasSuffix("/releases/latest") } })
+        #expect(service.channelStore.currentChannel == .stable)
+
+        // 2. Pessimistic failure rollback: obstruct channel-preference.json with a directory so disk write fails
+        let requestsBeforeFailure = requestedPathsLock.withLock { $0.count }
+        try FileManager.default.removeItem(at: paths.updateChannelPreferenceURL)
+        try FileManager.default.createDirectory(at: paths.updateChannelPreferenceURL, withIntermediateDirectories: true)
+
+        vm.selectUpdateChannel(.nightly)
+        let settledRollback = await waitUntil(timeoutMs: 3_000) {
+            !vm.isSwitchingChannel && vm.errorMessage != nil
+        }
+        #expect(settledRollback, "Failed channel write must finish switching and publish error")
+        #expect(vm.updateChannel == .stable, "Failed disk write must keep updateChannel rolled back to .stable")
+        #expect(service.channelStore.currentChannel == .stable, "ChannelStore must stay at .stable on disk error")
+        #expect(requestedPathsLock.withLock { $0.count } == requestsBeforeFailure, "Failed channel switch must NOT trigger an update check")
+    }
 }

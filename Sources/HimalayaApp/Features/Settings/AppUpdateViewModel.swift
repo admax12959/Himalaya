@@ -60,6 +60,8 @@ public final class AppUpdateViewModel {
     public private(set) var upToDateStatusPhase: UpToDateStatusPhase = .idle
     public private(set) var activeCheckPresentation: ActiveCheckPresentation = .standard
     public private(set) var lastCheckedAt: Date? = nil
+    public private(set) var updateChannel: AppUpdateChannel
+    public private(set) var isSwitchingChannel: Bool = false
     public private(set) var availableRelease: GitHubReleaseInfo? = nil
     public private(set) var stagedManifest: StagedUpdateManifest? = nil
     public private(set) var stagedAppURL: URL? = nil
@@ -89,6 +91,7 @@ public final class AppUpdateViewModel {
     public static let skipHitstopDuration: TimeInterval = 0.42
 
     public let currentVersion: String
+    public let currentReleaseStage: AppReleaseStage
     public let currentBuild: String
     public let enableIO: Bool
 
@@ -107,7 +110,9 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private var upToDateConfirmationTask: Task<Void, Never>?
     @ObservationIgnored private var launchPromptTimerTask: Task<Void, Never>?
     @ObservationIgnored private var launchPromptPersistTask: Task<Void, Never>?
+    @ObservationIgnored private var channelSwitchTask: Task<Void, Never>?
     @ObservationIgnored private var jobGeneration: UInt64 = 0
+    @ObservationIgnored private var channelSwitchGeneration: UInt64 = 0
     @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
     @ObservationIgnored private var lastObservedProxyPolicy: AppUpdateProxyPolicy
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
@@ -119,6 +124,7 @@ public final class AppUpdateViewModel {
         case bootstrap
         case launchPromptTimer
         case launchPromptPersist
+        case channelSwitch
     }
 
     public init(
@@ -135,6 +141,7 @@ public final class AppUpdateViewModel {
         overrideStagedManifest: StagedUpdateManifest? = nil,
         service: AppUpdateService? = nil,
         currentBundleURL: URL = Bundle.main.bundleURL,
+        infoDictionary: [String: Any]? = Bundle.main.infoDictionary,
         releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])? = nil,
         skipArmInitialDuration: TimeInterval = AppUpdateViewModel.skipArmInitialDuration,
         skipArmCoyoteDuration: TimeInterval = AppUpdateViewModel.skipArmCoyoteDuration,
@@ -150,12 +157,17 @@ public final class AppUpdateViewModel {
         self.skipArmInitialDurationSeconds = max(0.01, skipArmInitialDuration)
         self.skipArmCoyoteDurationSeconds = max(0.01, skipArmCoyoteDuration)
         self.skipHitstopDurationSeconds = max(0.01, skipHitstopDuration)
-        self.service = service ?? AppUpdateService(paths: paths, repository: repository)
+        let resolvedService = service ?? AppUpdateService(paths: paths, repository: repository)
+        self.service = resolvedService
+        self.updateChannel = resolvedService.channelStore.currentChannel
         self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
-        self.currentVersion = overrideVersion
-            ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
+        let resolvedVersion = overrideVersion
+            ?? AppSemanticVersion.resolveBundleVersion(infoDictionary: infoDictionary)
             ?? "0.6.1"
+        self.currentVersion = resolvedVersion
+        self.currentReleaseStage = AppSemanticVersion(parsing: resolvedVersion)?.releaseStage ?? .stable
         self.currentBuild = overrideBuild
+            ?? (infoDictionary?["CFBundleVersion"] as? String)
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
             ?? "61"
         if let overrideState {
@@ -319,6 +331,16 @@ public final class AppUpdateViewModel {
             return "v\(currentVersion)"
         }
         return "v\(currentVersion) (\(currentBuild))"
+    }
+
+    /// `true` when the running app is a prerelease build whose stage is no longer covered
+    /// by the selected stricter `updateChannel` (e.g., running `nightly` after switching back
+    /// to `.stable`). No forced downgrade is performed; updates resume on the next higher
+    /// compliant release.
+    public var isRunningPrereleaseOnStricterChannel: Bool {
+        guard currentReleaseStage.isPrerelease else { return false }
+        guard let parsed = AppSemanticVersion(parsing: currentVersion) else { return false }
+        return !updateChannel.accepts(version: parsed, isGitHubPrerelease: true)
     }
 
     /// Single-source-of-truth percentage matching `overallProgressFraction` (`0...99` while in flight, `100` once relaunch scheduled).
@@ -560,45 +582,52 @@ public final class AppUpdateViewModel {
 
         let version = currentVersion
         let bundleURL = currentBundleURL
+        let initialChannel = updateChannel
         let task = Task { [weak self] in
             guard let self else { return }
             let hydrated = await self.service.hydrateAndCleanup(
                 currentVersionString: version,
-                currentBundleURL: bundleURL
+                currentBundleURL: bundleURL,
+                channel: initialChannel
             )
             self.bootstrapPhase = .completed
 
             // Auto-clear stale (`currentVersion >= skipped`) or corrupted skip entries fail-closed.
             self.preferencesController?.clearSkippedUpdateVersionIfStale(currentVersionString: version)
 
-            if self.lastCheckedAt == nil, let hydratedCheckedAt = hydrated.lastCheckedAt {
-                self.lastCheckedAt = hydratedCheckedAt
-            }
+            let activeChannel = self.updateChannel
+            if activeChannel == initialChannel {
+                if self.lastCheckedAt == nil, let hydratedCheckedAt = hydrated.lastCheckedAt {
+                    self.lastCheckedAt = hydratedCheckedAt
+                }
 
-            if let lastSwapError = hydrated.lastSwapError, !lastSwapError.isEmpty {
-                self.logApp(.error, "Previous update swap failed and rolled back: \(lastSwapError)")
-                self.errorMessage = self.currentL10n().updatePreviousSwapFailed(lastSwapError)
-            }
+                if let lastSwapError = hydrated.lastSwapError, !lastSwapError.isEmpty {
+                    self.logApp(.error, "Previous update swap failed and rolled back: \(lastSwapError)")
+                    self.errorMessage = self.currentL10n().updatePreviousSwapFailed(lastSwapError)
+                }
 
-            let hydratedCandidate = self.applyColdStartHydratedArtifacts(hydrated)
-            let canSwapInPlace = GitHubReleaseUpdater.canPerformInPlaceSwap(for: bundleURL)
-            let decision = AppUpdateLaunchPromptEligibility.evaluate(
-                currentVersionString: version,
-                candidateVersion: hydratedCandidate?.version,
-                skippedVersionRaw: self.preferencesController?.skippedUpdateVersion,
-                source: .hydratedPriorSession,
-                hasPresentedThisLaunch: self.launchPromptMachine.state != .hidden,
-                canSwapInPlace: canSwapInPlace,
-                enableIO: self.enableIO
-            )
-            if decision.isEligible, let candidate = hydratedCandidate {
-                self.launchPromptRelease = candidate
-                self.launchPromptErrorMessage = nil
+                let hydratedCandidate = self.applyColdStartHydratedArtifacts(hydrated)
+                let canSwapInPlace = GitHubReleaseUpdater.canPerformInPlaceSwap(for: bundleURL)
+                let decision = AppUpdateLaunchPromptEligibility.evaluate(
+                    currentVersionString: version,
+                    candidateVersion: hydratedCandidate?.version,
+                    skippedVersionRaw: self.preferencesController?.skippedUpdateVersion,
+                    source: .hydratedPriorSession,
+                    hasPresentedThisLaunch: self.launchPromptMachine.state != .hidden,
+                    canSwapInPlace: canSwapInPlace,
+                    enableIO: self.enableIO,
+                    channel: activeChannel,
+                    candidateIsPrerelease: hydratedCandidate?.isPrerelease ?? false
+                )
+                if decision.isEligible, let candidate = hydratedCandidate {
+                    self.launchPromptRelease = candidate
+                    self.launchPromptErrorMessage = nil
+                }
+                let promptEffect = self.launchPromptMachine.transition(.coldStartHydrated(eligible: decision.isEligible))
+                self.executeLaunchPrompt(effect: promptEffect)
+                self.syncLaunchPromptPresentation()
+                self.syncSidebarBadgeTone()
             }
-            let promptEffect = self.launchPromptMachine.transition(.coldStartHydrated(eligible: decision.isEligible))
-            self.executeLaunchPrompt(effect: promptEffect)
-            self.syncLaunchPromptPresentation()
-            self.syncSidebarBadgeTone()
 
             await self.triggerAutomaticCheckIfDue(reason: "bootstrap")
         }
@@ -642,11 +671,12 @@ public final class AppUpdateViewModel {
                 await self.service.clearBackoff()
             }
 
+            let channel = self.updateChannel
             let backoffElapsed: Bool
             if hadProxyBlock {
                 backoffElapsed = true
             } else {
-                backoffElapsed = await self.service.isBackoffElapsed()
+                backoffElapsed = await self.service.isBackoffElapsed(channel: channel)
             }
 
             let isInBackoff: Bool
@@ -772,6 +802,9 @@ public final class AppUpdateViewModel {
     public func handleApplicationWillTerminate(isSystemPoweringOff: Bool) {
         cancelReleaseNotesLoad()
         cancelAllLaunchPromptTimers()
+        channelSwitchTask?.cancel()
+        channelSwitchTask = nil
+        setManagedTask(nil, for: .channelSwitch)
         guard enableIO else { return }
         // Anti-lockout & user-intent invariant: never force-install a user-skipped version on quit,
         // and never corrupt or purge the verified staged bundle so manual install in Settings remains instant.
@@ -793,14 +826,97 @@ public final class AppUpdateViewModel {
             stagedAppURL: stagedURL,
             stagingRootURL: service.paths.updateStagingDirectoryURL,
             currentBundleURL: currentBundleURL,
-            currentVersionString: currentVersion
+            currentVersionString: currentVersion,
+            channel: updateChannel
         )
     }
 
     // MARK: - User Actions
 
-    public func checkForUpdates() {
+    /// Pessimistically switches the subscribed update channel (`stable` / `beta` / `nightly`).
+    ///
+    /// Cancels any in-flight check/download/pre-fetch task, commits the channel preference to disk
+    /// before mutating `updateChannel`, cleans up any ineligible staged bundle, and triggers a fresh
+    /// manual check on the newly selected channel.
+    public func selectUpdateChannel(_ newChannel: AppUpdateChannel) {
         guard enableIO else { return }
+        guard !isLaunchingRelaunchSwap, !machine.state.isTerminalSwapLocked else { return }
+        guard !isSwitchingChannel, newChannel != updateChannel else { return }
+
+        switch machine.state {
+        case .checking, .downloading:
+            cancelActiveTaskAndResetProgress()
+            _ = machine.transition(event: .cancelRequested(automaticOnly: false))
+        default:
+            break
+        }
+        clearUpToDateConfirmation()
+        errorMessage = nil
+        isSwitchingChannel = true
+        syncSidebarBadgeTone()
+
+        channelSwitchTask?.cancel()
+        channelSwitchGeneration &+= 1
+        let switchGen = channelSwitchGeneration
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.channelSwitchGeneration == switchGen {
+                    self.channelSwitchTask = nil
+                    self.setManagedTask(nil, for: .channelSwitch)
+                    self.isSwitchingChannel = false
+                }
+            }
+
+            await self.waitForBootstrapIfNeeded()
+            guard !Task.isCancelled, self.channelSwitchGeneration == switchGen else { return }
+
+            do {
+                let discardedStaged = try await self.service.switchChannel(to: newChannel)
+                guard !Task.isCancelled, self.channelSwitchGeneration == switchGen else { return }
+
+                self.isSwitchingChannel = false
+                self.updateChannel = newChannel
+                self.availableRelease = nil
+                self.errorMessage = nil
+                if !self.launchPromptMachine.state.isPresented {
+                    self.launchPromptRelease = nil
+                }
+                if discardedStaged {
+                    self.stagedManifest = nil
+                    self.stagedAppURL = nil
+                    _ = self.machine.transition(event: .invalidateStaged)
+                }
+                if !self.machine.baseline.isStagedReady && self.machine.baseline == .available {
+                    _ = self.machine.transition(event: .reset)
+                } else if self.machine.baseline == .stagedReadyWithNewerAvailable {
+                    self.machine = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+                }
+                self.syncSidebarBadgeTone()
+                self.logApp(
+                    .info,
+                    "Switched update channel to '\(newChannel.rawValue)' (discardedStaged=\(discardedStaged))"
+                )
+                self.checkForUpdates()
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.channelSwitchGeneration == switchGen else { return }
+                self.errorMessage = self.currentL10n().updateChannelSwitchFailed(self.localizedErrorMessage(for: error))
+                self.logApp(
+                    .error,
+                    "Failed switching update channel to '\(newChannel.rawValue)': \(error.localizedDescription)"
+                )
+                self.syncSidebarBadgeTone()
+            }
+        }
+        channelSwitchTask = task
+        setManagedTask(task, for: .channelSwitch)
+    }
+
+    public func checkForUpdates() {
+        guard enableIO, !isSwitchingChannel else { return }
         preferencesController?.clearSkippedUpdateVersion()
         let stateBefore = machine.state
         let triggeredFromRetry: Bool = {
@@ -826,7 +942,7 @@ public final class AppUpdateViewModel {
     }
 
     public func installAvailableUpdate() {
-        guard enableIO else { return }
+        guard enableIO, !isSwitchingChannel else { return }
         preferencesController?.clearSkippedUpdateVersion()
         clearUpToDateConfirmation()
         errorMessage = nil
@@ -836,7 +952,7 @@ public final class AppUpdateViewModel {
     }
 
     public func relaunchToApplyStagedUpdate() {
-        guard enableIO else { return }
+        guard enableIO, !isSwitchingChannel else { return }
         preferencesController?.clearSkippedUpdateVersion()
         clearUpToDateConfirmation()
         errorMessage = nil
@@ -1106,10 +1222,12 @@ public final class AppUpdateViewModel {
     // MARK: - Effect Execution
 
     private func triggerAutomaticCheckIfDue(reason: String, forceCheckIfNotDue: Bool = false) async {
-        guard enableIO, bootstrapPhase.isCompleted else { return }
+        guard enableIO, bootstrapPhase.isCompleted, !isSwitchingChannel else { return }
         guard !launchPromptMachine.state.isPresented else { return }
         guard preferencesController?.autoCheckForUpdates ?? true else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
+
+        let channel = updateChannel
 
         if case .backoff(_, let backoffReason) = machine.state {
             switch backoffReason {
@@ -1121,8 +1239,9 @@ public final class AppUpdateViewModel {
                 syncSidebarBadgeTone()
 
             case .networkError, .rateLimited, .checksumFailed, .signatureFailed, .installFailed:
-                let elapsed = await service.isBackoffElapsed()
-                guard enableIO, !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
+                let elapsed = await service.isBackoffElapsed(channel: channel)
+                guard enableIO, !isSwitchingChannel, self.updateChannel == channel else { return }
+                guard !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
                 guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
                 guard elapsed else {
                     return
@@ -1139,16 +1258,17 @@ public final class AppUpdateViewModel {
         if forceCheckIfNotDue {
             isDue = true
         } else {
-            isDue = await service.isAutomaticCheckDue()
+            isDue = await service.isAutomaticCheckDue(channel: channel)
         }
         guard isDue else { return }
-        guard enableIO, !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
+        guard enableIO, !isSwitchingChannel, self.updateChannel == channel else { return }
+        guard !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
 
         let effect = machine.transition(event: .autoCheckRequested)
         syncSidebarBadgeTone()
         if effect != .none {
-            logApp(.debug, "Triggered automatic update check (reason=\(reason))")
+            logApp(.debug, "Triggered automatic update check (reason=\(reason), channel=\(channel.rawValue))")
             execute(effect: effect)
         }
     }
@@ -1191,6 +1311,7 @@ public final class AppUpdateViewModel {
         activeTask?.cancel()
         let generation = nextGeneration()
         let version = currentVersion
+        let channel = updateChannel
 
         let task = Task { [weak self] in
             guard let self else { return }
@@ -1201,9 +1322,9 @@ public final class AppUpdateViewModel {
                 }
             }
             await self.waitForBootstrapIfNeeded()
-            guard !Task.isCancelled, self.jobGeneration == generation else { return }
+            guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
-            guard !Task.isCancelled, self.jobGeneration == generation else { return }
+            guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
 
             switch resolvedRoute {
             case .blockedFailClosed:
@@ -1224,14 +1345,15 @@ public final class AppUpdateViewModel {
                 }
                 self.logApp(
                     .info,
-                    "Checking for updates (origin=\(origin.rawValue), current=\(version), repo=\(self.repository), route=\(Self.describeRoute(route)))"
+                    "Checking for updates (origin=\(origin.rawValue), channel=\(channel.rawValue), current=\(version), repo=\(self.repository), route=\(Self.describeRoute(route)))"
                 )
                 do {
                     let result = try await self.service.checkForUpdate(
                         currentVersionString: version,
-                        route: route
+                        route: route,
+                        channel: channel
                     )
-                    guard !Task.isCancelled, self.jobGeneration == generation else { return }
+                    guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
                     switch result {
                     case .upToDate(let current, let latestTag):
                         self.errorMessage = nil
@@ -1320,6 +1442,7 @@ public final class AppUpdateViewModel {
         activeTask?.cancel()
         let generation = nextGeneration()
         let bundleURL = currentBundleURL
+        let channel = updateChannel
 
         let initialExpectedBytes: Int64? = release.dmgAsset.size > 0 ? release.dmgAsset.size : nil
         let initialSnapshot = AppUpdateProgressSnapshot(
@@ -1343,9 +1466,9 @@ public final class AppUpdateViewModel {
                 }
             }
             await self.waitForBootstrapIfNeeded()
-            guard !Task.isCancelled, self.jobGeneration == generation else { return }
+            guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
-            guard !Task.isCancelled, self.jobGeneration == generation else { return }
+            guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
 
             switch resolvedRoute {
             case .blockedFailClosed:
@@ -1388,14 +1511,15 @@ public final class AppUpdateViewModel {
                         release: release,
                         currentBundleURL: bundleURL,
                         route: route,
-                        origin: origin
+                        origin: origin,
+                        channel: channel
                     ) { stage, downloadProgress in
                         progressContinuation.yield((stage, downloadProgress))
                     }
                     progressContinuation.finish()
                     await consumerTask.value
 
-                    guard !Task.isCancelled, self.jobGeneration == generation else { return }
+                    guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
                     switch outcome {
                     case .staged(let manifest, let stagedURL, _):
                         self.stagedManifest = manifest
@@ -1451,10 +1575,10 @@ public final class AppUpdateViewModel {
                         }
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
-                        await self.service.recordDownloadFailureBackoff()
+                        await self.service.recordDownloadFailureBackoff(channel: channel)
                         self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
                     }
-                    guard self.jobGeneration == generation else { return }
+                    guard self.jobGeneration == generation, self.updateChannel == channel else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: error.failureKind))
                     self.syncSidebarBadgeTone()
                 } catch {
@@ -1469,10 +1593,10 @@ public final class AppUpdateViewModel {
                         }
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
-                        await self.service.recordDownloadFailureBackoff()
+                        await self.service.recordDownloadFailureBackoff(channel: channel)
                         self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
                     }
-                    guard self.jobGeneration == generation else { return }
+                    guard self.jobGeneration == generation, self.updateChannel == channel else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: .installFailed))
                     self.syncSidebarBadgeTone()
                 }
