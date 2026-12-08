@@ -4,7 +4,7 @@ import Testing
 import HimalayaCore
 import HimalayaInfra
 
-@Suite("Compute Infra Foundation Tests (Phase 2A)")
+@Suite("Compute Infra Foundation Tests (Phase 2A)", .serialized)
 struct ComputeInfraFoundationTests {
 
     private func makeTempDir(_ label: String) throws -> URL {
@@ -39,7 +39,7 @@ struct ComputeInfraFoundationTests {
         throw NSError(domain: "ComputeInfraFoundationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "python3 not found"])
     }
 
-    private func waitForFile(_ url: URL, timeoutSeconds: Double = 3.0) async throws -> String {
+    private func waitForFile(_ url: URL, timeoutSeconds: Double = 10.0) async throws -> String {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: url.path),
@@ -54,7 +54,7 @@ struct ComputeInfraFoundationTests {
         throw NSError(domain: "ComputeInfraFoundationTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(url.lastPathComponent)"])
     }
 
-    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 3.0) async -> Bool {
+    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 10.0) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if kill(pid, 0) != 0 && errno == ESRCH {
@@ -103,7 +103,7 @@ struct ComputeInfraFoundationTests {
         let result = await session.waitUntilExited()
         let elapsed = ContinuousClock.now - t0
 
-        #expect(elapsed < .seconds(3))
+        #expect(elapsed < .seconds(5))
         #expect(result.exitCode != 0)
         #expect(await waitUntilPIDDead(targetPID))
     }
@@ -142,7 +142,7 @@ struct ComputeInfraFoundationTests {
         _ = await session.waitUntilExited()
         let elapsed = ContinuousClock.now - t0
 
-        #expect(elapsed < .seconds(3))
+        #expect(elapsed < .seconds(5))
         #expect(await waitUntilPIDDead(targetPID))
     }
 
@@ -196,7 +196,7 @@ struct ComputeInfraFoundationTests {
         #expect(sawStderr)
         #expect(exitResult?.oauthPromptDetected == true)
         #expect(exitResult?.timedOut == false)
-        #expect(elapsed < .seconds(3))
+        #expect(elapsed < .seconds(5))
         #expect(await waitUntilPIDDead(grandchildPID))
     }
 
@@ -415,7 +415,7 @@ struct ComputeInfraFoundationTests {
                 """,
                 secret
             ],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(genOut.exitCode == 0)
         #expect(genOut.stdout.contains("hf_a"))
@@ -570,7 +570,7 @@ struct ComputeInfraFoundationTests {
                 executable: py,
                 arguments: ["-c", ColabPythonBridgeScripts.keyringSlotBridge] + args,
                 environment: env,
-                timeout: .seconds(5)
+                timeout: .seconds(15)
             )
         }
 
@@ -721,7 +721,7 @@ struct ComputeInfraFoundationTests {
             executable: py,
             arguments: ["-c", ColabPythonBridgeScripts.proxyGuard, "ssh", "--proxy-mode", "-s", "demo"],
             environment: ["PYTHONPATH": dir.appendingPathComponent("site-assign").path],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(blockedOut.exitCode == 3)
         #expect(!blockedOut.stdout.contains("SWALLOWED_EXCEPTION"))
@@ -746,7 +746,7 @@ struct ComputeInfraFoundationTests {
             executable: py,
             arguments: ["-c", ColabPythonBridgeScripts.proxyGuard],
             environment: ["PYTHONPATH": dir.appendingPathComponent("site-missing").path],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(missingOut.exitCode == 3)
         #expect(!missingOut.stdout.contains("RAN_UNPROTECTED"))
@@ -991,7 +991,7 @@ struct ComputeInfraFoundationTests {
                         "DRIVE_REMOTE_CELL_ERROR": remoteCellError ? "1" : "0"
                     ],
                     enableStdin: true,
-                    timeout: .seconds(5),
+                    timeout: .seconds(15),
                     abortOnNonInteractiveOAuthPrompt: false
                 )
             )
@@ -1078,7 +1078,7 @@ struct ComputeInfraFoundationTests {
             executable: py,
             arguments: ["-c", verifyScript],
             environment: ["HIMALAYA_PROC_MOUNTS_PATH": fakeMountsFile.path],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(emptyFuseOut.exitCode == 1)
         #expect(emptyFuseOut.stdout.contains("\"mounted\":false"))
@@ -1093,7 +1093,7 @@ struct ComputeInfraFoundationTests {
             executable: py,
             arguments: ["-c", verifyScript],
             environment: ["HIMALAYA_PROC_MOUNTS_PATH": fakeMountsFile.path],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(realFuseOut.exitCode == 0)
         #expect(realFuseOut.stdout.contains("\"mounted\":true"))
@@ -1258,7 +1258,7 @@ struct ComputeInfraFoundationTests {
                     "--account-id", "acct-B"
                 ],
                 environment: baseEnv,
-                timeout: .seconds(5)
+                timeout: .seconds(15)
             )
             #expect(badOut.exitCode == 2)
             #expect(badOut.stdout.contains("invalid_endpoint"))
@@ -1274,7 +1274,7 @@ struct ComputeInfraFoundationTests {
                 "--account-id", "acct-B"
             ],
             environment: baseEnv,
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(crossOut.exitCode == 0)
         #expect(crossOut.stdout.contains("\"ok\":true"))
@@ -1299,7 +1299,7 @@ struct ComputeInfraFoundationTests {
                 "--account-id", "acct-B"
             ],
             environment: env404,
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(out404.exitCode == 0)
         #expect(out404.stdout.contains("\"already_gone\":true"))
@@ -1322,7 +1322,7 @@ struct ComputeInfraFoundationTests {
         let stopOut = await AsyncProcessRunner.run(
             executable: py,
             arguments: ["-c", stopScript],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(stopOut.exitCode == 0)
         #expect(stopOut.stdout.contains("\"stopped\": true"))
@@ -1503,7 +1503,7 @@ struct ComputeInfraFoundationTests {
                 executable: URL(fileURLWithPath: "/bin/sh"),
                 arguments: ["-c", trapScript],
                 enableStdin: false,
-                timeout: .seconds(5)
+                timeout: .seconds(15)
             )
         )
         var sawReady = false

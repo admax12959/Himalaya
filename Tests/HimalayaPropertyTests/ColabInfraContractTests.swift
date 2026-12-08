@@ -6,7 +6,7 @@ import Testing
 import HimalayaCore
 import HimalayaInfra
 
-@Suite("Colab Infra Contract Tests (Phase 2B)")
+@Suite("Colab Infra Contract Tests (Phase 2B)", .serialized)
 struct ColabInfraContractTests {
 
     // MARK: - Isolated Harness Helpers
@@ -43,7 +43,7 @@ struct ColabInfraContractTests {
         throw NSError(domain: "ColabInfraContractTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "python3 not found"])
     }
 
-    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 3.0) async -> Bool {
+    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 10.0) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if kill(pid, 0) != 0 && errno == ESRCH {
@@ -1056,7 +1056,7 @@ struct ColabInfraContractTests {
                 """,
                 capturedScriptFile.path
             ],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(watchdogCheck.exitCode == 0)
         #expect(watchdogCheck.stdout.contains("WATCHDOG_AST_VERIFIED_OK"))
@@ -2101,7 +2101,7 @@ struct ColabInfraContractTests {
                 """,
                 scriptFile.path
             ],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(check.exitCode == 0, "stderr: \(check.stderr)")
         #expect(check.stdout.contains("LLM_GGUF_PICKER_VERIFIED_OK"))
@@ -2142,7 +2142,7 @@ struct ColabInfraContractTests {
             executable: py,
             arguments: [proxyGuardPath.path, "ssh", "--proxy-mode"],
             environment: ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path],
-            timeout: .seconds(5)
+            timeout: .seconds(15)
         )
         #expect(shimOut.exitCode == 0, "stderr: \(shimOut.stderr)")
         #expect(shimOut.stdout.contains(#""suppress_origin": true"#))

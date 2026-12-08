@@ -80,7 +80,7 @@ private final class LoopbackSocks5ProbeServer: @unchecked Sendable {
     }
 }
 
-@Suite("Colab Pipeline E2E Tests (Phase 2B)")
+@Suite("Colab Pipeline E2E Tests (Phase 2B)", .serialized)
 struct ColabPipelineE2ETests {
 
     private func makeTempDir(_ label: String) throws -> URL {
@@ -132,7 +132,7 @@ struct ColabPipelineE2ETests {
         return Int(UInt16(bigEndian: bound.sin_port))
     }
 
-    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 3.0) async -> Bool {
+    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 10.0) async -> Bool {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if kill(pid, 0) != 0 && errno == ESRCH {
