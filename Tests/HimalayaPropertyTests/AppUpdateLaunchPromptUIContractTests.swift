@@ -104,6 +104,17 @@ struct AppUpdateLaunchPromptUIContractTests {
         #expect(!codeOnly.contains("viewModel.errorMessage"), "Launch prompt must render viewModel.launchPromptErrorMessage only (D-5)")
         #expect(codeOnly.contains("collapsedHighlightLimitWithError = 2"), "Resting collapsed limit must drop to 2 when inline error is shown to prevent resting scrollbar (D-5)")
         #expect(codeOnly.contains("isDisabled: isInFlightUpdate"), "Skip button must only disable during in-flight update, never background checks (D-4)")
+
+        // Standalone progress strip above footer, close-lock disabling, verified green consistency, and non-repetitive CTA
+        #expect(codeOnly.contains("statusStrip: {"), "Progress bar must live in dedicated full-width statusStrip above footer, never cramped in leadingFooter")
+        #expect(codeOnly.contains("showsStatusStrip: isInFlightUpdate"), "statusStrip must only appear during in-flight download/relaunch")
+        #expect(codeOnly.contains("isCloseDisabled: isCloseLocked"), "Header xmark and Remind Later must be genuinely disabled while persisting skip or relaunching")
+        #expect(codeOnly.contains("iconTone: isTrustVerified ? .green : .accent"), "Sheet iconTone must remain green verified while launching/scheduled for relaunch")
+        #expect(codeOnly.contains("l10n.updatePromptRestarting"), "Scheduled relaunch primary CTA must use concise Restarting label instead of repeating progress strip title")
+        let leadingFooterStart = try #require(codeOnly.range(of: "leadingFooter: {"))
+        let primaryFooterStart = try #require(codeOnly.range(of: "primaryFooter: {"))
+        let leadingFooterSlice = String(codeOnly[leadingFooterStart.upperBound..<primaryFooterStart.lowerBound])
+        #expect(!leadingFooterSlice.contains("LaunchPromptProgressFooterView"), "LaunchPromptProgressFooterView must NOT be placed inside leadingFooter")
     }
 
     // MARK: - 2. MainWorkspaceRootView Sheet Wiring & Progress Redraw Isolation
@@ -196,6 +207,7 @@ struct AppUpdateLaunchPromptUIContractTests {
                 ("updatePromptRemindLater", l10n.updatePromptRemindLater),
                 ("updatePromptRestartNow", l10n.updatePromptRestartNow),
                 ("updatePromptRelaunchScheduled", l10n.updatePromptRelaunchScheduled),
+                ("updatePromptRestarting", l10n.updatePromptRestarting),
                 ("updatePromptSkipSaveFailed", l10n.updatePromptSkipSaveFailed),
                 ("updateSkippedShort", l10n.updateSkippedShort)
             ]
@@ -238,8 +250,29 @@ struct AppUpdateLaunchPromptUIContractTests {
         #expect(settingsCodeOnly.contains("HimalayaHelpPopoverTrigger("), "Channel selector must pair with HimalayaHelpPopoverTrigger progressive disclosure")
         #expect(settingsCodeOnly.contains("isRunningPrereleaseOnStricterChannel"), "Settings Card 04 must surface gentle notice when running prerelease on stricter channel")
         #expect(settingsCodeOnly.contains("currentReleaseStage.isPrerelease"), "Settings version row must render stage badge for prerelease builds")
+        #expect(settingsCodeOnly.contains("isLoading: viewModel.isLaunchingRelaunchSwap"), "Settings update button must stop spinning once relaunch is scheduled")
+        #expect(settingsCodeOnly.contains("isConfirmed: viewModel.isRelaunchScheduled"), "Settings update button must show confirmed state once relaunch is scheduled")
+        #expect(settingsCodeOnly.contains("isDisabled: viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled"), "Release notes icon button must disable during relaunch swap")
         #expect(!settingsCodeOnly.contains("Binding("), "SettingsModuleView must never construct inline Binding(get:set:)")
         #expect(!settingsCodeOnly.contains("ViewThatFits"), "SettingsModuleView must never use ViewThatFits")
+
+        // Safe termination routing contract: neither AppUpdateViewModel nor StatusBarPopoverView may call NSApp.terminate(nil) directly
+        let updateVMURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/AppUpdateViewModel.swift")
+        let updateVMCode = nonCommentLines(in: try String(contentsOf: updateVMURL, encoding: .utf8)).map(\.text).joined(separator: "\n")
+        #expect(!updateVMCode.contains("NSApp.terminate("), "AppUpdateViewModel must route exit through SafeAppTermination, never direct NSApp.terminate")
+        #expect(updateVMCode.contains("SafeAppTermination.requestSafeTermination("), "AppUpdateViewModel must call SafeAppTermination.requestSafeTermination")
+
+        let statusPopoverURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/App/StatusBarPopoverView.swift")
+        let statusPopoverCode = nonCommentLines(in: try String(contentsOf: statusPopoverURL, encoding: .utf8)).map(\.text).joined(separator: "\n")
+        #expect(!statusPopoverCode.contains("NSApp.terminate("), "StatusBarPopoverView must route Quit through SafeAppTermination, never direct NSApp.terminate")
+        #expect(statusPopoverCode.contains("SafeAppTermination.requestSafeTermination("), "StatusBarPopoverView must call SafeAppTermination.requestSafeTermination")
+
+        // HimalayaSheetChrome fixed dimensions & new statusStrip/isCloseDisabled API
+        let chromeURL = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaSheetChrome.swift")
+        let chromeCode = nonCommentLines(in: try String(contentsOf: chromeURL, encoding: .utf8)).map(\.text).joined(separator: "\n")
+        #expect(chromeCode.contains("case .standard: return 520") && chromeCode.contains("case .standard: return 460"))
+        #expect(chromeCode.contains("public let isCloseDisabled: Bool"))
+        #expect(chromeCode.contains("StatusStrip: View"))
 
         let promptURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/AppUpdateLaunchPromptSheet.swift")
         let promptSource = try String(contentsOf: promptURL, encoding: .utf8)

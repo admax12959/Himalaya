@@ -196,6 +196,7 @@ public struct HydratedUpdateState: Sendable, Equatable {
     public let lastCheckedAt: Date?
     public let backoffUntil: Date?
     public let lastSwapError: String?
+    public let lastSwapLogDiagnostic: String?
 
     public init(
         channel: AppUpdateChannel = .stable,
@@ -204,7 +205,8 @@ public struct HydratedUpdateState: Sendable, Equatable {
         cachedAvailableRelease: GitHubReleaseInfo? = nil,
         lastCheckedAt: Date?,
         backoffUntil: Date?,
-        lastSwapError: String? = nil
+        lastSwapError: String? = nil,
+        lastSwapLogDiagnostic: String? = nil
     ) {
         self.channel = channel
         self.stagedManifest = stagedManifest
@@ -213,6 +215,7 @@ public struct HydratedUpdateState: Sendable, Equatable {
         self.lastCheckedAt = lastCheckedAt
         self.backoffUntil = backoffUntil
         self.lastSwapError = lastSwapError
+        self.lastSwapLogDiagnostic = lastSwapLogDiagnostic
     }
 }
 
@@ -412,6 +415,7 @@ public actor AppUpdateService {
         sweepOrphanedWorkDirectories()
         sweepExpiredSwapScripts(now: now)
         let lastSwapError = consumeLastSwapError()
+        let lastSwapLogDiagnostic = inspectRecentSwapLogDiagnostic(now: now)
 
         let currentVersion = AppSemanticVersion(parsing: currentVersionString)
         let manifestURL = paths.updateStagedManifestURL
@@ -504,7 +508,8 @@ public actor AppUpdateService {
             cachedAvailableRelease: validCachedAvailableRelease,
             lastCheckedAt: matchedCache?.lastCheckedAt,
             backoffUntil: activeBackoffUntil,
-            lastSwapError: lastSwapError
+            lastSwapError: lastSwapError,
+            lastSwapLogDiagnostic: lastSwapLogDiagnostic
         )
     }
 
@@ -727,11 +732,21 @@ public actor AppUpdateService {
                         now: now
                     )
                 }
+                AppLogCenter.shared.warning(
+                    category: .app,
+                    source: Self.logSource,
+                    "GitHub Releases API rate limited (HTTP \(response.statusCode), channel=stable, backoffSeconds=\(Int(backoffSeconds)))"
+                )
                 throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retryAfter)
             }
 
             // Case C: 404 on /releases/latest (e.g. repo currently only has prereleases) -> fail-closed list fallback.
             if response.statusCode == 404 {
+                AppLogCenter.shared.info(
+                    category: .app,
+                    source: Self.logSource,
+                    "/releases/latest returned HTTP 404 for stable channel; falling back to /releases list"
+                )
                 return try await checkForUpdateFromReleasesList(
                     currentVersion: currentVersion,
                     normalizedRepo: normalizedRepo,
@@ -755,6 +770,11 @@ public actor AppUpdateService {
                         now: now
                     )
                 }
+                AppLogCenter.shared.warning(
+                    category: .app,
+                    source: Self.logSource,
+                    "GitHub Releases API returned HTTP \(response.statusCode) for channel=stable"
+                )
                 throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
             }
 
@@ -941,6 +961,11 @@ public actor AppUpdateService {
                     now: now
                 )
             }
+            AppLogCenter.shared.warning(
+                category: .app,
+                source: Self.logSource,
+                "GitHub Releases list API rate limited (HTTP \(response.statusCode), channel=\(channel.rawValue), backoffSeconds=\(Int(backoffSeconds)))"
+            )
             throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retryAfter)
         }
 
@@ -954,6 +979,11 @@ public actor AppUpdateService {
                     now: now
                 )
             }
+            AppLogCenter.shared.warning(
+                category: .app,
+                source: Self.logSource,
+                "GitHub Releases list API returned HTTP \(response.statusCode) for channel=\(channel.rawValue)"
+            )
             throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
         }
 
@@ -990,6 +1020,11 @@ public actor AppUpdateService {
                 )
                 persistCache(emptyCache)
             }
+            AppLogCenter.shared.info(
+                category: .app,
+                source: Self.logSource,
+                "No eligible releases found for channel '\(channel.rawValue)' (arch=\(architecture)); treating v\(currentVersion) as up to date"
+            )
             return .upToDate(current: currentVersion, latestTag: currentVersion.tagString)
         }
 
@@ -1240,6 +1275,72 @@ public actor AppUpdateService {
             )
         }
         return message
+    }
+
+    /// Inspects `updates/last-swap.log` on cold start for a recent (<= 24h) timeout, rollback, or
+    /// failure in the most recent swap run, returning a concise single-line summary for `AppLogCenter`.
+    private func inspectRecentSwapLogDiagnostic(now: Date) -> String? {
+        let fm = FileManager.default
+        let logURL = paths.updateLastSwapLogURL
+        guard fm.fileExists(atPath: logURL.path) else {
+            return nil
+        }
+        guard let values = try? logURL.resourceValues(forKeys: [.contentModificationDateKey]),
+              let modifiedAt = values.contentModificationDate,
+              now.timeIntervalSince(modifiedAt) <= 24 * 60 * 60
+        else {
+            return nil
+        }
+        guard let data = try? AtomicFileStore.readData(at: logURL),
+              let raw = String(data: data, encoding: .utf8)
+        else {
+            return nil
+        }
+
+        let lines = raw
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return nil }
+
+        let sessionLines: ArraySlice<String>
+        if let lastStartIdx = lines.lastIndex(where: { $0.contains("Starting atomic swap") }) {
+            sessionLines = lines[lastStartIdx...]
+        } else {
+            sessionLines = lines.suffix(12)
+        }
+
+        let succeeded = sessionLines.contains { line in
+            line.contains("Updated app launched successfully") || line.contains("Atomic swap completed")
+        }
+        if succeeded {
+            return nil
+        }
+
+        let failureTokens = [
+            "Timed out after",
+            "ERROR:",
+            "CRITICAL:",
+            "failed",
+            "Failed",
+            "rolling back",
+            "Refused symbolic link",
+            "missing or invalid",
+            "aborting"
+        ]
+        let matchingFailures = sessionLines.filter { line in
+            failureTokens.contains { line.contains($0) }
+        }
+        guard !matchingFailures.isEmpty else {
+            return nil
+        }
+
+        let joined = matchingFailures.suffix(3).joined(separator: " | ")
+        let maxChars = 420
+        if joined.count > maxChars {
+            return String(joined.prefix(maxChars)) + "…"
+        }
+        return joined
     }
 
     // MARK: - Helpers

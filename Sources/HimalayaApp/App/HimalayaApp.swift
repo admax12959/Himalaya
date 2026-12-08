@@ -1,4 +1,5 @@
 import AppKit
+import CoreFoundation
 import Foundation
 import HimalayaCore
 import HimalayaDesign
@@ -21,7 +22,72 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         case completed
     }
 
-    private static let terminationShutdownBudgetMs: Int = 2_500
+    /// Concurrency-safe once-reply gate coordinating the normal async teardown task and the
+    /// off-main-queue `DispatchSourceTimer` watchdog so `reply(toApplicationShouldTerminate: true)`
+    /// is invoked strictly once.
+    private final class TerminationReplyGate: @unchecked Sendable {
+        private struct State {
+            var didReply: Bool = false
+            var timer: (any DispatchSourceTimer)?
+        }
+
+        private let state = OSAllocatedUnfairLock(initialState: State())
+
+        func attachTimer(_ timer: any DispatchSourceTimer) {
+            let shouldCancelImmediately: Bool = state.withLock { st in
+                if st.didReply {
+                    return true
+                }
+                st.timer = timer
+                return false
+            }
+            if shouldCancelImmediately {
+                timer.cancel()
+            }
+        }
+
+        func claimReply() -> Bool {
+            let outcome: (claimed: Bool, timer: (any DispatchSourceTimer)?) = state.withLock { st in
+                guard !st.didReply else { return (false, nil) }
+                st.didReply = true
+                let existing = st.timer
+                st.timer = nil
+                return (true, existing)
+            }
+            outcome.timer?.cancel()
+            return outcome.claimed
+        }
+    }
+
+    /// Transports a weak `@MainActor` `HimalayaAppDelegate` reference across `CFRunLoopPerformBlock`
+    /// so it is dereferenced exclusively inside `MainActor.assumeIsolated` on `CFRunLoopGetMain()`.
+    private final class WeakAppDelegateBox: @unchecked Sendable {
+        weak var delegate: HimalayaAppDelegate?
+        init(_ delegate: HimalayaAppDelegate) {
+            self.delegate = delegate
+        }
+    }
+
+    private nonisolated static func makeOffMainWatchdogTimer(
+        budgetMs: Int,
+        onTimeout: @escaping @Sendable () -> Void
+    ) -> any DispatchSourceTimer {
+        let timer = DispatchSource.makeTimerSource(
+            queue: DispatchQueue.global(qos: .userInitiated)
+        )
+        timer.schedule(deadline: .now() + .milliseconds(budgetMs), leeway: .milliseconds(50))
+        timer.setEventHandler {
+            onTimeout()
+        }
+        return timer
+    }
+
+    internal var terminationShutdownBudgetMs: Int = 2_500
+    internal var terminationReplyHandler: (@MainActor (NSApplication?, Bool) -> Void)?
+
+    internal func setComputeViewModelForTesting(_ computeVM: ComputeViewModel?) {
+        self.computeViewModel = computeVM
+    }
 
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
@@ -33,6 +99,8 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private var isConfigured = false
     private var terminationPowerState: AppTerminationPowerState = .normal
     private var terminationShutdownPhase: TerminationShutdownPhase = .idle
+    private var activeTerminationReplyGate: TerminationReplyGate?
+    private weak var pendingTerminationApplication: NSApplication?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -74,6 +142,11 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard let computeVM = computeViewModel else {
+            AppLogCenter.shared.info(
+                category: .app,
+                source: "HimalayaApp",
+                "applicationShouldTerminate: returning .terminateNow (computeViewModel not configured)"
+            )
             return .terminateNow
         }
         switch terminationShutdownPhase {
@@ -82,27 +155,82 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         case .inProgress:
             return .terminateLater
         case .idle:
-            terminationShutdownPhase = .inProgress
-            let budgetMs = Self.terminationShutdownBudgetMs
-
-            let timeoutTask = Task { @MainActor [weak self, weak sender] in
-                try? await Task.sleep(for: .milliseconds(budgetMs))
-                guard !Task.isCancelled, let self, self.terminationShutdownPhase == .inProgress else { return }
-                AppLogCenter.shared.warning(
+            if !computeVM.requiresAsyncShutdownOnAppTerminate {
+                computeVM.cancelLocalTasksForImmediateTermination()
+                terminationShutdownPhase = .completed
+                AppLogCenter.shared.info(
                     category: .app,
                     source: "HimalayaApp",
-                    "Compute local shutdown exceeded \(budgetMs)ms termination budget; proceeding with app exit"
+                    "applicationShouldTerminate: returning .terminateNow fast path (no active compute tunnels, exposure, OAuth, agent cleanup, or pending persistence)"
                 )
-                self.terminationShutdownPhase = .completed
-                sender?.reply(toApplicationShouldTerminate: true)
+                return .terminateNow
             }
 
-            Task { @MainActor [weak self, weak sender] in
+            terminationShutdownPhase = .inProgress
+            pendingTerminationApplication = sender
+            let budgetMs = terminationShutdownBudgetMs
+            let startTime = ContinuousClock.now
+            let replyGate = TerminationReplyGate()
+            activeTerminationReplyGate = replyGate
+            let delegateBox = WeakAppDelegateBox(self)
+
+            AppLogCenter.shared.info(
+                category: .app,
+                source: "HimalayaApp",
+                "applicationShouldTerminate: returning .terminateLater for async compute teardown (budget=\(budgetMs)ms)"
+            )
+
+            let deliverReplyOnce: @Sendable (Bool) -> Void = { timedOut in
+                guard replyGate.claimReply() else { return }
+                let elapsed = startTime.duration(to: ContinuousClock.now)
+                let elapsedMs = Int(
+                    elapsed.components.seconds * 1_000
+                        + elapsed.components.attoseconds / 1_000_000_000_000_000
+                )
+                let mainRunLoop = CFRunLoopGetMain()
+                CFRunLoopPerformBlock(mainRunLoop, CFRunLoopMode.commonModes.rawValue) {
+                    MainActor.assumeIsolated {
+                        let targetApp: NSApplication?
+                        if let delegate = delegateBox.delegate {
+                            delegate.terminationShutdownPhase = .completed
+                            delegate.activeTerminationReplyGate = nil
+                            targetApp = delegate.pendingTerminationApplication ?? NSApp
+                            delegate.pendingTerminationApplication = nil
+                        } else {
+                            targetApp = NSApp
+                        }
+                        if timedOut {
+                            AppLogCenter.shared.warning(
+                                category: .app,
+                                source: "HimalayaApp",
+                                "Compute local shutdown exceeded \(budgetMs)ms termination budget (elapsed=\(elapsedMs)ms); delivering reply(toApplicationShouldTerminate: true) via off-main watchdog"
+                            )
+                        } else {
+                            AppLogCenter.shared.info(
+                                category: .app,
+                                source: "HimalayaApp",
+                                "Compute local shutdown finished in \(elapsedMs)ms; delivering reply(toApplicationShouldTerminate: true)"
+                            )
+                        }
+                        if let customReply = delegateBox.delegate?.terminationReplyHandler {
+                            customReply(targetApp, true)
+                        } else {
+                            targetApp?.reply(toApplicationShouldTerminate: true)
+                        }
+                    }
+                }
+                CFRunLoopWakeUp(mainRunLoop)
+            }
+
+            let watchdogTimer = Self.makeOffMainWatchdogTimer(budgetMs: budgetMs) {
+                deliverReplyOnce(true)
+            }
+            replyGate.attachTimer(watchdogTimer)
+            watchdogTimer.resume()
+
+            Task { @MainActor in
                 await computeVM.shutdownLocalSubprocessesOnAppTerminate()
-                timeoutTask.cancel()
-                guard let self, self.terminationShutdownPhase == .inProgress else { return }
-                self.terminationShutdownPhase = .completed
-                sender?.reply(toApplicationShouldTerminate: true)
+                deliverReplyOnce(false)
             }
 
             return .terminateLater
@@ -125,6 +253,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             source: "HimalayaApp",
             "Application terminating (powerOff=\(isPoweringOff))"
         )
+        AppLogCenter.shared.flushPersistenceSynchronously(timeoutMs: 250)
     }
 
     @objc private func handleSystemWillPowerOff(_ notification: Notification) {

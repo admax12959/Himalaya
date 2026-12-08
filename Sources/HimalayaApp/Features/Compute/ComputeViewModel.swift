@@ -733,6 +733,7 @@ public final class ComputeViewModel {
         persistDebounceTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(200))
             guard !Task.isCancelled, let self else { return }
+            self.persistDebounceTask = nil
             self.enqueuePersistStateNow()
         }
     }
@@ -2166,6 +2167,60 @@ public final class ComputeViewModel {
 
     // MARK: - Host App Termination (Red Line 5: ONLY close local tunnels, NEVER stop remote VM)
 
+    /// Read-only fast predicate used by `HimalayaAppDelegate.applicationShouldTerminate(_:)` to
+    /// decide whether async local teardown (`.terminateLater`) is required or the app can return
+    /// `.terminateNow` immediately.
+    public var requiresAsyncShutdownOnAppTerminate: Bool {
+        if activeTunnelHandle != nil || pipelineMachine.activeEndpoint != nil || pipelineMachine.isBusy {
+            return true
+        }
+        switch tunnelMachine.state {
+        case .connecting, .connected, .reconnecting:
+            return true
+        case .disconnected, .lockedClosed, .sessionLost:
+            break
+        }
+
+        if activePublicExposure != nil {
+            return true
+        }
+        let cfPhase = tunnelMachine.state.cloudflarePhase
+        if cfPhase == .starting || cfPhase == .active {
+            return true
+        }
+
+        if oauthPhase != .idle {
+            return true
+        }
+        if case .oauth = activeSheet {
+            return true
+        }
+
+        if codingAgentActionPhase != .idle {
+            return true
+        }
+        if agentPreferences.autoCleanupOnStop {
+            let hasPendingAgentCleanup = codingAgentStatuses.values.contains {
+                $0.phase == .imported || $0.phase == .staleNeedsCleanup
+            }
+            if hasPendingAgentCleanup {
+                return true
+            }
+        }
+
+        if hasPendingPersist || persistenceQueue.hasPendingWork {
+            return true
+        }
+
+        return false
+    }
+
+    /// Cancels purely in-memory local tasks when taking the `.terminateNow` fast path.
+    public func cancelLocalTasksForImmediateTermination() {
+        cancelAllLocalTasks()
+        _ = tunnelMachine.transition(.lockForShutdown)
+    }
+
     public func handleApplicationWillTerminate() {
         Task { @MainActor [weak self] in
             await self?.shutdownLocalSubprocessesOnAppTerminate()
@@ -2173,10 +2228,13 @@ public final class ComputeViewModel {
     }
 
     /// Unified async termination entry point shared by production (`applicationShouldTerminate`)
-    /// and tests. Strictly shuts down local SSH tunnels, optional Cloudflare exposure, coding agent
-    /// bindings, local helper subprocesses, and flushes persistence — NEVER calls `stopAndVerifySession`.
+    /// and tests. Strictly flushes persistence first (protecting state against the 2.5s exit budget),
+    /// then shuts down local SSH tunnels, optional Cloudflare exposure, coding agent bindings, and
+    /// local helper subprocesses — NEVER calls `stopAndVerifySession`.
     public func shutdownLocalSubprocessesOnAppTerminate() async {
         cancelAllLocalTasks()
+        await flushPendingPersistence()
+
         let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
         let cfAccountID = activeAccount?.id
         let cfSessionName = activeSessionName
@@ -2209,7 +2267,9 @@ public final class ComputeViewModel {
             _ = await performAutomaticCodingAgentCleanup()
         }
         await backend.shutdownLocalSubprocessesOnly()
-        await flushPendingPersistence()
+        if hasPendingPersist || persistenceQueue.hasPendingWork {
+            await flushPendingPersistence()
+        }
         logCompute(.info, "Closed local compute tunnels and flushed persistence on app termination (remote VMs left untouched)")
     }
 

@@ -2318,6 +2318,41 @@ struct UpdaterContractTests {
         try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-60)], ofItemAtPath: freshScript.path)
         _ = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
         #expect(!fm.fileExists(atPath: expiredScript.path))
+
+        // 11. hydrateAndCleanup inspects recent last-swap.log failure/timeout diagnostics without false positives
+        let timeoutSwapLog = """
+        [2026-12-08T07:00:00Z] [himalaya-swap] Starting atomic swap for PID=99999 target=/Applications/Himalaya.app
+        [2026-12-08T07:00:30Z] [himalaya-swap] Timed out after 30s waiting for PID=99999 to exit; preserving staged update and aborting
+        """
+        try AtomicFileStore.writeAtomically(Data(timeoutSwapLog.utf8), to: paths.updateLastSwapLogURL, permissions: 0o600)
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-120)], ofItemAtPath: paths.updateLastSwapLogURL.path)
+        let diagTimeout = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
+        #expect(diagTimeout.lastSwapLogDiagnostic?.contains("Timed out after 30s") == true)
+
+        // recover_and_fail ERROR: lines are detected even without "failed"/"Timed out" substrings
+        let errorOnlySwapLog = """
+        [2026-12-08T07:02:00Z] [himalaya-swap] Starting atomic swap for PID=99999 target=/Applications/Himalaya.app
+        [2026-12-08T07:02:01Z] [himalaya-swap] ERROR: Unexpected rollback trigger
+        """
+        try AtomicFileStore.writeAtomically(Data(errorOnlySwapLog.utf8), to: paths.updateLastSwapLogURL, permissions: 0o600)
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-90)], ofItemAtPath: paths.updateLastSwapLogURL.path)
+        let diagErrorOnly = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
+        #expect(diagErrorOnly.lastSwapLogDiagnostic?.contains("ERROR: Unexpected rollback trigger") == true)
+
+        // Stale (>24h) failure log is ignored
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-90_000)], ofItemAtPath: paths.updateLastSwapLogURL.path)
+        let diagStale = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
+        #expect(diagStale.lastSwapLogDiagnostic == nil)
+
+        // Successful latest swap session supersedes any earlier failure in the same log file
+        let recoveredSwapLog = timeoutSwapLog + """
+        \n[2026-12-08T07:05:00Z] [himalaya-swap] Starting atomic swap for PID=100000 target=/Applications/Himalaya.app
+        [2026-12-08T07:05:01Z] [himalaya-swap] Updated app launched successfully; waiting 2s before cleanup
+        """
+        try AtomicFileStore.writeAtomically(Data(recoveredSwapLog.utf8), to: paths.updateLastSwapLogURL, permissions: 0o600)
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-30)], ofItemAtPath: paths.updateLastSwapLogURL.path)
+        let diagRecovered = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
+        #expect(diagRecovered.lastSwapLogDiagnostic == nil)
         #expect(fm.fileExists(atPath: freshScript.path))
     }
 

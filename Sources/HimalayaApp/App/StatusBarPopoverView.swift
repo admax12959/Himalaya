@@ -160,7 +160,7 @@ internal struct MenuBarPopoverContainerView: View {
             },
             onOpenMainWindow: onOpenMainWindow,
             onQuit: {
-                NSApp.terminate(nil)
+                SafeAppTermination.requestSafeTermination(reason: "status-bar-quit")
             }
         )
 

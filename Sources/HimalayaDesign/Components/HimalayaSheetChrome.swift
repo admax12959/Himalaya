@@ -35,11 +35,13 @@ public enum HimalayaSheetChromeMetrics {
 }
 
 /// Authoritative macOS Sheet chrome ensuring deterministic fixed dimensions (zero resize flicker),
-/// optional pinned subheader, `HimalayaScrollView` body, `.keyboardShortcut(.cancelAction)` on Close & Cancel,
-/// and physical isolation of destructive actions.
+/// optional pinned subheader, `HimalayaScrollView` body, optional full-width bottom status/progress
+/// strip cleanly isolated above the 56pt action footer, `.keyboardShortcut(.cancelAction)` on Close
+/// & Cancel, optional close-lock (`isCloseDisabled`), and physical isolation of destructive actions.
 public struct HimalayaSheetChrome<
     Subheader: View,
     BodyContent: View,
+    StatusStrip: View,
     LeadingFooter: View,
     PrimaryFooter: View
 >: View {
@@ -53,10 +55,13 @@ public struct HimalayaSheetChrome<
     public let size: HimalayaSheetSize
     public let cancelTitle: String
     public let closeHelpText: String
+    public let isCloseDisabled: Bool
+    public let showsStatusStrip: Bool
     public let onClose: () -> Void
 
     private let subheader: Subheader
     private let bodyContent: BodyContent
+    private let statusStrip: StatusStrip
     private let leadingFooter: LeadingFooter
     private let primaryFooter: PrimaryFooter
 
@@ -67,8 +72,11 @@ public struct HimalayaSheetChrome<
         size: HimalayaSheetSize = .standard,
         cancelTitle: String = "Close",
         closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
+        showsStatusStrip: Bool = true,
         onClose: @escaping () -> Void,
         @ViewBuilder subheader: () -> Subheader,
+        @ViewBuilder statusStrip: () -> StatusStrip,
         @ViewBuilder leadingFooter: () -> LeadingFooter,
         @ViewBuilder primaryFooter: () -> PrimaryFooter,
         @ViewBuilder content: () -> BodyContent
@@ -79,8 +87,11 @@ public struct HimalayaSheetChrome<
         self.size = size
         self.cancelTitle = cancelTitle
         self.closeHelpText = closeHelpText ?? cancelTitle
+        self.isCloseDisabled = isCloseDisabled
+        self.showsStatusStrip = showsStatusStrip
         self.onClose = onClose
         self.subheader = subheader()
+        self.statusStrip = statusStrip()
         self.leadingFooter = leadingFooter()
         self.primaryFooter = primaryFooter()
         self.bodyContent = content()
@@ -122,7 +133,8 @@ public struct HimalayaSheetChrome<
                 HimalayaIconButton(
                     systemImage: "xmark",
                     helpText: closeHelpText,
-                    action: onClose
+                    isDisabled: isCloseDisabled,
+                    action: handleClose
                 )
                 .keyboardShortcut(.cancelAction)
             }
@@ -154,6 +166,15 @@ public struct HimalayaSheetChrome<
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if StatusStrip.self != EmptyView.self && showsStatusStrip {
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+
+                statusStrip
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
             Rectangle()
                 .fill(dividerColor)
                 .frame(height: 1)
@@ -166,8 +187,12 @@ public struct HimalayaSheetChrome<
 
                 Spacer(minLength: 12)
 
-                HimalayaSecondaryButton(cancelTitle, action: onClose)
-                    .keyboardShortcut(.cancelAction)
+                HimalayaSecondaryButton(
+                    cancelTitle,
+                    isDisabled: isCloseDisabled,
+                    action: handleClose
+                )
+                .keyboardShortcut(.cancelAction)
 
                 if PrimaryFooter.self != EmptyView.self {
                     primaryFooter
@@ -178,6 +203,11 @@ public struct HimalayaSheetChrome<
         }
         .frame(width: size.width, height: size.height)
         .background(HimalayaColor.canvas(isDark))
+    }
+
+    private func handleClose() {
+        guard !isCloseDisabled else { return }
+        onClose()
     }
 
     private func resolvedIconTint(isDark: Bool) -> Color {
@@ -193,6 +223,40 @@ public struct HimalayaSheetChrome<
 
 // MARK: - Convenience Initializers
 
+extension HimalayaSheetChrome where StatusStrip == EmptyView {
+    public init(
+        title: String,
+        systemImage: String,
+        iconTone: HimalayaBadgeTone = .accent,
+        size: HimalayaSheetSize = .standard,
+        cancelTitle: String = "Close",
+        closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
+        onClose: @escaping () -> Void,
+        @ViewBuilder subheader: () -> Subheader,
+        @ViewBuilder leadingFooter: () -> LeadingFooter,
+        @ViewBuilder primaryFooter: () -> PrimaryFooter,
+        @ViewBuilder content: () -> BodyContent
+    ) {
+        self.init(
+            title: title,
+            systemImage: systemImage,
+            iconTone: iconTone,
+            size: size,
+            cancelTitle: cancelTitle,
+            closeHelpText: closeHelpText,
+            isCloseDisabled: isCloseDisabled,
+            showsStatusStrip: false,
+            onClose: onClose,
+            subheader: subheader,
+            statusStrip: { EmptyView() },
+            leadingFooter: leadingFooter,
+            primaryFooter: primaryFooter,
+            content: content
+        )
+    }
+}
+
 extension HimalayaSheetChrome where Subheader == EmptyView {
     public init(
         title: String,
@@ -201,6 +265,42 @@ extension HimalayaSheetChrome where Subheader == EmptyView {
         size: HimalayaSheetSize = .standard,
         cancelTitle: String = "Close",
         closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
+        showsStatusStrip: Bool = true,
+        onClose: @escaping () -> Void,
+        @ViewBuilder statusStrip: () -> StatusStrip,
+        @ViewBuilder leadingFooter: () -> LeadingFooter,
+        @ViewBuilder primaryFooter: () -> PrimaryFooter,
+        @ViewBuilder content: () -> BodyContent
+    ) {
+        self.init(
+            title: title,
+            systemImage: systemImage,
+            iconTone: iconTone,
+            size: size,
+            cancelTitle: cancelTitle,
+            closeHelpText: closeHelpText,
+            isCloseDisabled: isCloseDisabled,
+            showsStatusStrip: showsStatusStrip,
+            onClose: onClose,
+            subheader: { EmptyView() },
+            statusStrip: statusStrip,
+            leadingFooter: leadingFooter,
+            primaryFooter: primaryFooter,
+            content: content
+        )
+    }
+}
+
+extension HimalayaSheetChrome where Subheader == EmptyView, StatusStrip == EmptyView {
+    public init(
+        title: String,
+        systemImage: String,
+        iconTone: HimalayaBadgeTone = .accent,
+        size: HimalayaSheetSize = .standard,
+        cancelTitle: String = "Close",
+        closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
         onClose: @escaping () -> Void,
         @ViewBuilder leadingFooter: () -> LeadingFooter,
         @ViewBuilder primaryFooter: () -> PrimaryFooter,
@@ -213,8 +313,11 @@ extension HimalayaSheetChrome where Subheader == EmptyView {
             size: size,
             cancelTitle: cancelTitle,
             closeHelpText: closeHelpText,
+            isCloseDisabled: isCloseDisabled,
+            showsStatusStrip: false,
             onClose: onClose,
             subheader: { EmptyView() },
+            statusStrip: { EmptyView() },
             leadingFooter: leadingFooter,
             primaryFooter: primaryFooter,
             content: content
@@ -222,7 +325,7 @@ extension HimalayaSheetChrome where Subheader == EmptyView {
     }
 }
 
-extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == EmptyView, PrimaryFooter == EmptyView {
+extension HimalayaSheetChrome where Subheader == EmptyView, StatusStrip == EmptyView, LeadingFooter == EmptyView, PrimaryFooter == EmptyView {
     public init(
         title: String,
         systemImage: String,
@@ -230,6 +333,7 @@ extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == Emp
         size: HimalayaSheetSize = .standard,
         cancelTitle: String = "Close",
         closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
         onClose: @escaping () -> Void,
         @ViewBuilder content: () -> BodyContent
     ) {
@@ -240,8 +344,11 @@ extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == Emp
             size: size,
             cancelTitle: cancelTitle,
             closeHelpText: closeHelpText,
+            isCloseDisabled: isCloseDisabled,
+            showsStatusStrip: false,
             onClose: onClose,
             subheader: { EmptyView() },
+            statusStrip: { EmptyView() },
             leadingFooter: { EmptyView() },
             primaryFooter: { EmptyView() },
             content: content
@@ -249,7 +356,7 @@ extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == Emp
     }
 }
 
-extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == EmptyView {
+extension HimalayaSheetChrome where Subheader == EmptyView, StatusStrip == EmptyView, LeadingFooter == EmptyView {
     public init(
         title: String,
         systemImage: String,
@@ -257,6 +364,7 @@ extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == Emp
         size: HimalayaSheetSize = .standard,
         cancelTitle: String = "Cancel",
         closeHelpText: String? = nil,
+        isCloseDisabled: Bool = false,
         onClose: @escaping () -> Void,
         @ViewBuilder primaryFooter: () -> PrimaryFooter,
         @ViewBuilder content: () -> BodyContent
@@ -268,8 +376,11 @@ extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == Emp
             size: size,
             cancelTitle: cancelTitle,
             closeHelpText: closeHelpText,
+            isCloseDisabled: isCloseDisabled,
+            showsStatusStrip: false,
             onClose: onClose,
             subheader: { EmptyView() },
+            statusStrip: { EmptyView() },
             leadingFooter: { EmptyView() },
             primaryFooter: primaryFooter,
             content: content

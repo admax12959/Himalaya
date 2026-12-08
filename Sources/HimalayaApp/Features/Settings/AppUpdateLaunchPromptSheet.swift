@@ -121,44 +121,67 @@ public struct AppUpdateLaunchPromptSheet: View {
         let release = viewModel.launchPromptRelease ?? viewModel.displayedRelease
         let targetTag = release?.tagName ?? viewModel.targetVersionTag ?? ""
         let isStagedReady = viewModel.isLaunchPromptStagedReady
+        let isRelaunching = viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled
+        let isTrustVerified = isStagedReady || isRelaunching
         let promptState = viewModel.launchPromptMachine.state
         let isSkipBusy = promptState.isPersistingSkip || promptState.isHitstopDismissing
-        let isInFlightUpdate = viewModel.isDownloading
-            || viewModel.isLaunchingRelaunchSwap
-            || viewModel.isRelaunchScheduled
+        let isInFlightUpdate = viewModel.isDownloading || isRelaunching
+        let isCloseLocked = promptState.isPersistingSkip || isRelaunching
         let notesExpanded = isNotesExpanded
         let inlineError = viewModel.launchPromptErrorMessage.flatMap { $0.isEmpty ? nil : $0 }
         let collapsedLimit = inlineError == nil ? Self.collapsedHighlightLimit : Self.collapsedHighlightLimitWithError
-        let highlights = release.map { UpdatePromptHighlightParser.extractHighlights(from: $0.notes) } ?? []
+        let highlights: [UpdatePromptHighlightItem] = if let release {
+            UpdatePromptHighlightParser.extractHighlights(from: release.notes)
+        } else {
+            []
+        }
         let visibleHighlights = notesExpanded
             ? highlights
             : Array(highlights.prefix(collapsedLimit))
         let remainingHighlightCount = max(0, highlights.count - collapsedLimit)
-        let publishedDay = release.flatMap { ReleaseNoteEntry(from: $0).publishedDayLabel }
-        let assetSizeText = release.flatMap { UpdatePromptHighlightParser.formatAssetSize($0.dmgAsset.size) }
-        let archLabel = release.map { UpdatePromptHighlightParser.architectureLabel(for: $0.dmgAsset.name) } ?? "macOS"
-        let stageTitle = viewModel.currentInstallStage.map { l10n.updateStageTitle($0) }
-            ?? l10n.updateStageTitle(.downloading)
+        let publishedDay: String? = if let release {
+            ReleaseNoteEntry(from: release).publishedDayLabel
+        } else {
+            nil
+        }
+        let assetSizeText: String? = if let release {
+            UpdatePromptHighlightParser.formatAssetSize(release.dmgAsset.size)
+        } else {
+            nil
+        }
+        let archLabel: String = if let release {
+            UpdatePromptHighlightParser.architectureLabel(for: release.dmgAsset.name)
+        } else {
+            "macOS"
+        }
+        let stageTitle: String = if let stage = viewModel.currentInstallStage {
+            l10n.updateStageTitle(stage)
+        } else {
+            l10n.updateStageTitle(.downloading)
+        }
 
         HimalayaSheetChrome(
             title: l10n.updatePromptTitle,
             systemImage: "arrow.down.circle",
-            iconTone: isStagedReady ? .green : .accent,
+            iconTone: isTrustVerified ? .green : .accent,
             size: .standard,
             cancelTitle: l10n.updatePromptRemindLater,
             closeHelpText: l10n.updatePromptRemindLater,
+            isCloseDisabled: isCloseLocked,
+            showsStatusStrip: isInFlightUpdate,
             onClose: handleRemindLater,
+            statusStrip: {
+                LaunchPromptProgressFooterView(
+                    stageTitle: viewModel.isRelaunchScheduled ? l10n.updatePromptRelaunchScheduled : stageTitle,
+                    percent: viewModel.displayProgressPercent,
+                    fraction: viewModel.overallProgressFraction,
+                    isIndeterminate: viewModel.isProgressIndeterminate,
+                    isRelaunchScheduled: viewModel.isRelaunchScheduled,
+                    accessibilityLabel: l10n.updateProgressAccessibilityLabel
+                )
+            },
             leadingFooter: {
-                if isInFlightUpdate {
-                    LaunchPromptProgressFooterView(
-                        stageTitle: viewModel.isRelaunchScheduled ? l10n.updatePromptRelaunchScheduled : stageTitle,
-                        percent: viewModel.displayProgressPercent,
-                        fraction: viewModel.overallProgressFraction,
-                        isIndeterminate: viewModel.isProgressIndeterminate,
-                        isRelaunchScheduled: viewModel.isRelaunchScheduled,
-                        accessibilityLabel: l10n.updateProgressAccessibilityLabel
-                    )
-                } else {
+                if !isInFlightUpdate {
                     SkipVersionCoyoteButton(
                         promptState: promptState,
                         targetTag: targetTag,
@@ -186,9 +209,9 @@ public struct AppUpdateLaunchPromptSheet: View {
                         viewModel.cancelActiveUpdate()
                     }
                     .accessibilityLabel(l10n.cancelUpdate)
-                } else if viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled {
+                } else if isRelaunching {
                     HimalayaPrimaryButton(
-                        viewModel.isRelaunchScheduled ? l10n.updatePromptRelaunchScheduled : l10n.updatePromptRestartNow,
+                        viewModel.isRelaunchScheduled ? l10n.updatePromptRestarting : l10n.updatePromptRestartNow,
                         systemImage: "arrow.clockwise.circle",
                         size: .standard,
                         isLoading: viewModel.isLaunchingRelaunchSwap,
@@ -210,10 +233,10 @@ public struct AppUpdateLaunchPromptSheet: View {
         ) {
             VStack(alignment: .leading, spacing: 0) {
                 // Sculptural Version Hero (Asymmetrical Left-Aligned Reading Rail)
-                HStack(alignment: .top, spacing: 14) {
+                HStack(alignment: .center, spacing: 14) {
                     UpdatePromptPeakEmblem(accent: accent, isDark: isDark, increasedContrast: increasedContrast)
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: 5) {
                         HStack(alignment: .center, spacing: 8) {
                             Text(verbatim: targetTag.isEmpty ? "Himalaya" : "Himalaya \(targetTag)")
                                 .font(.system(size: 19, weight: .semibold))
@@ -231,15 +254,15 @@ public struct AppUpdateLaunchPromptSheet: View {
                             }
 
                             UpdateLaunchTrustPillButton(
-                                isStagedReady: isStagedReady,
-                                pillLabel: isStagedReady
+                                isStagedReady: isTrustVerified,
+                                pillLabel: isTrustVerified
                                     ? l10n.updatePromptTrustVerified
                                     : ((release?.releaseStage.isPrerelease == true)
                                         ? l10n.updatePromptTrustPrereleaseAvailable
                                         : l10n.updatePromptTrustAvailable),
                                 helpText: l10n.updatePromptTrustHelp,
                                 popoverTitle: l10n.updatePromptTrustPopoverTitle,
-                                popoverBody: isStagedReady
+                                popoverBody: isTrustVerified
                                     ? l10n.updatePromptTrustPopoverVerifiedBody
                                     : l10n.updatePromptTrustPopoverAvailableBody,
                                 archLabel: archLabel,
@@ -277,7 +300,7 @@ public struct AppUpdateLaunchPromptSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.bottom, 14)
+                .padding(.bottom, 16)
 
                 // Hairline Breathing Divider (Zero Box-in-Box Cards)
                 Rectangle()
@@ -285,7 +308,7 @@ public struct AppUpdateLaunchPromptSheet: View {
                     .frame(height: 1)
 
                 // Quiet Borderless Editorial Highlights Ledger
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(alignment: .center, spacing: 8) {
                         Text(l10n.updatePromptHighlightsHeading)
                             .font(.system(size: 12, weight: .medium))
@@ -306,19 +329,19 @@ public struct AppUpdateLaunchPromptSheet: View {
                     }
 
                     if visibleHighlights.isEmpty {
-                        VStack(alignment: .leading, spacing: 5) {
+                        VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.updatePromptFallbackTitle)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
                             Text(l10n.updatePromptFallbackBody)
                                 .font(.system(size: 12))
                                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                .lineSpacing(2)
+                                .lineSpacing(2.5)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 8)
                     } else {
-                        VStack(alignment: .leading, spacing: notesExpanded ? 10 : 8) {
+                        VStack(alignment: .leading, spacing: notesExpanded ? 11 : 9) {
                             ForEach(visibleHighlights) { @Sendable item in
                                 UpdatePromptHighlightRow(
                                     item: item,
@@ -353,7 +376,7 @@ public struct AppUpdateLaunchPromptSheet: View {
                         .padding(.top, 4)
                     }
                 }
-                .padding(.top, 14)
+                .padding(.top, 16)
             }
         }
         .onDisappear {
@@ -441,7 +464,7 @@ private struct UpdatePromptHighlightRow: View {
                 .accessibilityHidden(true)
 
             if let title = item.title {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(verbatim: title)
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(HimalayaColor.textPrimary(isDark))
@@ -450,7 +473,7 @@ private struct UpdatePromptHighlightRow: View {
                     Text(verbatim: item.detail)
                         .font(.system(size: 12))
                         .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .lineSpacing(1.5)
+                        .lineSpacing(2)
                         .lineLimit(isExpanded ? nil : 1)
                         .truncationMode(.tail)
                         .fixedSize(horizontal: false, vertical: isExpanded)
@@ -460,7 +483,7 @@ private struct UpdatePromptHighlightRow: View {
                 Text(verbatim: item.detail)
                     .font(.system(size: 12.5))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineSpacing(1.5)
+                    .lineSpacing(2)
                     .lineLimit(isExpanded ? nil : 2)
                     .truncationMode(.tail)
                     .fixedSize(horizontal: false, vertical: isExpanded)
@@ -1003,10 +1026,11 @@ private struct SkipVersionCoyoteButton: View {
     }
 }
 
-// MARK: - In-Place Monotonic Footer Progress View (Liveness + Zero Layout Jitter)
+// MARK: - Standalone Full-Width Progress Strip (Above Footer, Spacious macOS Hierarchy)
 
 private struct LaunchPromptProgressFooterView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.controlActiveState) private var controlActiveState
@@ -1020,26 +1044,39 @@ private struct LaunchPromptProgressFooterView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let trackColor = isDark ? HimalayaColor.segmentedTrack(true) : Color.black.opacity(0.08)
+        let increasedContrast = colorSchemeContrast == .increased
+        let surfaceColor = HimalayaColor.sidebarSurface(isDark)
+        let trackColor = isDark
+            ? Color.white.opacity(increasedContrast ? 0.18 : 0.09)
+            : Color.black.opacity(increasedContrast ? 0.16 : 0.075)
         let fillColor = isRelaunchScheduled ? HimalayaColor.statusGreen(isDark) : theme.accent
         let clampedFraction = min(max(fraction, 0.0), 1.0)
         let pauseMotion = reduceMotion || controlActiveState == .inactive
 
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .center, spacing: 8) {
+                Circle()
+                    .fill(fillColor)
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+
                 Text(verbatim: stageTitle)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 12.5, weight: .medium))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .lineLimit(1)
                     .truncationMode(.tail)
 
-                Spacer(minLength: 4)
+                Spacer(minLength: 12)
 
                 Text(verbatim: "\(percent)%")
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .contentTransition(reduceMotion ? .identity : .numericText())
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .foregroundStyle(
+                        isRelaunchScheduled
+                            ? HimalayaColor.statusGreen(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
             }
 
             GeometryReader { proxy in
@@ -1060,7 +1097,10 @@ private struct LaunchPromptProgressFooterView: View {
             }
             .frame(height: 4)
         }
+        .padding(.horizontal, HimalayaSheetChromeMetrics.horizontalPadding)
+        .padding(.vertical, 12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(surfaceColor)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue("\(percent)%")

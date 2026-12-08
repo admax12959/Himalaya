@@ -115,7 +115,16 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private var channelSwitchGeneration: UInt64 = 0
     @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
     @ObservationIgnored private var lastObservedProxyPolicy: AppUpdateProxyPolicy
+    @ObservationIgnored private var pendingRelaunchTriggerSource: RelaunchTriggerSource = .unknown
+    @ObservationIgnored internal var safeTerminationHandler: (@MainActor @Sendable (String, @escaping @MainActor () -> Void) -> Void)?
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
+
+    private enum RelaunchTriggerSource: String, Sendable {
+        case settingsButton = "settings-button"
+        case launchPromptButton = "launch-prompt-button"
+        case manualDownloadCompletion = "manual-download-completion"
+        case unknown = "unknown"
+    }
 
     private enum ManagedTaskSlot: Hashable, Sendable {
         case active
@@ -605,6 +614,9 @@ public final class AppUpdateViewModel {
                     self.logApp(.error, "Previous update swap failed and rolled back: \(lastSwapError)")
                     self.errorMessage = self.currentL10n().updatePreviousSwapFailed(lastSwapError)
                 }
+                if let swapLogDiag = hydrated.lastSwapLogDiagnostic, !swapLogDiag.isEmpty {
+                    self.logApp(.warning, "Recent update swap log reported failure/timeout: \(swapLogDiag)")
+                }
 
                 let hydratedCandidate = self.applyColdStartHydratedArtifacts(hydrated)
                 let canSwapInPlace = GitHubReleaseUpdater.canPerformInPlaceSwap(for: bundleURL)
@@ -952,7 +964,12 @@ public final class AppUpdateViewModel {
     }
 
     public func relaunchToApplyStagedUpdate() {
+        relaunchToApplyStagedUpdate(triggerSource: .settingsButton)
+    }
+
+    private func relaunchToApplyStagedUpdate(triggerSource: RelaunchTriggerSource) {
         guard enableIO, !isSwitchingChannel else { return }
+        pendingRelaunchTriggerSource = triggerSource
         preferencesController?.clearSkippedUpdateVersion()
         clearUpToDateConfirmation()
         errorMessage = nil
@@ -1049,7 +1066,7 @@ public final class AppUpdateViewModel {
         }
 
         if isLaunchPromptStagedReady {
-            relaunchToApplyStagedUpdate()
+            relaunchToApplyStagedUpdate(triggerSource: .launchPromptButton)
             return
         }
 
@@ -1323,6 +1340,7 @@ public final class AppUpdateViewModel {
             }
             await self.waitForBootstrapIfNeeded()
             guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
+            let routePolicy = self.preferencesController?.updateProxyPolicy ?? .automatic
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
 
@@ -1330,9 +1348,9 @@ public final class AppUpdateViewModel {
             case .blockedFailClosed:
                 if origin == .manual {
                     self.errorMessage = self.currentL10n().updateProxyBlockedError
-                    self.logApp(.warning, "Manual update check blocked by fail-closed proxy policy")
+                    self.logApp(.warning, "Manual update check blocked by fail-closed proxy policy (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue))")
                 } else {
-                    self.logApp(.debug, "Deferred automatic update check: proxy not ready (fail-closed)")
+                    self.logApp(.warning, "Deferred automatic update check: proxy not ready under fail-closed policy (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue))")
                 }
                 let nextEffect = self.machine.transition(event: .checkFailed(reason: .proxyBlockedFailClosed))
                 self.syncSidebarBadgeTone()
@@ -1341,11 +1359,11 @@ public final class AppUpdateViewModel {
 
             case .route(let route, let fallbackNote):
                 if let fallbackNote {
-                    self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
+                    self.logApp(origin == .manual ? .warning : .info, fallbackNote)
                 }
                 self.logApp(
                     .info,
-                    "Checking for updates (origin=\(origin.rawValue), channel=\(channel.rawValue), current=\(version), repo=\(self.repository), route=\(Self.describeRoute(route)))"
+                    "Checking for updates (origin=\(origin.rawValue), channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue), repo=\(self.repository), route=\(Self.describeRoute(route)))"
                 )
                 do {
                     let result = try await self.service.checkForUpdate(
@@ -1368,7 +1386,7 @@ public final class AppUpdateViewModel {
                             self.flashUpToDateConfirmation()
                         }
                         self.syncSidebarBadgeTone()
-                        self.logApp(.info, "Application is up to date (current=\(current), latest=\(latestTag))")
+                        self.logApp(.info, "Update check complete: up to date (origin=\(origin.rawValue), channel=\(channel.rawValue), current=\(current), latest=\(latestTag))")
                         self.execute(effect: nextEffect)
 
                     case .available(let release):
@@ -1397,7 +1415,10 @@ public final class AppUpdateViewModel {
                             self.clearUpToDateConfirmation()
                         }
                         self.syncSidebarBadgeTone()
-                        self.logApp(.info, "Update available: \(release.tagName) (\(release.dmgAsset.name))")
+                        self.logApp(
+                            .info,
+                            "Update check found release \(release.tagName) (origin=\(origin.rawValue), channel=\(channel.rawValue), asset=\(release.dmgAsset.name), sizeBytes=\(release.dmgAsset.size), autoDownload=\(shouldAutoDownload), alreadyStaged=\(alreadyStagedSameOrNewer), skipped=\(versionSkipped))"
+                        )
                         self.execute(effect: nextEffect)
                     }
                 } catch is CancellationError {
@@ -1406,9 +1427,9 @@ public final class AppUpdateViewModel {
                     guard self.jobGeneration == generation else { return }
                     if origin == .manual {
                         self.errorMessage = self.currentL10n().updateErrorMessage(error)
-                        self.logApp(.error, "Manual update check failed: \(error.localizedDescription)")
+                        self.logApp(.error, "Manual update check failed (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue), route=\(Self.describeRoute(route)), kind=\(error.failureKind.rawValue)): \(error.localizedDescription)")
                     } else {
-                        self.logApp(.debug, "Automatic update check deferred: \(error.localizedDescription)")
+                        self.logApp(.warning, "Automatic update check failed (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue), route=\(Self.describeRoute(route)), kind=\(error.failureKind.rawValue)): \(error.localizedDescription)")
                     }
                     let nextEffect = self.machine.transition(event: .checkFailed(reason: error.failureKind))
                     self.syncSidebarBadgeTone()
@@ -1417,9 +1438,9 @@ public final class AppUpdateViewModel {
                     guard self.jobGeneration == generation else { return }
                     if origin == .manual {
                         self.errorMessage = self.localizedErrorMessage(for: error)
-                        self.logApp(.error, "Manual update check failed: \(error.localizedDescription)")
+                        self.logApp(.error, "Manual update check failed (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue), route=\(Self.describeRoute(route))): \(error.localizedDescription)")
                     } else {
-                        self.logApp(.debug, "Automatic update check deferred: \(error.localizedDescription)")
+                        self.logApp(.warning, "Automatic update check failed (channel=\(channel.rawValue), current=\(version), policy=\(routePolicy.rawValue), route=\(Self.describeRoute(route))): \(error.localizedDescription)")
                     }
                     let nextEffect = self.machine.transition(event: .checkFailed(reason: .networkError))
                     self.syncSidebarBadgeTone()
@@ -1467,6 +1488,7 @@ public final class AppUpdateViewModel {
             }
             await self.waitForBootstrapIfNeeded()
             guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
+            let routePolicy = self.preferencesController?.updateProxyPolicy ?? .automatic
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation, self.updateChannel == channel else { return }
 
@@ -1478,6 +1500,9 @@ public final class AppUpdateViewModel {
                     if self.launchPromptMachine.state.isPresented {
                         self.launchPromptErrorMessage = self.errorMessage
                     }
+                    self.logApp(.warning, "Manual update download blocked by fail-closed proxy policy (version=\(release.tagName), policy=\(routePolicy.rawValue))")
+                } else {
+                    self.logApp(.warning, "Automatic update download deferred: proxy not ready under fail-closed policy (version=\(release.tagName), policy=\(routePolicy.rawValue))")
                 }
                 _ = self.machine.transition(event: .downloadFailed(reason: .proxyBlockedFailClosed))
                 self.syncSidebarBadgeTone()
@@ -1485,11 +1510,11 @@ public final class AppUpdateViewModel {
 
             case .route(let route, let fallbackNote):
                 if let fallbackNote {
-                    self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
+                    self.logApp(origin == .manual ? .warning : .info, fallbackNote)
                 }
                 self.logApp(
                     .info,
-                    "Staging update \(release.tagName) (origin=\(origin.rawValue), route=\(Self.describeRoute(route)))"
+                    "Staging update \(release.tagName) (origin=\(origin.rawValue), channel=\(channel.rawValue), asset=\(release.dmgAsset.name), sizeBytes=\(release.dmgAsset.size), policy=\(routePolicy.rawValue), route=\(Self.describeRoute(route)))"
                 )
 
                 let (progressStream, progressContinuation) = AsyncStream<(AppUpdateInstallStage, HTTPFileDownloadProgress?)>.makeStream(
@@ -1531,6 +1556,13 @@ public final class AppUpdateViewModel {
                             self.syncLaunchPromptPresentation()
                         }
                         let relaunchImmediately = (origin == .manual)
+                        if relaunchImmediately {
+                            self.pendingRelaunchTriggerSource = .manualDownloadCompletion
+                        }
+                        self.logApp(
+                            .info,
+                            "Staged update \(manifest.release.tagName) ready (origin=\(origin.rawValue), relaunchImmediately=\(relaunchImmediately), filesHashed=\(manifest.criticalFileHashes.count))"
+                        )
                         let nextEffect = self.machine.transition(
                             event: .downloadStagedReady(relaunchImmediately: relaunchImmediately)
                         )
@@ -1550,6 +1582,7 @@ public final class AppUpdateViewModel {
                             self.syncLaunchPromptPresentation()
                         }
                         self.syncSidebarBadgeTone()
+                        self.logApp(.info, "Prepared verified installer DMG for \(release.tagName) (origin=\(origin.rawValue), file=\(dmgURL.lastPathComponent))")
                         if origin == .manual {
                             NSWorkspace.shared.activateFileViewerSelecting([dmgURL])
                         }
@@ -1558,6 +1591,7 @@ public final class AppUpdateViewModel {
                         self.resetProgress()
                         _ = self.machine.transition(event: .downloadSkippedNonWritableTarget)
                         self.syncSidebarBadgeTone()
+                        self.logApp(.info, "Skipped staging \(release.tagName): target bundle path is not writable for in-place swap")
                     }
                 } catch is CancellationError {
                     progressContinuation.finish()
@@ -1567,16 +1601,17 @@ public final class AppUpdateViewModel {
                     progressContinuation.finish()
                     consumerTask.cancel()
                     guard self.jobGeneration == generation else { return }
+                    let failedStage = self.currentInstallStage?.rawValue ?? "unknown"
                     self.resetProgress()
                     if origin == .manual {
                         self.errorMessage = self.currentL10n().updateErrorMessage(error)
                         if self.launchPromptMachine.state.isPresented {
                             self.launchPromptErrorMessage = self.errorMessage
                         }
-                        self.logApp(.error, "Update download failed: \(error.localizedDescription)")
+                        self.logApp(.error, "Update download/stage failed (version=\(release.tagName), stage=\(failedStage), kind=\(error.failureKind.rawValue)): \(error.localizedDescription)")
                     } else {
                         await self.service.recordDownloadFailureBackoff(channel: channel)
-                        self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
+                        self.logApp(.warning, "Automatic update download/stage deferred (version=\(release.tagName), stage=\(failedStage), kind=\(error.failureKind.rawValue)): \(error.localizedDescription)")
                     }
                     guard self.jobGeneration == generation, self.updateChannel == channel else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: error.failureKind))
@@ -1585,16 +1620,17 @@ public final class AppUpdateViewModel {
                     progressContinuation.finish()
                     consumerTask.cancel()
                     guard self.jobGeneration == generation else { return }
+                    let failedStage = self.currentInstallStage?.rawValue ?? "unknown"
                     self.resetProgress()
                     if origin == .manual {
                         self.errorMessage = self.localizedErrorMessage(for: error)
                         if self.launchPromptMachine.state.isPresented {
                             self.launchPromptErrorMessage = self.errorMessage
                         }
-                        self.logApp(.error, "Update download failed: \(error.localizedDescription)")
+                        self.logApp(.error, "Update download/stage failed (version=\(release.tagName), stage=\(failedStage)): \(error.localizedDescription)")
                     } else {
                         await self.service.recordDownloadFailureBackoff(channel: channel)
-                        self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
+                        self.logApp(.warning, "Automatic update download/stage deferred (version=\(release.tagName), stage=\(failedStage)): \(error.localizedDescription)")
                     }
                     guard self.jobGeneration == generation, self.updateChannel == channel else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: .installFailed))
@@ -1652,9 +1688,12 @@ public final class AppUpdateViewModel {
     }
 
     private func runLaunchRelaunchSwap() {
+        let triggerSource = pendingRelaunchTriggerSource
+        pendingRelaunchTriggerSource = .unknown
+
         guard let manifest = stagedManifest, let stagedURL = stagedAppURL else {
             let localized = currentL10n().updateStagedArtifactMissing
-            logApp(.error, "Staged update artifact is missing during relaunch swap")
+            logApp(.error, "Staged update artifact is missing during relaunch swap (source=\(triggerSource.rawValue))")
             errorMessage = localized
             if launchPromptMachine.state.isPresented {
                 launchPromptErrorMessage = localized
@@ -1677,6 +1716,11 @@ public final class AppUpdateViewModel {
         isProgressIndeterminate = false
         overallProgressFraction = max(overallProgressFraction, swapSnapshot.overallFraction)
 
+        logApp(
+            .info,
+            "Starting relaunch swap (source=\(triggerSource.rawValue), targetVersion=\(manifest.release.tagName), targetApp=\(bundleURL.path), stagedApp=\(stagedURL.path))"
+        )
+
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
@@ -1697,13 +1741,27 @@ public final class AppUpdateViewModel {
                 self.isProgressIndeterminate = false
                 self.errorMessage = nil
                 self.syncSidebarBadgeTone()
-                self.logApp(.info, "Update \(manifest.release.tagName) verified and scheduled for \(targetAppURL.path); relaunching")
+                self.logApp(
+                    .info,
+                    "Update \(manifest.release.tagName) verified and scheduled (source=\(triggerSource.rawValue), targetApp=\(targetAppURL.path)); requesting safe termination after 250ms hitstop"
+                )
                 do {
                     try await Task.sleep(for: .milliseconds(250))
                 } catch is CancellationError {
                     // Swap script is already launched; proceed to terminate cleanly.
                 }
-                NSApp.terminate(nil)
+                let reason = "update-relaunch-\(manifest.release.tagName)"
+                let syncPromptBeforeTerminate: @MainActor () -> Void = { [weak self] in
+                    self?.dismissLaunchPromptForSwapTermination()
+                }
+                if let customTermination = self.safeTerminationHandler {
+                    customTermination(reason, syncPromptBeforeTerminate)
+                } else {
+                    SafeAppTermination.requestSafeTermination(
+                        reason: reason,
+                        beforeSchedule: syncPromptBeforeTerminate
+                    )
+                }
             } catch is CancellationError {
                 guard self.jobGeneration == generation else { return }
                 self.resetProgress()
@@ -1712,7 +1770,7 @@ public final class AppUpdateViewModel {
             } catch let error as GitHubReleaseUpdaterError {
                 guard self.jobGeneration == generation else { return }
                 Self.logger.error("Failed launching relaunch swap: \(error.localizedDescription, privacy: .public)")
-                self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
+                self.logApp(.error, "Failed launching relaunch swap (source=\(triggerSource.rawValue), targetVersion=\(manifest.release.tagName), kind=\(error.failureKind.rawValue)): \(error.localizedDescription)")
                 self.resetProgress()
                 self.errorMessage = self.currentL10n().updateErrorMessage(error)
                 if self.launchPromptMachine.state.isPresented {
@@ -1732,7 +1790,7 @@ public final class AppUpdateViewModel {
             } catch {
                 guard self.jobGeneration == generation else { return }
                 Self.logger.error("Failed launching relaunch swap: \(error.localizedDescription, privacy: .public)")
-                self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
+                self.logApp(.error, "Failed launching relaunch swap (source=\(triggerSource.rawValue), targetVersion=\(manifest.release.tagName)): \(error.localizedDescription)")
                 self.resetProgress()
                 self.errorMessage = self.localizedErrorMessage(for: error)
                 if self.launchPromptMachine.state.isPresented {
@@ -1744,6 +1802,14 @@ public final class AppUpdateViewModel {
         }
         activeTask = task
         setManagedTask(task, for: .active)
+    }
+
+    private func dismissLaunchPromptForSwapTermination() {
+        if launchPromptMachine.state.isPresented {
+            let promptEffect = launchPromptMachine.transition(.dismissForLaunch)
+            executeLaunchPrompt(effect: promptEffect)
+            syncLaunchPromptPresentation()
+        }
     }
 
     private static func shouldInvalidateStagedBundle(for error: GitHubReleaseUpdaterError) -> Bool {

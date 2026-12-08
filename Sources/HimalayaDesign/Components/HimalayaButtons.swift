@@ -99,7 +99,7 @@ public struct HimalayaPrimaryButton: View {
         .focusEffectDisabled()
         .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .opacity(isDisabled && !isLoading && !isConfirmed ? HimalayaOpacity.disabled : 1.0)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .onHover { hovering in
             guard !isDisabled && !isLoading else {
@@ -208,7 +208,7 @@ public struct HimalayaSecondaryButton: View {
         .focusEffectDisabled()
         .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .opacity(isDisabled && !isLoading && !isConfirmed ? HimalayaOpacity.disabled : 1.0)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .onHover { hovering in
             guard !isDisabled && !isLoading else {
@@ -326,7 +326,7 @@ public struct QuickFillPillButton: View {
         .focusEffectDisabled()
         .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .opacity(isDisabled && !isLoading && !isConfirmed ? HimalayaOpacity.disabled : 1.0)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .onHover { hovering in
             guard !isDisabled && !isLoading else {
@@ -425,7 +425,7 @@ public struct HimalayaIconButton: View {
         .focusEffectDisabled()
         .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .opacity(isDisabled && !isLoading && !isConfirmed ? HimalayaOpacity.disabled : 1.0)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .accessibilityLabel(helpText)
         .help(helpText)
