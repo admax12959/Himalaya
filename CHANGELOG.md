@@ -2,6 +2,13 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.13.2] - 2026-12-08
+
+### 修复与优化 / Fixed & Improved
+- **根治应用内升级重启卡死（主队列重入死锁 + 模态 Sheet 拒退）**：抽出统一的 `SafeAppTermination` 安全退出原语，在请求 `NSApp.terminate(nil)` 前自底向上卸载所有附着 Sheet、在当前上下文终止活动模态会话（如 `NSSavePanel.runModal()`），再经 `CFRunLoopPerformBlock(defaultMode)` 脱离串行主队列触发退出；同步将 `HimalayaAppDelegate.applicationShouldTerminate(_:)` 升级为非主队列看门狗兜底 + 空闲 Compute `.terminateNow` 快速通道，彻底解决设置页与启动更新弹窗升级时卡在 100% 不重启的问题。
+- **重塑启动更新弹窗空间美学与交互细节**：为 `HimalayaSheetChrome` 新增位于正文与底部按钮栏之间的独立全宽 `statusStrip` 进度层，将下载与换包进度条从按钮栏解耦，消除拥挤与文案复读；升级锁定期真实禁用关闭按钮并保持顶部图标与已校验徽章的绿色一致性；修复确认态主按钮透明度误置灰及设置页更新日志按钮竞态入口。
+- **补齐升级全链路诊断日志与退出刷盘保障**：在检查更新、下载/校验/暂存、安排原子换包、安全退出与冷启动回读 `last-swap.log` / `last-swap-error.txt` 各关键节点写入结构化 `AppLogCenter` 日志；应用退出前增加有界同步日志刷盘；修复 `ColabSlotCoordinator` 无待处理 OAuth 时误触发 Python/Keychain 回滚探测并将 `flushPendingPersistence()` 前移防止截断丢盘。
+
 ## [v0.13.1] - 2026-12-07
 
 ### 新增 / Added
