@@ -900,7 +900,8 @@ struct CorePropertyTests {
         let matchesElapsed = tMatchesStart.duration(to: ContinuousClock.now)
         #expect(directMatchCount == 8_000)
         #expect(proxyMatchCount == 2_000)
-        #expect(matchesElapsed < .milliseconds(500), "10,000 matches(host:) exceeded budget: \(matchesElapsed)")
+        // Wall-clock budget allows 3-vCPU CI debug concurrency while still catching O(N^2) / ReDoS regressions.
+        #expect(matchesElapsed < .seconds(2), "10,000 matches(host:) exceeded budget: \(matchesElapsed)")
 
         // 2. 10,000 pre-compiled evaluateRoute(host:proxyHost:) lookups
         let tEvalStart = ContinuousClock.now
@@ -915,7 +916,7 @@ struct CorePropertyTests {
         let evalElapsed = tEvalStart.duration(to: ContinuousClock.now)
         #expect(evalDirectCount == 8_000)
         #expect(evalExcludeCount == 7_000) // fd12::1 is /8 IPv6 CIDR (direct bypass, no over-wide resolver exclude)
-        #expect(evalElapsed < .milliseconds(500), "10,000 evaluateRoute lookups exceeded budget: \(evalElapsed)")
+        #expect(evalElapsed < .seconds(2), "10,000 evaluateRoute lookups exceeded budget: \(evalElapsed)")
 
         // 3. 10,000 adversarial star-bomb glob lookups
         let bombPattern = "***a***b***c***d***e"
@@ -935,7 +936,7 @@ struct CorePropertyTests {
         let globElapsed = tGlobStart.duration(to: ContinuousClock.now)
         #expect(globHits == 5_000)
         #expect(globMisses == 5_000)
-        #expect(globElapsed < .milliseconds(500), "10,000 star-bomb glob lookups exceeded budget: \(globElapsed)")
+        #expect(globElapsed < .seconds(2), "10,000 star-bomb glob lookups exceeded budget: \(globElapsed)")
 
         fputs(
             "[NoProxyMatcherBench] 10k matches=\(matchesElapsed), 10k evaluateRoute=\(evalElapsed), 10k star-bomb glob=\(globElapsed)\n",

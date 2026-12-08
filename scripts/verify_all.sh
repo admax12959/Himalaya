@@ -102,8 +102,8 @@ fi
 # tests on 3-vCPU CI runners.
 FORMAL_FILTER='^HimalayaFormalTests\.'
 CORE_CPU_FILTER='^HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/'
-COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)|HimalayaE2ETests\.ColabPipelineE2ETests)/'
-COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)/|HimalayaE2ETests\.ColabPipelineE2ETests/)'
+COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)|HimalayaE2ETests\.(ColabPipelineE2ETests|SafeTerminationE2ETests))/'
+COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)/|HimalayaE2ETests\.(ColabPipelineE2ETests|SafeTerminationE2ETests)/)'
 swift test "${TEST_FLAGS[@]}" --filter "${FORMAL_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER}"
