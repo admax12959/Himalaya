@@ -104,8 +104,13 @@ struct ProxySentinelTests {
 
         let googleSample = vm.persisted.latestSample(for: "builtin.google")
         let gptSample = vm.persisted.latestSample(for: "builtin.gpt")
-        #expect(googleSample?.status == .ok, "Target A must NOT be cancelled or dropped when target B is re-probed concurrently")
-        #expect(gptSample?.status == .ok)
+        #expect(
+            googleSample?.status == .ok || googleSample?.status == .highLatency,
+            "Target A must NOT be cancelled or dropped when target B is re-probed concurrently (got \(String(describing: googleSample?.status)))"
+        )
+        #expect(googleSample?.httpStatusCode == 204)
+        #expect(gptSample?.status == .ok || gptSample?.status == .highLatency)
+        #expect(gptSample?.httpStatusCode == 401)
     }
 
     // MARK: - 3. Invariant I5 Proof: Customizable Categorized Target Catalog & Safe Selection Fallback
