@@ -732,17 +732,6 @@ public enum ComputeBalanceHoverPhase: Sendable, Equatable, Hashable {
     }
 }
 
-/// Explicit 150ms spinner reveal gate (prevents sub-150ms flash and never stacks double delays).
-public enum ComputeSpinnerGatePhase: Sendable, Equatable, Hashable {
-    case hidden
-    case delaying(generation: UInt64)
-    case visible
-
-    public var isSpinnerVisible: Bool {
-        self == .visible
-    }
-}
-
 /// Explicit transient hitstop confirmation phase (220ms load-preset flash, 2s receipt, 1.2s copy).
 public enum ComputeHitstopPhase: Sendable, Equatable, Hashable {
     case none
@@ -771,7 +760,6 @@ public enum ComputeHitstopPhase: Sendable, Equatable, Hashable {
 /// Centralizes all V9 timings and hysteresis contracts:
 /// - Popover leave Coyote Time: `180ms`
 /// - Balance hovercard open delay: `350ms` (leave Coyote: `180ms`)
-/// - Spinner reveal delay gate: `150ms`
 /// - Content width breakpoint hysteresis: `600pt ±7pt` (`< 593pt` compact, `>= 607pt` regular)
 /// - Recent-run load highlight hitstop: `220ms`
 /// - Shutdown receipt hold hitstop: `2000ms`
@@ -780,7 +768,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
     public static let popoverCoyoteMs: Int = 180
     public static let balanceHoverDelayMs: Int = 350
     public static let balanceLeaveCoyoteMs: Int = 180
-    public static let spinnerRevealDelayMs: Int = 150
     public static let loadPresetFlashHitstopMs: Int = 220
     public static let receiptHitstopMs: Int = 2_000
     public static let copyConfirmHitstopMs: Int = 1_200
@@ -804,11 +791,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         case balanceLeaveLingerExpired(generation: UInt64)
         case dismissBalanceHover
 
-        // 150ms spinner delay gate
-        case asyncWorkStarted
-        case spinnerGateExpired(generation: UInt64)
-        case asyncWorkFinished
-
         // Hitstop confirmations
         case triggerPresetLoadedFlash
         case triggerReceiptHold
@@ -826,8 +808,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         case scheduleBalanceHoverOpen(generation: UInt64, delayMs: Int)
         case scheduleBalanceHoverClose(generation: UInt64, delayMs: Int)
         case cancelBalanceHoverTimer
-        case scheduleSpinnerReveal(generation: UInt64, delayMs: Int)
-        case cancelSpinnerTimer
         case scheduleHitstopExpiry(generation: UInt64, delayMs: Int)
         case cancelHitstopTimer
     }
@@ -835,7 +815,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
     public private(set) var isCompactLayout: Bool
     public private(set) var popoverPhase: ComputePopoverPhase
     public private(set) var balanceHoverPhase: ComputeBalanceHoverPhase
-    public private(set) var spinnerGatePhase: ComputeSpinnerGatePhase
     public private(set) var hitstopPhase: ComputeHitstopPhase
     public private(set) var nextGeneration: UInt64
 
@@ -843,14 +822,12 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         isCompactLayout: Bool = false,
         popoverPhase: ComputePopoverPhase = .closed,
         balanceHoverPhase: ComputeBalanceHoverPhase = .hidden,
-        spinnerGatePhase: ComputeSpinnerGatePhase = .hidden,
         hitstopPhase: ComputeHitstopPhase = .none,
         nextGeneration: UInt64 = 1
     ) {
         self.isCompactLayout = isCompactLayout
         self.popoverPhase = popoverPhase
         self.balanceHoverPhase = balanceHoverPhase
-        self.spinnerGatePhase = spinnerGatePhase
         self.hitstopPhase = hitstopPhase
         self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
     }
@@ -968,26 +945,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
             balanceHoverPhase = .hidden
             return [.cancelBalanceHoverTimer]
 
-        // MARK: 150ms Spinner Reveal Gate
-        case .asyncWorkStarted:
-            // Never stack double delays if already delaying or visible.
-            guard spinnerGatePhase == .hidden else { return [] }
-            let gen = allocateGeneration()
-            spinnerGatePhase = .delaying(generation: gen)
-            return [.scheduleSpinnerReveal(generation: gen, delayMs: Self.spinnerRevealDelayMs)]
-
-        case .spinnerGateExpired(let gen):
-            guard case .delaying(let activeGen) = spinnerGatePhase, activeGen == gen else {
-                return []
-            }
-            spinnerGatePhase = .visible
-            return []
-
-        case .asyncWorkFinished:
-            guard spinnerGatePhase != .hidden else { return [] }
-            spinnerGatePhase = .hidden
-            return [.cancelSpinnerTimer]
-
         // MARK: Hitstops (220ms flash, 2s receipt, 1.2s copy)
         case .triggerPresetLoadedFlash:
             let gen = allocateGeneration()
@@ -1030,10 +987,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
             if balanceHoverPhase != .hidden {
                 balanceHoverPhase = .hidden
                 effects.append(.cancelBalanceHoverTimer)
-            }
-            if spinnerGatePhase != .hidden {
-                spinnerGatePhase = .hidden
-                effects.append(.cancelSpinnerTimer)
             }
             if hitstopPhase != .none {
                 hitstopPhase = .none

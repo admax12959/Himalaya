@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import os
 import Testing
 import HimalayaCore
@@ -927,5 +928,248 @@ struct ComputeViewModelTests {
         #expect(items[0].isGated == false)
         #expect(items[1].repoID == "bartowski/Qwen2.5-14B-Instruct-GGUF")
         #expect(items[1].isGated == true)
+    }
+
+    @Test("Unknown CU balance blocks launch fail-closed and one-click refreshUsageAndSessions() unblocks automatically")
+    @MainActor
+    func balanceUnknownBlocksFailClosedAndOneClickRefreshUnblocks() async throws {
+        let unsyncedAccount = ComputeAccountSummary(
+            id: "acct-unsynced",
+            email: "unsynced@example.com",
+            isActive: true,
+            isExpired: false,
+            lastKnownBalanceCU: nil,
+            lastSyncedAt: nil
+        )
+        let backend = PreviewComputeBackendService(accounts: [unsyncedAccount], simulatedDelayMs: 5)
+        await backend.setFetchUsageError(.proxyOffline)
+        let (vm, _) = makeFixture(backend: backend)
+
+        await vm.bootstrapIfNeeded()
+
+        // Balance is still nil while default balanceFloorCU == 5.0 -> MUST fail closed with `.balanceUnknown`
+        #expect(vm.activeAccount?.lastKnownBalanceCU == nil)
+        #expect(vm.launchGateVerdict == .blocked(.balanceUnknown(floorCU: 5.0)))
+        #expect(!vm.hasConfigProblems)
+
+        // Attempting to launch while blocked MUST be rejected
+        vm.requestStartRun()
+        #expect(vm.pipelineMachine.state == .idle)
+
+        // Verify all 5 languages localize balance-unknown prompt and refresh-balance CTA
+        for lang in [AppLanguage.en, .zhHans, .zhHant, .ja, .de] {
+            let l10n = L10n(lang)
+            let blockMsg = l10n.computeBlockBalanceUnknown(floor: 5.0)
+            #expect(!blockMsg.isEmpty)
+            #expect(blockMsg.contains("5.0"))
+            #expect(!l10n.computeFixRefreshBalance.isEmpty)
+        }
+
+        // Restore network/usage fetch and click one-click Refresh Balance
+        let fetchesBefore = await backend.recordedUsageFetchCount()
+        await backend.setFetchUsageError(nil)
+        vm.refreshUsageAndSessions()
+
+        for _ in 0..<80 {
+            if vm.activeAccount?.lastKnownBalanceCU != nil && vm.usageRefreshPhase == .idle {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(await backend.recordedUsageFetchCount() > fetchesBefore)
+        #expect(vm.usageRefreshPhase == .idle)
+        #expect(vm.activeAccount?.lastKnownBalanceCU == 92.4)
+        #expect(!vm.launchGateVerdict.isBlocked, "Syncing CU balance must automatically unblock launch")
+    }
+
+    @Test("Decoupled Drive mount runs bootstrap BEFORE Drive for LLM/Notebook and Drive BEFORE bootstrap for ComfyUI")
+    @MainActor
+    func decoupledDriveMountOrderDiffersBetweenLLMNotebookAndComfyUI() async throws {
+        // 1. LLM with mountDrive == true -> bootstrap runs BEFORE requestDriveMount
+        do {
+            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.llm)
+            vm.setMountDrive(true)
+            vm.requestStartRun()
+
+            for _ in 0..<120 {
+                if case .mountingDrive(_, _, true) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            if case .mountingDrive(_, _, let afterBootstrap) = vm.pipelineMachine.state {
+                #expect(afterBootstrap == true, "LLM must enter mountingDrive AFTER bootstrap completes")
+            } else {
+                Issue.record("Expected .mountingDrive(afterBootstrap: true) for LLM, got \(vm.pipelineMachine.state)")
+            }
+
+            let orderBeforeConfirm = await backend.recordedLifecycleOrder()
+            #expect(orderBeforeConfirm == ["allocate", "bootstrap", "requestDriveMount"])
+
+            vm.confirmDriveConsentAuthorized()
+            for _ in 0..<120 {
+                if vm.pipelineMachine.isRunning { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.pipelineMachine.isRunning)
+            let finalOrder = await backend.recordedLifecycleOrder()
+            #expect(finalOrder == ["allocate", "bootstrap", "requestDriveMount", "confirmDriveMount", "openTunnel"])
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // 2. Notebook with mountDrive == true -> bootstrap runs BEFORE requestDriveMount
+        do {
+            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.notebook)
+            vm.setMountDrive(true)
+            vm.requestStartRun()
+
+            for _ in 0..<120 {
+                if case .mountingDrive(_, _, true) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let order = await backend.recordedLifecycleOrder()
+            #expect(order == ["allocate", "bootstrap", "requestDriveMount"])
+            vm.skipDriveConsentAndContinue()
+            for _ in 0..<120 {
+                if vm.pipelineMachine.isRunning { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.pipelineMachine.isRunning)
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // 3. ComfyUI with mountDrive == true -> requestDriveMount runs BEFORE bootstrap
+        do {
+            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.requestStartRun()
+
+            for _ in 0..<120 {
+                if case .mountingDrive(_, _, false) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state
+                {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+
+            if case .mountingDrive(_, _, let afterBootstrap) = vm.pipelineMachine.state {
+                #expect(afterBootstrap == false, "ComfyUI must mount Drive BEFORE bootstrap so --output-directory is ready")
+            } else {
+                Issue.record("Expected .mountingDrive(afterBootstrap: false) for ComfyUI, got \(vm.pipelineMachine.state)")
+            }
+
+            let orderBeforeConfirm = await backend.recordedLifecycleOrder()
+            #expect(orderBeforeConfirm == ["allocate", "requestDriveMount"])
+
+            vm.confirmDriveConsentAuthorized()
+            for _ in 0..<120 {
+                if vm.pipelineMachine.isRunning { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.pipelineMachine.isRunning)
+            let finalOrder = await backend.recordedLifecycleOrder()
+            #expect(finalOrder == ["allocate", "requestDriveMount", "confirmDriveMount", "bootstrap", "openTunnel"])
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+    }
+
+    @Test("ComputeLiveTelemetryModel isolates 1Hz meter, 4Hz progress, and 1Hz Drive countdown ticks from parent ComputeViewModel observation")
+    @MainActor
+    func liveTelemetrySubModelIsolatesHighFrequencyUpdatesFromStageCardObservation() async throws {
+        let (vm, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 5))
+        await vm.bootstrapIfNeeded()
+
+        // Drive a real run into `.mountingDrive` + `.awaitingUserConsent` so 1Hz countdown ticks and
+        // coarse phase transitions exercise the real production pipeline + Drive consent wiring.
+        vm.selectRecipe(.comfyui)
+        vm.setMountDrive(true)
+        vm.requestStartRun()
+        for _ in 0..<120 {
+            if case .mountingDrive = vm.pipelineMachine.state,
+               case .awaitingUserConsent = vm.driveConsentMachine.state
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard case .awaitingUserConsent(let driveGen, let initialRemaining) = vm.driveConsentMachine.state else {
+            Issue.record("Expected .awaitingUserConsent before telemetry isolation test, got \(vm.driveConsentMachine.state)")
+            return
+        }
+        #expect(vm.telemetry.driveRemainingSeconds == initialRemaining)
+        #expect(vm.driveRemainingSeconds == initialRemaining)
+
+        let parentObservedChanged = OSAllocatedUnfairLock(initialState: false)
+        let telemetryObservedChanged = OSAllocatedUnfairLock(initialState: false)
+
+        withObservationTracking {
+            _ = vm.pipelineMachine
+            _ = vm.draftConfig
+            _ = vm.driveConsentMachine
+            _ = vm.stageUXMachine
+        } onChange: {
+            parentObservedChanged.withLock { $0 = true }
+        }
+
+        withObservationTracking {
+            _ = vm.telemetry.liveElapsedSeconds
+            _ = vm.telemetry.liveBilledCostCU
+            _ = vm.telemetry.workloadProgress
+            _ = vm.telemetry.driveRemainingSeconds
+        } onChange: {
+            telemetryObservedChanged.withLock { $0 = true }
+        }
+
+        // Fire all 4 high-frequency updates: 1Hz elapsed/cost, 4Hz workloadProgress, and 1Hz Drive countdown tick
+        vm.setMeterTelemetryForTesting(elapsedSeconds: 42, billedCostCU: 0.14)
+        vm.setWorkloadProgressForTesting(
+            ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.65, downloadedGB: 12.0, totalGB: 18.5)
+        )
+        vm.applyDriveConsentEventForTesting(.tickSecondForGeneration(generation: driveGen))
+
+        #expect(!parentObservedChanged.withLock { $0 }, "1Hz/4Hz telemetry and Drive countdown ticks MUST NOT invalidate parent ComputeViewModel observation")
+        #expect(telemetryObservedChanged.withLock { $0 }, "Leaf observers of viewModel.telemetry MUST be notified immediately")
+        #expect(vm.liveElapsedSeconds == 42)
+        #expect(vm.telemetry.liveElapsedSeconds == 42)
+        #expect(vm.liveBilledCostCU == 0.14)
+        #expect(vm.telemetry.liveBilledCostCU == 0.14)
+        #expect(vm.workloadProgress?.fractionCompleted == 0.65)
+        #expect(vm.telemetry.workloadProgress?.fractionCompleted == 0.65)
+        #expect(vm.telemetry.driveRemainingSeconds == initialRemaining - 1)
+        #expect(vm.driveConsentMachine.remainingSeconds == initialRemaining - 1)
+
+        // Coarse Drive consent phase transitions (awaitingUserConsent -> verifyingMount) MUST still notify parent observers!
+        let coarsePhaseNotified = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = vm.driveConsentMachine
+        } onChange: {
+            coarsePhaseNotified.withLock { $0 = true }
+        }
+        vm.applyDriveConsentEventForTesting(.userConfirmedConsent)
+        if case .verifyingMount = vm.driveConsentMachine.state {
+            // expected coarse phase transition
+        } else {
+            Issue.record("Expected .verifyingMount after userConfirmedConsent, got \(vm.driveConsentMachine.state)")
+        }
+        #expect(coarsePhaseNotified.withLock { $0 }, "Coarse Drive consent phase change MUST invalidate parent ComputeViewModel observers")
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 }

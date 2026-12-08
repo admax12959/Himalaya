@@ -23,10 +23,18 @@ struct ColabFormalTests {
             normalizedState = .preflight(runID: normalizeGen(runID))
         case .allocating(let runID, let attempt):
             normalizedState = .allocating(runID: normalizeGen(runID), attempt: attempt)
-        case .mountingDrive(let runID, let endpoint):
-            normalizedState = .mountingDrive(runID: normalizeGen(runID), endpoint: endpoint)
-        case .bootstrapping(let runID, let endpoint):
-            normalizedState = .bootstrapping(runID: normalizeGen(runID), endpoint: endpoint)
+        case .mountingDrive(let runID, let endpoint, let afterBootstrap):
+            normalizedState = .mountingDrive(
+                runID: normalizeGen(runID),
+                endpoint: endpoint,
+                afterBootstrap: afterBootstrap
+            )
+        case .bootstrapping(let runID, let endpoint, let pendingDriveMount):
+            normalizedState = .bootstrapping(
+                runID: normalizeGen(runID),
+                endpoint: endpoint,
+                pendingDriveMount: pendingDriveMount
+            )
         case .exposing(let runID, let endpoint):
             normalizedState = .exposing(runID: normalizeGen(runID), endpoint: endpoint)
         case .ready(let runID, let endpoint, let confirm):
@@ -182,8 +190,9 @@ struct ColabFormalTests {
                 .preflightPassed(runID: rid),
                 .preflightFailed(runID: rid),
                 .allocationInsufficientVRAM(runID: rid, rejectedEndpoint: ep),
-                .allocationSucceeded(runID: rid, endpoint: ep, requiresDriveMount: true),
-                .allocationSucceeded(runID: rid, endpoint: ep, requiresDriveMount: false),
+                .allocationSucceeded(runID: rid, endpoint: ep, requiresDriveMount: true, deferDriveMountAfterBootstrap: false),
+                .allocationSucceeded(runID: rid, endpoint: ep, requiresDriveMount: true, deferDriveMountAfterBootstrap: true),
+                .allocationSucceeded(runID: rid, endpoint: ep, requiresDriveMount: false, deferDriveMountAfterBootstrap: false),
                 .allocationFailed(runID: rid),
                 .driveMountVerified(runID: rid),
                 .driveMountSkipped(runID: rid),
@@ -236,6 +245,10 @@ struct ColabFormalTests {
         var thirdVRAMVerifiedStopWitnesses = 0
         var sameRunIDLateAllocWitnesses = 0
         var driveTimeoutCleanupWitnesses = 0
+        var comfyDriveFirstWitnesses = 0
+        var deferredDriveBootstrapWitnesses = 0
+        var deferredDriveMountEnterWitnesses = 0
+        var deferredDriveMountExitWitnesses = 0
 
         func stateTag(_ s: ColabPipelineMachine.State) -> String {
             switch s {
@@ -394,7 +407,7 @@ struct ColabFormalTests {
                 }
 
                 // Invariant 1f: `.driveMountTimedOut` uses `.errorCleanup` + `.driveMountTimedOut` (NOT `.manualStop`)
-                if case .mountingDrive(let activeID, _) = current.state,
+                if case .mountingDrive(let activeID, _, _) = current.state,
                    case .driveMountTimedOut(let rid) = event,
                    rid == activeID {
                     driveTimeoutCleanupWitnesses += 1
@@ -405,6 +418,53 @@ struct ColabFormalTests {
                     if case .canceling(_, .newRunBilled(_, .driveMountTimedOut)) = nextMachine.state, hasErrorCleanup {
                         // valid
                     } else {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 1h: Dual Drive-mount ordering (ComfyUI Drive-first vs LLM/Notebook deferred Drive after bootstrap)
+                if case .allocating(let activeID, _) = current.state,
+                   case .allocationSucceeded(let rid, let allocEP, true, let deferDrive) = event,
+                   rid == activeID, !allocEP.isEmpty {
+                    if deferDrive {
+                        deferredDriveBootstrapWitnesses += 1
+                        if nextMachine.state != .bootstrapping(runID: activeID, endpoint: allocEP, pendingDriveMount: true)
+                            || effects != [.startBootstrapWorkload(runID: activeID, endpoint: allocEP)]
+                        {
+                            violations += 1
+                        }
+                    } else {
+                        comfyDriveFirstWitnesses += 1
+                        if nextMachine.state != .mountingDrive(runID: activeID, endpoint: allocEP, afterBootstrap: false)
+                            || effects != [.startDriveMount(runID: activeID, endpoint: allocEP)]
+                        {
+                            violations += 1
+                        }
+                    }
+                }
+                if case .bootstrapping(let activeID, let activeEP, true) = current.state,
+                   case .bootstrapSucceeded(let rid) = event, rid == activeID {
+                    deferredDriveMountEnterWitnesses += 1
+                    if nextMachine.state != .mountingDrive(runID: activeID, endpoint: activeEP, afterBootstrap: true)
+                        || effects != [.startDriveMount(runID: activeID, endpoint: activeEP)]
+                    {
+                        violations += 1
+                    }
+                }
+                if case .mountingDrive(let activeID, let activeEP, true) = current.state,
+                   (event == .driveMountVerified(runID: activeID) || event == .driveMountSkipped(runID: activeID)) {
+                    deferredDriveMountExitWitnesses += 1
+                    if nextMachine.state != .exposing(runID: activeID, endpoint: activeEP)
+                        || effects != [.openTunnel(runID: activeID, endpoint: activeEP)]
+                    {
+                        violations += 1
+                    }
+                }
+                if case .mountingDrive(let activeID, let activeEP, false) = current.state,
+                   (event == .driveMountVerified(runID: activeID) || event == .driveMountSkipped(runID: activeID)) {
+                    if nextMachine.state != .bootstrapping(runID: activeID, endpoint: activeEP, pendingDriveMount: false)
+                        || effects != [.startBootstrapWorkload(runID: activeID, endpoint: activeEP)]
+                    {
                         violations += 1
                     }
                 }
@@ -519,7 +579,7 @@ struct ColabFormalTests {
                 // Invariant 5: Stale runID isolation (with anti-orphan late-allocation release!)
                 if current.activeRunID > 0 {
                     let staleID: UInt64 = current.activeRunID == 1 ? 2 : 1
-                    if case .allocationSucceeded(let r, let allocEP, _) = event, r == staleID {
+                    if case .allocationSucceeded(let r, let allocEP, _, _) = event, r == staleID {
                         if allocEP != current.activeEndpoint {
                             staleAllocationCleanedUpWitnesses += 1
                             if nextMachine.state != current.state || effects != [.releaseRejectedEndpoint(endpoint: allocEP)] {
@@ -558,7 +618,7 @@ struct ColabFormalTests {
                             }
                         }
                     }
-                } else if case .allocationSucceeded(_, let allocEP, _) = event, !allocEP.isEmpty {
+                } else if case .allocationSucceeded(_, let allocEP, _, _) = event, !allocEP.isEmpty {
                     // Late allocation arriving after returning to `.idle` / `.receipt` / `.failed` / `.sessionLost`
                     staleAllocationCleanedUpWitnesses += 1
                     if nextMachine.state != current.state || effects != [.releaseRejectedEndpoint(endpoint: allocEP)] {
@@ -640,6 +700,10 @@ struct ColabFormalTests {
         #expect(thirdVRAMVerifiedStopWitnesses > 0)
         #expect(sameRunIDLateAllocWitnesses > 0)
         #expect(driveTimeoutCleanupWitnesses > 0)
+        #expect(comfyDriveFirstWitnesses > 0)
+        #expect(deferredDriveBootstrapWitnesses > 0)
+        #expect(deferredDriveMountEnterWitnesses > 0)
+        #expect(deferredDriveMountExitWitnesses > 0)
     }
 
     // MARK: - 2. ColabTunnelMachine Exhaustive BFS
@@ -1238,11 +1302,13 @@ struct ColabFormalTests {
         case allocRetryVRAM
         case allocFail
         case allocSuccessWithDrive
+        case allocSuccessDeferredDrive
         case allocSuccessNoDrive
         case driveReceiveLink
         case driveConfirm
         case driveVerifyPass
         case driveVerifyFail
+        case driveSkip
         case driveTimeout
         case bootstrapPass
         case bootstrapFail
@@ -1309,6 +1375,7 @@ struct ColabFormalTests {
         var coupledExposeProxyGuardWitnesses = 0
         var coupledCancelUnverifiedWitnesses = 0
         var coupledThirdVRAMStopWitnesses = 0
+        var coupledDeferredDriveAfterBootstrapWitnesses = 0
 
         func applyCoupledPipelineEffects(
             _ effects: [ColabPipelineMachine.Effect],
@@ -1372,11 +1439,36 @@ struct ColabFormalTests {
                 _ = p.transition(.allocationFailed(runID: rid))
 
             case .allocSuccessWithDrive:
-                let effs = p.transition(.allocationSucceeded(runID: rid, endpoint: epManaged, requiresDriveMount: true))
+                let effs = p.transition(
+                    .allocationSucceeded(
+                        runID: rid,
+                        endpoint: epManaged,
+                        requiresDriveMount: true,
+                        deferDriveMountAfterBootstrap: false
+                    )
+                )
+                applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+
+            case .allocSuccessDeferredDrive:
+                let effs = p.transition(
+                    .allocationSucceeded(
+                        runID: rid,
+                        endpoint: epManaged,
+                        requiresDriveMount: true,
+                        deferDriveMountAfterBootstrap: true
+                    )
+                )
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
 
             case .allocSuccessNoDrive:
-                _ = p.transition(.allocationSucceeded(runID: rid, endpoint: epManaged, requiresDriveMount: false))
+                _ = p.transition(
+                    .allocationSucceeded(
+                        runID: rid,
+                        endpoint: epManaged,
+                        requiresDriveMount: false,
+                        deferDriveMountAfterBootstrap: false
+                    )
+                )
 
             case .driveReceiveLink:
                 _ = d.transition(.authLinkReceived(generation: d.activeGeneration))
@@ -1393,7 +1485,8 @@ struct ColabFormalTests {
                     )
                 )
                 if effs.contains(.notifyDriveMounted) {
-                    _ = p.transition(.driveMountVerified(runID: rid))
+                    let pEffs = p.transition(.driveMountVerified(runID: rid))
+                    applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
                 }
 
             case .driveVerifyFail:
@@ -1404,6 +1497,13 @@ struct ColabFormalTests {
                         hasMyDriveDirectory: false
                     )
                 )
+
+            case .driveSkip:
+                let effs = d.transition(.skipDrive)
+                if effs.contains(.continuePipelineWithoutDrive) {
+                    let pEffs = p.transition(.driveMountSkipped(runID: rid))
+                    applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
+                }
 
             case .driveTimeout:
                 let effs = d.transition(.countdownExpired(generation: d.activeGeneration))
@@ -1706,6 +1806,25 @@ struct ColabFormalTests {
                     violations += 1
                 }
 
+                // Joint Invariant 6: Deferred Drive path transitions bootstrapping(pendingDriveMount: true) -> mountingDrive(afterBootstrap: true) -> exposing
+                if event == .bootstrapPass, case .bootstrapping(_, _, true) = current.pipeline.state {
+                    coupledDeferredDriveAfterBootstrapWitnesses += 1
+                    if case .mountingDrive(_, _, true) = next.pipeline.state, next.drive.isInFlight {
+                        // valid
+                    } else {
+                        violations += 1
+                    }
+                }
+                if (event == .driveVerifyPass || event == .driveSkip),
+                   case .mountingDrive(_, _, true) = current.pipeline.state,
+                   next.pipeline.state != current.pipeline.state {
+                    if case .exposing = next.pipeline.state, case .connecting = next.tunnel.state {
+                        // valid
+                    } else {
+                        violations += 1
+                    }
+                }
+
                 let nextID: Int
                 if let existing = stateToID[next] {
                     nextID = existing
@@ -1754,6 +1873,7 @@ struct ColabFormalTests {
         #expect(coupledExposeProxyGuardWitnesses > 0)
         #expect(coupledCancelUnverifiedWitnesses > 0)
         #expect(coupledThirdVRAMStopWitnesses > 0)
+        #expect(coupledDeferredDriveAfterBootstrapWitnesses > 0)
     }
 
     // MARK: - 6. ComputePreflightCheckMachine & ComputeStageUXMachine BFS
@@ -1825,7 +1945,7 @@ struct ColabFormalTests {
         #expect(machine.readinessSummary == .incompleteUnchecked(uncheckedCount: 1))
     }
 
-    @Test("BFS 7: ComputeStageUXMachine proves 180ms popover coyote, 350ms balance delay, symmetric popover/balance mutex, 150ms spinner gate, 600pt±7pt hysteresis, and hitstop timings")
+    @Test("BFS 7: ComputeStageUXMachine proves 180ms popover coyote, 350ms balance delay, symmetric popover/balance mutex, 600pt±7pt hysteresis, hitstop timings & exhaustive BFS liveness")
     func verifyComputeStageUXMachine() {
         #expect(ComputeWidthZone.classify(592.9) == .below593)
         #expect(ComputeWidthZone.classify(593.0) == .hysteresisBand)
@@ -1886,17 +2006,6 @@ struct ColabFormalTests {
         #expect(ux.balanceHoverPhase == .hidden)
         #expect(ux.popoverPhase == .open(token: .model))
 
-        // 150ms spinner reveal gate (no double stacking)
-        let spinEffs = ux.transition(.asyncWorkStarted)
-        guard case .delaying(let spinGen) = ux.spinnerGatePhase else {
-            Issue.record("Expected delaying spinner gate phase")
-            return
-        }
-        #expect(spinEffs == [.scheduleSpinnerReveal(generation: spinGen, delayMs: 150)])
-        #expect(ux.transition(.asyncWorkStarted).isEmpty)
-        _ = ux.transition(.spinnerGateExpired(generation: spinGen))
-        #expect(ux.spinnerGatePhase.isSpinnerVisible)
-
         // 220ms load-preset flash + 2000ms receipt hitstops
         let flashEffs = ux.transition(.triggerPresetLoadedFlash)
         guard case .presetLoadedFlash(let flashGen) = ux.hitstopPhase else {
@@ -1919,9 +2028,145 @@ struct ColabFormalTests {
         // Disappear cleans up every active timer cleanly
         let cleanup = ux.transition(.disappear)
         #expect(cleanup.contains(.cancelPopoverTimer))
-        #expect(cleanup.contains(.cancelSpinnerTimer))
         #expect(ux.popoverPhase == .closed)
         #expect(ux.balanceHoverPhase == .hidden)
-        #expect(ux.spinnerGatePhase == .hidden)
+
+        // Exhaustive BFS over ComputeStageUXMachine (popover, balance hover, hitstop, and width hysteresis)
+        func normalizeUX(_ m: ComputeStageUXMachine) -> ComputeStageUXMachine {
+            let normPopover: ComputePopoverPhase = switch m.popoverPhase {
+            case .closed: .closed
+            case .open(let tok): .open(token: tok)
+            case .lingering(let tok, let g): .lingering(token: tok, generation: Self.normalizeGen(g))
+            }
+            let normBalance: ComputeBalanceHoverPhase = switch m.balanceHoverPhase {
+            case .hidden: .hidden
+            case .pendingOpen(let g): .pendingOpen(generation: Self.normalizeGen(g))
+            case .visible: .visible
+            case .lingering(let g): .lingering(generation: Self.normalizeGen(g))
+            }
+            let normHitstop: ComputeHitstopPhase = switch m.hitstopPhase {
+            case .none: .none
+            case .presetLoadedFlash(let g): .presetLoadedFlash(generation: Self.normalizeGen(g))
+            case .receiptHold(let g): .receiptHold(generation: Self.normalizeGen(g))
+            case .copiedConfirmation(let g): .copiedConfirmation(generation: Self.normalizeGen(g))
+            }
+            return ComputeStageUXMachine(
+                isCompactLayout: m.isCompactLayout,
+                popoverPhase: normPopover,
+                balanceHoverPhase: normBalance,
+                hitstopPhase: normHitstop,
+                nextGeneration: Self.normalizeNextGen(m.nextGeneration)
+            )
+        }
+
+        let uxEvents: [ComputeStageUXMachine.Event] = [
+            .widthZoneChanged(.below593),
+            .widthZoneChanged(.hysteresisBand),
+            .widthZoneChanged(.above607),
+            .openPopover(.gpu),
+            .openPopover(.model),
+            .pointerEnteredPopoverOrAnchor(.gpu),
+            .pointerLeftPopoverAndAnchor,
+            .popoverLingerExpired(generation: 1),
+            .popoverLingerExpired(generation: 2),
+            .closePopover,
+            .balancePointerEntered,
+            .balanceHoverDelayExpired(generation: 1),
+            .balanceHoverDelayExpired(generation: 2),
+            .balancePointerLeft,
+            .balanceLeaveLingerExpired(generation: 1),
+            .balanceLeaveLingerExpired(generation: 2),
+            .dismissBalanceHover,
+            .triggerPresetLoadedFlash,
+            .triggerReceiptHold,
+            .triggerCopiedConfirmation,
+            .hitstopExpired(generation: 1),
+            .hitstopExpired(generation: 2),
+            .clearHitstop,
+            .disappear
+        ]
+
+        let initial = normalizeUX(ComputeStageUXMachine())
+        var stateToID: [ComputeStageUXMachine: Int] = [initial: 0]
+        var queue = [initial]
+        var reverseAdj: [[Int]] = [[]]
+        var violations = 0
+        var deadlocks = 0
+        var mutexWitnesses = 0
+        var hysteresisWitnesses = 0
+
+        var cursor = 0
+        while cursor < queue.count {
+            let currentID = cursor
+            let current = queue[cursor]
+            cursor += 1
+            var hasProgress = false
+
+            // Safety invariant: popover and balance hovercard are NEVER simultaneously active
+            if current.popoverPhase.isVisible && current.balanceHoverPhase != .hidden {
+                violations += 1
+            }
+
+            for event in uxEvents {
+                var next = current
+                let _ = next.transition(event)
+                let norm = normalizeUX(next)
+                if norm != current { hasProgress = true }
+
+                if event == .widthZoneChanged(.hysteresisBand) {
+                    hysteresisWitnesses += 1
+                    if next.isCompactLayout != current.isCompactLayout {
+                        violations += 1
+                    }
+                }
+                if current.popoverPhase.isVisible, event == .balancePointerEntered {
+                    mutexWitnesses += 1
+                    if next.balanceHoverPhase != .hidden {
+                        violations += 1
+                    }
+                }
+                if next.popoverPhase.isVisible && next.balanceHoverPhase != .hidden {
+                    violations += 1
+                }
+
+                let nextID: Int
+                if let existing = stateToID[norm] {
+                    nextID = existing
+                } else {
+                    nextID = queue.count
+                    stateToID[norm] = nextID
+                    queue.append(norm)
+                    reverseAdj.append([])
+                }
+                reverseAdj[nextID].append(currentID)
+            }
+            if !hasProgress { deadlocks += 1 }
+        }
+
+        // Reverse-BFS liveness: every reachable UX state returns to clean settled state (popover closed, balance hidden, hitstop none)
+        var canReachClean = Set<Int>()
+        var revQueue: [Int] = []
+        for (idx, st) in queue.enumerated()
+            where st.popoverPhase == .closed && st.balanceHoverPhase == .hidden && st.hitstopPhase == .none
+        {
+            canReachClean.insert(idx)
+            revQueue.append(idx)
+        }
+        var revCursor = 0
+        while revCursor < revQueue.count {
+            let target = revQueue[revCursor]
+            revCursor += 1
+            for pred in reverseAdj[target] where !canReachClean.contains(pred) {
+                canReachClean.insert(pred)
+                revQueue.append(pred)
+            }
+        }
+
+        #expect(violations == 0)
+        #expect(deadlocks == 0)
+        #expect(canReachClean.count == queue.count, "Every reachable ComputeStageUXMachine state must reach clean settled state")
+        #expect(queue.count >= 60)
+        #expect(mutexWitnesses > 0)
+        #expect(hysteresisWitnesses > 0)
     }
 }

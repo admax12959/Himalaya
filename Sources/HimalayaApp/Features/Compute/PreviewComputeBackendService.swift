@@ -40,6 +40,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var switchAccountCallCount: Int = 0
     private var removeAccountCallCount: Int = 0
     private var closedCloudflareCount: Int = 0
+    private var usageFetchCount: Int = 0
+    private var lifecycleOrder: [String] = []
 
     public init(
         accounts: [ComputeAccountSummary]? = nil,
@@ -91,6 +93,9 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func recordedSwitchAccountCallCount() -> Int { switchAccountCallCount }
     public func recordedRemoveAccountCallCount() -> Int { removeAccountCallCount }
     public func recordedClosedCloudflareCount() -> Int { closedCloudflareCount }
+    public func recordedUsageFetchCount() -> Int { usageFetchCount }
+    public func recordedLifecycleOrder() -> [String] { lifecycleOrder }
+    public func resetRecordedLifecycleOrder() { lifecycleOrder.removeAll() }
     public func setStopVerificationShouldSucceed(_ value: Bool) { stopVerificationShouldSucceed = value }
     public func setLandOrphanOnAllocateStart(_ value: Bool) { landOrphanOnAllocateStart = value }
     public func setSimulatedHFSearchResults(_ items: [ComputeHFModelSearchItem]) { simulatedHFSearchResults = items }
@@ -191,6 +196,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
+        usageFetchCount += 1
         try await pace()
         if let err = fetchUsageErrorToThrow {
             throw err
@@ -213,6 +219,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
+        lifecycleOrder.append("allocate")
         if landOrphanOnAllocateStart {
             let orphan = ColabServerSession(
                 endpoint: "m-s-orphan-\(request.sessionName)",
@@ -261,6 +268,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
+        lifecycleOrder.append("requestDriveMount")
         try await pace()
         let url = URL(string: "https://accounts.google.com/o/oauth2/auth?scope=drive.preview")!
         return ComputeDriveMountChallenge(
@@ -270,6 +278,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
+        lifecycleOrder.append("confirmDriveMount")
         try await pace()
         return ComputeDriveMountResult(
             isMounted: true,
@@ -289,6 +298,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         config: ComputeDraftConfig,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
+        lifecycleOrder.append("bootstrap")
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.15))
         try await pace()
         onProgress(ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.55, downloadedGB: 11.2, totalGB: 20.4))
@@ -309,6 +319,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         localPort: Int,
         remotePort: Int
     ) async throws -> ComputeTunnelHandle {
+        lifecycleOrder.append("openTunnel")
         tunnelOpenAttempts += 1
         try await pace()
         if shouldFailTunnelOpen {

@@ -5305,6 +5305,16 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeBlockPort8080: String { t(en: "Port 8080 is reserved by Colab; choose another port", zhHans: "8080 端口被云端环境占用，请换一个端口", zhHant: "8080 連接埠被雲端環境佔用，請換一個連接埠", ja: "ポート 8080 は予約済みです。別のポートを指定してください", de: "Port 8080 ist reserviert; bitte anderen Port wählen") }
     public var computeBlockPortRange: String { t(en: "Port must be between 1024 and 65535", zhHans: "端口需在 1024 到 65535 之间", zhHant: "連接埠需在 1024 到 65535 之間", ja: "ポートは 1024〜65535 の範囲で指定してください", de: "Port muss zwischen 1024 und 65535 liegen") }
+    public func computeBlockBalanceUnknown(floor: Double) -> String {
+        let f = String(format: "%.1f", floor)
+        return t(
+            en: "Compute balance not synced yet; refresh balance before running (floor \(f) CU)",
+            zhHans: "尚未同步算力余额，为防止超支请先刷新余额（保护底线 \(f) CU）",
+            zhHant: "尚未同步算力餘額，為防止超支請先重新整理餘額（保護底線 \(f) CU）",
+            ja: "計算残高が未同期です。超過利用を防ぐため先に残高を更新してください（下限 \(f) CU）",
+            de: "Guthaben noch nicht synchronisiert; bitte zuerst aktualisieren (Schutzgrenze \(f) CU)"
+        )
+    }
     public func computeBlockBalanceFloor(balance: Double, floor: Double) -> String {
         let b = String(format: "%.1f", balance)
         let f = String(format: "%.1f", floor)
@@ -5318,6 +5328,7 @@ public struct L10n: Sendable, Equatable {
 
     // Quick-fix action titles
     public var computeFixOpenConfig: String { t(en: "Configure", zhHans: "前往配置", zhHant: "前往設定", ja: "設定へ", de: "Konfigurieren") }
+    public var computeFixRefreshBalance: String { t(en: "Refresh Balance", zhHans: "刷新余额", zhHant: "重新整理餘額", ja: "残高を更新", de: "Guthaben aktualisieren") }
     public var computeFixSignIn: String { t(en: "Sign In", zhHans: "登录账号", zhHant: "登入帳號", ja: "サインイン", de: "Anmelden") }
     public var computeFixGenerateKey: String { t(en: "Generate Ed25519 Key", zhHans: "生成密钥", zhHant: "產生金鑰", ja: "鍵を生成", de: "Schlüssel erzeugen") }
     public var computeFixAddToken: String { t(en: "Add Token", zhHans: "填写令牌", zhHant: "填寫權杖", ja: "トークンを設定", de: "Token hinzufügen") }

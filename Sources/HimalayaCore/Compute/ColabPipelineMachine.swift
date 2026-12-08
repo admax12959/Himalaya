@@ -73,8 +73,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case idle
         case preflight(runID: UInt64)
         case allocating(runID: UInt64, attempt: Int)
-        case mountingDrive(runID: UInt64, endpoint: String)
-        case bootstrapping(runID: UInt64, endpoint: String)
+        case mountingDrive(runID: UInt64, endpoint: String, afterBootstrap: Bool = false)
+        case bootstrapping(runID: UInt64, endpoint: String, pendingDriveMount: Bool = false)
         case exposing(runID: UInt64, endpoint: String)
         case ready(runID: UInt64, endpoint: String, readyConfirmationActive: Bool)
         case recoveringTunnel(runID: UInt64, endpoint: String, attempt: Int)
@@ -89,8 +89,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch self {
             case .preflight(let runID),
                  .allocating(let runID, _),
-                 .mountingDrive(let runID, _),
-                 .bootstrapping(let runID, _),
+                 .mountingDrive(let runID, _, _),
+                 .bootstrapping(let runID, _, _),
                  .exposing(let runID, _),
                  .ready(let runID, _, _),
                  .recoveringTunnel(let runID, _, _),
@@ -105,8 +105,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         public var activeEndpoint: String? {
             switch self {
-            case .mountingDrive(_, let endpoint),
-                 .bootstrapping(_, let endpoint),
+            case .mountingDrive(_, let endpoint, _),
+                 .bootstrapping(_, let endpoint, _),
                  .exposing(_, let endpoint),
                  .ready(_, let endpoint, _),
                  .recoveringTunnel(_, let endpoint, _),
@@ -203,7 +203,12 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case preflightFailed(runID: UInt64)
 
         case allocationInsufficientVRAM(runID: UInt64, rejectedEndpoint: String)
-        case allocationSucceeded(runID: UInt64, endpoint: String, requiresDriveMount: Bool)
+        case allocationSucceeded(
+            runID: UInt64,
+            endpoint: String,
+            requiresDriveMount: Bool,
+            deferDriveMountAfterBootstrap: Bool = false
+        )
         case allocationFailed(runID: UInt64)
 
         case driveMountVerified(runID: UInt64)
@@ -313,7 +318,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         // currently in a matching `.allocating(runID, _)` state (whether stale runID OR duplicate
         // same-runID after advancing to mountingDrive/bootstrapping/exposing/ready), preserve state
         // linearizability while immediately releasing any distinct non-empty late-allocated endpoint.
-        if case .allocationSucceeded(let runID, let endpoint, _) = event {
+        if case .allocationSucceeded(let runID, let endpoint, _, _) = event {
             let isMatchingAllocating: Bool
             if case .allocating(let activeID, _) = state, runID == activeID {
                 isMatchingAllocating = true
@@ -400,7 +405,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 ]
             }
 
-        case (.allocating(let activeID, _), .allocationSucceeded(let runID, let endpoint, let requiresDriveMount)):
+        case (.allocating(let activeID, _), .allocationSucceeded(let runID, let endpoint, let requiresDriveMount, let deferDriveMountAfterBootstrap)):
             guard runID == activeID else { return [] }
             let normalizedEndpoint = Self.trimmedEndpoint(endpoint)
             guard !normalizedEndpoint.isEmpty else {
@@ -408,11 +413,18 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 state = .failed(reason: .allocationRefused)
                 return []
             }
-            if requiresDriveMount {
-                state = .mountingDrive(runID: activeID, endpoint: normalizedEndpoint)
+            if requiresDriveMount && !deferDriveMountAfterBootstrap {
+                // `.comfyui`: mount Drive before starting workload so `--output-directory` exists before launch.
+                state = .mountingDrive(runID: activeID, endpoint: normalizedEndpoint, afterBootstrap: false)
                 return [.startDriveMount(runID: activeID, endpoint: normalizedEndpoint)]
             } else {
-                state = .bootstrapping(runID: activeID, endpoint: normalizedEndpoint)
+                // `.llm` / `.notebook` with Drive: start bootstrapping immediately (0s GPU idle wait),
+                // then mount Drive once bootstrap finishes and the single Jupyter kernel is completely idle.
+                state = .bootstrapping(
+                    runID: activeID,
+                    endpoint: normalizedEndpoint,
+                    pendingDriveMount: requiresDriveMount && deferDriveMountAfterBootstrap
+                )
                 return [.startBootstrapWorkload(runID: activeID, endpoint: normalizedEndpoint)]
             }
 
@@ -428,13 +440,18 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             return [.abortAllocationAndReconcile(runID: cancelRunID)]
 
         // MARK: Mounting Drive
-        case (.mountingDrive(let activeID, let endpoint), .driveMountVerified(let runID)),
-             (.mountingDrive(let activeID, let endpoint), .driveMountSkipped(let runID)):
+        case (.mountingDrive(let activeID, let endpoint, let afterBootstrap), .driveMountVerified(let runID)),
+             (.mountingDrive(let activeID, let endpoint, let afterBootstrap), .driveMountSkipped(let runID)):
             guard runID == activeID else { return [] }
-            state = .bootstrapping(runID: activeID, endpoint: endpoint)
-            return [.startBootstrapWorkload(runID: activeID, endpoint: endpoint)]
+            if afterBootstrap {
+                state = .exposing(runID: activeID, endpoint: endpoint)
+                return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            } else {
+                state = .bootstrapping(runID: activeID, endpoint: endpoint, pendingDriveMount: false)
+                return [.startBootstrapWorkload(runID: activeID, endpoint: endpoint)]
+            }
 
-        case (.mountingDrive(let activeID, let endpoint), .driveMountTimedOut(let runID)):
+        case (.mountingDrive(let activeID, let endpoint, _), .driveMountTimedOut(let runID)):
             guard runID == activeID else { return [] }
             let cancelRunID = allocateRunID()
             state = .canceling(
@@ -451,7 +468,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.mountingDrive(_, let endpoint), .requestCancel):
+        case (.mountingDrive(_, let endpoint, _), .requestCancel):
             let cancelRunID = allocateRunID()
             state = .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: nil))
             return [
@@ -464,7 +481,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.mountingDrive(let activeID, let endpoint), .remoteSessionLost404(let runID, let costCU)):
+        case (.mountingDrive(let activeID, let endpoint, _), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
             let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
@@ -474,7 +491,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             ]
 
-        case (.mountingDrive(let activeID, let endpoint), .proxyGuardBlockedAssign(let runID, let costCU)):
+        case (.mountingDrive(let activeID, let endpoint, _), .proxyGuardBlockedAssign(let runID, let costCU)):
             guard runID == activeID else { return [] }
             let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
@@ -486,12 +503,17 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             ]
 
         // MARK: Bootstrapping
-        case (.bootstrapping(let activeID, let endpoint), .bootstrapSucceeded(let runID)):
+        case (.bootstrapping(let activeID, let endpoint, let pendingDriveMount), .bootstrapSucceeded(let runID)):
             guard runID == activeID else { return [] }
-            state = .exposing(runID: activeID, endpoint: endpoint)
-            return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            if pendingDriveMount {
+                state = .mountingDrive(runID: activeID, endpoint: endpoint, afterBootstrap: true)
+                return [.startDriveMount(runID: activeID, endpoint: endpoint)]
+            } else {
+                state = .exposing(runID: activeID, endpoint: endpoint)
+                return [.openTunnel(runID: activeID, endpoint: endpoint)]
+            }
 
-        case (.bootstrapping(let activeID, let endpoint), .bootstrapFailed(let runID)):
+        case (.bootstrapping(let activeID, let endpoint, _), .bootstrapFailed(let runID)):
             guard runID == activeID else { return [] }
             // Anti-orphan-billing: a billed VM MUST be unassigned and verified before entering `.failed`.
             let cancelRunID = allocateRunID()
@@ -509,7 +531,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.bootstrapping(_, let endpoint), .requestCancel):
+        case (.bootstrapping(_, let endpoint, _), .requestCancel):
             let cancelRunID = allocateRunID()
             state = .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: endpoint, failureAfterCleanup: nil))
             return [
@@ -522,7 +544,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 )
             ]
 
-        case (.bootstrapping(let activeID, let endpoint), .remoteSessionLost404(let runID, let costCU)):
+        case (.bootstrapping(let activeID, let endpoint, _), .remoteSessionLost404(let runID, let costCU)):
             guard runID == activeID else { return [] }
             let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()
@@ -532,7 +554,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 .recordSessionLost(endpoint: endpoint, reason: .remoteNotFound404, costCU: cost)
             ]
 
-        case (.bootstrapping(let activeID, let endpoint), .proxyGuardBlockedAssign(let runID, let costCU)):
+        case (.bootstrapping(let activeID, let endpoint, _), .proxyGuardBlockedAssign(let runID, let costCU)):
             guard runID == activeID else { return [] }
             let cost = Self.sanitizedCost(costCU)
             _ = allocateRunID()

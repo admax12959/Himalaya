@@ -210,6 +210,7 @@ struct ComputeStageCardView: View {
 
             ComputeStartingProgressBlockView(
                 viewModel: viewModel,
+                telemetry: viewModel.telemetry,
                 l10n: l10n,
                 isCompact: isCompact,
                 isDark: isDark,
@@ -268,9 +269,10 @@ struct ComputeStageCardView: View {
                 codingAgentsRunningRow(isRecovering: isRecovering, isDark: isDark)
             }
 
-            // Borderless 4-Column (or 2x2 Compact) Live Meter — isolated subview so 1Hz ticks never redraw the full card
+            // Borderless 4-Column (or 2x2 Compact) Live Meter — isolated subview observing `telemetry` directly so 1Hz ticks never redraw the full card
             ComputeRunningMeterStripView(
                 viewModel: viewModel,
+                telemetry: viewModel.telemetry,
                 l10n: l10n,
                 isCompact: isCompact,
                 isDark: isDark
@@ -294,7 +296,7 @@ struct ComputeStageCardView: View {
                         }
                         HStack(spacing: 8) {
                             ComputePublicExposureCountdownText(
-                                viewModel: viewModel,
+                                telemetry: viewModel.telemetry,
                                 expiresAt: pub.expiresAt,
                                 isDark: isDark
                             )
@@ -319,7 +321,7 @@ struct ComputeStageCardView: View {
                             .truncationMode(.middle)
                         Spacer(minLength: 8)
                         ComputePublicExposureCountdownText(
-                            viewModel: viewModel,
+                            telemetry: viewModel.telemetry,
                             expiresAt: pub.expiresAt,
                             isDark: isDark
                         )
@@ -762,6 +764,8 @@ struct ComputeStageCardView: View {
         case .missingHFToken(let name): return l10n.computeBlockMissingHFToken(name)
         case .invalidPort(let err):
             return err == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange
+        case .balanceUnknown(let floor):
+            return l10n.computeBlockBalanceUnknown(floor: floor)
         case .balanceBelowFloor(let balance, let floor):
             return l10n.computeBlockBalanceFloor(balance: balance, floor: floor)
         case .insufficientVRAM(let req, let cap, _, _, _):
@@ -803,6 +807,19 @@ struct ComputeStageCardView: View {
             case .invalidPort:
                 HimalayaSecondaryButton(l10n.computePopPortTitle) {
                     viewModel.sendUXEvent(.openPopover(.port))
+                }
+            case .balanceUnknown:
+                let isRefreshing = viewModel.usageRefreshPhase == .refreshing
+                HimalayaSecondaryButton(
+                    l10n.computeFixRefreshBalance,
+                    systemImage: "arrow.clockwise",
+                    isLoading: isRefreshing,
+                    isDisabled: isRefreshing || viewModel.activeAccount == nil
+                ) {
+                    viewModel.refreshUsageAndSessions()
+                }
+                HimalayaSecondaryButton(l10n.computeFixOpenConfig) {
+                    viewModel.openConfigCenter(pane: .costGuards)
                 }
             case .balanceBelowFloor:
                 HimalayaSecondaryButton(l10n.computeFixOpenConfig) {
@@ -979,10 +996,11 @@ struct ComputeStageCardView: View {
 
 // MARK: - Isolated High-Frequency Subviews (1Hz Meter / 4Hz Progress / 1Hz Drive Countdown)
 
-/// Isolated subview reading 4Hz `workloadProgress` and 1Hz Drive countdown so parent `ComputeStageCardView`
-/// and `ComputeSentenceComposerView` never invalidate on progress or countdown ticks.
+/// Isolated subview reading 4Hz `telemetry.workloadProgress` and passing `telemetry` to Drive countdown
+/// so parent `ComputeStageCardView` and `ComputeSentenceComposerView` never invalidate on progress or countdown ticks.
 private struct ComputeStartingProgressBlockView: View {
     let viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
     let l10n: L10n
     let isCompact: Bool
     let isDark: Bool
@@ -1022,6 +1040,7 @@ private struct ComputeStartingProgressBlockView: View {
             {
                 ComputeDriveConsentInlineBar(
                     viewModel: viewModel,
+                    telemetry: telemetry,
                     l10n: l10n,
                     isCompact: isCompact,
                     isDark: isDark
@@ -1034,10 +1053,13 @@ private struct ComputeStartingProgressBlockView: View {
         switch viewModel.pipelineMachine.state {
         case .preflight: return 0.12
         case .allocating: return 0.25
-        case .mountingDrive: return 0.42
-        case .bootstrapping:
-            let sub = viewModel.workloadProgress?.fractionCompleted ?? 0.3
-            return 0.45 + sub * 0.40
+        case .mountingDrive(_, _, let afterBootstrap):
+            // ComfyUI mounts Drive before bootstrap (0.40); LLM/Notebook mounts Drive after bootstrap (0.82).
+            return afterBootstrap ? 0.82 : 0.40
+        case .bootstrapping(_, _, let pendingDriveMount):
+            let sub = telemetry.workloadProgress?.fractionCompleted ?? 0.3
+            // Strictly monotonic progress across both deferred-Drive and Drive-first orders.
+            return pendingDriveMount ? (0.30 + sub * 0.45) : (0.45 + sub * 0.40)
         case .exposing, .reattaching: return 0.90
         case .canceling: return 0.50
         default: return 1.0
@@ -1053,7 +1075,7 @@ private struct ComputeStartingProgressBlockView: View {
         case .mountingDrive:
             return l10n.computeStageMountingDrive
         case .bootstrapping:
-            if let prog = viewModel.workloadProgress {
+            if let prog = telemetry.workloadProgress {
                 switch prog.stage {
                 case .pullingModel:
                     if let dl = prog.downloadedGB, let total = prog.totalGB, total > 0 {
@@ -1136,14 +1158,14 @@ private struct ComputeStartingElapsedText: View {
 }
 
 /// Isolated 1Hz leaf view for temporary Cloudflare public exposure countdown.
-/// Observes `viewModel.liveElapsedSeconds` locally so parent `ComputeStageCardView` never redraws at 1Hz.
+/// Observes `telemetry.liveElapsedSeconds` directly so parent `ComputeStageCardView` never redraws at 1Hz.
 private struct ComputePublicExposureCountdownText: View {
-    let viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
     let expiresAt: Date
     let isDark: Bool
 
     var body: some View {
-        let _ = viewModel.liveElapsedSeconds
+        let _ = telemetry.liveElapsedSeconds
         let remSec = max(0, Int(expiresAt.timeIntervalSinceNow))
         Text(ComputeViewModel.formatDuration(remSec))
             .font(.system(size: 12))
@@ -1154,6 +1176,7 @@ private struct ComputePublicExposureCountdownText: View {
 
 private struct ComputeDriveConsentInlineBar: View {
     let viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
     let l10n: L10n
     let isCompact: Bool
     let isDark: Bool
@@ -1183,7 +1206,7 @@ private struct ComputeDriveConsentInlineBar: View {
                             .foregroundStyle(HimalayaColor.textPrimary(isDark))
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    ComputeDriveCountdownBadgeView(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    ComputeDriveCountdownBadgeView(telemetry: telemetry, l10n: l10n, isDark: isDark)
                 }
             } else {
                 HStack(alignment: .top, spacing: 8) {
@@ -1199,7 +1222,7 @@ private struct ComputeDriveConsentInlineBar: View {
 
                     Spacer(minLength: 8)
 
-                    ComputeDriveCountdownBadgeView(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    ComputeDriveCountdownBadgeView(telemetry: telemetry, l10n: l10n, isDark: isDark)
                 }
             }
 
@@ -1269,12 +1292,12 @@ private struct ComputeDriveConsentInlineBar: View {
 }
 
 private struct ComputeDriveCountdownBadgeView: View {
-    let viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
     let l10n: L10n
     let isDark: Bool
 
     var body: some View {
-        let remaining = viewModel.driveConsentMachine.remainingSeconds
+        let remaining = telemetry.driveRemainingSeconds
         Text(l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(remaining)))
             .font(.system(size: 12, weight: .medium))
             .monospacedDigit()
@@ -1282,17 +1305,18 @@ private struct ComputeDriveCountdownBadgeView: View {
     }
 }
 
-/// Isolated 1Hz running meter strip so `liveElapsedSeconds` and `liveBilledCostCU` updates only redraw
-/// changed meter cells via `.equatable()` instead of invalidating the full stage card.
+/// Isolated 1Hz running meter strip observing `telemetry` directly so `liveElapsedSeconds` and
+/// `liveBilledCostCU` updates only redraw changed meter cells via `.equatable()` instead of invalidating the full stage card.
 private struct ComputeRunningMeterStripView: View {
     let viewModel: ComputeViewModel
+    let telemetry: ComputeLiveTelemetryModel
     let l10n: L10n
     let isCompact: Bool
     let isDark: Bool
 
     var body: some View {
-        let elapsedStr = ComputeViewModel.formatDuration(viewModel.liveElapsedSeconds)
-        let costStr = String(format: "%.2f", viewModel.liveBilledCostCU)
+        let elapsedStr = ComputeViewModel.formatDuration(telemetry.liveElapsedSeconds)
+        let costStr = String(format: "%.2f", telemetry.liveBilledCostCU)
         let vramTotal = Int((viewModel.activeMeasuredVRAMGB ?? viewModel.currentVRAMEstimate.capacityGB).rounded())
         let vramUsed = viewModel.currentVRAMEstimate.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "—"
         let remStr = viewModel.effectiveRemainingSeconds.map { ComputeViewModel.formatDuration($0) } ?? "—"

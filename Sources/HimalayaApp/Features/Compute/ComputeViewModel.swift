@@ -89,6 +89,11 @@ public enum ComputeConfigSheetActionPhase: Equatable, Sendable {
     case failed(summary: String, details: String?)
 }
 
+public enum ComputeUsageRefreshPhase: Equatable, Sendable {
+    case idle
+    case refreshing
+}
+
 public struct ComputeInlineError: Equatable, Sendable {
     public let summary: String
     public let details: String?
@@ -96,6 +101,30 @@ public struct ComputeInlineError: Equatable, Sendable {
     public init(summary: String, details: String? = nil) {
         self.summary = summary
         self.details = details
+    }
+}
+
+// MARK: - Isolated High-Frequency Telemetry Model (1Hz / 4Hz)
+
+/// Lightweight `@Observable` sub-model holding high-frequency (1Hz / 4Hz) live run telemetry.
+/// Observed directly by leaf views (`ComputeRunningMeterStripView`, `ComputeStartingProgressBlockView`,
+/// `ComputeDriveCountdownBadgeView`, `ComputePublicExposureCountdownText`) so 1Hz timers and 4Hz
+/// download progress ticks never invalidate `ComputeStageCardView` or `SentenceFlowLayout`.
+@MainActor
+@Observable
+public final class ComputeLiveTelemetryModel {
+    public internal(set) var liveElapsedSeconds: Int = 0
+    public internal(set) var liveBilledCostCU: Double = 0.0
+    public internal(set) var workloadProgress: ComputeWorkloadProgress?
+    public internal(set) var driveRemainingSeconds: Int = 0
+
+    public init() {}
+
+    public func resetForNewRun() {
+        liveElapsedSeconds = 0
+        liveBilledCostCU = 0.0
+        workloadProgress = nil
+        driveRemainingSeconds = 0
     }
 }
 
@@ -117,10 +146,22 @@ public final class ComputeViewModel {
     // MARK: Authoritative Phase 1 FSMs
     public private(set) var pipelineMachine = ColabPipelineMachine()
     public private(set) var tunnelMachine = ColabTunnelMachine()
-    public private(set) var driveConsentMachine = ColabDriveConsentMachine()
+    @ObservationIgnored private var _driveConsentMachine = ColabDriveConsentMachine()
+    private var driveConsentPhaseRevision: UInt64 = 0
     public private(set) var preflightCheckMachine = ComputePreflightCheckMachine()
     public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine()
     public private(set) var stageUXMachine = ComputeStageUXMachine()
+
+    /// Coarse-phase-tracked projection of `ColabDriveConsentMachine`.
+    /// Pure 1Hz `remainingSeconds` decrements update `telemetry.driveRemainingSeconds` without bumping
+    /// `driveConsentPhaseRevision`, preventing 1Hz invalidation of `SentenceFlowLayout` and the main card.
+    public var driveConsentMachine: ColabDriveConsentMachine {
+        _ = driveConsentPhaseRevision
+        return _driveConsentMachine
+    }
+
+    // MARK: Isolated High-Frequency Telemetry Sub-Model
+    public let telemetry = ComputeLiveTelemetryModel()
 
     // MARK: Navigation & Sheet FSMs
     public var activeRoute: ComputeRoute = .stage
@@ -141,6 +182,7 @@ public final class ComputeViewModel {
     public var renewalPhase: ComputeRenewalPhase = .idle
     public var secretRemovePhase: ComputeSecretRemovePhase = .idle
     public private(set) var configSheetActionPhase: ComputeConfigSheetActionPhase = .idle
+    public private(set) var usageRefreshPhase: ComputeUsageRefreshPhase = .idle
     public private(set) var configCenterInlineError: ComputeInlineError?
 
     // MARK: Live Hugging Face GGUF Search State
@@ -189,15 +231,18 @@ public final class ComputeViewModel {
     public private(set) var activeTunnelHandle: ComputeTunnelHandle?
     public private(set) var activePublicExposure: ComputePublicExposureHandle?
     public private(set) var activeDriveChallenge: ComputeDriveMountChallenge?
-    public private(set) var workloadProgress: ComputeWorkloadProgress?
     public private(set) var runStartedAt: Date?
     public private(set) var billingStartedAt: Date?
     public private(set) var watchdogDeadlineAt: Date?
     public private(set) var lastSavedToDriveAt: Date?
-    public private(set) var liveElapsedSeconds: Int = 0
-    public private(set) var liveBilledCostCU: Double = 0.0
     public private(set) var lastErrorDetails: String?
     public private(set) var activeTakeoverOriginSession: ColabServerSession?
+
+    /// Forwarding projections backed by `telemetry` for non-stage consumers and tests.
+    public var workloadProgress: ComputeWorkloadProgress? { telemetry.workloadProgress }
+    public var liveElapsedSeconds: Int { telemetry.liveElapsedSeconds }
+    public var liveBilledCostCU: Double { telemetry.liveBilledCostCU }
+    public var driveRemainingSeconds: Int { telemetry.driveRemainingSeconds }
 
     // MARK: Managed Background Tasks (Cancelled Cleanly on Teardown)
     @ObservationIgnored private var activePipelineTask: Task<Void, Never>?
@@ -210,7 +255,6 @@ public final class ComputeViewModel {
     @ObservationIgnored private var hfSearchTask: Task<Void, Never>?
     @ObservationIgnored private var popoverTimerTask: Task<Void, Never>?
     @ObservationIgnored private var balanceHoverTimerTask: Task<Void, Never>?
-    @ObservationIgnored private var spinnerTimerTask: Task<Void, Never>?
     @ObservationIgnored private var hitstopTimerTask: Task<Void, Never>?
     @ObservationIgnored private var receiptTimerTask: Task<Void, Never>?
     @ObservationIgnored private var readyConfirmTimerTask: Task<Void, Never>?
@@ -220,6 +264,7 @@ public final class ComputeViewModel {
     @ObservationIgnored private var oauthTask: Task<Void, Never>?
     @ObservationIgnored private var configSheetActionTask: Task<Void, Never>?
     @ObservationIgnored private var proxyRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var manualUsageRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var persistDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var activeBootstrapTask: Task<Void, Never>?
     @ObservationIgnored private var orphanRowTimers: [String: Task<Void, Never>] = [:]
@@ -359,7 +404,7 @@ public final class ComputeViewModel {
             case .cliToolchainUnavailable, .socks5MissingPySocks, .keyringLocked,
                  .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken:
                 return true
-            case .networkOffline, .invalidPort, .balanceBelowFloor, .insufficientVRAM:
+            case .networkOffline, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM:
                 return false
             }
         }
@@ -698,9 +743,25 @@ public final class ComputeViewModel {
         }
     }
 
+    /// Triggers an on-demand usage & session refresh for the active Google Colab account
+    /// (used by the `.balanceUnknown` quick-fix button to unblock launch after syncing CU balance).
+    public func refreshUsageAndSessions() {
+        guard let accountID = activeAccount?.id else { return }
+        manualUsageRefreshTask?.cancel()
+        manualUsageRefreshTask = Task { [weak self] in
+            await self?.refreshUsageAndSessions(for: accountID)
+        }
+    }
+
     public func refreshUsageAndSessions(for accountID: String) async {
         usageRefreshGeneration &+= 1
         let gen = usageRefreshGeneration
+        usageRefreshPhase = .refreshing
+        defer {
+            if usageRefreshGeneration == gen {
+                usageRefreshPhase = .idle
+            }
+        }
         var detectedOAuthRequired = false
 
         do {
@@ -1010,18 +1071,15 @@ public final class ComputeViewModel {
         activeTunnelHandle = nil
         activePublicExposure = nil
         activeDriveChallenge = nil
-        workloadProgress = nil
         activeTakeoverOriginSession = nil
         isActiveRunExternalTakeover = false
         runStartedAt = Date()
         billingStartedAt = nil
         watchdogDeadlineAt = nil
         lastSavedToDriveAt = nil
-        liveElapsedSeconds = 0
-        liveBilledCostCU = 0.0
+        telemetry.resetForNewRun()
 
         sendUXEvent(.closePopover)
-        sendUXEvent(.asyncWorkStarted)
         let effects = pipelineMachine.transition(.startNewRun)
         applyPipelineEffects(effects)
     }
@@ -1031,8 +1089,8 @@ public final class ComputeViewModel {
         HimalayaHaptics.tap()
         activePipelineTask?.cancel()
         stopDriveCountdown()
-        if driveConsentMachine.isInFlight {
-            let driveCancelEffects = driveConsentMachine.transition(.cancel)
+        if _driveConsentMachine.isInFlight {
+            let driveCancelEffects = transitionDriveConsent(.cancel)
             applyDriveConsentEffects(driveCancelEffects)
         }
         let effects = pipelineMachine.transition(.requestCancel)
@@ -1048,7 +1106,7 @@ public final class ComputeViewModel {
         dismissActiveSheet()
         guard pipelineMachine.isRunning else { return }
         HimalayaHaptics.tap()
-        let saveToDrive = draftConfig.effectiveSaveBeforeShutdown && driveConsentMachine.state == .mounted
+        let saveToDrive = draftConfig.effectiveSaveBeforeShutdown && _driveConsentMachine.state == .mounted
         let effects = pipelineMachine.transition(.requestWindDown(reason: reason, saveToDrive: saveToDrive))
         applyPipelineEffects(effects)
     }
@@ -1061,7 +1119,6 @@ public final class ComputeViewModel {
         lastErrorDetails = nil
         isActiveRunExternalTakeover = false
         stopMeterTimer()
-        sendUXEvent(.asyncWorkFinished)
     }
 
     private func clearActiveAllocationTelemetry() {
@@ -1147,17 +1204,17 @@ public final class ComputeViewModel {
     }
 
     public func confirmDriveConsentAuthorized() {
-        let effects = driveConsentMachine.transition(.userConfirmedConsent)
+        let effects = transitionDriveConsent(.userConfirmedConsent)
         applyDriveConsentEffects(effects)
     }
 
     public func renewDriveConsentLink() {
-        let effects = driveConsentMachine.transition(.renewAuthLink)
+        let effects = transitionDriveConsent(.renewAuthLink)
         applyDriveConsentEffects(effects)
     }
 
     public func skipDriveConsentAndContinue() {
-        let effects = driveConsentMachine.transition(.skipDrive)
+        let effects = transitionDriveConsent(.skipDrive)
         applyDriveConsentEffects(effects)
     }
 
@@ -1866,8 +1923,6 @@ public final class ComputeViewModel {
         popoverTimerTask = nil
         balanceHoverTimerTask?.cancel()
         balanceHoverTimerTask = nil
-        spinnerTimerTask?.cancel()
-        spinnerTimerTask = nil
         hitstopTimerTask?.cancel()
         hitstopTimerTask = nil
         receiptTimerTask?.cancel()
@@ -1886,6 +1941,11 @@ public final class ComputeViewModel {
         configSheetActionTask = nil
         proxyRefreshTask?.cancel()
         proxyRefreshTask = nil
+        manualUsageRefreshTask?.cancel()
+        manualUsageRefreshTask = nil
+        if usageRefreshPhase != .idle {
+            usageRefreshPhase = .idle
+        }
         activeBootstrapTask?.cancel()
         activeBootstrapTask = nil
         orphanBulkTimer?.cancel()
@@ -1938,9 +1998,9 @@ public final class ComputeViewModel {
             case .startDriveMount(let runID, let endpoint):
                 _ = endpoint
                 _ = runID
-                let driveEffects = driveConsentMachine.transition(.reset)
+                let driveEffects = transitionDriveConsent(.reset)
                 applyDriveConsentEffects(driveEffects)
-                let startEffects = driveConsentMachine.transition(.startConsent)
+                let startEffects = transitionDriveConsent(.startConsent)
                 applyDriveConsentEffects(startEffects)
 
             case .startBootstrapWorkload(let runID, let endpoint):
@@ -1970,7 +2030,6 @@ public final class ComputeViewModel {
                 }
 
             case .scheduleReadyConfirmationHitstop(let runID):
-                sendUXEvent(.asyncWorkFinished)
                 startMeterTimer()
                 HimalayaHaptics.success()
                 handleLLMReadyCodingAgents(runID: runID)
@@ -1997,7 +2056,6 @@ public final class ComputeViewModel {
             case .abortPreBillingLaunch(let runID):
                 activePipelineTask?.cancel()
                 clearActiveAllocationTelemetry()
-                sendUXEvent(.asyncWorkFinished)
                 footerNotice = .cancelledNoCharge
                 let next = pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
                 applyPipelineEffects(next)
@@ -2012,9 +2070,8 @@ public final class ComputeViewModel {
 
             case .restoreExternalSessionAfterDetach(let endpoint, let origin, let costCU):
                 _ = costCU
-                sendUXEvent(.asyncWorkFinished)
                 if pipelineMachine.state == .idle {
-                    liveBilledCostCU = 0.0
+                    telemetry.liveBilledCostCU = 0.0
                     footerNotice = .cancelledReattachDetached
                     clearActiveAllocationTelemetry()
                 }
@@ -2039,7 +2096,6 @@ public final class ComputeViewModel {
 
             case .scheduleReceiptHitstop(let durationMs):
                 stopMeterTimer()
-                sendUXEvent(.asyncWorkFinished)
                 sendUXEvent(.triggerReceiptHold)
                 HimalayaHaptics.success()
                 receiptTimerTask?.cancel()
@@ -2053,7 +2109,6 @@ public final class ComputeViewModel {
 
             case .recordSessionLost(let endpoint, let reason, let costCU):
                 stopMeterTimer()
-                sendUXEvent(.asyncWorkFinished)
                 recordHistory(outcome: .sessionLost, costCU: costCU)
                 clearActiveAllocationTelemetry()
                 lastErrorDetails = "endpoint=\(endpoint), reason=\(reason.rawValue)"
@@ -2077,7 +2132,6 @@ public final class ComputeViewModel {
             if verdict.isBlocked {
                 let next = self.pipelineMachine.transition(.preflightFailed(runID: runID))
                 self.applyPipelineEffects(next)
-                self.sendUXEvent(.asyncWorkFinished)
                 return
             }
             let next = self.pipelineMachine.transition(.preflightPassed(runID: runID))
@@ -2088,7 +2142,6 @@ public final class ComputeViewModel {
     private func executeAllocateSession(runID: UInt64, attempt: Int) {
         guard let accountID = activeAccount?.id else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-            sendUXEvent(.asyncWorkFinished)
             applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
             return
         }
@@ -2112,7 +2165,12 @@ public final class ComputeViewModel {
                 // Always feed allocationSucceeded so anti-orphan-billing releases late endpoints even if runID changed
                 if self.pipelineMachine.activeRunID != runID {
                     let next = self.pipelineMachine.transition(
-                        .allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false)
+                        .allocationSucceeded(
+                            runID: runID,
+                            endpoint: result.endpoint,
+                            requiresDriveMount: false,
+                            deferDriveMountAfterBootstrap: false
+                        )
                     )
                     self.applyPipelineEffects(next)
                     return
@@ -2134,7 +2192,8 @@ public final class ComputeViewModel {
                     .allocationSucceeded(
                         runID: runID,
                         endpoint: result.endpoint,
-                        requiresDriveMount: self.draftConfig.mountDrive
+                        requiresDriveMount: self.draftConfig.mountDrive,
+                        deferDriveMountAfterBootstrap: self.draftConfig.recipe != .comfyui
                     )
                 )
                 self.applyPipelineEffects(next)
@@ -2144,7 +2203,6 @@ public final class ComputeViewModel {
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 self.lastErrorDetails = self.localizedBackendError(error)
-                self.sendUXEvent(.asyncWorkFinished)
                 let next = self.pipelineMachine.transition(.allocationFailed(runID: runID))
                 self.applyPipelineEffects(next)
             }
@@ -2154,7 +2212,6 @@ public final class ComputeViewModel {
     private func executeReleaseAndRetryAllocate(runID: UInt64, rejectedEndpoint: String, nextAttempt: Int) {
         guard let accountID = activeAccount?.id else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-            sendUXEvent(.asyncWorkFinished)
             applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
             return
         }
@@ -2206,7 +2263,7 @@ public final class ComputeViewModel {
                     Task { @MainActor [weak self] in
                         guard let self, self.pipelineMachine.activeRunID == runID else { return }
                         self.lastProgressEmitUptimeNs = now
-                        self.workloadProgress = progress
+                        self.telemetry.workloadProgress = progress
                     }
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
@@ -2224,14 +2281,12 @@ public final class ComputeViewModel {
     private func executeReattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
         guard let accountID = activeAccount?.id else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-            sendUXEvent(.asyncWorkFinished)
             applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
             return
         }
         activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
         isActiveRunExternalTakeover = (origin == .externalTakeover)
         activeAllocationAccelerator = activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
-        sendUXEvent(.asyncWorkStarted)
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
@@ -2387,7 +2442,6 @@ public final class ComputeViewModel {
                         guard self.pipelineMachine.activeRunID == runID else { return }
                         if !stopResult.verifiedStopped {
                             self.clearActiveAllocationTelemetry()
-                            self.sendUXEvent(.asyncWorkFinished)
                             self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
                             let failNext = self.pipelineMachine.transition(
                                 .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
@@ -2398,7 +2452,6 @@ public final class ComputeViewModel {
                     } catch {
                         guard self.pipelineMachine.activeRunID == runID else { return }
                         self.clearActiveAllocationTelemetry()
-                        self.sendUXEvent(.asyncWorkFinished)
                         self.lastErrorDetails = self.localizedBackendError(error)
                         let failNext = self.pipelineMachine.transition(
                             .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
@@ -2411,7 +2464,6 @@ public final class ComputeViewModel {
             }
             guard self.pipelineMachine.activeRunID == runID else { return }
             self.clearActiveAllocationTelemetry()
-            self.sendUXEvent(.asyncWorkFinished)
             self.footerNotice = .cancelledNoCharge
             let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
             self.applyPipelineEffects(next)
@@ -2444,7 +2496,6 @@ public final class ComputeViewModel {
         let isCanceling: Bool = if case .canceling = pipelineMachine.state { true } else { false }
         guard let accountID = activeAccount?.id else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-            sendUXEvent(.asyncWorkFinished)
             let event: ColabPipelineMachine.Event = isCanceling
                 ? .cancelUnverified(runID: runID)
                 : .windDownUnverified(runID: runID)
@@ -2480,7 +2531,6 @@ public final class ComputeViewModel {
                     if isCanceling {
                         self.recordHistory(outcome: .cancelled, costCU: cost)
                         self.clearActiveAllocationTelemetry()
-                        self.sendUXEvent(.asyncWorkFinished)
                         // Billing truth: a remote GPU was already allocated & billed; NEVER display `.cancelledNoCharge`.
                         self.footerNotice = .none
                         let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
@@ -2506,7 +2556,6 @@ public final class ComputeViewModel {
                         await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
                     }
                     self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
-                    self.sendUXEvent(.asyncWorkFinished)
                     let event: ColabPipelineMachine.Event = isCanceling
                         ? .cancelUnverified(runID: runID)
                         : .windDownUnverified(runID: runID)
@@ -2518,7 +2567,6 @@ public final class ComputeViewModel {
                     await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
                 }
                 self.lastErrorDetails = self.localizedBackendError(error)
-                self.sendUXEvent(.asyncWorkFinished)
                 let event: ColabPipelineMachine.Event = isCanceling
                     ? .cancelUnverified(runID: runID)
                     : .windDownUnverified(runID: runID)
@@ -2547,7 +2595,6 @@ public final class ComputeViewModel {
                     applyTunnelEffects(lockEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
                     switch pipelineMachine.state {
                     case .reattaching:
-                        sendUXEvent(.asyncWorkFinished)
                         applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
                     case .recoveringTunnel:
                         applyPipelineEffects(
@@ -2556,7 +2603,6 @@ public final class ComputeViewModel {
                             )
                         )
                     default:
-                        sendUXEvent(.asyncWorkFinished)
                         applyPipelineEffects(pipelineMachine.transition(.exposeFailed(runID: runID)))
                     }
                     return
@@ -2613,11 +2659,9 @@ public final class ComputeViewModel {
                         let lockEffects = self.tunnelMachine.transition(.lockForShutdown)
                         self.applyTunnelEffects(lockEffects, pipelineRunID: runID, suppressReconnectSpawn: true)
                         if case .reattaching = self.pipelineMachine.state {
-                            self.sendUXEvent(.asyncWorkFinished)
                             let nextPipe = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false))
                             self.applyPipelineEffects(nextPipe)
                         } else {
-                            self.sendUXEvent(.asyncWorkFinished)
                             let nextPipe = self.pipelineMachine.transition(.exposeFailed(runID: runID))
                             self.applyPipelineEffects(nextPipe)
                         }
@@ -2703,6 +2747,54 @@ public final class ComputeViewModel {
 
     // MARK: - Drive Consent Effect Execution
 
+    private struct DriveConsentCoarsePhase: Equatable {
+        enum Tag: Equatable {
+            case idle
+            case waitingForAuthLink
+            case awaitingUserConsent
+            case linkExpired
+            case verifyingMount
+            case mounted
+            case skipped
+            case timedOut
+            case cancelled
+        }
+
+        let tag: Tag
+        let generation: UInt64
+
+        init(_ state: ColabDriveConsentMachine.State) {
+            self.generation = state.activeGeneration
+            switch state {
+            case .idle: self.tag = .idle
+            case .waitingForAuthLink: self.tag = .waitingForAuthLink
+            case .awaitingUserConsent: self.tag = .awaitingUserConsent
+            case .linkExpired: self.tag = .linkExpired
+            case .verifyingMount: self.tag = .verifyingMount
+            case .mounted: self.tag = .mounted
+            case .skipped: self.tag = .skipped
+            case .timedOut: self.tag = .timedOut
+            case .cancelled: self.tag = .cancelled
+            }
+        }
+    }
+
+    /// Transitions `_driveConsentMachine`, mirroring `remainingSeconds` into `telemetry.driveRemainingSeconds`
+    /// and ONLY bumping `driveConsentPhaseRevision` when the coarse phase or generation changes.
+    private func transitionDriveConsent(_ event: ColabDriveConsentMachine.Event) -> [ColabDriveConsentMachine.Effect] {
+        let beforePhase = DriveConsentCoarsePhase(_driveConsentMachine.state)
+        let effects = _driveConsentMachine.transition(event)
+        let afterPhase = DriveConsentCoarsePhase(_driveConsentMachine.state)
+        let nextRemaining = _driveConsentMachine.remainingSeconds
+        if telemetry.driveRemainingSeconds != nextRemaining {
+            telemetry.driveRemainingSeconds = nextRemaining
+        }
+        if beforePhase != afterPhase {
+            driveConsentPhaseRevision &+= 1
+        }
+        return effects
+    }
+
     private func applyDriveConsentEffects(_ effects: [ColabDriveConsentMachine.Effect]) {
         let runID = pipelineMachine.activeRunID
         for effect in effects {
@@ -2711,7 +2803,7 @@ public final class ComputeViewModel {
                 startDriveCountdown(generation: generation)
                 guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
                     lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-                    let next = driveConsentMachine.transition(.authLinkExpired(generation: generation))
+                    let next = transitionDriveConsent(.authLinkExpired(generation: generation))
                     applyDriveConsentEffects(next)
                     return
                 }
@@ -2723,14 +2815,14 @@ public final class ComputeViewModel {
                             accountID: accountID,
                             sessionName: sessionName
                         )
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
                         self.activeDriveChallenge = challenge
-                        let next = self.driveConsentMachine.transition(.authLinkReceived(generation: generation))
+                        let next = self.transitionDriveConsent(.authLinkReceived(generation: generation))
                         self.applyDriveConsentEffects(next)
                     } catch {
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
                         self.lastErrorDetails = self.localizedBackendError(error)
-                        let next = self.driveConsentMachine.transition(.authLinkExpired(generation: generation))
+                        let next = self.transitionDriveConsent(.authLinkExpired(generation: generation))
                         self.applyDriveConsentEffects(next)
                     }
                 }
@@ -2738,7 +2830,7 @@ public final class ComputeViewModel {
             case .verifyProcMountsFuseDrive(let generation):
                 guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
                     lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
-                    let next = driveConsentMachine.transition(
+                    let next = transitionDriveConsent(
                         .mountVerificationCompleted(
                             generation: generation,
                             hasFuseDriveInProcMounts: false,
@@ -2756,8 +2848,8 @@ public final class ComputeViewModel {
                             accountID: accountID,
                             sessionName: sessionName
                         )
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
-                        let next = self.driveConsentMachine.transition(
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
+                        let next = self.transitionDriveConsent(
                             .mountVerificationCompleted(
                                 generation: generation,
                                 hasFuseDriveInProcMounts: result.verifiedViaProcMounts,
@@ -2766,9 +2858,9 @@ public final class ComputeViewModel {
                         )
                         self.applyDriveConsentEffects(next)
                     } catch {
-                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self._driveConsentMachine.activeGeneration == generation else { return }
                         self.lastErrorDetails = self.localizedBackendError(error)
-                        let next = self.driveConsentMachine.transition(
+                        let next = self.transitionDriveConsent(
                             .mountVerificationCompleted(
                                 generation: generation,
                                 hasFuseDriveInProcMounts: false,
@@ -2823,9 +2915,9 @@ public final class ComputeViewModel {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled,
                       let self,
-                      self.driveConsentMachine.activeGeneration == generation
+                      self._driveConsentMachine.activeGeneration == generation
                 else { return }
-                let effects = self.driveConsentMachine.transition(
+                let effects = self.transitionDriveConsent(
                     .tickSecondForGeneration(generation: generation)
                 )
                 self.applyDriveConsentEffects(effects)
@@ -3015,17 +3107,6 @@ public final class ComputeViewModel {
                 balanceHoverTimerTask?.cancel()
                 balanceHoverTimerTask = nil
 
-            case .scheduleSpinnerReveal(let gen, let delayMs):
-                spinnerTimerTask?.cancel()
-                spinnerTimerTask = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(delayMs))
-                    guard !Task.isCancelled, let self else { return }
-                    self.sendUXEvent(.spinnerGateExpired(generation: gen))
-                }
-            case .cancelSpinnerTimer:
-                spinnerTimerTask?.cancel()
-                spinnerTimerTask = nil
-
             case .scheduleHitstopExpiry(let gen, let delayMs):
                 hitstopTimerTask?.cancel()
                 hitstopTimerTask = Task { [weak self] in
@@ -3053,8 +3134,8 @@ public final class ComputeViewModel {
                 let now = Date()
                 let started = self.billingStartedAt ?? self.runStartedAt ?? now
                 let elapsed = max(0, Int(now.timeIntervalSince(started)))
-                self.liveElapsedSeconds = elapsed
-                self.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
+                self.telemetry.liveElapsedSeconds = elapsed
+                self.telemetry.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
 
                 if let pub = self.activePublicExposure, now >= pub.expiresAt {
                     self.closeActivePublicExposure(expired: true)
@@ -3116,11 +3197,20 @@ public final class ComputeViewModel {
     }
 
     internal func setMeterTelemetryForTesting(elapsedSeconds: Int, billedCostCU: Double, deadline: Date? = nil) {
-        self.liveElapsedSeconds = elapsedSeconds
-        self.liveBilledCostCU = billedCostCU
+        self.telemetry.liveElapsedSeconds = elapsedSeconds
+        self.telemetry.liveBilledCostCU = billedCostCU
         if let deadline {
             self.watchdogDeadlineAt = deadline
         }
+    }
+
+    internal func setWorkloadProgressForTesting(_ progress: ComputeWorkloadProgress?) {
+        self.telemetry.workloadProgress = progress
+    }
+
+    internal func applyDriveConsentEventForTesting(_ event: ColabDriveConsentMachine.Event) {
+        let effects = transitionDriveConsent(event)
+        applyDriveConsentEffects(effects)
     }
 
     private func stopMeterTimer() {

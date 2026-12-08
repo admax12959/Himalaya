@@ -268,7 +268,33 @@ struct ColabCorePropertyTests {
         )
         #expect(badPort == .blocked(.invalidPort(.reservedByColab8080)))
 
-        // 7. Balance at or below floor blocked
+        // 7a. Unknown balance (lastKnownBalanceCU == nil) fails closed when balanceFloorCU > 0
+        var unknownBalanceAcct = activeAccount
+        unknownBalanceAcct.lastKnownBalanceCU = nil
+        let unknownBalance = ComputeLaunchGateEvaluator.evaluate(
+            ComputeGateInput(
+                config: validLLM, model: qwen, guards: guards, activeAccount: unknownBalanceAcct,
+                isNetworkOnline: true, isKeyringUnlocked: true, sshKeyStatus: .ed25519Ready, hasHFToken: true
+            )
+        )
+        #expect(unknownBalance == .blocked(.balanceUnknown(floorCU: 5.0)))
+
+        // 7b. Unknown balance is allowed ONLY when balanceFloorCU == 0 (floor guard explicitly disabled)
+        let zeroFloorGuards = ComputeGuardsConfig(maxRunMinutes: 120, balanceFloorCU: 0.0)
+        let unknownBalanceZeroFloor = ComputeLaunchGateEvaluator.evaluate(
+            ComputeGateInput(
+                config: validLLM, model: qwen, guards: zeroFloorGuards, activeAccount: unknownBalanceAcct,
+                isNetworkOnline: true, isKeyringUnlocked: true, sshKeyStatus: .ed25519Ready, hasHFToken: true
+            )
+        )
+        if case .ready(let rate, let runnable) = unknownBalanceZeroFloor {
+            #expect(rate == 11.8)
+            #expect(runnable == nil)
+        } else {
+            Issue.record("Expected ready with nil runnableSeconds when floorCU == 0, got \(unknownBalanceZeroFloor)")
+        }
+
+        // 7c. Balance at or below floor blocked
         var lowAcct = activeAccount
         lowAcct.lastKnownBalanceCU = 5.0
         let lowBalance = ComputeLaunchGateEvaluator.evaluate(
@@ -401,7 +427,7 @@ struct ColabCorePropertyTests {
         #expect(restartBanner.rowPhase(for: "m-s-prev-42") == .idle)
     }
 
-    @Test("specs/HimalayaMachines.tla contains active CombinedColabSpec with zero vacuous => TRUE tautologies")
+    @Test("specs/HimalayaMachines.tla contains active CombinedColabSpec with hardened transitions and zero vacuous => TRUE tautologies")
     func verifyTLAPlusCombinedColabSpecSync() throws {
         let tlaPath = repoRoot.appendingPathComponent("specs/HimalayaMachines.tla")
         let tla = try String(contentsOf: tlaPath, encoding: .utf8)
@@ -410,6 +436,15 @@ struct ColabCorePropertyTests {
         #expect(tla.contains("CombinedColabNext =="))
         #expect(tla.contains("CombinedColabSpec =="))
         #expect(tla.contains("CombinedColabSafetyInvariant =="))
+        #expect(tla.contains("colabPendingDriveMount"))
+        #expect(tla.contains("colabDriveAfterBootstrap"))
+        #expect(tla.contains("ColabAllocationExhaustedVRAM("))
+        #expect(tla.contains("ColabExposeProxyGuardBlocked("))
+        #expect(tla.contains("ColabExposeTunnelReconnectFailed("))
+        #expect(tla.contains("ColabReattachFailed404("))
+        #expect(tla.contains("ColabReattachProxyGuardBlocked("))
+        #expect(tla.contains("ColabCancelUnverified("))
+        #expect(tla.contains("ColabDriveSkipped =="))
     }
 
     // MARK: - 6. ColabPipelineMachine P0/P1/P2 Hardening Regressions
@@ -1029,5 +1064,71 @@ struct ColabCorePropertyTests {
         #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 38.0, accelerator: .a100) == 65_536)
         #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 37.9, accelerator: .l4) == 32_768)
         #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 19.9, accelerator: .t4) == 16_384)
+    }
+
+    @Test("ColabPipelineMachine supports ComfyUI Drive-first path and LLM/Notebook deferred-Drive-after-bootstrap path cleanly")
+    func verifyDualDriveMountPathsInPipelineMachine() {
+        // Path A (.comfyui): allocating -> mountingDrive(afterBootstrap: false) -> bootstrapping(pendingDriveMount: false) -> exposing -> ready
+        do {
+            var m = ColabPipelineMachine()
+            _ = m.transition(.startNewRun)
+            let rid = m.activeRunID
+            _ = m.transition(.preflightPassed(runID: rid))
+
+            let allocEffs = m.transition(
+                .allocationSucceeded(
+                    runID: rid,
+                    endpoint: "m-s-comfy",
+                    requiresDriveMount: true,
+                    deferDriveMountAfterBootstrap: false
+                )
+            )
+            #expect(m.state == .mountingDrive(runID: rid, endpoint: "m-s-comfy", afterBootstrap: false))
+            #expect(allocEffs == [.startDriveMount(runID: rid, endpoint: "m-s-comfy")])
+
+            let driveEffs = m.transition(.driveMountVerified(runID: rid))
+            #expect(m.state == .bootstrapping(runID: rid, endpoint: "m-s-comfy", pendingDriveMount: false))
+            #expect(driveEffs == [.startBootstrapWorkload(runID: rid, endpoint: "m-s-comfy")])
+
+            let bootEffs = m.transition(.bootstrapSucceeded(runID: rid))
+            #expect(m.state == .exposing(runID: rid, endpoint: "m-s-comfy"))
+            #expect(bootEffs == [.openTunnel(runID: rid, endpoint: "m-s-comfy")])
+
+            _ = m.transition(.exposeSucceeded(runID: rid))
+            #expect(m.state == .ready(runID: rid, endpoint: "m-s-comfy", readyConfirmationActive: true))
+        }
+
+        // Path B (.llm / .notebook): allocating -> bootstrapping(pendingDriveMount: true) -> mountingDrive(afterBootstrap: true) -> exposing -> ready
+        for skipDrive in [false, true] {
+            var m = ColabPipelineMachine()
+            _ = m.transition(.startNewRun)
+            let rid = m.activeRunID
+            _ = m.transition(.preflightPassed(runID: rid))
+
+            let allocEffs = m.transition(
+                .allocationSucceeded(
+                    runID: rid,
+                    endpoint: "m-s-llm",
+                    requiresDriveMount: true,
+                    deferDriveMountAfterBootstrap: true
+                )
+            )
+            #expect(m.state == .bootstrapping(runID: rid, endpoint: "m-s-llm", pendingDriveMount: true))
+            #expect(allocEffs == [.startBootstrapWorkload(runID: rid, endpoint: "m-s-llm")])
+
+            let bootEffs = m.transition(.bootstrapSucceeded(runID: rid))
+            #expect(m.state == .mountingDrive(runID: rid, endpoint: "m-s-llm", afterBootstrap: true))
+            #expect(bootEffs == [.startDriveMount(runID: rid, endpoint: "m-s-llm")])
+
+            let driveEvent: ColabPipelineMachine.Event = skipDrive
+                ? .driveMountSkipped(runID: rid)
+                : .driveMountVerified(runID: rid)
+            let driveEffs = m.transition(driveEvent)
+            #expect(m.state == .exposing(runID: rid, endpoint: "m-s-llm"))
+            #expect(driveEffs == [.openTunnel(runID: rid, endpoint: "m-s-llm")])
+
+            _ = m.transition(.exposeSucceeded(runID: rid))
+            #expect(m.state == .ready(runID: rid, endpoint: "m-s-llm", readyConfirmationActive: true))
+        }
     }
 }

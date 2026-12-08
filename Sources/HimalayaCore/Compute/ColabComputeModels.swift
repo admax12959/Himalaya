@@ -1151,6 +1151,7 @@ public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
     case sshKeyUnsupported(ComputeSSHKeyStatus)
     case missingHFToken(modelName: String)
     case invalidPort(ComputePortValidationError)
+    case balanceUnknown(floorCU: Double)
     case balanceBelowFloor(balanceCU: Double, floorCU: Double)
     case insufficientVRAM(
         requiredGB: Double,
@@ -1320,6 +1321,9 @@ public enum ComputeLaunchGateEvaluator {
             if balance <= floorCU {
                 return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: floorCU))
             }
+        } else if floorCU > 0.0 {
+            // Fail-closed: when balance floor protection is enabled, an unsynced/unknown balance MUST block launch.
+            return .blocked(.balanceUnknown(floorCU: floorCU))
         }
 
         let estimate = ComputeVRAMEstimator.estimate(config: input.config, model: matchingModel)
