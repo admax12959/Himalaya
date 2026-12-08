@@ -1810,6 +1810,8 @@ public protocol ComputeBackendService: Sendable {
     // Google Drive Consent & Verification
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
+    /// Cancels and cleans up any pending background Drive mount helper for `(accountID, sessionName)`.
+    func cancelPendingDriveMount(accountID: String, sessionName: String) async
 
     // Remote Workload Bootstrap & Watchdog
     func bootstrapWorkload(
@@ -1842,14 +1844,19 @@ public protocol ComputeBackendService: Sendable {
     ) async throws -> ComputePublicExposureHandle
     func closeCloudflareExposure(accountID: String, sessionName: String) async
 
+    /// Terminates ONLY local SSH tunnels and local auxiliary subprocesses (Drive/OAuth helpers).
+    /// NEVER stops remote billable Colab VMs.
+    func shutdownLocalSubprocessesOnly() async
+
     // App-Private Secrets & Local SSH Keys
     func loadSecretMetadata() async throws -> [ComputeSecretMetadata]
     func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata
     func removeSecret(kind: ComputeSecretKind) async throws
     func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus
 
-    // Hugging Face Metadata & Toolchain Self-Checks
+    // Hugging Face Metadata, Live GGUF Search & Toolchain Self-Checks
     func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata
+    func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem]
     func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport
     func runCheckItem(
         _ item: ComputeCheckItemID,

@@ -308,7 +308,6 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         return String(sub)
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         // Anti-orphan-billing guard: if ANY `.allocationSucceeded` lands when the machine is NOT
         // currently in a matching `.allocating(runID, _)` state (whether stale runID OR duplicate

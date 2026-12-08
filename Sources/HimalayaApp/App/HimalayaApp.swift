@@ -15,6 +15,14 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         case poweringOff
     }
 
+    private enum TerminationShutdownPhase {
+        case idle
+        case inProgress
+        case completed
+    }
+
+    private static let terminationShutdownBudgetMs: Int = 2_500
+
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
     private weak var proxySentinelViewModel: ProxySentinelViewModel?
@@ -24,6 +32,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
     private var terminationPowerState: AppTerminationPowerState = .normal
+    private var terminationShutdownPhase: TerminationShutdownPhase = .idle
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -63,13 +72,53 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         )
     }
 
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let computeVM = computeViewModel else {
+            return .terminateNow
+        }
+        switch terminationShutdownPhase {
+        case .completed:
+            return .terminateNow
+        case .inProgress:
+            return .terminateLater
+        case .idle:
+            terminationShutdownPhase = .inProgress
+            let budgetMs = Self.terminationShutdownBudgetMs
+
+            let timeoutTask = Task { @MainActor [weak self, weak sender] in
+                try? await Task.sleep(for: .milliseconds(budgetMs))
+                guard !Task.isCancelled, let self, self.terminationShutdownPhase == .inProgress else { return }
+                AppLogCenter.shared.warning(
+                    category: .app,
+                    source: "HimalayaApp",
+                    "Compute local shutdown exceeded \(budgetMs)ms termination budget; proceeding with app exit"
+                )
+                self.terminationShutdownPhase = .completed
+                sender?.reply(toApplicationShouldTerminate: true)
+            }
+
+            Task { @MainActor [weak self, weak sender] in
+                await computeVM.shutdownLocalSubprocessesOnAppTerminate()
+                timeoutTask.cancel()
+                guard let self, self.terminationShutdownPhase == .inProgress else { return }
+                self.terminationShutdownPhase = .completed
+                sender?.reply(toApplicationShouldTerminate: true)
+            }
+
+            return .terminateLater
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         let isPoweringOff = (terminationPowerState == .poweringOff)
         // Only cancels pending Himalaya diagnostics/installer/sentinel tasks and local compute tunnels;
         // NEVER terminates user's original Antigravity.app or remote billing Colab VMs.
         proxySentinelViewModel?.shutdown()
         antigravityViewModel?.handleApplicationWillTerminate()
-        computeViewModel?.handleApplicationWillTerminate()
+        if terminationShutdownPhase == .idle {
+            terminationShutdownPhase = .completed
+            computeViewModel?.handleApplicationWillTerminate()
+        }
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
             category: .app,
@@ -327,12 +376,13 @@ public struct HimalayaDesktopApp: App {
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
         }
-        proxyVM.onConfigChanged = { [weak proxyVM, weak agVM, weak sentinelVM] in
+        proxyVM.onConfigChanged = { [weak proxyVM, weak agVM, weak sentinelVM, weak computeVM] in
             if let latestConfig = proxyVM?.config {
                 proxyConfigMirror.withLock { $0 = latestConfig }
             }
             agVM?.handleProxyConfigChanged()
             sentinelVM?.handleProxyConfigChanged()
+            computeVM?.handleProxyConfigChanged()
         }
         self.computeProxyConfigMirror = proxyConfigMirror
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
@@ -399,7 +449,7 @@ public struct HimalayaDesktopApp: App {
                     let bootstrappedConfig = proxyHubViewModel.config
                     computeProxyConfigMirror.withLock { $0 = bootstrappedConfig }
                     Task {
-                        await computeViewModel.bootstrapIfNeeded()
+                        await computeViewModel.syncAfterProxyBootstrap()
                     }
                     await proxySentinelViewModel.bootstrap()
                     await antigravityViewModel.bootstrap()

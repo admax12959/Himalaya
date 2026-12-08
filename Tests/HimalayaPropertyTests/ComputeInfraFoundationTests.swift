@@ -322,10 +322,10 @@ struct ComputeInfraFoundationTests {
         let stateURL = try paths.computeAccountStateFileURL(accountID: "acct_01-primary")
         #expect(stateURL.lastPathComponent == "colab-state.json")
 
-        #expect(throws: AtomicFileStoreError.self) {
+        #expect(throws: AppSupportPathsError.self) {
             _ = try paths.computeAccountDirectoryURL(accountID: "../escape")
         }
-        #expect(throws: AtomicFileStoreError.self) {
+        #expect(throws: AppSupportPathsError.self) {
             _ = try paths.computeAccountDirectoryURL(accountID: "a/b")
         }
 

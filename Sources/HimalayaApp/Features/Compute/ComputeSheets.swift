@@ -179,6 +179,7 @@ struct ComputeSecretEditorSheet: View {
             ? URL(string: "https://huggingface.co/settings/tokens")
             : URL(string: "https://one.dash.cloudflare.com/")
         let trimmed = tokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
 
         HimalayaSheetChrome(
             title: title,
@@ -187,13 +188,14 @@ struct ComputeSecretEditorSheet: View {
             size: .standard,
             cancelTitle: l10n.cancel,
             closeHelpText: l10n.close,
-            onClose: { viewModel.activeSheet = nil },
+            onClose: { viewModel.dismissActiveSheet() },
             leadingFooter: { EmptyView() },
             primaryFooter: {
                 HimalayaPrimaryButton(
                     l10n.save,
                     systemImage: "checkmark",
-                    isDisabled: trimmed.isEmpty
+                    isLoading: isSubmitting,
+                    isDisabled: trimmed.isEmpty || isSubmitting
                 ) {
                     viewModel.saveSecret(kind: kind, value: trimmed)
                 }
@@ -216,11 +218,22 @@ struct ComputeSecretEditorSheet: View {
                     .font(.system(size: 12.5, design: .monospaced))
                     .himalayaInputChrome()
                     .accessibilityLabel(title)
+                    .disabled(isSubmitting)
                     .onSubmit {
-                        if !trimmed.isEmpty {
+                        if !trimmed.isEmpty && !isSubmitting {
                             viewModel.saveSecret(kind: kind, value: trimmed)
                         }
                     }
+
+                if case .failed(let summary, let details) = viewModel.configSheetActionPhase {
+                    HimalayaErrorCardView(
+                        summary: summary,
+                        details: details,
+                        showDetailsLabel: l10n.showDetails,
+                        hideDetailsLabel: l10n.hideDetails,
+                        copyHelpText: l10n.copyError
+                    )
+                }
 
                 Text(l10n.computeConfigKeysHelp)
                     .font(.system(size: 11.5))
@@ -332,6 +345,7 @@ struct ComputeSwitchAccountSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
 
         HimalayaSheetChrome(
             title: l10n.computeSwitchAccountAction,
@@ -340,18 +354,34 @@ struct ComputeSwitchAccountSheet: View {
             size: .standard,
             cancelTitle: l10n.cancel,
             closeHelpText: l10n.close,
-            onClose: { viewModel.activeSheet = nil },
+            onClose: { viewModel.dismissActiveSheet() },
             leadingFooter: { EmptyView() },
             primaryFooter: {
-                HimalayaPrimaryButton(l10n.computeSwitchAccountAction) {
+                HimalayaPrimaryButton(
+                    l10n.computeSwitchAccountAction,
+                    isLoading: isSubmitting,
+                    isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy
+                ) {
                     viewModel.confirmSwitchAccount(account)
                 }
                 .keyboardShortcut(.defaultAction)
             }
         ) {
-            Text(account.email)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            VStack(alignment: .leading, spacing: 12) {
+                Text(account.email)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                if case .failed(let summary, let details) = viewModel.configSheetActionPhase {
+                    HimalayaErrorCardView(
+                        summary: summary,
+                        details: details,
+                        showDetailsLabel: l10n.showDetails,
+                        hideDetailsLabel: l10n.hideDetails,
+                        copyHelpText: l10n.copyError
+                    )
+                }
+            }
         }
     }
 }
@@ -365,6 +395,7 @@ struct ComputeRemoveAccountSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
 
         HimalayaSheetChrome(
             title: l10n.computeRemoveAction,
@@ -373,25 +404,42 @@ struct ComputeRemoveAccountSheet: View {
             size: .standard,
             cancelTitle: l10n.cancel,
             closeHelpText: l10n.close,
-            onClose: { viewModel.activeSheet = nil },
-            leadingFooter: { removeAccountDestructiveFooterButton },
+            onClose: { viewModel.dismissActiveSheet() },
+            leadingFooter: { removeAccountDestructiveFooterButton(isSubmitting: isSubmitting) },
             primaryFooter: { cancelRemovePrimaryFooterButton }
         ) {
-            Text(account.email)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            VStack(alignment: .leading, spacing: 12) {
+                Text(account.email)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                if case .failed(let summary, let details) = viewModel.configSheetActionPhase {
+                    HimalayaErrorCardView(
+                        summary: summary,
+                        details: details,
+                        showDetailsLabel: l10n.showDetails,
+                        hideDetailsLabel: l10n.hideDetails,
+                        copyHelpText: l10n.copyError
+                    )
+                }
+            }
         }
     }
 
     private var cancelRemovePrimaryFooterButton: some View {
         HimalayaPrimaryButton(l10n.cancel) {
-            viewModel.activeSheet = nil
+            viewModel.dismissActiveSheet()
         }
         .keyboardShortcut(.defaultAction)
     }
 
-    private var removeAccountDestructiveFooterButton: some View {
-        HimalayaDestructiveButton(l10n.computeConfirmRemoveAction, prominence: .solid) {
+    private func removeAccountDestructiveFooterButton(isSubmitting: Bool) -> some View {
+        HimalayaDestructiveButton(
+            l10n.computeConfirmRemoveAction,
+            prominence: .solid,
+            isLoading: isSubmitting,
+            isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy
+        ) {
             viewModel.confirmRemoveAccount(account)
         }
     }

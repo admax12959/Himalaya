@@ -798,7 +798,7 @@ struct ComputeStageCardView: View {
                 }
             case .missingHFToken:
                 HimalayaSecondaryButton(l10n.computeFixAddToken) {
-                    viewModel.activeSheet = .secretEditor(.huggingFace)
+                    viewModel.presentSheet(.secretEditor(.huggingFace))
                 }
             case .invalidPort:
                 HimalayaSecondaryButton(l10n.computePopPortTitle) {
@@ -808,7 +808,7 @@ struct ComputeStageCardView: View {
                 HimalayaSecondaryButton(l10n.computeFixOpenConfig) {
                     viewModel.openConfigCenter(pane: .costGuards)
                 }
-            case .insufficientVRAM(_, _, let suggestedQuant, let canLock80GB, let canUpgradeToA100):
+            case .insufficientVRAM(_, _, let suggestedQuant, let canLock80GB, _):
                 if let quant = suggestedQuant {
                     HimalayaSecondaryButton(l10n.computeFixSwitchQuant(quant.rawValue)) {
                         viewModel.selectQuantization(quant)
@@ -818,10 +818,21 @@ struct ComputeStageCardView: View {
                     HimalayaSecondaryButton(l10n.computeFixLock80GB) {
                         viewModel.setRequire80GB(true)
                     }
-                } else if canUpgradeToA100 {
-                    HimalayaSecondaryButton(l10n.computeFixUpgradeA100) {
-                        viewModel.selectAccelerator(.a100)
-                        viewModel.setRequire80GB(true)
+                } else if let targetGPU = reason.recommendedUpgradeAccelerator {
+                    switch targetGPU {
+                    case .a100:
+                        HimalayaSecondaryButton(l10n.computeFixUpgradeA100) {
+                            viewModel.selectAccelerator(.a100)
+                            viewModel.setRequire80GB(true)
+                        }
+                    case .g4:
+                        HimalayaSecondaryButton(l10n.computeFixUpgradeG4) {
+                            viewModel.selectAccelerator(.g4)
+                        }
+                    default:
+                        HimalayaSecondaryButton(l10n.computeFixUpgradeGPU(targetGPU.cliFlagValue)) {
+                            viewModel.selectAccelerator(targetGPU)
+                        }
                     }
                 }
             }
@@ -836,7 +847,9 @@ struct ComputeStageCardView: View {
         }
         let healthText = isRecoveringAttempt.map { l10n.computeHealthReconnecting(attempt: $0) } ?? l10n.computeHealthHealthy
         let healthDot = isRecoveringAttempt != nil ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusGreen(isDark)
-        let stopLabel = viewModel.draftConfig.effectiveSaveBeforeShutdown ? l10n.computeStopAndSave : l10n.computeStopDirectButton
+        let stopLabel = (viewModel.draftConfig.effectiveSaveBeforeShutdown && viewModel.driveConsentMachine.state == .mounted)
+            ? l10n.computeStopAndSave
+            : l10n.computeStopDirectButton
 
         let healthActive = isHealthHovered || isHealthPopoverActive
         let healthShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
@@ -1431,9 +1444,15 @@ struct ComputeVRAMSpectrumView: View {
 
     @State private var barWidth: CGFloat = 0
 
-    private struct SpectrumSegment: Identifiable {
+    private struct SpectrumSegment: Identifiable, Sendable {
         let id: String
         let ratio: Double
+        let color: Color
+    }
+
+    private struct ResolvedSpectrumSegment: Identifiable, Sendable {
+        let id: String
+        let width: CGFloat
         let color: Color
     }
 
@@ -1466,6 +1485,9 @@ struct ComputeVRAMSpectrumView: View {
             case .estimated(let breakdown):
                 let segments = normalizedSegments(for: breakdown, isDark: isDark)
                 let segmentWidths = resolvedSegmentWidths(segments: segments, totalTrackWidth: barWidth)
+                let resolvedSegments = zip(segments, segmentWidths).map { seg, width in
+                    ResolvedSpectrumSegment(id: seg.id, width: width, color: seg.color)
+                }
 
                 // Measure width exclusively on the fixed outer track so inner segments can never inflate layout.
                 barShape
@@ -1482,10 +1504,10 @@ struct ComputeVRAMSpectrumView: View {
                     }
                     .overlay(alignment: .leading) {
                         HStack(spacing: 2) {
-                            ForEach(Array(zip(segments, segmentWidths)), id: \.0.id) { segment, segWidth in
+                            ForEach(resolvedSegments) { @Sendable segment in
                                 barShape
                                     .fill(segment.color)
-                                    .frame(width: segWidth, height: 6)
+                                    .frame(width: segment.width, height: 6)
                             }
                         }
                         .frame(maxWidth: max(0, barWidth), alignment: .leading)

@@ -118,7 +118,6 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
         return next
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         case .startCheckAll(let hasCloudflareToken):
@@ -366,7 +365,6 @@ public struct OrphanInstancesBannerMachine: Sendable, Equatable, Hashable {
         return [.scheduleSettledDismiss(delayMs: Self.settledBannerHoldMs)]
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         case .accountSignedOut:
@@ -865,7 +863,6 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         // MARK: Width hysteresis (600pt ±7pt)

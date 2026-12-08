@@ -5249,6 +5249,9 @@ public struct L10n: Sendable, Equatable {
     public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to use any custom Hugging Face GGUF model.", zhHans: "未匹配内置模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车即可使用任意自定义 GGUF 模型。", zhHant: "未符合內建模型。直接輸入「組織/儲存庫名稱」（如 Qwen/Qwen3-32B-GGUF）並按 Enter 即可使用任意自訂 GGUF 模型。", ja: "一致する内蔵モデルがありません。org/repo（例: Qwen/Qwen3-32B-GGUF）を入力して Enter で任意の GGUF モデルを使用できます。", de: "Kein integrierter Treffer. Geben Sie org/repo (z. B. Qwen/Qwen3-32B-GGUF) ein und drücken Sie Enter für jedes GGUF-Modell.") }
     public var computePopModelSearchOnHF: String { t(en: "Browse GGUF Models on Hugging Face", zhHans: "去 Hugging Face 搜索 GGUF 模型", zhHant: "前往 Hugging Face 搜尋 GGUF 模型", ja: "Hugging Face で GGUF モデルを探す", de: "GGUF-Modelle auf Hugging Face suchen") }
     public var computePopModelCurrentCustom: String { t(en: "Custom Repo", zhHans: "自定义仓库", zhHant: "自訂儲存庫", ja: "カスタムリポジトリ", de: "Eigenes Repo") }
+    public var computePopModelLiveHFSectionTitle: String { t(en: "Hugging Face GGUF", zhHans: "Hugging Face 实时搜索", zhHant: "Hugging Face 即時搜尋", ja: "Hugging Face GGUF 検索", de: "Hugging Face GGUF") }
+    public var computePopModelSearchingHF: String { t(en: "Searching Hugging Face…", zhHans: "正在搜索 Hugging Face…", zhHant: "正在搜尋 Hugging Face…", ja: "Hugging Face を検索中…", de: "Durchsuche Hugging Face…") }
+    public var computePopModelHFSearchNoResults: String { t(en: "No matching GGUF repos found", zhHans: "未找到匹配的 GGUF 仓库", zhHant: "找不到符合的 GGUF 儲存庫", ja: "一致する GGUF リポジトリが見つかりません", de: "Keine passenden GGUF-Repos gefunden") }
     public var computePopQuantAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
     public var computePopRequiresTokenBadge: String { t(en: "Needs Token", zhHans: "需令牌", zhHant: "需權杖", ja: "要トークン", de: "Token nötig") }
     public var computePopCustomRepoApply: String { t(en: "Use Custom Repo", zhHans: "使用自定义仓库", zhHant: "使用自訂儲存庫", ja: "カスタムリポジトリを使用", de: "Benutzerdefiniertes Repo nutzen") }
@@ -5323,6 +5326,52 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeFixLock80GB: String { t(en: "Require 80 GB", zhHans: "锁定 80 GB", zhHant: "鎖定 80 GB", ja: "80 GB を指定", de: "80 GB erzwingen") }
     public var computeFixUpgradeA100: String { t(en: "Switch to A100", zhHans: "换 A100", zhHant: "換 A100", ja: "A100 に変更", de: "Auf A100 wechseln") }
+    public var computeFixUpgradeG4: String { t(en: "Switch to G4 (96 GB)", zhHans: "换 G4 (96 GB)", zhHant: "換 G4 (96 GB)", ja: "G4 (96 GB) に変更", de: "Auf G4 (96 GB) wechseln") }
+    public func computeFixUpgradeGPU(_ gpuName: String) -> String {
+        t(
+            en: "Switch to \(gpuName)",
+            zhHans: "换 \(gpuName)",
+            zhHant: "換 \(gpuName)",
+            ja: "\(gpuName) に変更",
+            de: "Auf \(gpuName) wechseln"
+        )
+    }
+    public func computeFormatRunnableDuration(hours: Int, minutes: Int) -> String {
+        if hours > 0 {
+            return t(
+                en: "\(hours)h \(minutes)m",
+                zhHans: "\(hours) 小时 \(minutes) 分",
+                zhHant: "\(hours) 小時 \(minutes) 分",
+                ja: "\(hours) 時間 \(minutes) 分",
+                de: "\(hours) Std. \(minutes) Min."
+            )
+        }
+        return t(
+            en: "\(minutes)m",
+            zhHans: "\(minutes) 分钟",
+            zhHant: "\(minutes) 分鐘",
+            ja: "\(minutes) 分",
+            de: "\(minutes) Min."
+        )
+    }
+    public var computeAccountSwitchBusyError: String {
+        t(
+            en: "Stop the active compute run before switching Google Colab accounts.",
+            zhHans: "当前有云算力任务正在运行或启动中，请先停止后再切换账号。",
+            zhHant: "目前有雲算力任務正在執行或啟動中，請先停止後再切換帳號。",
+            ja: "計算タスクが稼働または起動中です。停止してからアカウントを切り替えてください。",
+            de: "Bitte stoppen Sie den laufenden Rechenauftrag, bevor Sie das Konto wechseln."
+        )
+    }
+    public var computeAccountRemoveBusyError: String {
+        t(
+            en: "Stop the active compute run before removing a Google Colab account.",
+            zhHans: "当前有云算力任务正在运行或启动中，请先停止后再移除账号。",
+            zhHant: "目前有雲算力任務正在執行或啟動中，請先停止後再移除帳號。",
+            ja: "計算タスクが稼働または起動中です。停止してからアカウントを削除してください。",
+            de: "Bitte stoppen Sie den laufenden Rechenauftrag, bevor Sie das Konto entfernen."
+        )
+    }
 
     // Primary Stage Actions & Starting Progress
     public var computeStartRun: String { t(en: "Start Running", zhHans: "开始运行", zhHant: "開始執行", ja: "実行開始", de: "Starten") }
@@ -5577,12 +5626,8 @@ public struct L10n: Sendable, Equatable {
             return computeBlockCLIMissing
         case .cancelled:
             return computeCancelledNoCharge
-        case .backendFailure(let code):
-            let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedCode.isEmpty {
-                return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
-            }
-            return t(en: "Cloud compute backend returned an error (\(trimmedCode)). Open Run Logs for details.", zhHans: "云算力服务返回异常（错误码：\(trimmedCode)），请打开运行日志查看详情。", zhHant: "雲算力服務返回異常（錯誤碼：\(trimmedCode)），請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました（コード：\(trimmedCode)）。実行ログを確認してください。", de: "Backend-Fehler aufgetreten (Code: \(trimmedCode)). Details finden Sie in den Laufzeitprotokollen.")
+        case .backendFailure:
+            return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
         }
     }
 

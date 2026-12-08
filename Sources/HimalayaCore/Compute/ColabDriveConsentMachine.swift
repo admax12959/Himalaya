@@ -146,7 +146,6 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         switch (state, event) {
         case (_, .reset):

@@ -401,15 +401,38 @@ struct ColabPipelineE2ETests {
             at: fakeColab
         )
 
-        // Fake `ssh` that logs its exact hardened argv and holds open until FD-3/SIGTERM
+        // Fake `ssh` that logs its exact hardened argv, binds `-L 127.0.0.1:<port>:...`, and holds open until SIGTERM
         let fakeSSH = dir.appendingPathComponent("fake-ssh")
         try writeExecutable(
             """
-            #!/bin/sh
-            trap 'exit 0' TERM
-            printf '%s\\n' "$@" > "\(sshArgvLog.path)"
-            sleep 30 &
-            wait $!
+            #!\(py.path)
+            import signal, socket, sys, time
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            with open("\(sshArgvLog.path)", "w", encoding="utf-8") as fh:
+                for arg in sys.argv[1:]:
+                    fh.write(arg + "\\n")
+                fh.flush()
+            listen_sock = None
+            for i, arg in enumerate(sys.argv):
+                if arg == "-L" and i + 1 < len(sys.argv):
+                    parts = sys.argv[i + 1].split(":")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(("127.0.0.1", int(parts[1])))
+                        s.listen(4)
+                        listen_sock = s
+                        break
+            def _on_term(_sig, _frame):
+                if listen_sock is not None:
+                    try:
+                        listen_sock.close()
+                    except Exception:
+                        pass
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, _on_term)
+            while True:
+                time.sleep(0.05)
             """,
             at: fakeSSH
         )
@@ -446,7 +469,7 @@ struct ColabPipelineE2ETests {
             sshExecutableURL: fakeSSH,
             stopVerificationTimeout: .seconds(3),
             stopVerificationPollInterval: .milliseconds(50),
-            tunnelStartupGracePeriod: .milliseconds(300),
+            tunnelStartupGracePeriod: .seconds(4),
             logCenter: nil
         )
         let service = LiveComputeBackendService(
@@ -624,6 +647,13 @@ struct ColabPipelineE2ETests {
         )
 
         let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureComputeDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-ext","email":"ext@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
         let snapshot = ColabToolchainSnapshot(
             colabExecutableURL: fakeColab,
             cliPythonURL: py,
@@ -646,6 +676,11 @@ struct ColabPipelineE2ETests {
             homeDirectoryURL: fakeHome,
             logCenter: nil
         )
+
+        // Unregistered accountID MUST fail closed with .oauthAuthorizationRequired
+        await #expect(throws: ComputeBackendError.oauthAuthorizationRequired) {
+            _ = try await runner.adoptExternalSession(accountID: "acct-unregistered", endpoint: "m-s-browser-42")
+        }
 
         let syntheticName = try await runner.adoptExternalSession(accountID: "acct-ext", endpoint: "m-s-browser-42")
         #expect(syntheticName.hasPrefix(ColabCLIRunner.adoptedExternalSessionPrefix))

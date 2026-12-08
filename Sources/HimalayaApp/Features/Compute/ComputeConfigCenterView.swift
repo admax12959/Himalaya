@@ -38,6 +38,16 @@ struct ComputeConfigCenterView: View {
                         )
                     }
 
+                    if let inlineErr = viewModel.configCenterInlineError {
+                        HimalayaErrorCardView(
+                            summary: inlineErr.summary,
+                            details: inlineErr.details,
+                            showDetailsLabel: l10n.showDetails,
+                            hideDetailsLabel: l10n.hideDetails,
+                            copyHelpText: l10n.copyError
+                        )
+                    }
+
                     activePaneCard(isDark: isDark)
                 }
             } else {
@@ -75,6 +85,15 @@ struct ComputeConfigCenterView: View {
 
                     VStack(alignment: .leading, spacing: 16) {
                         readinessSummaryLine(isDark: isDark)
+                        if let inlineErr = viewModel.configCenterInlineError {
+                            HimalayaErrorCardView(
+                                summary: inlineErr.summary,
+                                details: inlineErr.details,
+                                showDetailsLabel: l10n.showDetails,
+                                hideDetailsLabel: l10n.hideDetails,
+                                copyHelpText: l10n.copyError
+                            )
+                        }
                         activePaneCard(isDark: isDark)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -85,12 +104,15 @@ struct ComputeConfigCenterView: View {
         return bodyContent
             .onChange(of: viewModel.selectedConfigPane) { _, _ in
                 if viewModel.secretRemovePhase != .idle {
-                    viewModel.secretRemovePhase = .idle
+                    viewModel.resetSecretRemovePhase()
+                }
+                if viewModel.configCenterInlineError != nil {
+                    viewModel.clearConfigCenterInlineError()
                 }
             }
             .onDisappear {
                 if viewModel.secretRemovePhase != .idle {
-                    viewModel.secretRemovePhase = .idle
+                    viewModel.resetSecretRemovePhase()
                 }
             }
     }
@@ -208,11 +230,12 @@ struct ComputeConfigCenterView: View {
                         viewModel.beginOAuthAccountFlow(reauthorizingAccountID: id)
                     }
                     let onSwitchAccount: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] acct in
-                        viewModel.activeSheet = .switchAccount(acct)
+                        viewModel.presentSheet(.switchAccount(acct))
                     }
                     let onRemoveAccount: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] acct in
-                        viewModel.activeSheet = .removeAccount(acct)
+                        viewModel.presentSheet(.removeAccount(acct))
                     }
+                    let isPipelineBusy = viewModel.pipelineMachine.isBusy
 
                     ForEach(accountModels) { @Sendable row in
                         ComputeAccountRow(
@@ -220,6 +243,7 @@ struct ComputeConfigCenterView: View {
                             showLeadingDivider: row.showLeadingDivider,
                             checkStatus: row.checkStatus,
                             isCompact: isCompact,
+                            isPipelineBusy: isPipelineBusy,
                             l10n: currentL10n,
                             isDark: isDark,
                             onReauth: { onReauthAccount(row.account.id) },
@@ -282,8 +306,8 @@ struct ComputeConfigCenterView: View {
                         }
                     }
                     HimalayaSecondaryButton(hfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
-                        viewModel.secretRemovePhase = .idle
-                        viewModel.activeSheet = .secretEditor(.huggingFace)
+                        viewModel.resetSecretRemovePhase()
+                        viewModel.presentSheet(.secretEditor(.huggingFace))
                     }
                     if hfMeta?.isPresent == true {
                         let confirming = viewModel.secretRemovePhase == .confirming(.huggingFace)
@@ -314,8 +338,8 @@ struct ComputeConfigCenterView: View {
                         }
                     }
                     HimalayaSecondaryButton(cfMeta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
-                        viewModel.secretRemovePhase = .idle
-                        viewModel.activeSheet = .secretEditor(.cloudflareTunnel)
+                        viewModel.resetSecretRemovePhase()
+                        viewModel.presentSheet(.secretEditor(.cloudflareTunnel))
                     }
                     if cfMeta?.isPresent == true {
                         let confirming = viewModel.secretRemovePhase == .confirming(.cloudflareTunnel)
@@ -824,6 +848,7 @@ private struct ComputeAccountRow: View {
     let showLeadingDivider: Bool
     let checkStatus: ComputeCheckStatus?
     let isCompact: Bool
+    let isPipelineBusy: Bool
     let l10n: L10n
     let isDark: Bool
     let onReauth: @MainActor @Sendable () -> Void
@@ -835,6 +860,7 @@ private struct ComputeAccountRow: View {
         showLeadingDivider: Bool,
         checkStatus: ComputeCheckStatus?,
         isCompact: Bool,
+        isPipelineBusy: Bool,
         l10n: L10n,
         isDark: Bool,
         onReauth: @escaping @MainActor @Sendable () -> Void,
@@ -845,6 +871,7 @@ private struct ComputeAccountRow: View {
         self.showLeadingDivider = showLeadingDivider
         self.checkStatus = checkStatus
         self.isCompact = isCompact
+        self.isPipelineBusy = isPipelineBusy
         self.l10n = l10n
         self.isDark = isDark
         self.onReauth = onReauth
@@ -882,12 +909,21 @@ private struct ComputeAccountRow: View {
                         }
 
                         if !account.isActive {
-                            HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
+                            HimalayaSecondaryButton(
+                                l10n.computeSwitchAccountAction,
+                                isDisabled: isPipelineBusy,
+                                action: onSwitch
+                            )
                         }
 
                         HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
 
-                        HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, action: onRemove)
+                        HimalayaDestructiveButton(
+                            l10n.computeRemoveAction,
+                            prominence: .subtle,
+                            isDisabled: isPipelineBusy,
+                            action: onRemove
+                        )
                     }
                 }
                 .padding(.horizontal, 4)
@@ -915,12 +951,21 @@ private struct ComputeAccountRow: View {
                     }
 
                     if !account.isActive {
-                        HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
+                        HimalayaSecondaryButton(
+                            l10n.computeSwitchAccountAction,
+                            isDisabled: isPipelineBusy,
+                            action: onSwitch
+                        )
                     }
 
                     HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
 
-                    HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, action: onRemove)
+                    HimalayaDestructiveButton(
+                        l10n.computeRemoveAction,
+                        prominence: .subtle,
+                        isDisabled: isPipelineBusy,
+                        action: onRemove
+                    )
                 }
                 .padding(.horizontal, 4)
                 .frame(minHeight: HimalayaControlHeight.rowMin)

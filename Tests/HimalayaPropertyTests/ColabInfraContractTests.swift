@@ -1330,7 +1330,7 @@ struct ColabInfraContractTests {
         #expect((meta.kvCacheGB ?? 0) > 0)
         #expect(capturedRoutes.withLock { $0.allSatisfy { $0 == .appProxy(proxyConfig, transport: .socks5) } })
 
-        // Missing config.json KV fields -> MUST degrade explicitly to nil (never guess)
+        // Missing config.json KV fields -> preserves valid parsed GGUF weights while degrading kvCacheGB explicitly to nil
         let incompleteClient = HuggingFaceCatalogClient(
             httpTransport: { request, _, _, _, _ in
                 if (request.url?.absoluteString ?? "").contains("/api/models/") {
@@ -1344,7 +1344,7 @@ struct ColabInfraContractTests {
             repoID: "org/partial-model",
             proxyConfig: proxyConfig
         )
-        #expect(degraded.weightsGBByQuant == nil)
+        #expect(degraded.weightsGBByQuant == [.q8_0: 10.0])
         #expect(degraded.kvCacheGB == nil)
 
         // Network error -> degrades explicitly to unknown without throwing or guessing

@@ -564,4 +564,368 @@ struct ComputeViewModelTests {
         #expect(detectedReconnect, "2s tunnel liveness patrol must detect dead local tunnel and initiate reconnect")
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
+
+    @Test("Config Center Check All executes all 6 checks concurrently via activeCheckTasks fan-out")
+    @MainActor
+    func configCheckAllRunsInParallelFanOut() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        await backend.setCheckItemDelayMs(90)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        let start = ContinuousClock.now
+        vm.startCheckAllConfigItems()
+        #expect(vm.preflightCheckMachine.inFlightItems.count == 6)
+
+        for _ in 0..<100 {
+            if !vm.preflightCheckMachine.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let elapsed = ContinuousClock.now - start
+
+        #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
+        #expect(elapsed < .milliseconds(420), "6 parallel 90ms checks must finish well below sequential 540ms (elapsed=\(elapsed))")
+    }
+
+    @Test("Unified app termination shuts down local tunnel, Cloudflare exposure, protocol subprocesses, and flushes persistence without stopping remote VM")
+    @MainActor
+    func unifiedTerminationCleansLocalSubprocessesAndFlushesPersistence() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-term-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        for _ in 0..<100 {
+            if vm.pipelineMachine.isRunning && vm.activePublicExposure != nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        let endpoint = try #require(vm.pipelineMachine.activeEndpoint)
+
+        // Mutate guardsConfig to create a debounced pending persistence write right before app quit
+        vm.guardsConfig.maxRunMinutes = 180
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+
+        #expect(vm.tunnelMachine.state == .lockedClosed)
+        #expect((await backend.recordedClosedTunnels()).contains(endpoint))
+        #expect(await backend.recordedClosedCloudflareCount() >= 1)
+        #expect(await backend.recordedShutdownLocalSubprocessesCount() == 1)
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty, "Termination must never stop remote VM")
+        #expect(FileManager.default.fileExists(atPath: paths.computeHistoryFileURL.path), "Termination must flush debounced persistence")
+    }
+
+    @Test("Switching or removing accounts is strictly rejected while pipelineMachine.isBusy")
+    @MainActor
+    func forbidsAccountSwitchAndRemoveWhilePipelineBusy() async throws {
+        let acct1 = ComputeAccountSummary(id: "acct-1", email: "one@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 80.0)
+        let acct2 = ComputeAccountSummary(id: "acct-2", email: "two@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 60.0)
+        let backend = PreviewComputeBackendService(accounts: [acct1, acct2], simulatedDelayMs: 1)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+        for _ in 0..<100 {
+            if vm.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isBusy)
+
+        vm.presentSheet(.switchAccount(acct2))
+        vm.confirmSwitchAccount(acct2)
+        #expect(vm.activeSheet == .switchAccount(acct2))
+        if case .failed(let summary, _) = vm.configSheetActionPhase {
+            #expect(!summary.isEmpty)
+        } else {
+            Issue.record("Expected failed phase when switching account while busy")
+        }
+        #expect(await backend.recordedSwitchAccountCallCount() == 0)
+
+        vm.presentSheet(.removeAccount(acct2))
+        vm.confirmRemoveAccount(acct2)
+        #expect(vm.activeSheet == .removeAccount(acct2))
+        if case .failed(let summary, _) = vm.configSheetActionPhase {
+            #expect(!summary.isEmpty)
+        } else {
+            Issue.record("Expected failed phase when removing account while busy")
+        }
+        #expect(await backend.recordedRemoveAccountCallCount() == 0)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Terminal transitions clear activeAllocationAccelerator and activeMeasuredVRAMGB; billed cancel never displays cancelledNoCharge")
+    @MainActor
+    func terminalCleanupAndBilledCancelTruth() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // 1. Billed cancel during `.mountingDrive` MUST NOT claim `.cancelledNoCharge`, MUST cancel pending drive mount, and MUST clear telemetry
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(true)
+        vm.setMountDrive(true)
+        vm.requestStartRun()
+
+        for _ in 0..<100 {
+            if case .mountingDrive = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.activeAllocationAccelerator == .a100)
+        #expect(vm.activeMeasuredVRAMGB == 80.0)
+
+        vm.requestCancelActiveRun()
+        for _ in 0..<100 {
+            if vm.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.footerNotice != .cancelledNoCharge, "Cancelling after GPU allocation MUST NOT display no-charge notice")
+        #expect(vm.activeAllocationAccelerator == nil, "Terminal cancel must clear activeAllocationAccelerator")
+        #expect(vm.activeMeasuredVRAMGB == nil, "Terminal cancel must clear activeMeasuredVRAMGB")
+        #expect(!(await backend.recordedCancelledDriveMounts()).isEmpty, "Cancelling during Drive mount must cancel pending drive helper")
+
+        // 2. Normal wind-down clears activeAllocationAccelerator & activeMeasuredVRAMGB
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+        for _ in 0..<100 {
+            if vm.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.activeAllocationAccelerator == .a100)
+        #expect(vm.activeMeasuredVRAMGB == 80.0)
+
+        vm.confirmWindDownStop(reason: .manualStop)
+        for _ in 0..<100 {
+            if case .receipt = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.activeAllocationAccelerator == nil, "Wind-down verified must clear activeAllocationAccelerator")
+        #expect(vm.activeMeasuredVRAMGB == nil, "Wind-down verified must clear activeMeasuredVRAMGB")
+        vm.resetFromTerminalState()
+        #expect(vm.activeAllocationAccelerator == nil)
+        #expect(vm.activeMeasuredVRAMGB == nil)
+    }
+
+    @Test("Skipping Drive cancels pending drive helper and preserves draftConfig.saveBeforeShutdown")
+    @MainActor
+    func skipDrivePreservesDraftPreferenceAndCancelsBackendHelper() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(true)
+        vm.setSaveBeforeShutdown(true)
+        vm.requestStartRun()
+
+        for _ in 0..<100 {
+            if case .mountingDrive = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        vm.skipDriveConsentAndContinue()
+
+        for _ in 0..<100 {
+            if vm.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.draftConfig.saveBeforeShutdown == true, "Skipping Drive for one run must not permanently mutate draftConfig.saveBeforeShutdown")
+        #expect(!(await backend.recordedCancelledDriveMounts()).isEmpty, "Skipping Drive must call backend.cancelPendingDriveMount")
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Live HF GGUF search enforces monotonic hfSearchGeneration anti-reordering")
+    @MainActor
+    func liveHFSearchRejectsStaleOutOfOrderResponses() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        await backend.setHFSearchDelayMs(120, forQuery: "qwen")
+        await backend.setHFSearchDelayMs(5, forQuery: "llama")
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.updateHFModelSearchQuery("qwen", debounceMs: 5)
+        try await Task.sleep(for: .milliseconds(15))
+        vm.updateHFModelSearchQuery("llama", debounceMs: 5)
+
+        // Wait past slow "qwen" response (120ms) to verify stale result never overwrites "llama"
+        try await Task.sleep(for: .milliseconds(180))
+
+        #expect(!vm.isSearchingHFModels)
+        #expect(vm.hfSearchError == nil)
+        #expect(!vm.hfSearchResults.isEmpty)
+        #expect(vm.hfSearchResults.allSatisfy { $0.repoID.localizedCaseInsensitiveContains("llama") })
+    }
+
+    @Test("Pessimistic Config Center sheets keep sheet open on failure with progressive disclosure code and close on success")
+    @MainActor
+    func pessimisticSecretSheetShowsErrorAndClosesOnlyOnSuccess() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        await backend.setSaveSecretError(.backendFailure(code: "secret_store_corrupt"))
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.presentSheet(.secretEditor(.huggingFace))
+        vm.saveSecret(kind: .huggingFace, value: "hf_new_token_value")
+
+        for _ in 0..<60 {
+            if case .failed = vm.configSheetActionPhase { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(vm.activeSheet == .secretEditor(.huggingFace), "Pessimistic sheet must remain open on save failure")
+        if case .failed(let summary, let details) = vm.configSheetActionPhase {
+            #expect(!summary.contains("secret_store_corrupt"), "Primary summary must stay human-readable without raw code")
+            #expect(details == "code=secret_store_corrupt", "Expandable details must retain raw error code")
+        } else {
+            Issue.record("Expected failed sheet phase, got \(vm.configSheetActionPhase)")
+        }
+
+        // Also confirm localizedBackendError preserves raw code for lastErrorDetails
+        let detailsStr = vm.localizedBackendError(ComputeBackendError.backendFailure(code: "E_TEST"))
+        #expect(detailsStr.contains("E_TEST"))
+
+        // Clear error -> saving succeeds and dismisses sheet cleanly
+        await backend.setSaveSecretError(nil)
+        vm.saveSecret(kind: .huggingFace, value: "hf_valid_token_9999")
+        for _ in 0..<60 {
+            if vm.activeSheet == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.activeSheet == nil)
+        #expect(vm.configSheetActionPhase == .idle)
+    }
+
+    @Test("Port draft validation never writes 0 on invalid input, secret remove confirms auto-expire, proxy change refreshes toolchain, and 5-language duration formats cleanly")
+    @MainActor
+    func portValidationSecretTimeoutProxyRefreshAndFiveLangDuration() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // Invalid port input must NOT overwrite draftConfig.localPort with 0, yet LaunchGate must still block
+        let originalPort = vm.draftConfig.localPort
+        vm.updatePortInputDraft("not-a-port")
+        vm.commitPortDraft()
+        #expect(vm.draftConfig.localPort == originalPort)
+        #expect(vm.portDraftValidationError == .outOfRange)
+        #expect(vm.launchGateVerdict == .blocked(.invalidPort(.outOfRange)))
+
+        // Valid port commits cleanly
+        vm.updatePortInputDraft("8123")
+        vm.commitPortDraft()
+        #expect(vm.draftConfig.localPort == 8123)
+        #expect(vm.portDraftValidationError == nil)
+
+        // Secret remove confirmation auto-resets after timeout
+        vm.handleRemoveSecretTap(kind: .huggingFace, confirmTimeoutMs: 40)
+        #expect(vm.secretRemovePhase == .confirming(.huggingFace))
+        try await Task.sleep(for: .milliseconds(90))
+        #expect(vm.secretRemovePhase == .idle)
+
+        // Proxy config change invalidates .proxy/.cliToolchain and triggers inspectToolchain refresh
+        let inspectBefore = await backend.recordedInspectToolchainCount()
+        vm.startCheckAllConfigItems()
+        for _ in 0..<80 {
+            if !vm.preflightCheckMachine.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.preflightCheckMachine.status(for: .proxy) == .passed)
+        vm.handleProxyConfigChanged()
+        #expect(vm.preflightCheckMachine.status(for: .proxy) == .unchecked)
+        #expect(vm.preflightCheckMachine.status(for: .cliToolchain) == .unchecked)
+        for _ in 0..<60 {
+            if await backend.recordedInspectToolchainCount() > inspectBefore { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await backend.recordedInspectToolchainCount() > inspectBefore)
+
+        // OAuth expiration during usage refresh marks account expired & invalidates .account
+        await backend.setFetchUsageError(.oauthAuthorizationRequired)
+        await vm.refreshUsageAndSessions(for: "preview-acct-1")
+        #expect(vm.preflightCheckMachine.status(for: .account) == .unchecked)
+
+        // 5-language runnable duration localization
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(5400, l10n: L10n(.en)) == "1h 30m")
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(5400, l10n: L10n(.zhHans)) == "1 小时 30 分")
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(5400, l10n: L10n(.zhHant)) == "1 小時 30 分")
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(5400, l10n: L10n(.ja)) == "1 時間 30 分")
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(5400, l10n: L10n(.de)) == "1 Std. 30 Min.")
+        #expect(ComputeViewModel.formatRunnableHoursMinutes(1200, l10n: L10n(.zhHant)) == "20 分鐘")
+    }
+
+    @Test("LiveComputeBackendService wraps ComputeSecretStoreError into ComputeBackendError and bridges searchHFModels to ComputeHFModelSearchItem")
+    func liveBackendWrapsSecretErrorsAndBridgesHFSearch() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-live-backend-w2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        try paths.ensureComputeDirectories()
+
+        // Write corrupt JSON into secrets.json so ComputeSecretStore throws ComputeSecretStoreError.corruptSecretsFile
+        try AtomicFileStore.writeAtomically(
+            Data("{corrupt-json".utf8),
+            to: paths.computeSecretsFileURL,
+            permissions: 0o600
+        )
+
+        let mockHF = HuggingFaceCatalogClient(
+            httpTransport: { request, _, _, _, _ in
+                let urlStr = request.url?.absoluteString ?? ""
+                #expect(urlStr.contains("search=Qwen"))
+                #expect(urlStr.contains("filter=gguf"))
+                let body = """
+                [
+                  {"id": "Qwen/Qwen3-32B-GGUF", "downloads": 42000, "likes": 320, "gated": false},
+                  {"id": "bartowski/Qwen2.5-14B-Instruct-GGUF", "downloads": 18000, "likes": 150, "gated": "auto"}
+                ]
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+        )
+
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            hfCatalogClient: mockHF
+        )
+
+        // Secret store errors MUST be wrapped into ComputeBackendError (never raw ComputeSecretStoreError)
+        await #expect(throws: ComputeBackendError.backendFailure(code: "secret_store_corrupt")) {
+            _ = try await service.loadSecretMetadata()
+        }
+        await #expect(throws: ComputeBackendError.backendFailure(code: "secret_store_corrupt")) {
+            _ = try await service.saveSecret(kind: .huggingFace, value: "hf_valid_token_9999")
+        }
+
+        // searchHFModels MUST bridge HuggingFaceCatalogClient.searchGGUFModels -> [ComputeHFModelSearchItem]
+        let items = try await service.searchHFModels(query: "Qwen", limit: 4)
+        #expect(items.count == 2)
+        #expect(items[0].repoID == "Qwen/Qwen3-32B-GGUF")
+        #expect(items[0].downloads == 42000)
+        #expect(items[0].isGated == false)
+        #expect(items[1].repoID == "bartowski/Qwen2.5-14B-Instruct-GGUF")
+        #expect(items[1].isGated == true)
+    }
 }

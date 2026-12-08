@@ -197,7 +197,6 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         // Explicit shutdown lock supersedes every state and cannot be bypassed.
         if case .lockForShutdown = event {
