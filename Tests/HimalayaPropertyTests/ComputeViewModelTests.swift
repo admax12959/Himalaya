@@ -1502,4 +1502,247 @@ struct ComputeViewModelTests {
         let persistedLog = try String(contentsOf: logPaths.appLogURL, encoding: .utf8)
         #expect(persistedLog.contains("Application terminating (powerOff=false)"))
     }
+
+    @Test("Guarded kernel heartbeat and ComfyUI artifact sync run while ready, handle proxyGuardBlockedAssign cleanly, pull final artifacts before stop, and persist config")
+    @MainActor
+    func kernelHeartbeatAndArtifactSyncLifecycle() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-sync-vm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        await backend.setSimulatedArtifactSyncResult(downloadedFiles: 2, downloadedBytes: 2_097_152)
+
+        let (vm, _) = makeFixture(backend: backend, enableIO: true, paths: paths)
+        vm.kernelHeartbeatInterval = .milliseconds(35)
+        vm.artifactSyncIntervalOverride = .milliseconds(45)
+        await vm.bootstrapIfNeeded()
+
+        // Configure ComfyUI without Drive so remote directory resolves to /content/ComfyUI/output
+        vm.selectedRecipe = .comfyui
+        vm.setMountDrive(false)
+        vm.artifactSyncConfig = ComputeArtifactSyncConfig(
+            enabled: true,
+            intervalSeconds: 180,
+            localBaseDirectoryPath: dir.appendingPathComponent("outputs", isDirectory: true).path
+        )
+        await vm.flushPersistenceForTesting()
+
+        // Launch and wait for .ready
+        vm.requestStartRun(confirmUnknownVRAM: true)
+        let readyDeadline = Date().addingTimeInterval(3.0)
+        while Date() < readyDeadline {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard case .ready = vm.pipelineMachine.state else {
+            Issue.record("Expected ComfyUI session to reach .ready, got \(vm.pipelineMachine.state)")
+            return
+        }
+
+        // Wait until both kernel heartbeat and artifact sync have executed at least once
+        let loopDeadline = Date().addingTimeInterval(2.0)
+        while Date() < loopDeadline {
+            let hbCount = await backend.recordedKernelHeartbeatCallCount()
+            let syncCount = await backend.recordedArtifactSyncCallCount()
+            if hbCount >= 1 && syncCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedKernelHeartbeatCallCount() >= 1)
+        #expect(await backend.recordedArtifactSyncCallCount() >= 1)
+        #expect(vm.kernelHeartbeatPhase.beatCount >= 1)
+        #expect(vm.sessionSyncedArtifactsCount >= 2)
+        let lastSyncReq = await backend.recordedLastArtifactSyncRequest()
+        #expect(lastSyncReq?.remoteDirectory == "/content/ComfyUI/output")
+
+        // Stopping performs a final best-effort artifact sync before releasing the VM
+        let countBeforeStop = await backend.recordedArtifactSyncCallCount()
+        vm.confirmWindDownStop(reason: .manualStop)
+        let stopDeadline = Date().addingTimeInterval(3.0)
+        while Date() < stopDeadline {
+            if case .receipt = vm.pipelineMachine.state { break }
+            if case .idle = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedArtifactSyncCallCount() > countBeforeStop)
+
+        // Verify persisted artifactSyncConfig survives cold restart
+        let (restartedVM, _) = makeFixture(backend: backend, enableIO: true, paths: paths)
+        await restartedVM.bootstrapIfNeeded()
+        #expect(restartedVM.artifactSyncConfig.enabled == true)
+        #expect(restartedVM.artifactSyncConfig.intervalSeconds == 180)
+        #expect(restartedVM.artifactSyncConfig.localBaseDirectoryPath == dir.appendingPathComponent("outputs", isDirectory: true).path)
+    }
+
+    @Test("Kernel heartbeat proxyGuardBlockedAssign transitions active session to .sessionLost without losing rescued artifact count, and LLM skips artifact sync")
+    @MainActor
+    func heartbeatGuardTransitionsSessionLostAndLLMSkipsArtifactSync() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        await backend.setSimulatedArtifactSyncResult(downloadedFiles: 3, downloadedBytes: 3_145_728)
+        let (vm, _) = makeFixture(backend: backend, enableIO: false)
+        vm.kernelHeartbeatInterval = .milliseconds(35)
+        vm.artifactSyncIntervalOverride = .milliseconds(25)
+        await vm.bootstrapIfNeeded()
+
+        // 1. LLM recipe runs kernel heartbeat but NEVER pulls artifacts
+        vm.selectedRecipe = .llm
+        vm.setMountDrive(false)
+        vm.requestStartRun(confirmUnknownVRAM: true)
+        let llmReadyDeadline = Date().addingTimeInterval(3.0)
+        while Date() < llmReadyDeadline {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let llmHbDeadline = Date().addingTimeInterval(1.5)
+        while Date() < llmHbDeadline {
+            if await backend.recordedKernelHeartbeatCallCount() >= 1 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedKernelHeartbeatCallCount() >= 1)
+        #expect(await backend.recordedArtifactSyncCallCount() == 0, "LLM inference must not trigger artifact sync")
+
+        // 2. Inject proxyGuardBlockedAssign on next heartbeat -> immediately enters .sessionLost
+        await backend.setKernelHeartbeatErrorQueue([.proxyGuardBlockedAssign])
+        let lostDeadline = Date().addingTimeInterval(2.0)
+        while Date() < lostDeadline {
+            if case .sessionLost = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard case .sessionLost(_, let reason, _) = vm.pipelineMachine.state else {
+            Issue.record("Expected .sessionLost after heartbeat proxyGuardBlockedAssign, got \(vm.pipelineMachine.state)")
+            return
+        }
+        #expect(reason == .proxyGuardBlockedAssign)
+
+        // Ensure heartbeat loop has terminated cleanly after sessionLost
+        let beatsAtLost = await backend.recordedKernelHeartbeatCallCount()
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(await backend.recordedKernelHeartbeatCallCount() == beatsAtLost)
+    }
+
+    @Test("Event-driven Config Center auto-checks on first entry and after secret mutations, stamps lastConfigCheckedAt, and Esc stops auto-retry directly to standby")
+    @MainActor
+    func eventDrivenConfigChecksAndAutoRetryEscapeToStandby() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // 1. Fail-closed before opening Config Center
+        #expect(vm.lastConfigCheckedAt == nil)
+        #expect(vm.preflightCheckMachine.readinessSummary == .incompleteUnchecked(uncheckedCount: 6))
+
+        // 2. First entry to Config Center auto-triggers verification and stamps lastConfigCheckedAt
+        vm.openConfigCenter(pane: .keysAndPublic)
+        let firstGen = vm.preflightCheckMachine.probeGeneration
+        #expect(firstGen >= 1)
+        for _ in 0..<100 {
+            if !vm.preflightCheckMachine.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
+        let checkedAtFirst = try #require(vm.lastConfigCheckedAt)
+
+        // 3. Re-entering when fresh & allReady does not thrash; stale (> 300s) or reset while in config center re-triggers
+        vm.returnToStageFromConfigCenter()
+        vm.openConfigCenter(pane: .costGuards)
+        #expect(vm.preflightCheckMachine.probeGeneration == firstGen)
+
+        vm.returnToStageFromConfigCenter()
+        vm.setLastConfigCheckedAtForTesting(Date().addingTimeInterval(-(ComputeViewModel.configCheckFreshnessSeconds + 5)))
+        vm.openConfigCenter(pane: .account)
+        let staleRecheckGen = vm.preflightCheckMachine.probeGeneration
+        #expect(staleRecheckGen > firstGen, "Stale check older than 300s must auto-recheck on openConfigCenter")
+        for _ in 0..<100 {
+            if !vm.preflightCheckMachine.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
+
+        // Resetting environment snapshot while user stays on Config Center must auto-recheck instead of stranding gray rings
+        await vm.refreshEnvironmentSnapshot()
+        let resetRecheckGen = vm.preflightCheckMachine.probeGeneration
+        #expect(resetRecheckGen > staleRecheckGen)
+        for _ in 0..<100 {
+            if !vm.preflightCheckMachine.isChecking { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
+
+        // 4. Saving a Cloudflare secret invalidates and auto-refreshes check state
+        vm.presentSheet(.secretEditor(.cloudflareTunnel))
+        vm.saveSecret(kind: .cloudflareTunnel, value: "cf_valid_token_test_12345")
+        for _ in 0..<100 {
+            if vm.activeSheet == nil && vm.preflightCheckMachine.probeGeneration > resetRecheckGen && !vm.preflightCheckMachine.isChecking {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.preflightCheckMachine.probeGeneration > resetRecheckGen)
+        #expect(vm.preflightCheckMachine.status(for: .cfToken) == .passed)
+        let checkedAtSecond = try #require(vm.lastConfigCheckedAt)
+        #expect(checkedAtSecond >= checkedAtFirst)
+
+        // 5. Auto-retry waiting reason truthfully distinguishes 503 no-stock vs 412 refusal, and Esc returns directly to .idle standby
+        let zh = L10n(.zhHans)
+        await backend.setAllocateErrorQueue([.allocationCapacity503])
+        vm.returnToStageFromConfigCenter()
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        vm.setAutoRetryOnAllocationFailure(true)
+        vm.updateAutoRetryInterval(.seconds30)
+        vm.requestStartRun()
+
+        for _ in 0..<120 {
+            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
+               vm.autoRetryMachine.state.isWaiting
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.autoRetryMachine.state.isWaiting)
+        #expect(vm.lastAllocationError == .allocationCapacity503)
+        #expect(vm.resolvedAutoRetryReasonShort(for: .allocationRefused, l10n: zh) == zh.computeAutoRetryNoStockShort)
+
+        #expect(vm.handleEscape())
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.autoRetryMachine.state == .idle)
+        #expect(vm.draftConfig.accelerator == .a100)
+        #expect(vm.autoRetryInterval == .seconds30)
+
+        // 412 refusal must NOT be masked as "No stock available"
+        await backend.setAllocateErrorQueue([.allocationRefused412])
+        vm.requestStartRun()
+        for _ in 0..<120 {
+            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
+               vm.autoRetryMachine.state.isWaiting
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.autoRetryMachine.state.isWaiting)
+        #expect(vm.lastAllocationError == .allocationRefused412)
+        let reason412 = vm.resolvedAutoRetryReasonShort(for: .allocationRefused, l10n: zh)
+        #expect(reason412 != zh.computeAutoRetryNoStockShort, "412 refusal must surface real error instead of masking as no stock")
+        #expect(zh.computeBackendErrorMessage(.allocationRefused412).contains(reason412))
+        #expect(vm.handleEscape())
+        #expect(vm.pipelineMachine.state == .idle)
+
+        // 6. All 5 languages localize new Config Center & Auto-Retry strings cleanly
+        for lang in [AppLanguage.en, .zhHans, .zhHant, .ja, .de] {
+            let l10n = L10n(lang)
+            #expect(!l10n.computeConfigRecheckHelp.isEmpty)
+            #expect(l10n.computeConfigCheckedAt("11:02").contains("11:02"))
+            #expect(l10n.computeAutoRetryHeading(gpu: "A100").contains("A100"))
+            #expect(!l10n.computeAutoRetryEveryInterval(.seconds30).isEmpty)
+            #expect(!l10n.computeAutoRetryNoStockShort.isEmpty)
+            let waitSub = l10n.computeAutoRetryWaitingSubtitle(reason: l10n.computeAutoRetryNoStockShort, remaining: "00:30")
+            #expect(waitSub.contains("00:30"))
+            #expect(waitSub.contains(l10n.computeAutoRetryNoStockShort))
+            #expect(!l10n.computeAutoRetryStopShort.isEmpty)
+            #expect(!l10n.computeAutoRetryApplyNowButton.isEmpty)
+        }
+    }
 }

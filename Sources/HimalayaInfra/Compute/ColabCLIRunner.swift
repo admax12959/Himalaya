@@ -1,5 +1,6 @@
 public import Foundation
 public import HimalayaCore
+import CryptoKit
 import Darwin
 import os
 
@@ -53,6 +54,14 @@ public protocol ColabCLIRunning: Sendable {
         sessionName: String,
         additionalSeconds: Int
     ) async throws
+    func sendKernelHeartbeat(
+        accountID: String,
+        sessionName: String,
+        endpoint: String
+    ) async throws -> ComputeKernelHeartbeatResult
+    func syncRemoteArtifacts(
+        request: ComputeArtifactSyncRequest
+    ) async throws -> ComputeArtifactSyncResult
     func openLocalTunnel(
         accountID: String,
         sessionName: String?,
@@ -483,6 +492,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
+    private var activeArtifactSyncSessions: [UUID: (endpoint: String, session: StreamingProcessSession)] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
     private var pendingDriveMounts: [String: PendingDriveMountEntry] = [:]
     private var inFlightDriveSessions: [String: StreamingProcessSession] = [:]
@@ -1655,6 +1665,323 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
     }
 
+    // MARK: - Guarded Kernel Heartbeat (`proxy_guard.py` + `colab exec`, orthogonal to idle watchdog)
+
+    public func sendKernelHeartbeat(
+        accountID: String,
+        sessionName: String,
+        endpoint: String
+    ) async throws -> ComputeKernelHeartbeatResult {
+        guard Self.isValidEndpoint(endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
+        }
+        do {
+            try ColabHistoryRedactor.validateSessionName(sessionName)
+        } catch {
+            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
+        }
+        guard !lockedShutdownEndpoints.contains(endpoint) else {
+            throw ComputeBackendError.cancelled
+        }
+
+        let proxyConfig = proxyConfigProvider()
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
+
+        return try await withAccountStateLock(accountID: accountID) { [self] in
+            let isLocked = await self.isTunnelLockedForShutdown(endpoint: endpoint)
+            if Task.isCancelled || isLocked {
+                throw ComputeBackendError.cancelled
+            }
+            let result = try await Self.runStreamingCommand(
+                executable: cliPythonURL,
+                arguments: [
+                    proxyGuardScriptURL.path,
+                    "--himalaya-account-id", accountID,
+                    "--config", stateFileURL.path,
+                    "exec",
+                    "-s", sessionName,
+                    "--timeout", "15"
+                ],
+                environment: env,
+                timeout: .seconds(20),
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
+            )
+            if result.exit.oauthPromptDetected {
+                await self.slotCoordinator.invalidateActiveSlotVerification()
+                throw ComputeBackendError.oauthAuthorizationRequired
+            }
+            if result.exit.cancelled || Task.isCancelled {
+                throw ComputeBackendError.cancelled
+            }
+            let combinedLower = "\(result.stdout)\n\(result.stderr)".lowercased()
+            if result.exit.exitCode == 3
+                || combinedLower.contains("himalaya-proxy-guard")
+                || combinedLower.contains("blocked forbidden client.assign")
+            {
+                throw ComputeBackendError.proxyGuardBlockedAssign
+            }
+            if result.exit.timedOut {
+                throw ComputeBackendError.proxyOffline
+            }
+            guard result.exit.exitCode == 0 else {
+                await self.logCLIErrorSummary(
+                    command: "colab exec (kernel heartbeat)",
+                    exitCode: result.exit.exitCode,
+                    stdout: result.stdout,
+                    stderr: result.stderr
+                )
+                let mapped = ColabSlotCoordinator.mapCLIError(
+                    stdout: result.stdout,
+                    stderr: result.stderr,
+                    exitCode: result.exit.exitCode
+                )
+                if mapped == .oauthAuthorizationRequired {
+                    await self.slotCoordinator.invalidateActiveSlotVerification()
+                }
+                throw mapped
+            }
+            guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else {
+                throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified")
+            }
+            return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
+        }
+    }
+
+    // MARK: - Guarded Incremental Remote-to-Local Artifact Sync (SSH + `proxy_guard.py` + Atomic Write)
+
+    public func syncRemoteArtifacts(
+        request: ComputeArtifactSyncRequest
+    ) async throws -> ComputeArtifactSyncResult {
+        guard Self.isValidEndpoint(request.endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
+        }
+        if let sessionName = request.sessionName {
+            do {
+                try ColabHistoryRedactor.validateSessionName(sessionName)
+            } catch {
+                throw ComputeBackendError.backendFailure(code: "invalid_session_name")
+            }
+        }
+        let remoteDir = request.remoteDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let localDirPath = request.localDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard remoteDir.hasPrefix("/"),
+              !remoteDir.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              !localDirPath.isEmpty,
+              !localDirPath.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            throw ComputeBackendError.backendFailure(code: "invalid_artifact_sync_path")
+        }
+        guard !lockedShutdownEndpoints.contains(request.endpoint) else {
+            throw ComputeBackendError.cancelled
+        }
+
+        let localRootURL = URL(fileURLWithPath: localDirPath, isDirectory: true)
+        if FileManager.default.fileExists(atPath: localRootURL.path) {
+            do {
+                try AtomicFileStore.rejectIfSymlink(at: localRootURL)
+            } catch {
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink")
+            }
+        }
+
+        let proxyConfig = proxyConfigProvider()
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: request.accountID)
+        let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
+
+        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) {
+            throw ComputeBackendError.cancelled
+        }
+
+        let knownManifest = await Task.detached(priority: .utility) {
+            Self.scanLocalArtifactManifest(rootURL: localRootURL)
+        }.value
+
+        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) {
+            throw ComputeBackendError.cancelled
+        }
+
+        let targetSessionArg = request.sessionName ?? request.endpoint
+        let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
+
+        var proxyCommandParts: [String] = [
+            Self.posixShellQuote(cliPythonURL.path),
+            Self.posixShellQuote(proxyGuardScriptURL.path),
+            "--himalaya-account-id",
+            Self.posixShellQuote(request.accountID),
+            "--config",
+            Self.posixShellQuote(stateFileURL.path),
+            "ssh",
+            "--proxy-mode",
+            "-s",
+            Self.posixShellQuote(targetSessionArg)
+        ]
+        if let identityFilePath, !identityFilePath.isEmpty {
+            proxyCommandParts.append(contentsOf: ["-i", Self.posixShellQuote(identityFilePath)])
+        }
+        let rawProxyCommand = proxyCommandParts.joined(separator: " ")
+        let encodedRemoteScript = Data(ColabPythonBridgeScripts.remoteArtifactSyncScript.utf8).base64EncodedString()
+        let remoteCommand = "python3 -c \"import base64;exec(base64.b64decode('\(encodedRemoteScript)').decode('utf-8'))\""
+
+        let execSpec = OpenSSHExecSpec(
+            proxyCommand: rawProxyCommand,
+            remoteCommand: remoteCommand,
+            remoteHost: "colab-runtime",
+            remoteUser: "root",
+            identityFilePath: identityFilePath,
+            sshExecutableURL: sshExecutableURL
+        )
+
+        let sshArgs: [String]
+        do {
+            sshArgs = try OpenSSHTunnelCommandBuilder.buildExecArguments(spec: execSpec)
+        } catch {
+            throw ComputeBackendError.backendFailure(code: "invalid_ssh_sync_spec")
+        }
+
+        let manifestObject: [String: Any] = [
+            "root": remoteDir,
+            "known": knownManifest,
+            "exclude_dirs": request.excludedDirectories,
+            "max_file_bytes": request.maxFileBytes,
+            "min_age_seconds": request.minFileAgeSeconds
+        ]
+        let manifestData: Data
+        do {
+            manifestData = try JSONSerialization.data(withJSONObject: manifestObject, options: [])
+        } catch {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_manifest_encode_failed")
+        }
+
+        let config = StreamingProcessConfiguration(
+            executable: sshExecutableURL,
+            arguments: sshArgs,
+            environment: env,
+            enableStdin: true,
+            timeout: .seconds(request.timeoutSeconds),
+            abortOnNonInteractiveOAuthPrompt: true
+        )
+
+        let session: StreamingProcessSession
+        do {
+            session = try StreamingProcessSession.launch(configuration: config, inspector: processInspector)
+        } catch {
+            throw ComputeBackendError.toolchainMissing
+        }
+
+        let syncToken = UUID()
+        activeArtifactSyncSessions[syncToken] = (endpoint: request.endpoint, session: session)
+        defer {
+            activeArtifactSyncSessions.removeValue(forKey: syncToken)
+        }
+
+        // Write manifest concurrently with stdout/stderr draining to prevent pipe buffer deadlocks.
+        let stdinWriter = Task.detached(priority: .utility) {
+            try? session.writeStdin(manifestData)
+            session.closeStdin()
+        }
+
+        let receiver = ArtifactSyncFrameReceiver(
+            localRootURL: localRootURL,
+            maxFileBytes: request.maxFileBytes
+        )
+        var stderrLines: [String] = []
+        var exitResult: StreamingProcessExitResult?
+
+        do {
+            try await withTaskCancellationHandler {
+                for await event in session.events {
+                    switch event {
+                    case .stdoutLine(let line):
+                        try receiver.handleLine(line)
+                    case .stderrLine(let line):
+                        if stderrLines.count < 120 {
+                            stderrLines.append(line)
+                        }
+                    case .exited(let exit):
+                        exitResult = exit
+                    }
+                }
+            } onCancel: {
+                session.terminate(gracePeriodMs: 200)
+            }
+        } catch {
+            session.terminate(gracePeriodMs: 200)
+            stdinWriter.cancel()
+            receiver.cleanupActiveTempFile()
+            if Task.isCancelled {
+                throw ComputeBackendError.cancelled
+            }
+            throw error
+        }
+
+        stdinWriter.cancel()
+        receiver.cleanupActiveTempFile()
+
+        let finalExit: StreamingProcessExitResult
+        if let exitResult {
+            finalExit = exitResult
+        } else {
+            finalExit = await session.waitUntilExited()
+        }
+
+        let stderrText = stderrLines.joined(separator: "\n")
+        if finalExit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
+            throw ComputeBackendError.oauthAuthorizationRequired
+        }
+        if finalExit.cancelled || Task.isCancelled {
+            throw ComputeBackendError.cancelled
+        }
+        let lowerStderr = stderrText.lowercased()
+        if finalExit.exitCode == 3
+            || lowerStderr.contains("himalaya-proxy-guard")
+            || lowerStderr.contains("blocked forbidden client.assign")
+        {
+            throw ComputeBackendError.proxyGuardBlockedAssign
+        }
+        if finalExit.timedOut {
+            throw ComputeBackendError.proxyOffline
+        }
+        guard finalExit.exitCode == 0 else {
+            logCLIErrorSummary(
+                command: "ssh artifact sync",
+                exitCode: finalExit.exitCode,
+                stdout: "",
+                stderr: stderrText
+            )
+            if lowerStderr.contains("404") || lowerStderr.contains("not found") || lowerStderr.contains("appears to be lost") {
+                throw ComputeBackendError.sessionLost404
+            }
+            if lowerStderr.contains("429") || lowerStderr.contains("too many") {
+                throw ComputeBackendError.sshConcurrencyLimit429
+            }
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_exit_\(finalExit.exitCode)")
+        }
+
+        guard let summary = receiver.summary, summary.ok else {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_unverified")
+        }
+
+        return ComputeArtifactSyncResult(
+            remoteDirectory: remoteDir,
+            localDirectoryPath: localRootURL.path,
+            scannedFiles: summary.scanned,
+            downloadedFiles: receiver.committedFilesCount,
+            skippedUpToDateFiles: summary.skipped,
+            skippedActiveFiles: summary.skippedActive,
+            skippedOversizeFiles: summary.skippedOversize,
+            downloadedBytes: receiver.committedBytesCount,
+            remoteDirectoryMissing: summary.missingRoot,
+            completedAt: Date()
+        )
+    }
+
     // MARK: - Hardened Local SSH Tunnel (FD-3 Guard + `proxy_guard.py` + 4-Tuple Registry)
 
     public func openLocalTunnel(
@@ -1919,6 +2246,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
         lockedShutdownEndpoints.insert(endpoint)
         await closeLocalTunnel(endpoint: endpoint)
+        let syncMatches = activeArtifactSyncSessions.filter { $0.value.endpoint == endpoint }
+        for (token, entry) in syncMatches {
+            activeArtifactSyncSessions.removeValue(forKey: token)
+            entry.session.terminate(gracePeriodMs: 200)
+        }
     }
 
     public func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord? {
@@ -2323,6 +2655,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let tunnelEndpoints = Array(activeTunnels.keys)
         for endpoint in tunnelEndpoints {
             await closeLocalTunnel(endpoint: endpoint)
+        }
+
+        let activeSyncs = Array(activeArtifactSyncSessions.values)
+        activeArtifactSyncSessions.removeAll()
+        for entry in activeSyncs {
+            entry.session.terminate(gracePeriodMs: 200)
         }
 
         let inFlightKeys = Array(inFlightDriveSessions.keys)
@@ -4609,5 +4947,318 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
         return nil
+    }
+
+    /// Scans local synced artifact directory (strictly ignoring symlinks and `.himalaya-sync-*` temp files)
+    /// into `{ "relative/path": [byteSize, unixMtimeSeconds] }` for incremental diffing on the remote runtime.
+    private static func scanLocalArtifactManifest(rootURL: URL) -> [String: [Int64]] {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: rootURL.path),
+              (try? AtomicFileStore.rejectIfSymlink(at: rootURL)) != nil
+        else {
+            return [:]
+        }
+
+        var manifest: [String: [Int64]] = [:]
+        var stack: [(url: URL, relPrefix: String)] = [(rootURL, "")]
+        while let current = stack.popLast() {
+            guard let names = try? fm.contentsOfDirectory(atPath: current.url.path) else {
+                continue
+            }
+            for name in names {
+                if name.hasPrefix(".himalaya-sync-") { continue }
+                let childURL = current.url.appendingPathComponent(name)
+                var st = stat()
+                guard Darwin.lstat(childURL.path, &st) == 0 else { continue }
+                let fileType = st.st_mode & S_IFMT
+                if fileType == S_IFLNK { continue }
+                let relPath = current.relPrefix.isEmpty ? name : "\(current.relPrefix)/\(name)"
+                if fileType == S_IFDIR {
+                    stack.append((childURL, relPath))
+                } else if fileType == S_IFREG {
+                    let size = Int64(st.st_size)
+                    let mtime = Int64(st.st_mtimespec.tv_sec)
+                    manifest[relPath] = [size, mtime]
+                }
+            }
+        }
+        return manifest
+    }
+}
+
+/// Streaming fail-closed receiver for `ColabPythonBridgeScripts.remoteArtifactSyncScript` stdout frames.
+/// Validates relative paths against traversal and symlink attacks, verifies SHA-256 and byte counts,
+/// preserves remote mtime, and commits each file atomically via `rename(2)`.
+private final class ArtifactSyncFrameReceiver {
+    struct Summary: Sendable {
+        let ok: Bool
+        let missingRoot: Bool
+        let scanned: Int
+        let sent: Int
+        let skipped: Int
+        let skippedActive: Int
+        let skippedOversize: Int
+        let bytes: Int64
+    }
+
+    private struct ActiveFileWrite {
+        let relPath: String
+        let destURL: URL
+        let tempURL: URL
+        let expectedSize: Int64
+        let remoteMtime: Int64
+        var fd: Int32
+        var receivedBytes: Int64
+        var hasher: SHA256
+    }
+
+    private let localRootURL: URL
+    private let maxFileBytes: Int64
+    private var activeFile: ActiveFileWrite?
+
+    private(set) var committedFilesCount: Int = 0
+    private(set) var committedBytesCount: Int64 = 0
+    private(set) var summary: Summary?
+
+    init(localRootURL: URL, maxFileBytes: Int64) {
+        self.localRootURL = localRootURL
+        self.maxFileBytes = maxFileBytes
+    }
+
+    func handleLine(_ line: String) throws {
+        if line.hasPrefix("HIMALAYA_SYNC_BEGIN:") {
+            cleanupActiveTempFile()
+            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_BEGIN:".count))
+            guard let data = jsonText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let relPath = obj["path"] as? String,
+                  let sizeNum = obj["size"] as? NSNumber,
+                  let mtimeNum = obj["mtime"] as? NSNumber
+            else {
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_begin")
+            }
+            let expectedSize = sizeNum.int64Value
+            guard expectedSize >= 0, expectedSize <= maxFileBytes else {
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_file_too_large")
+            }
+            try beginFile(relPath: relPath, expectedSize: expectedSize, remoteMtime: mtimeNum.int64Value)
+            return
+        }
+
+        if line.hasPrefix("HIMALAYA_SYNC_CHUNK:") {
+            guard activeFile != nil else {
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_chunk")
+            }
+            let b64 = String(line.dropFirst("HIMALAYA_SYNC_CHUNK:".count))
+            guard let chunk = Data(base64Encoded: b64) else {
+                cleanupActiveTempFile()
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_invalid_base64")
+            }
+            try appendChunk(chunk)
+            return
+        }
+
+        if line.hasPrefix("HIMALAYA_SYNC_END:") {
+            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_END:".count))
+            guard let data = jsonText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let relPath = obj["path"] as? String,
+                  let bytesNum = obj["bytes"] as? NSNumber,
+                  let sha256Hex = obj["sha256"] as? String
+            else {
+                cleanupActiveTempFile()
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_end")
+            }
+            try finishFile(relPath: relPath, reportedBytes: bytesNum.int64Value, expectedSHA256: sha256Hex)
+            return
+        }
+
+        if line.hasPrefix("HIMALAYA_SYNC_ABORT:") {
+            cleanupActiveTempFile()
+            return
+        }
+
+        if line.hasPrefix("HIMALAYA_SYNC_SUMMARY:") {
+            cleanupActiveTempFile()
+            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_SUMMARY:".count))
+            guard let data = jsonText.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+            else {
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_summary")
+            }
+            let ok = (obj["ok"] as? Bool) ?? false
+            let missingRoot = (obj["missing_root"] as? Bool) ?? false
+            let scanned = (obj["scanned"] as? NSNumber)?.intValue ?? 0
+            let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
+            let skipped = (obj["skipped"] as? NSNumber)?.intValue ?? 0
+            let skippedActive = (obj["skipped_active"] as? NSNumber)?.intValue ?? 0
+            let skippedOversize = (obj["skipped_oversize"] as? NSNumber)?.intValue ?? 0
+            let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? 0
+            self.summary = Summary(
+                ok: ok,
+                missingRoot: missingRoot,
+                scanned: scanned,
+                sent: sent,
+                skipped: skipped,
+                skippedActive: skippedActive,
+                skippedOversize: skippedOversize,
+                bytes: bytes
+            )
+        }
+    }
+
+    func cleanupActiveTempFile() {
+        guard let current = activeFile else { return }
+        activeFile = nil
+        if current.fd >= 0 {
+            _ = Darwin.close(current.fd)
+        }
+        _ = Darwin.unlink(current.tempURL.path)
+    }
+
+    private func beginFile(relPath: String, expectedSize: Int64, remoteMtime: Int64) throws {
+        guard Self.isSafeRelativePath(relPath) else {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_unsafe_path")
+        }
+
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: localRootURL.path) {
+            try fm.createDirectory(at: localRootURL, withIntermediateDirectories: true)
+        }
+        try rejectIfSymlink(localRootURL)
+
+        let segments = relPath.split(separator: "/").map(String.init)
+        var cursorURL = localRootURL
+        if segments.count > 1 {
+            for dirName in segments.dropLast() {
+                cursorURL = cursorURL.appendingPathComponent(dirName, isDirectory: true)
+                if fm.fileExists(atPath: cursorURL.path) {
+                    try rejectIfSymlink(cursorURL)
+                } else {
+                    try fm.createDirectory(at: cursorURL, withIntermediateDirectories: false)
+                }
+            }
+        }
+
+        let destURL = cursorURL.appendingPathComponent(segments[segments.count - 1], isDirectory: false)
+        if fm.fileExists(atPath: destURL.path) {
+            try rejectIfSymlink(destURL)
+        }
+
+        let tempURL = cursorURL.appendingPathComponent(".himalaya-sync-\(UUID().uuidString).tmp", isDirectory: false)
+        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_open_temp_failed")
+        }
+
+        activeFile = ActiveFileWrite(
+            relPath: relPath,
+            destURL: destURL,
+            tempURL: tempURL,
+            expectedSize: expectedSize,
+            remoteMtime: remoteMtime,
+            fd: fd,
+            receivedBytes: 0,
+            hasher: SHA256()
+        )
+    }
+
+    private func appendChunk(_ data: Data) throws {
+        guard var current = activeFile else { return }
+        guard current.receivedBytes + Int64(data.count) <= maxFileBytes else {
+            cleanupActiveTempFile()
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_file_too_large")
+        }
+        if !data.isEmpty {
+            let writeOK: Bool = data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.baseAddress else { return true }
+                var offset = 0
+                while offset < rawBuf.count {
+                    let written = Darwin.write(current.fd, base.advanced(by: offset), rawBuf.count - offset)
+                    if written > 0 {
+                        offset += written
+                    } else if written < 0 && errno == EINTR {
+                        continue
+                    } else {
+                        return false
+                    }
+                }
+                return true
+            }
+            guard writeOK else {
+                cleanupActiveTempFile()
+                throw ComputeBackendError.backendFailure(code: "artifact_sync_write_failed")
+            }
+            current.hasher.update(data: data)
+            current.receivedBytes += Int64(data.count)
+        }
+        activeFile = current
+    }
+
+    private func finishFile(relPath: String, reportedBytes: Int64, expectedSHA256: String) throws {
+        guard var current = activeFile else {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_end")
+        }
+        activeFile = nil
+        let fd = current.fd
+        current.fd = -1
+        if fd >= 0 {
+            _ = Darwin.close(fd)
+        }
+
+        guard current.relPath == relPath,
+              current.receivedBytes == reportedBytes,
+              current.receivedBytes == current.expectedSize
+        else {
+            _ = Darwin.unlink(current.tempURL.path)
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_size_mismatch")
+        }
+
+        let digest = current.hasher.finalize()
+        let actualHex = digest.map { String(format: "%02x", $0) }.joined()
+        guard actualHex == expectedSHA256.lowercased() else {
+            _ = Darwin.unlink(current.tempURL.path)
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_checksum_mismatch")
+        }
+
+        if current.remoteMtime > 0 {
+            let mdate = Date(timeIntervalSince1970: TimeInterval(current.remoteMtime))
+            try? FileManager.default.setAttributes([.modificationDate: mdate], ofItemAtPath: current.tempURL.path)
+        }
+
+        do {
+            try rejectIfSymlink(current.destURL)
+        } catch {
+            _ = Darwin.unlink(current.tempURL.path)
+            throw error
+        }
+
+        guard Darwin.rename(current.tempURL.path, current.destURL.path) == 0 else {
+            _ = Darwin.unlink(current.tempURL.path)
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_rename_failed")
+        }
+
+        committedFilesCount += 1
+        committedBytesCount += current.receivedBytes
+    }
+
+    private func rejectIfSymlink(_ url: URL) throws {
+        var st = stat()
+        if Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
+            throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink")
+        }
+    }
+
+    private static func isSafeRelativePath(_ rel: String) -> Bool {
+        guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.hasPrefix("\\") else { return false }
+        let parts = rel.split(separator: "/", omittingEmptySubsequences: false)
+        guard !parts.isEmpty else { return false }
+        for part in parts {
+            guard !part.isEmpty, part != ".", part != ".." else { return false }
+            if part.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
+                return false
+            }
+        }
+        return true
     }
 }

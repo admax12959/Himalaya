@@ -965,7 +965,7 @@ private struct SettingsUpdateStatusRowView: View {
         }
         if let checkedTime = viewModel.lastCheckedTimeText {
             return StatusPresentation(
-                text: isCompactWidth ? ver : "\(ver) · \(checkedTime)",
+                text: ver,
                 color: HimalayaColor.textTertiary(isDark),
                 helpText: l10n.updateLastCheckedAt(checkedTime)
             )

@@ -236,6 +236,7 @@ public struct HimalayaErrorCardView: View {
         let cardShape = RoundedRectangle(cornerRadius: HimalayaRadius.control + 3, style: .continuous)
         let codeShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
         let resolution = Self.resolveContent(summary: summary, details: details)
+        let hasDetails = !(details?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
         let isExpandedInPlace = detailsPhase == .expanded && resolution.mode == .expandSummaryInPlace
 
         VStack(alignment: .leading, spacing: 8) {
@@ -269,14 +270,16 @@ public struct HimalayaErrorCardView: View {
                     }
                 }
 
-                Spacer(minLength: 6)
+                if hasDetails {
+                    Spacer(minLength: 6)
 
-                HimalayaIconButton(
-                    systemImage: "doc.on.doc",
-                    helpText: copyHelpText,
-                    isConfirmed: copyPhase == .confirmed,
-                    action: performCopy
-                )
+                    HimalayaIconButton(
+                        systemImage: "doc.on.doc",
+                        helpText: copyHelpText,
+                        isConfirmed: copyPhase == .confirmed,
+                        action: performCopy
+                    )
+                }
             }
 
             if resolution.canExpand || (retryTitle != nil && onRetry != nil) {

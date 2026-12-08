@@ -247,6 +247,24 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         )
     }
 
+    public func sendKernelHeartbeat(
+        accountID: String,
+        sessionName: String,
+        endpoint: String
+    ) async throws -> ComputeKernelHeartbeatResult {
+        try await cliRunner.sendKernelHeartbeat(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: endpoint
+        )
+    }
+
+    public func syncRemoteArtifacts(
+        request: ComputeArtifactSyncRequest
+    ) async throws -> ComputeArtifactSyncResult {
+        try await cliRunner.syncRemoteArtifacts(request: request)
+    }
+
     // MARK: - Local SSH Forwarding & Optional Public Exposure
 
     public func openLocalTunnel(

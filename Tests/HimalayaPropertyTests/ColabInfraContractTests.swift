@@ -3234,4 +3234,381 @@ struct ColabInfraContractTests {
         await coordinator.shutdownLocalSubprocessesOnly()
         #expect(recordedActions.withLock { $0 } == ["begin-add", "rollback-add"])
     }
+
+    // MARK: - 18. Guarded 8-Minute Kernel Heartbeat (`proxy_guard.py` + `colab exec`, orthogonal to idle watchdog)
+
+    @Test("18. sendKernelHeartbeat runs through proxy_guard.py (blocks Client.assign with exit 3), never touches watchdog heartbeat, maps 404, and respects shutdown lock")
+    func guardedKernelHeartbeatContract() async throws {
+        // Static contract: payload compiles cleanly and NEVER touches the remote idle-shutdown heartbeat file.
+        #expect(!ColabPythonBridgeScripts.kernelHeartbeatPayload.contains("himalaya-watchdog.heartbeat"))
+        #expect(ColabPythonBridgeScripts.kernelHeartbeatPayload.contains("HIMALAYA_KERNEL_HEARTBEAT_OK"))
+
+        let dir = try makeTempDir("kernel-heartbeat")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let paths = AppSupportPaths(rootURL: dir)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let colabPkg = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkg, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data(), to: colabPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+
+        let clientPy = """
+        class Client:
+            def assign(self, *args, **kwargs):
+                raise AssertionError("Client.assign should have been monkey-patched by proxy_guard")
+        """
+        try AtomicFileStore.writeAtomically(Data(clientPy.utf8), to: colabPkg.appendingPathComponent("client.py"), permissions: 0o600)
+
+        let modeFile = dir.appendingPathComponent("hb-mode.txt")
+        let capturedFile = dir.appendingPathComponent("hb-captured.json")
+        let cliPy = """
+        import json, os, sys
+        import keyring
+        from colab_cli.client import Client
+
+        def main():
+            mode = "ok"
+            mode_path = os.environ.get("HB_MODE_FILE", "")
+            if mode_path and os.path.exists(mode_path):
+                with open(mode_path, "r", encoding="utf-8") as fh:
+                    mode = fh.read().strip()
+            stdin_text = sys.stdin.read()
+            token = keyring.get_password("google-colab-cli", "oauth_token")
+            cap_path = os.environ.get("HB_CAPTURED_FILE", "")
+            if cap_path:
+                with open(cap_path, "w", encoding="utf-8") as fh:
+                    json.dump({"argv": sys.argv, "stdin": stdin_text, "token": token}, fh)
+            if mode == "assign":
+                Client().assign()
+                sys.exit(0)
+            if mode == "404":
+                sys.stdout.write("[colab] Session 's1' appears to be lost (404/401). Cleaning up.\\n")
+                sys.exit(1)
+            exec(stdin_text, {})
+        """
+        try AtomicFileStore.writeAtomically(Data(cliPy.utf8), to: colabPkg.appendingPathComponent("cli.py"), permissions: 0o600)
+
+        let keyringPath = dir.appendingPathComponent("fake-keyring.json")
+        let keyringPayload: [String: String] = [
+            "dev.himalaya.colab.slot::acct-hb": "slot-secret-hb"
+        ]
+        try AtomicFileStore.writeJSON(keyringPayload, to: keyringPath, permissions: 0o600)
+
+        let accountDir = try paths.ensureComputeAccountDirectory(accountID: "acct-hb")
+        let stateURL = accountDir.appendingPathComponent("colab-state.json")
+        try AtomicFileStore.writeJSON(["hb-sess": ["endpoint": "m-s-hb123"]], to: stateURL, permissions: 0o600)
+
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-hb","email":"hb@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let fakeColabBin = dir.appendingPathComponent("colab")
+        try writeExecutable("#!/bin/sh\nexit 0\n", at: fakeColabBin)
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringPath.path,
+            "HB_MODE_FILE": modeFile.path,
+            "HB_CAPTURED_FILE": capturedFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColabBin,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: dir,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: dir,
+            logCenter: nil
+        )
+
+        // 1. Success path: executes through proxy_guard with isolated slot token and prints sentinel
+        try Data("ok".utf8).write(to: modeFile)
+        let okResult = try await runner.sendKernelHeartbeat(
+            accountID: "acct-hb",
+            sessionName: "hb-sess",
+            endpoint: "m-s-hb123"
+        )
+        #expect(okResult.endpoint == "m-s-hb123")
+        let capturedData = try Data(contentsOf: capturedFile)
+        let captured = try JSONSerialization.jsonObject(with: capturedData) as? [String: Any]
+        let capturedArgv = captured?["argv"] as? [String] ?? []
+        #expect(capturedArgv.contains("exec"))
+        #expect(capturedArgv.contains("-s"))
+        #expect(capturedArgv.contains("hb-sess"))
+        #expect((captured?["token"] as? String) == "slot-secret-hb")
+        #expect((captured?["stdin"] as? String) == ColabPythonBridgeScripts.kernelHeartbeatPayload)
+
+        // 2. Anti-auto-assign red line: Client.assign triggers os._exit(3) -> .proxyGuardBlockedAssign
+        try Data("assign".utf8).write(to: modeFile)
+        do {
+            _ = try await runner.sendKernelHeartbeat(
+                accountID: "acct-hb",
+                sessionName: "hb-sess",
+                endpoint: "m-s-hb123"
+            )
+            Issue.record("Expected proxyGuardBlockedAssign when Client.assign is invoked")
+        } catch let err as ComputeBackendError {
+            #expect(err == .proxyGuardBlockedAssign)
+        }
+
+        // 3. Reclaimed VM 404 -> .sessionLost404
+        try Data("404".utf8).write(to: modeFile)
+        do {
+            _ = try await runner.sendKernelHeartbeat(
+                accountID: "acct-hb",
+                sessionName: "hb-sess",
+                endpoint: "m-s-hb123"
+            )
+            Issue.record("Expected sessionLost404 when Colab reports 404")
+        } catch let err as ComputeBackendError {
+            #expect(err == .sessionLost404)
+        }
+
+        // 4. Shutdown lock immediately short-circuits with .cancelled
+        try Data("ok".utf8).write(to: modeFile)
+        await runner.lockTunnelForShutdown(endpoint: "m-s-hb123")
+        do {
+            _ = try await runner.sendKernelHeartbeat(
+                accountID: "acct-hb",
+                sessionName: "hb-sess",
+                endpoint: "m-s-hb123"
+            )
+            Issue.record("Expected .cancelled once endpoint is locked for shutdown")
+        } catch let err as ComputeBackendError {
+            #expect(err == .cancelled)
+        }
+    }
+
+    // MARK: - 19. Guarded Incremental Remote-to-Local Artifact Sync (SSH + `proxy_guard.py` + Atomic Write)
+
+    @Test("19. syncRemoteArtifacts pulls incrementally over proxy_guard SSH, verifies SHA-256 atomic writes, excludes weights/symlinks/active writes, and enforces proxy_guard fail-closed")
+    func guardedIncrementalArtifactSyncContract() async throws {
+        let py = try python3URL()
+        let dir = try makeTempDir("artifact-sync")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Verify remote Python sync script compiles cleanly via Python AST
+        let scriptFile = dir.appendingPathComponent("remote_sync.py")
+        try AtomicFileStore.writeAtomically(Data(ColabPythonBridgeScripts.remoteArtifactSyncScript.utf8), to: scriptFile, permissions: 0o600)
+        let astCheck = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                "import sys; compile(open(sys.argv[1], 'r', encoding='utf-8').read(), '<artifact_sync>', 'exec'); print('SYNC_AST_OK')",
+                scriptFile.path
+            ],
+            timeout: .seconds(10)
+        )
+        #expect(astCheck.exitCode == 0)
+        #expect(astCheck.stdout.contains("SYNC_AST_OK"))
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let accountDir = try paths.ensureComputeAccountDirectory(accountID: "acct-sync")
+        let stateURL = accountDir.appendingPathComponent("colab-state.json")
+        try AtomicFileStore.writeJSON(["sync-sess": ["endpoint": "m-s-sync99"]], to: stateURL, permissions: 0o600)
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-sync","email":"sync@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let fakeColabBin = dir.appendingPathComponent("colab")
+        try writeExecutable("#!/bin/sh\nexit 0\n", at: fakeColabBin)
+
+        let sshArgLog = dir.appendingPathComponent("ssh-args.txt")
+        let sshModeFile = dir.appendingPathComponent("ssh-mode.txt")
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            printf '%s\\n' "$@" > "\(sshArgLog.path)"
+            MODE="run"
+            if [ -f "\(sshModeFile.path)" ]; then
+              MODE="$(cat "\(sshModeFile.path)")"
+            fi
+            if [ "$MODE" = "guard3" ]; then
+              echo "[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect" >&2
+              exit 3
+            fi
+            if [ "$MODE" = "404" ]; then
+              echo "Runtime m-s-sync99 not found (404)" >&2
+              exit 255
+            fi
+            eval "LAST_ARG=\\${$#}"
+            exec /bin/sh -c "$LAST_ARG"
+            """,
+            at: fakeSSH
+        )
+
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColabBin,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let baseEnv: [String: String] = [
+            "PATH": "\(py.deletingLastPathComponent().path):/usr/bin:/bin"
+        ]
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: dir,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: dir,
+            sshExecutableURL: fakeSSH,
+            logCenter: nil
+        )
+
+        // Prepare synthetic remote directory tree with valid artifacts + excluded/unsafe entries
+        let remoteDir = dir.appendingPathComponent("remote-comfy", isDirectory: true)
+        let remoteSub = remoteDir.appendingPathComponent("batch01", isDirectory: true)
+        let remoteCkpt = remoteDir.appendingPathComponent("checkpoints", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteSub, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteCkpt, withIntermediateDirectories: true)
+
+        let oldDate = Date(timeIntervalSinceNow: -120)
+        let pngURL = remoteSub.appendingPathComponent("frame_001.png")
+        let mp4URL = remoteDir.appendingPathComponent("clip_01.mp4")
+        let ckptURL = remoteCkpt.appendingPathComponent("flux_dev.safetensors")
+        let partURL = remoteDir.appendingPathComponent("downloading.part")
+        let activeURL = remoteDir.appendingPathComponent("writing_now.mp4")
+        let outsideFile = dir.appendingPathComponent("outside-secret.txt")
+        let symlinkURL = remoteDir.appendingPathComponent("evil_link.txt")
+
+        let pngBytes = Data("PNG-BINARY-\(String(repeating: "A", count: 60_000))".utf8)
+        let mp4Bytes = Data("MP4-VIDEO-BYTES-0123456789".utf8)
+        try pngBytes.write(to: pngURL)
+        try mp4Bytes.write(to: mp4URL)
+        try Data("HUGE-CHECKPOINT".utf8).write(to: ckptURL)
+        try Data("PARTIAL".utf8).write(to: partURL)
+        try Data("IN-PROGRESS".utf8).write(to: activeURL)
+        try Data("SECRET".utf8).write(to: outsideFile)
+        try FileManager.default.createSymbolicLink(at: symlinkURL, withDestinationURL: outsideFile)
+
+        // Age the completed artifacts past minFileAgeSeconds while keeping activeURL fresh
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: pngURL.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: mp4URL.path)
+        try FileManager.default.setAttributes([.modificationDate: oldDate], ofItemAtPath: ckptURL.path)
+
+        let localDir = dir.appendingPathComponent("local-synced", isDirectory: true)
+        let request = ComputeArtifactSyncRequest(
+            accountID: "acct-sync",
+            sessionName: "sync-sess",
+            endpoint: "m-s-sync99",
+            remoteDirectory: remoteDir.path,
+            localDirectoryPath: localDir.path,
+            excludedDirectories: ComputeArtifactSyncConfig.defaultExcludedDirectories(for: .comfyui),
+            minFileAgeSeconds: 5.0,
+            timeoutSeconds: 20
+        )
+
+        // Pass 1: Initial pull copies only completed eligible files and verifies ProxyCommand uses proxy_guard.py
+        let pass1 = try await runner.syncRemoteArtifacts(request: request)
+        #expect(pass1.remoteDirectoryMissing == false)
+        #expect(pass1.downloadedFiles == 2)
+        #expect(pass1.skippedActiveFiles == 1)
+        #expect(pass1.downloadedBytes == Int64(pngBytes.count + mp4Bytes.count))
+
+        let loggedSSHArgs = try String(contentsOf: sshArgLog, encoding: .utf8)
+        #expect(loggedSSHArgs.contains("BatchMode=yes"))
+        #expect(loggedSSHArgs.contains("proxy_guard.py"))
+        #expect(loggedSSHArgs.contains("--himalaya-account-id"))
+        #expect(loggedSSHArgs.contains("acct-sync"))
+        #expect(loggedSSHArgs.contains("--proxy-mode"))
+
+        let syncedPNG = try Data(contentsOf: localDir.appendingPathComponent("batch01/frame_001.png"))
+        let syncedMP4 = try Data(contentsOf: localDir.appendingPathComponent("clip_01.mp4"))
+        #expect(syncedPNG == pngBytes)
+        #expect(syncedMP4 == mp4Bytes)
+        #expect(!FileManager.default.fileExists(atPath: localDir.appendingPathComponent("checkpoints/flux_dev.safetensors").path))
+        #expect(!FileManager.default.fileExists(atPath: localDir.appendingPathComponent("downloading.part").path))
+        #expect(!FileManager.default.fileExists(atPath: localDir.appendingPathComponent("writing_now.mp4").path))
+        #expect(!FileManager.default.fileExists(atPath: localDir.appendingPathComponent("evil_link.txt").path))
+
+        // Verify zero leftover temp files
+        let localEntries = try FileManager.default.contentsOfDirectory(atPath: localDir.path)
+        #expect(!localEntries.contains(where: { $0.hasPrefix(".himalaya-sync-") }))
+
+        // Pass 2: Incremental no-op when remote files are unchanged
+        let pass2 = try await runner.syncRemoteArtifacts(request: request)
+        #expect(pass2.downloadedFiles == 0)
+        #expect(pass2.skippedUpToDateFiles == 2)
+        #expect(pass2.downloadedBytes == 0)
+
+        // Pass 3: Modify one existing file + age activeURL -> pulls exactly those 2 updates
+        let updatedMP4 = Data("MP4-VIDEO-UPDATED-V2".utf8)
+        try updatedMP4.write(to: mp4URL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -30)], ofItemAtPath: mp4URL.path)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -30)], ofItemAtPath: activeURL.path)
+        let pass3 = try await runner.syncRemoteArtifacts(request: request)
+        #expect(pass3.downloadedFiles == 2)
+        #expect(pass3.skippedUpToDateFiles == 1)
+        #expect(try Data(contentsOf: localDir.appendingPathComponent("clip_01.mp4")) == updatedMP4)
+        #expect(try Data(contentsOf: localDir.appendingPathComponent("writing_now.mp4")) == Data("IN-PROGRESS".utf8))
+
+        // Pass 4: Missing remote root degrades cleanly without error or creating empty local folder
+        let missingLocal = dir.appendingPathComponent("missing-local", isDirectory: true)
+        let missingReq = ComputeArtifactSyncRequest(
+            accountID: "acct-sync",
+            sessionName: "sync-sess",
+            endpoint: "m-s-sync99",
+            remoteDirectory: dir.appendingPathComponent("does-not-exist").path,
+            localDirectoryPath: missingLocal.path,
+            excludedDirectories: []
+        )
+        let missingRes = try await runner.syncRemoteArtifacts(request: missingReq)
+        #expect(missingRes.remoteDirectoryMissing == true)
+        #expect(missingRes.downloadedFiles == 0)
+        #expect(!FileManager.default.fileExists(atPath: missingLocal.path))
+
+        // Pass 5: proxy_guard exit 3 -> .proxyGuardBlockedAssign; 404 -> .sessionLost404
+        try Data("guard3".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.syncRemoteArtifacts(request: request)
+            Issue.record("Expected proxyGuardBlockedAssign on exit 3")
+        } catch let err as ComputeBackendError {
+            #expect(err == .proxyGuardBlockedAssign)
+        }
+
+        try Data("404".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.syncRemoteArtifacts(request: request)
+            Issue.record("Expected sessionLost404 on 404 stderr")
+        } catch let err as ComputeBackendError {
+            #expect(err == .sessionLost404)
+        }
+    }
 }

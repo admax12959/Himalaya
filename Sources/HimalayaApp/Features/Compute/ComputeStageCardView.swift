@@ -36,7 +36,6 @@ struct ComputeStageCardView: View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
         let stageShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        let auraColor = resolvedAuraColor(isDark: isDark)
         let cardPadding: CGFloat = isCompact ? 16 : 28
 
         VStack(alignment: .leading, spacing: 0) {
@@ -48,26 +47,17 @@ struct ComputeStageCardView: View {
 
             Spacer(minLength: 8)
 
-            HimalayaRowDivider()
+            if showsStageFooter {
+                HimalayaRowDivider()
 
-            stageFooter(isDark: isDark)
-                .padding(.top, 16)
+                stageFooter(isDark: isDark)
+                    .frame(minHeight: HimalayaControlHeight.standard)
+                    .padding(.top, 16)
+            }
         }
         .padding(cardPadding)
         .frame(maxWidth: .infinity, minHeight: isCompact ? 360 : 400, alignment: .topLeading)
-        .background(
-            ZStack {
-                stageShape.fill(HimalayaColor.cardSurface(isDark))
-                stageShape.fill(
-                    RadialGradient(
-                        colors: [auraColor, Color.clear],
-                        center: UnitPoint(x: 0.12, y: 0),
-                        startRadius: 0,
-                        endRadius: 420
-                    )
-                )
-            }
-        )
+        .background(HimalayaColor.cardSurface(isDark), in: stageShape)
         .overlay(
             stageShape.strokeBorder(
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
@@ -81,11 +71,10 @@ struct ComputeStageCardView: View {
                 .padding(.horizontal, 24)
                 .allowsHitTesting(false)
         }
-        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: auraColor)
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)
     }
 
-    // MARK: - Stage Header (Recipe Segmented Control + Fixed Billing Truth Slot)
+    // MARK: - Stage Header (Recipe Segmented Control + Billing Truth Slot Only When Actively Billing)
 
     @ViewBuilder
     private func stageHeader(isDark: Bool) -> some View {
@@ -94,6 +83,8 @@ struct ComputeStageCardView: View {
             HimalayaSegmentedOption(.comfyui, title: l10n.computeRecipeComfyUI),
             HimalayaSegmentedOption(.notebook, title: l10n.computeRecipeNotebook)
         ]
+        let isRecipeLocked = viewModel.pipelineMachine.isBusy || viewModel.autoRetryMachine.state.isActive
+        let billingTruth = resolvedBillingTruth(isDark: isDark)
 
         if isCompact {
             VStack(alignment: .leading, spacing: 10) {
@@ -101,9 +92,11 @@ struct ComputeStageCardView: View {
                     options: recipeOptions,
                     selection: $viewModel.selectedRecipe
                 )
-                .disabled(viewModel.pipelineMachine.isBusy)
+                .disabled(isRecipeLocked)
 
-                billingTruthSlot(isDark: isDark)
+                if let billingTruth {
+                    billingTruthSlot(dotColor: billingTruth.0, text: billingTruth.1, isDark: isDark)
+                }
             }
         } else {
             HStack(alignment: .center, spacing: 12) {
@@ -111,47 +104,46 @@ struct ComputeStageCardView: View {
                     options: recipeOptions,
                     selection: $viewModel.selectedRecipe
                 )
-                .disabled(viewModel.pipelineMachine.isBusy)
+                .disabled(isRecipeLocked)
 
                 Spacer(minLength: 12)
 
-                billingTruthSlot(isDark: isDark)
+                if let billingTruth {
+                    billingTruthSlot(dotColor: billingTruth.0, text: billingTruth.1, isDark: isDark)
+                }
             }
             .frame(minHeight: 34)
         }
     }
 
-    private func billingTruthSlot(isDark: Bool) -> some View {
-        let (dotColor, text, isLive) = resolvedBillingTruth(isDark: isDark)
-        return HStack(spacing: 7) {
+    private func billingTruthSlot(dotColor: Color, text: String, isDark: Bool) -> some View {
+        HStack(spacing: 7) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 7, height: 7)
                 .accessibilityHidden(true)
             Text(text)
-                .font(.system(size: 12, weight: isLive ? .medium : .regular))
+                .font(.system(size: 12, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(isLive ? HimalayaColor.textSecondary(isDark) : HimalayaColor.textTertiary(isDark))
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
                 .lineLimit(1)
         }
         .accessibilityElement(children: .combine)
     }
 
-    private func resolvedBillingTruth(isDark: Bool) -> (Color, String, Bool) {
+    /// Surfaces the billing truth capsule strictly during active billing states; suppresses "Not billing" noise in standby, auto-retry, failed, or pre-billing states.
+    private func resolvedBillingTruth(isDark: Bool) -> (Color, String)? {
         let rateStr = String(format: "%.1f", viewModel.currentRateCUPerHour)
         switch viewModel.pipelineMachine.state {
-        case .idle, .sessionLost, .failed:
-            return (HimalayaColor.textTertiary(isDark).opacity(0.6), l10n.computeTruthNotBilling, false)
-        case .preflight, .allocating, .canceling(_, .newRunPreBilling), .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment):
-            return (theme.accent, l10n.computeTruthPreparing, true)
-        case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
-            return (theme.accent, "\(l10n.computeTruthBillingApproxPrefix) \(rateStr) \(l10n.computeCUPerHourUnit)", true)
         case .ready:
-            return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)", true)
+            return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .recoveringTunnel:
-            return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting, true)
-        case .receipt:
-            return (HimalayaColor.statusGreen(isDark), l10n.computeTruthStopped, true)
+            return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting)
+        case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
+            return (theme.accent, "\(l10n.computeTruthBillingApproxPrefix) \(rateStr) \(l10n.computeCUPerHourUnit)")
+        case .idle, .sessionLost, .failed, .preflight, .allocating, .receipt,
+             .canceling(_, .newRunPreBilling), .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment):
+            return nil
         }
     }
 
@@ -564,6 +556,20 @@ struct ComputeStageCardView: View {
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HimalayaColor.statusGreen(isDark))
             }
+            if viewModel.sessionSyncedArtifactsCount > 0 {
+                let bytesText = ByteCountFormatter.string(
+                    fromByteCount: viewModel.sessionSyncedArtifactsBytes,
+                    countStyle: .file
+                )
+                HStack(spacing: 10) {
+                    Text(l10n.computeArtifactSyncSavedBanner(viewModel.sessionSyncedArtifactsCount, sizeText: bytesText))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                    HimalayaSecondaryButton(l10n.computeArtifactSyncOpenFolderAction, systemImage: "folder") {
+                        viewModel.openLocalArtifactDirectory()
+                    }
+                }
+            }
             ComputeSentenceComposerView(
                 viewModel: viewModel,
                 l10n: l10n,
@@ -590,6 +596,25 @@ struct ComputeStageCardView: View {
                 .monospacedDigit()
                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
 
+            if viewModel.sessionSyncedArtifactsCount > 0 {
+                let bytesText = ByteCountFormatter.string(
+                    fromByteCount: viewModel.sessionSyncedArtifactsBytes,
+                    countStyle: .file
+                )
+                HStack(spacing: 10) {
+                    HimalayaIcon("checkmark.circle.fill", size: 13)
+                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                        .accessibilityHidden(true)
+                    Text(l10n.computeArtifactSyncSavedBanner(viewModel.sessionSyncedArtifactsCount, sizeText: bytesText))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                    Spacer(minLength: 8)
+                    HimalayaSecondaryButton(l10n.computeArtifactSyncOpenFolderAction, systemImage: "folder") {
+                        viewModel.openLocalArtifactDirectory()
+                    }
+                }
+            }
+
             HimalayaErrorCardView(
                 summary: l10n.computeSessionLostTitle,
                 details: viewModel.lastErrorDetails,
@@ -600,41 +625,158 @@ struct ComputeStageCardView: View {
         }
     }
 
-    private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
-        let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
-        let retryState = viewModel.autoRetryMachine.state
-        let headingText: String = switch retryState {
-        case .waiting, .attempting:
-            l10n.computeAutoRetryActiveHeading
-        case .exhausted:
-            l10n.computeAutoRetryExhaustedHeading
-        case .idle:
-            l10n.computeFailedTitle
+    private var showsStageFooter: Bool {
+        switch viewModel.pipelineMachine.state {
+        case .canceling, .windingDown, .receipt:
+            return false
+        default:
+            return true
         }
+    }
 
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(headingText)
-                .font(.system(size: 20, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+    private var isActiveAutoRetryFailureState: Bool {
+        guard case .failed(let reason) = viewModel.pipelineMachine.state,
+              reason.supportsAutoRetry,
+              viewModel.autoRetryMachine.state.isActive
+        else {
+            return false
+        }
+        return true
+    }
 
-            HimalayaErrorCardView(
-                summary: presentation.summary,
-                details: presentation.details,
-                showDetailsLabel: l10n.showDetails,
-                hideDetailsLabel: l10n.hideDetails,
-                copyHelpText: l10n.copyError
-            )
+    @ViewBuilder
+    private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
+        let retryState = viewModel.autoRetryMachine.state
+        if reason.supportsAutoRetry && retryState.isActive {
+            activeAutoRetryBody(reason: reason, retryState: retryState, isDark: isDark)
+        } else {
+            let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
+            let isExhausted: Bool = if case .exhausted = retryState { true } else { false }
+            let headingText = isExhausted ? l10n.computeAutoRetryExhaustedHeading : l10n.computeFailedTitle
 
-            if reason.supportsAutoRetry {
-                ComputeAutoRetryPanelView(
-                    viewModel: viewModel,
-                    telemetry: viewModel.telemetry,
-                    l10n: l10n,
-                    isCompact: isCompact,
-                    isDark: isDark,
-                    reduceMotion: reduceMotion
+            VStack(alignment: .leading, spacing: 14) {
+                Text(headingText)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                HimalayaErrorCardView(
+                    summary: presentation.summary,
+                    details: presentation.details,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
                 )
+
+                if case .exhausted(let attempts) = retryState {
+                    HStack(alignment: .top, spacing: 8) {
+                        HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .padding(.top, 2)
+                            .accessibilityHidden(true)
+                        Text(l10n.computeAutoRetryExhaustedSummary(attempts))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                if reason.supportsAutoRetry {
+                    let intervalLabel = l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval)
+                    if isCompact {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                                Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                                    .font(.system(size: 11.5))
+                                    .monospacedDigit()
+                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            }
+                            HimalayaSecondaryButton(
+                                l10n.computeAutoRetryStartButton(intervalLabel),
+                                systemImage: "clock.arrow.circlepath",
+                                fullWidth: true
+                            ) {
+                                viewModel.startAutoRetry()
+                            }
+                        }
+                    } else {
+                        HStack(alignment: .center, spacing: 10) {
+                            ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                            Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                                .font(.system(size: 11.5))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            Spacer(minLength: 8)
+                            HimalayaSecondaryButton(
+                                l10n.computeAutoRetryStartButton(intervalLabel),
+                                systemImage: "clock.arrow.circlepath"
+                            ) {
+                                viewModel.startAutoRetry()
+                            }
+                        }
+                    }
+                }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func activeAutoRetryBody(
+        reason: ColabPipelineFailureReason,
+        retryState: ComputeAutoRetryMachine.State,
+        isDark: Bool
+    ) -> some View {
+        let gpuLabel = viewModel.draftConfig.accelerator.cliFlagValue
+        let attempt = retryState.currentAttempt
+        let maxAttempts = retryState.maxAttempts
+        let intervalSeconds = retryState.intervalSeconds ?? viewModel.autoRetryInterval.seconds
+        let isAttempting = retryState.isAttempting
+        let reasonShort = viewModel.resolvedAutoRetryReasonShort(for: reason, l10n: l10n)
+
+        VStack(alignment: .leading, spacing: 16) {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.computeAutoRetryHeading(gpu: gpuLabel))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                    HStack(spacing: 4) {
+                        Text("\(l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts)) ·")
+                            .font(.system(size: 12.5))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(l10n.computeAutoRetryHeading(gpu: gpuLabel))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 8)
+
+                    HStack(spacing: 4) {
+                        Text("\(l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts)) ·")
+                            .font(.system(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    }
+                }
+            }
+
+            ComputeAutoRetryActiveProgressBlock(
+                telemetry: viewModel.telemetry,
+                intervalSeconds: intervalSeconds,
+                isAttempting: isAttempting,
+                reasonShort: reasonShort,
+                l10n: l10n,
+                isDark: isDark,
+                accent: theme.accent,
+                reduceMotion: reduceMotion
+            )
         }
     }
 
@@ -683,49 +825,43 @@ struct ComputeStageCardView: View {
             }
 
         case .canceling, .windingDown, .receipt:
-            HStack {
-                Spacer()
-                Text(l10n.computeTruthNotBilling)
-                    .font(.system(size: 12))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                    .opacity(0)
-            }
+            Color.clear
+                .frame(height: 1)
 
         case .ready, .recoveringTunnel:
             runningFooter(isDark: isDark)
 
         case .sessionLost, .failed:
-            let isWaitingAutoRetry = viewModel.autoRetryMachine.state.isWaiting
-            if isWaitingAutoRetry {
+            if isActiveAutoRetryFailureState {
+                let isAttempting = viewModel.autoRetryMachine.state.isAttempting
                 if isCompact {
-                    VStack(alignment: .leading, spacing: 10) {
-                        HimalayaPrimaryButton(
-                            l10n.computeAutoRetryNowButton,
-                            systemImage: "arrow.clockwise",
-                            size: .hero,
+                    HStack(spacing: 8) {
+                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, fullWidth: true) {
+                            viewModel.resetFromTerminalState()
+                        }
+                        .help("Esc")
+
+                        HimalayaSecondaryButton(
+                            l10n.computeAutoRetryApplyNowButton,
+                            isDisabled: isAttempting,
                             fullWidth: true
                         ) {
                             viewModel.triggerAutoRetryNow()
                         }
-                        HStack(spacing: 8) {
-                            HimalayaSecondaryButton(l10n.computeAutoRetryStopButton, systemImage: "stop.fill", fullWidth: true) {
-                                viewModel.cancelAutoRetry()
-                            }
-                            HimalayaSecondaryButton(l10n.computeReturnToStandby, fullWidth: true) {
-                                viewModel.resetFromTerminalState()
-                            }
-                        }
                     }
                 } else {
                     HStack(spacing: 10) {
-                        HimalayaSecondaryButton(l10n.computeReturnToStandby) {
+                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort) {
                             viewModel.resetFromTerminalState()
                         }
-                        HimalayaSecondaryButton(l10n.computeAutoRetryStopButton, systemImage: "stop.fill") {
-                            viewModel.cancelAutoRetry()
-                        }
+                        .help("Esc")
+
                         Spacer()
-                        HimalayaPrimaryButton(l10n.computeAutoRetryNowButton, systemImage: "arrow.clockwise", size: .hero) {
+
+                        HimalayaSecondaryButton(
+                            l10n.computeAutoRetryApplyNowButton,
+                            isDisabled: isAttempting
+                        ) {
                             viewModel.triggerAutoRetryNow()
                         }
                     }
@@ -1011,6 +1147,16 @@ struct ComputeStageCardView: View {
                 Button(l10n.computeReconnectTunnel) {
                     viewModel.triggerManualTunnelReconnect()
                 }
+                if viewModel.supportsArtifactSyncForActiveRecipe {
+                    Divider()
+                    Button(l10n.computeArtifactSyncNowAction) {
+                        viewModel.triggerManualArtifactSync()
+                    }
+                    .disabled(viewModel.artifactSyncPhase == .syncing)
+                    Button(l10n.computeArtifactSyncOpenFolderAction) {
+                        viewModel.openLocalArtifactDirectory()
+                    }
+                }
                 Divider()
                 Button(l10n.computeViewLogsAction) {
                     onOpenLogs()
@@ -1020,27 +1166,6 @@ struct ComputeStageCardView: View {
     }
 
     // MARK: - Helpers
-
-    private func resolvedAuraColor(isDark: Bool) -> Color {
-        let alpha: Double = isDark ? 0.08 : 0.04
-        switch viewModel.pipelineMachine.state {
-        case .idle:
-            return .clear
-        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
-            return theme.accent.opacity(alpha)
-        case .ready, .receipt:
-            return HimalayaColor.statusGreen(isDark).opacity(alpha)
-        case .recoveringTunnel:
-            return HimalayaColor.statusAmber(isDark).opacity(alpha)
-        case .sessionLost:
-            return HimalayaColor.statusRed(isDark).opacity(alpha)
-        case .failed:
-            if viewModel.autoRetryMachine.state.isActive {
-                return HimalayaColor.statusAmber(isDark).opacity(alpha)
-            }
-            return HimalayaColor.statusRed(isDark).opacity(alpha)
-        }
-    }
 
     private func resolvedProgressStep() -> ComputeSentenceStep {
         switch viewModel.pipelineMachine.state {
@@ -1477,234 +1602,103 @@ private struct ComputeAutoRetryStandbyRow: View {
     }
 }
 
-private struct ComputeAutoRetryPanelView: View {
+/// Inline pull-down menu for selecting the auto-retry interval without exposing a 4-segment control while retrying.
+private struct ComputeAutoRetryIntervalMenu: View {
     @Bindable var viewModel: ComputeViewModel
-    let telemetry: ComputeLiveTelemetryModel
     let l10n: L10n
-    let isCompact: Bool
     let isDark: Bool
-    let reduceMotion: Bool
 
-    @State private var localInterval: ComputeAutoRetryInterval = .minute1
+    @State private var isHovered = false
 
     var body: some View {
-        let retryState = viewModel.autoRetryMachine.state
-        let intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>] = ComputeAutoRetryInterval.allCases.map { interval in
-            HimalayaSegmentedOption(interval, title: l10n.computeAutoRetryIntervalShort(interval))
-        }
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let amber = HimalayaColor.statusAmber(isDark)
+        let labelText = l10n.computeAutoRetryEveryInterval(viewModel.autoRetryInterval)
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
-        VStack(alignment: .leading, spacing: 10) {
-            switch retryState {
-            case .waiting(_, let attempt, let maxAttempts, let intervalSeconds, _):
-                if isCompact {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Circle()
-                                .fill(amber)
-                                .frame(width: 7, height: 7)
-                                .accessibilityHidden(true)
-                            Text(l10n.computeAutoRetryStatusWaiting)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            HimalayaBadge(
-                                l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts),
-                                tone: .amber,
-                                monospaced: true
-                            )
-                        }
-                        ComputeAutoRetryCountdownBlockView(
-                            telemetry: telemetry,
-                            intervalSeconds: intervalSeconds,
-                            intervalLabel: l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval),
-                            l10n: l10n,
-                            isDark: isDark,
-                            reduceMotion: reduceMotion
-                        )
-                    }
-                } else {
-                    HStack(alignment: .center, spacing: 8) {
-                        Circle()
-                            .fill(amber)
-                            .frame(width: 7, height: 7)
-                            .accessibilityHidden(true)
-                        Text(l10n.computeAutoRetryStatusWaiting)
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        HimalayaBadge(
-                            l10n.computeAutoRetryAttemptBadge(current: attempt, max: maxAttempts),
-                            tone: .amber,
-                            monospaced: true
-                        )
-                        Spacer(minLength: 8)
-                        Text(l10n.computeAutoRetryIntervalLabel)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        HimalayaSegmentedControl(
-                            options: intervalOptions,
-                            selection: $localInterval
-                        )
-                    }
-                    ComputeAutoRetryCountdownBlockView(
-                        telemetry: telemetry,
-                        intervalSeconds: intervalSeconds,
-                        intervalLabel: l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval),
-                        l10n: l10n,
-                        isDark: isDark,
-                        reduceMotion: reduceMotion
-                    )
-                }
-                if isCompact {
-                    HStack(spacing: 8) {
-                        Text(l10n.computeAutoRetryIntervalLabel)
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        HimalayaSegmentedControl(
-                            options: intervalOptions,
-                            selection: $localInterval
-                        )
-                    }
-                }
-
-            case .exhausted(let attempts):
-                HStack(alignment: .top, spacing: 8) {
-                    HimalayaIcon("exclamationmark.circle.fill", size: 14)
-                        .foregroundStyle(amber)
-                        .padding(.top, 2)
-                        .accessibilityHidden(true)
-                    Text(l10n.computeAutoRetryExhaustedSummary(attempts))
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                autoRetryActionStrip(intervalOptions: intervalOptions)
-
-            case .idle, .attempting:
-                autoRetryActionStrip(intervalOptions: intervalOptions)
+        Menu {
+            intervalOptionButton(.seconds30)
+            intervalOptionButton(.minute1)
+            intervalOptionButton(.minutes2)
+            intervalOptionButton(.minutes5)
+        } label: {
+            HStack(spacing: 4) {
+                Text(labelText)
+                    .font(.system(size: 13, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                HimalayaIcon("chevron.down", size: 9)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
             }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 4)
+            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            retryState.isWaiting
-                ? amber.opacity(isDark ? 0.11 : 0.07)
-                : HimalayaColor.segmentedTrack(isDark).opacity(isDark ? 0.55 : 0.45),
-            in: shape
-        )
-        .overlay(
-            shape.strokeBorder(
-                retryState.isWaiting ? amber.opacity(0.32) : HimalayaColor.borderSubtle(isDark),
-                lineWidth: 1
-            )
-        )
-        .onAppear {
-            localInterval = viewModel.autoRetryInterval
-        }
-        .onChange(of: viewModel.autoRetryInterval) { _, external in
-            if localInterval != external {
-                localInterval = external
-            }
-        }
-        .onChange(of: localInterval) { _, next in
-            guard next != viewModel.autoRetryInterval else { return }
-            viewModel.updateAutoRetryInterval(next)
-            if localInterval != viewModel.autoRetryInterval {
-                localInterval = viewModel.autoRetryInterval
-            }
-        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(HimalayaPressButtonStyle())
+        .help(l10n.computeAutoRetryIntervalMenuHelp)
+        .accessibilityLabel("\(labelText), \(l10n.computeAutoRetryIntervalMenuHelp)")
+        .onHover { isHovered = $0 }
     }
 
     @ViewBuilder
-    private func autoRetryActionStrip(
-        intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>]
-    ) -> some View {
-        let intervalLabel = l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval)
-        if isCompact {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Text(l10n.computeAutoRetryIntervalLabel)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    HimalayaSegmentedControl(
-                        options: intervalOptions,
-                        selection: $localInterval
-                    )
-                }
-                HimalayaSecondaryButton(
-                    l10n.computeAutoRetryStartButton(intervalLabel),
-                    systemImage: "clock.arrow.circlepath",
-                    fullWidth: true
-                ) {
-                    viewModel.startAutoRetry()
-                }
-            }
-        } else {
-            HStack(alignment: .center, spacing: 10) {
-                Text(l10n.computeAutoRetryIntervalLabel)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-
-                HimalayaSegmentedControl(
-                    options: intervalOptions,
-                    selection: $localInterval
-                )
-
-                Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
-                    .font(.system(size: 11.5))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-
-                Spacer(minLength: 8)
-
-                HimalayaSecondaryButton(
-                    l10n.computeAutoRetryStartButton(intervalLabel),
-                    systemImage: "clock.arrow.circlepath"
-                ) {
-                    viewModel.startAutoRetry()
-                }
+    private func intervalOptionButton(_ interval: ComputeAutoRetryInterval) -> some View {
+        let title = l10n.computeAutoRetryEveryInterval(interval)
+        Button {
+            HimalayaHaptics.snap()
+            viewModel.updateAutoRetryInterval(interval)
+        } label: {
+            if viewModel.autoRetryInterval == interval {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
             }
         }
     }
 }
 
-/// Isolated 1Hz leaf view for auto-retry countdown & progress bar so 1Hz ticks never redraw `ComputeStageCardView`.
-private struct ComputeAutoRetryCountdownBlockView: View {
+/// Isolated 1Hz leaf view for active auto-retry progress bar and explanation line so 1Hz ticks never redraw `ComputeStageCardView`.
+private struct ComputeAutoRetryActiveProgressBlock: View {
     let telemetry: ComputeLiveTelemetryModel
     let intervalSeconds: Int
-    let intervalLabel: String
+    let isAttempting: Bool
+    let reasonShort: String
     let l10n: L10n
     let isDark: Bool
+    let accent: Color
     let reduceMotion: Bool
 
     var body: some View {
         let remaining = max(0, telemetry.autoRetryRemainingSeconds)
         let total = max(1, intervalSeconds)
-        let progress = max(0.03, min(1.0, Double(total - remaining) / Double(total)))
-        let amber = HimalayaColor.statusAmber(isDark)
+        let progress = isAttempting ? 1.0 : max(0.03, min(1.0, Double(total - remaining) / Double(total)))
+        let subtitle = isAttempting
+            ? l10n.computeAutoRetryAttemptingSubtitle
+            : l10n.computeAutoRetryWaitingSubtitle(
+                reason: reasonShort,
+                remaining: ComputeViewModel.formatDuration(remaining)
+            )
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .leading) {
                 Capsule()
                     .fill(HimalayaColor.segmentedTrack(isDark))
                     .frame(height: 2)
                 Capsule()
-                    .fill(amber)
+                    .fill(accent)
                     .frame(height: 2)
                     .scaleEffect(x: progress, y: 1.0, anchor: .leading)
                     .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: progress)
             }
 
-            Text(
-                l10n.computeAutoRetryCountdownCaption(
-                    remaining: ComputeViewModel.formatDuration(remaining),
-                    intervalLabel: intervalLabel
-                )
-            )
-            .font(.system(size: 12, weight: .medium))
-            .monospacedDigit()
-            .foregroundStyle(amber)
+            Text(subtitle)
+                .font(.system(size: 13))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .lineLimit(2)
         }
     }
 }

@@ -64,7 +64,7 @@ public enum HimalayaMotion {
         reduceMotion ? nil : .snappy(duration: pressDuration, extraBounce: 0)
     }
 
-    /// State transition curve (`0.16s` easeOut for hover, badges, titlebar cover).
+    /// State transition curve (`0.16s` easeOut for hover, badges, scroll hairline).
     public static func fast(reduceMotion: Bool) -> Animation? {
         reduceMotion ? nil : .easeOut(duration: fastDuration)
     }
@@ -109,34 +109,10 @@ private struct SmokeLayoutProbeKey: EnvironmentKey {
     static let defaultValue: SmokeLayoutProbe? = nil
 }
 
-/// Scroll offset reporter injected by `AppShellView` to drive the titlebar scroll-edge cover.
-/// Negative offsets indicate distance scrolled downward from the top (e.g., `-20.0pt` triggers cover).
-public struct HimalayaScrollOffsetObserver: Sendable {
-    private let handler: @MainActor @Sendable (CGFloat) -> Void
-
-    public init(_ handler: @escaping @MainActor @Sendable (CGFloat) -> Void) {
-        self.handler = handler
-    }
-
-    @MainActor
-    public func report(offset: CGFloat) {
-        handler(offset)
-    }
-}
-
-private struct HimalayaScrollOffsetObserverKey: EnvironmentKey {
-    static let defaultValue: HimalayaScrollOffsetObserver? = nil
-}
-
 extension EnvironmentValues {
     public var smokeLayoutProbe: SmokeLayoutProbe? {
         get { self[SmokeLayoutProbeKey.self] }
         set { self[SmokeLayoutProbeKey.self] = newValue }
-    }
-
-    public var himalayaScrollOffsetObserver: HimalayaScrollOffsetObserver? {
-        get { self[HimalayaScrollOffsetObserverKey.self] }
-        set { self[HimalayaScrollOffsetObserverKey.self] = newValue }
     }
 }
 

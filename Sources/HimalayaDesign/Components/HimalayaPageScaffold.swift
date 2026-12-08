@@ -156,7 +156,6 @@ public struct HimalayaPageScaffold<
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
-    @Environment(\.himalayaScrollOffsetObserver) private var scrollOffsetObserver
 
     public let moduleKey: String
     public let title: String
@@ -266,7 +265,6 @@ public struct HimalayaPageScaffold<
 
             switch layoutMode {
             case .scrolling:
-                let observer = scrollOffsetObserver
                 let separatorBinding = $showScrollSeparator
                 HimalayaScrollView(
                     .vertical,
@@ -276,7 +274,6 @@ public struct HimalayaPageScaffold<
                         if separatorBinding.wrappedValue != shouldShow {
                             separatorBinding.wrappedValue = shouldShow
                         }
-                        observer?.report(offset: offset)
                     }
                 ) {
                     VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {

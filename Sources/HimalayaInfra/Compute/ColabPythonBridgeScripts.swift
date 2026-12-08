@@ -1321,4 +1321,201 @@ if __name__ == "__main__":
         }
         return lines.joined(separator: "\n")
     }
+
+    /// Minimal Python heartbeat payload executed inside the Colab Jupyter kernel every ~8 minutes
+    /// to prevent Colab from reclaiming active GPU sessions due to kernel inactivity.
+    /// Intentionally does NOT touch `/tmp/himalaya-watchdog.heartbeat` so the remote idle-shutdown
+    /// cost guard remains orthogonal and unaffected.
+    public static let kernelHeartbeatPayload: String = "print('HIMALAYA_KERNEL_HEARTBEAT_OK')\n"
+
+    /// Remote Python 3 stdlib incremental artifact streamer executed over `proxy_guard.py`-wrapped SSH.
+    ///
+    /// Reads a JSON sync specification from stdin:
+    /// `{"root": str, "known": {relPath: [size, mtimeInt]}, "exclude_dirs": [str], "exclude_suffixes": [str], "max_file_bytes": int, "min_age_seconds": float}`
+    /// Emits line-delimited protocol frames on stdout:
+    /// - `HIMALAYA_SYNC_BEGIN:{...}`
+    /// - `HIMALAYA_SYNC_CHUNK:<base64>`
+    /// - `HIMALAYA_SYNC_END:{...}` or `HIMALAYA_SYNC_ABORT:{...}`
+    /// - `HIMALAYA_SYNC_SUMMARY:{...}`
+    /// Strictly skips symlinks, path-traversal segments, files younger than `min_age_seconds`, and oversize files.
+    public static let remoteArtifactSyncScript: String = #"""
+import base64
+import hashlib
+import json
+import os
+import stat
+import sys
+import time
+
+CHUNK_SIZE = 49152
+DEFAULT_EXCLUDE_SUFFIXES = (
+    ".tmp",
+    ".part",
+    ".crdownload",
+    ".swp",
+    ".swo",
+    ".lock",
+    ".ds_store",
+)
+
+
+def _emit(prefix, payload):
+    if isinstance(payload, str):
+        sys.stdout.write(prefix + payload + "\n")
+    else:
+        sys.stdout.write(prefix + json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def _is_safe_relpath(rel):
+    if not rel or rel.startswith("/") or rel.startswith("\\"):
+        return False
+    parts = rel.split("/")
+    for part in parts:
+        if not part or part in (".", ".."):
+            return False
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in part):
+            return False
+    return True
+
+
+def main():
+    raw_in = sys.stdin.read()
+    try:
+        cfg = json.loads(raw_in or "{}")
+    except Exception as exc:
+        _emit("HIMALAYA_SYNC_SUMMARY:", {"ok": False, "error": f"invalid_manifest:{type(exc).__name__}"})
+        return 2
+
+    root = str(cfg.get("root") or "").strip()
+    if not root or not os.path.isabs(root):
+        _emit("HIMALAYA_SYNC_SUMMARY:", {"ok": False, "error": "invalid_root"})
+        return 2
+
+    if not os.path.isdir(root) or os.path.islink(root):
+        _emit(
+            "HIMALAYA_SYNC_SUMMARY:",
+            {
+                "ok": True,
+                "missing_root": True,
+                "scanned": 0,
+                "sent": 0,
+                "skipped": 0,
+                "skipped_active": 0,
+                "skipped_oversize": 0,
+                "bytes": 0,
+            },
+        )
+        return 0
+
+    known = cfg.get("known")
+    if not isinstance(known, dict):
+        known = {}
+
+    exclude_dirs = set(str(x) for x in (cfg.get("exclude_dirs") or []) if isinstance(x, str))
+    raw_suffixes = cfg.get("exclude_suffixes")
+    if isinstance(raw_suffixes, list) and raw_suffixes:
+        exclude_suffixes = tuple(str(x).lower() for x in raw_suffixes if isinstance(x, str) and x)
+    else:
+        exclude_suffixes = DEFAULT_EXCLUDE_SUFFIXES
+
+    max_file_bytes = int(cfg.get("max_file_bytes") or 2147483648)
+    min_age_seconds = float(cfg.get("min_age_seconds") if cfg.get("min_age_seconds") is not None else 2.0)
+
+    scanned = 0
+    sent = 0
+    skipped = 0
+    skipped_active = 0
+    skipped_oversize = 0
+    total_bytes = 0
+    now = time.time()
+
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept_dirs = []
+        for d in sorted(dirnames):
+            if d in exclude_dirs or d.startswith(".himalaya-sync-"):
+                continue
+            full_dir = os.path.join(dirpath, d)
+            try:
+                if os.path.islink(full_dir):
+                    continue
+            except OSError:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            lower_name = fname.lower()
+            if fname.startswith(".himalaya-sync-") or lower_name.endswith(exclude_suffixes):
+                continue
+            full_path = os.path.join(dirpath, fname)
+            try:
+                st = os.lstat(full_path)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+
+            rel_raw = os.path.relpath(full_path, root)
+            rel = rel_raw.replace(os.sep, "/")
+            if not _is_safe_relpath(rel):
+                continue
+
+            scanned += 1
+            size = int(st.st_size)
+            mtime_int = int(st.st_mtime)
+
+            if min_age_seconds > 0.0 and (now - st.st_mtime) < min_age_seconds:
+                skipped_active += 1
+                continue
+            if size > max_file_bytes:
+                skipped_oversize += 1
+                continue
+
+            prev = known.get(rel)
+            if isinstance(prev, list) and len(prev) == 2 and prev[0] == size and prev[1] == mtime_int:
+                skipped += 1
+                continue
+
+            began = False
+            try:
+                with open(full_path, "rb") as fh:
+                    _emit("HIMALAYA_SYNC_BEGIN:", {"path": rel, "size": size, "mtime": mtime_int})
+                    began = True
+                    hasher = hashlib.sha256()
+                    sent_len = 0
+                    while True:
+                        chunk = fh.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        hasher.update(chunk)
+                        sent_len += len(chunk)
+                        _emit("HIMALAYA_SYNC_CHUNK:", base64.b64encode(chunk).decode("ascii"))
+                    _emit("HIMALAYA_SYNC_END:", {"path": rel, "bytes": sent_len, "sha256": hasher.hexdigest()})
+                    sent += 1
+                    total_bytes += sent_len
+            except OSError as exc:
+                if began:
+                    _emit("HIMALAYA_SYNC_ABORT:", {"path": rel, "error": type(exc).__name__})
+                continue
+
+    _emit(
+        "HIMALAYA_SYNC_SUMMARY:",
+        {
+            "ok": True,
+            "missing_root": False,
+            "scanned": scanned,
+            "sent": sent,
+            "skipped": skipped,
+            "skipped_active": skipped_active,
+            "skipped_oversize": skipped_oversize,
+            "bytes": total_bytes,
+        },
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""#
 }

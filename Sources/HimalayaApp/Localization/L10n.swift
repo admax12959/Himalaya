@@ -5556,23 +5556,37 @@ public struct L10n: Sendable, Equatable {
     public func computeAutoRetryMaxLimitCaption(_ maxAttempts: Int) -> String {
         t(en: "Up to \(maxAttempts) retries", zhHans: "最多 \(maxAttempts) 次", zhHant: "最多 \(maxAttempts) 次", ja: "最大 \(maxAttempts) 回", de: "Max. \(maxAttempts) Versuche")
     }
-    public var computeAutoRetryActiveHeading: String { t(en: "Auto-retrying GPU allocation", zhHans: "正在自动抢算力", zhHant: "正在自動搶算力", ja: "GPU を自動再試行中", de: "Automatische GPU-Anfrage aktiv") }
+    public func computeAutoRetryHeading(gpu: String) -> String {
+        t(en: "Retrying GPU · \(gpu)", zhHans: "正在抢算力 · \(gpu)", zhHant: "正在搶算力 · \(gpu)", ja: "GPU を再試行中 · \(gpu)", de: "GPU wird angefragt · \(gpu)")
+    }
+    public func computeAutoRetryEveryInterval(_ interval: ComputeAutoRetryInterval) -> String {
+        let short = computeAutoRetryIntervalShort(interval)
+        return t(en: "Every \(short)", zhHans: "每 \(short)", zhHant: "每 \(short)", ja: "\(short)ごと", de: "Alle \(short)")
+    }
+    public var computeAutoRetryIntervalMenuHelp: String { t(en: "Change retry interval", zhHans: "调整重试间隔", zhHant: "調整重試間隔", ja: "再試行間隔を変更", de: "Wiederholungsintervall ändern") }
     public var computeAutoRetryExhaustedHeading: String { t(en: "Auto-retry stopped", zhHans: "自动抢算力已终止", zhHant: "自動搶算力已終止", ja: "自動再試行を終了しました", de: "Automatische Wiederholung beendet") }
-    public var computeAutoRetryStatusWaiting: String { t(en: "Waiting for next attempt", zhHans: "等待下一次自动申请", zhHant: "等待下一次自動申請", ja: "次の再試行を待機中", de: "Warte auf nächsten Versuch") }
     public func computeAutoRetryAttemptBadge(current: Int, max: Int) -> String {
         t(en: "Attempt \(current)/\(max)", zhHans: "第 \(current)/\(max) 次", zhHant: "第 \(current)/\(max) 次", ja: "\(current)/\(max) 回目", de: "Versuch \(current)/\(max)")
     }
-    public func computeAutoRetryCountdownCaption(remaining: String, intervalLabel: String) -> String {
-        t(en: "Next request in \(remaining) · every \(intervalLabel)", zhHans: "\(remaining) 后自动发起申请 · 间隔 \(intervalLabel)", zhHant: "\(remaining) 後自動發起申請 · 間隔 \(intervalLabel)", ja: "\(remaining) 後に再試行 · 間隔 \(intervalLabel)", de: "Nächster Versuch in \(remaining) · alle \(intervalLabel)")
+    public var computeAutoRetryNoStockShort: String { t(en: "No stock available", zhHans: "暂无库存", zhHant: "暫無庫存", ja: "在庫なし", de: "Kein Bestand") }
+    public func computeAutoRetryWaitingSubtitle(reason: String, remaining: String) -> String {
+        t(
+            en: "\(reason), retrying in \(remaining)",
+            zhHans: "\(reason)，\(remaining) 后再次申请",
+            zhHant: "\(reason)，\(remaining) 後再次申請",
+            ja: "\(reason)、\(remaining) 後に再試行します",
+            de: "\(reason), erneuter Versuch in \(remaining)"
+        )
     }
+    public var computeAutoRetryAttemptingSubtitle: String { t(en: "Requesting GPU from Colab…", zhHans: "正在向云端申请显卡…", zhHant: "正在向雲端申請顯示卡…", ja: "Colab に GPU をリクエスト中…", de: "GPU wird bei Colab angefragt…") }
     public func computeAutoRetryExhaustedSummary(_ attempts: Int) -> String {
         t(en: "Stopped automatically after \(attempts) consecutive unsuccessful attempts. You can start auto-retry again or switch GPU.", zhHans: "已连续自动重试 \(attempts) 次均未分配到显卡，已自动终止。可重新开启抢算力或更换显卡型号。", zhHant: "已連續自動重試 \(attempts) 次均未分配到顯示卡，已自動終止。可重新開啟搶算力或更換顯示卡型號。", ja: "\(attempts) 回連続で割り当てできなかったため自動終了しました。", de: "Nach \(attempts) erfolglosen Versuchen automatisch beendet.")
     }
     public func computeAutoRetryStartButton(_ intervalLabel: String) -> String {
         t(en: "Auto-Retry Every \(intervalLabel)", zhHans: "开启每 \(intervalLabel) 自动抢算力", zhHant: "開啟每 \(intervalLabel) 自動搶算力", ja: "\(intervalLabel) ごとに自動再試行", de: "Alle \(intervalLabel) automatisch wiederholen")
     }
-    public var computeAutoRetryStopButton: String { t(en: "Stop Auto-Retry", zhHans: "终止抢算力", zhHant: "終止搶算力", ja: "自動再試行を停止", de: "Wiederholung stoppen") }
-    public var computeAutoRetryNowButton: String { t(en: "Retry Now", zhHans: "立即重试", zhHant: "立即重試", ja: "今すぐ再試行", de: "Jetzt wiederholen") }
+    public var computeAutoRetryStopShort: String { t(en: "Stop", zhHans: "停止", zhHant: "停止", ja: "停止", de: "Stoppen") }
+    public var computeAutoRetryApplyNowButton: String { t(en: "Request Now", zhHans: "立即申请", zhHant: "立即申請", ja: "今すぐ申請", de: "Jetzt anfragen") }
     public func computeAutoRetryStartingPrefix(attempt: Int, max: Int) -> String {
         t(en: "Auto-retry \(attempt)/\(max) · ", zhHans: "抢算力第 \(attempt)/\(max) 次 · ", zhHant: "搶算力第 \(attempt)/\(max) 次 · ", ja: "自動再試行 \(attempt)/\(max) · ", de: "Versuch \(attempt)/\(max) · ")
     }
@@ -5608,7 +5622,6 @@ public struct L10n: Sendable, Equatable {
     public var computeRecentRunsTitle: String { t(en: "Recent Runs", zhHans: "最近运行", zhHant: "最近執行", ja: "最近の実行", de: "Letzte Läufe") }
     public var computeRecentLoad: String { t(en: "Load", zhHans: "载入", zhHant: "載入", ja: "読込", de: "Laden") }
     public var computeRecentTakeoverBadge: String { t(en: "Takeover record", zhHans: "接管记录", zhHant: "接管紀錄", ja: "引継ぎ記録", de: "Übernahme") }
-    public var computeRecentEmpty: String { t(en: "No recent compute sessions yet. Configure the sentence above and start when ready.", zhHans: "还没有运行记录。改好上面这句话里的参数即可随时启动。", zhHant: "還沒有執行紀錄。改好上面這句話裡的參數即可隨時啟動。", ja: "実行履歴はまだありません。上の設定を整えていつでも開始できます。", de: "Noch keine Läufe vorhanden. Konfigurieren Sie den Satz oben und starten Sie.") }
     public func computeOutcomeLabel(_ outcome: ComputeRunOutcome) -> String {
         switch outcome {
         case .stoppedAndSaved: return t(en: "Saved & stopped", zhHans: "已保存并关机", zhHant: "已儲存並關機", ja: "保存して終了", de: "Gesichert & gestoppt")
@@ -5625,23 +5638,15 @@ public struct L10n: Sendable, Equatable {
     // Config & Credentials Center
     public var computeConfigTitle: String { t(en: "Configuration & Credentials", zhHans: "配置与凭证", zhHant: "設定與憑證", ja: "設定と認証情報", de: "Konfiguration & Zugangsdaten") }
     public var computeConfigBack: String { t(en: "Cloud Compute", zhHans: "云算力", zhHant: "雲算力", ja: "クラウド計算", de: "Cloud-Rechenleistung") }
-    public var computeConfigCheckAll: String { t(en: "Check All", zhHans: "检查全部", zhHant: "檢查全部", ja: "すべて確認", de: "Alle prüfen") }
-    public var computeConfigCancelCheck: String { t(en: "Stop Check", zhHans: "停止检查", zhHant: "停止檢查", ja: "確認を中止", de: "Prüfung stoppen") }
+    public var computeConfigRecheckHelp: String { t(en: "Re-check configuration", zhHans: "重新检查", zhHant: "重新檢查", ja: "設定を再確認", de: "Konfiguration erneut prüfen") }
+    public func computeConfigCheckedAt(_ time: String) -> String {
+        t(en: "Checked at \(time)", zhHans: "\(time) 已检查", zhHant: "\(time) 已檢查", ja: "\(time) 確認済み", de: "Geprüft um \(time)")
+    }
+    public var computeConfigKeysHelpButton: String { t(en: "About keys & tokens", zhHans: "关于密钥与令牌", zhHant: "關於金鑰與權杖", ja: "鍵とトークンについて", de: "Über Schlüssel & Tokens") }
     public var computeConfigPaneAccount: String { t(en: "Account", zhHans: "账号", zhHant: "帳號", ja: "アカウント", de: "Konto") }
     public var computeConfigPaneKeys: String { t(en: "Keys & Public Link", zhHans: "密钥与外网", zhHant: "金鑰與外網", ja: "鍵と公開リンク", de: "Schlüssel & Public Link") }
     public var computeConfigPaneNetwork: String { t(en: "Network & Runtime", zhHans: "网络与环境", zhHant: "網路與環境", ja: "ネットワークと環境", de: "Netzwerk & Umgebung") }
     public var computeConfigPaneGuards: String { t(en: "Cost Guards", zhHans: "费用护栏", zhHant: "費用護欄", ja: "課金ガード", de: "Kostenschutz") }
-    public var computeConfigSummaryAllReady: String { t(en: "Everything is ready to launch", zhHans: "一切就绪，可以开始运行", zhHant: "一切就緒，可以開始執行", ja: "すべて準備完了です", de: "Alles bereit zum Starten") }
-    public func computeConfigSummaryUnchecked(_ count: Int) -> String {
-        t(en: "Setup looks complete · \(count) item(s) not checked yet", zhHans: "设置看起来完整 · 还有 \(count) 项未检查", zhHant: "設定看起來完整 · 還有 \(count) 項未檢查", ja: "設定は揃っています · 未確認が \(count) 件", de: "Einrichtung wirkt vollständig · \(count) ungeprüft")
-    }
-    public func computeConfigSummaryChecking(completed: Int, total: Int) -> String {
-        t(en: "Checking environment (\(completed)/\(total))…", zhHans: "正在逐项检查（\(completed)/\(total)）…", zhHant: "正在逐項檢查（\(completed)/\(total)）…", ja: "環境を確認中（\(completed)/\(total)）…", de: "Prüfe Umgebung (\(completed)/\(total))…")
-    }
-    public func computeConfigSummaryProblems(count: Int, firstNames: String) -> String {
-        t(en: "\(count) item(s) need attention: \(firstNames)", zhHans: "还差 \(count) 项：\(firstNames)", zhHant: "還差 \(count) 項：\(firstNames)", ja: "要対応 \(count) 件：\(firstNames)", de: "\(count) Punkt(e) offen: \(firstNames)")
-    }
-    public var computeConfigGoToFix: String { t(en: "Go to", zhHans: "前往", zhHant: "前往", ja: "移動", de: "Öffnen") }
     public var computeCheckUnchecked: String { t(en: "Not checked", zhHans: "未检查", zhHant: "未檢查", ja: "未確認", de: "Ungeprüft") }
     public var computeCheckOptionalUnset: String { t(en: "– Optional", zhHans: "– 可选", zhHant: "– 可選", ja: "– 任意", de: "– Optional") }
     public var computeCheckPassed: String { t(en: "Ready", zhHans: "正常", zhHant: "正常", ja: "正常", de: "Bereit") }
@@ -5693,6 +5698,40 @@ public struct L10n: Sendable, Equatable {
     public var computeGuardFloorLabel: String { t(en: "Balance protection floor", zhHans: "余额保护底线", zhHant: "餘額保護底線", ja: "残高保護ライン", de: "Guthaben-Schutzgrenze") }
     public var computeGuardDefaultIdleLabel: String { t(en: "Default idle shutdown", zhHans: "默认闲置关机", zhHant: "預設閒置關機", ja: "既定のアイドル終了", de: "Standard-Leerlaufstopp") }
     public var computeGuardDefaultCFLabel: String { t(en: "Default public link duration", zhHans: "默认公网链接时长", zhHant: "預設公網連結時長", ja: "既定の公開リンク時間", de: "Standard-Linkdauer") }
+    public var computeArtifactSyncSectionTitle: String { t(en: "Session Protection & Artifact Sync", zhHans: "保活与产物同步", zhHant: "保活與產物同步", ja: "セッション保護と成果物同期", de: "Sitzungsschutz & Artefakt-Sync") }
+    public var computeArtifactSyncHelpText: String { t(en: "Himalaya automatically pings the Colab kernel every 8 minutes via proxy_guard (without defeating idle shutdown) and pulls new ComfyUI/Notebook outputs incrementally to local storage with atomic writes.", zhHans: "运行期间每 8 分钟自动通过防误开机护栏向 Colab 内核发送心跳（不干扰闲置省钱关机），并定期将 ComfyUI / Notebook 云端产物原子增量拉回本地，断线也能保留已产出文件。", zhHant: "執行期間每 8 分鐘自動透過防誤開機護欄向 Colab 核心發送心跳，並定期將 ComfyUI / Notebook 雲端產物增量拉回本機。", ja: "稼働中は 8 分ごとに誤起動ガード付きカーネル心拍を送信し、ComfyUI / Notebook の成果物をローカルへ差分同期します。", de: "Sendet alle 8 Minuten einen geschützten Kernel-Heartbeat und synchronisiert ComfyUI-/Notebook-Ausgaben inkrementell lokal.") }
+    public var computeArtifactSyncEnableLabel: String { t(en: "Auto-sync cloud outputs to Mac", zhHans: "自动增量同步云端产物到本地", zhHant: "自動增量同步雲端產物到本機", ja: "クラウド成果物を Mac へ自動同期", de: "Cloud-Ausgaben automatisch auf Mac synchronisieren") }
+    public var computeArtifactSyncIntervalLabel: String { t(en: "Sync interval", zhHans: "同步间隔", zhHant: "同步間隔", ja: "同期間隔", de: "Sync-Intervall") }
+    public var computeArtifactSyncFolderLabel: String { t(en: "Local output folder", zhHans: "本地保存目录", zhHant: "本機儲存目錄", ja: "ローカル保存先", de: "Lokaler Zielordner") }
+    public var computeArtifactSyncChooseFolder: String { t(en: "Choose…", zhHans: "选择…", zhHant: "選擇…", ja: "選択…", de: "Wählen…") }
+    public var computeArtifactSyncResetFolder: String { t(en: "Default", zhHans: "默认", zhHant: "預設", ja: "既定", de: "Standard") }
+    public var computeArtifactSyncNowAction: String { t(en: "Sync Outputs Now", zhHans: "立即同步产物", zhHant: "立即同步產物", ja: "今すぐ同期", de: "Jetzt synchronisieren") }
+    public var computeArtifactSyncOpenFolderAction: String { t(en: "Open Local Folder", zhHans: "打开本地产物目录", zhHant: "開啟本機產物目錄", ja: "ローカルフォルダを開く", de: "Lokalen Ordner öffnen") }
+    public var computeKernelHeartbeatLabel: String { t(en: "Kernel heartbeat", zhHans: "内核心跳 (8m)", zhHant: "核心心跳 (8m)", ja: "カーネル心拍 (8分)", de: "Kernel-Heartbeat (8 Min.)") }
+    public var computeKernelHeartbeatPending: String { t(en: "Armed (every 8m)", zhHans: "已就绪 · 每 8m", zhHant: "已就緒 · 每 8m", ja: "待機中 · 8分ごと", de: "Aktiv (alle 8 Min.)") }
+    public var computeKernelHeartbeatDegraded: String { t(en: "Retrying…", zhHans: "波动重试中", zhHant: "波動重試中", ja: "再試行中", de: "Wird wiederholt…") }
+    public var computeArtifactSyncRowLabel: String { t(en: "Local sync", zhHans: "产物本地同步", zhHant: "產物本機同步", ja: "ローカル同期", de: "Lokaler Sync") }
+    public var computeArtifactSyncDisabledShort: String { t(en: "Off", zhHans: "已关闭", zhHant: "已關閉", ja: "オフ", de: "Aus") }
+    public var computeArtifactSyncSyncingShort: String { t(en: "Syncing…", zhHans: "同步中…", zhHant: "同步中…", ja: "同期中…", de: "Synchronisiere…") }
+    public var computeArtifactSyncWaitingShort: String { t(en: "Watching", zhHans: "监听中", zhHant: "監聽中", ja: "監視中", de: "Überwacht") }
+    public func computeArtifactSyncSyncedCount(_ count: Int, sizeText: String) -> String {
+        t(
+            en: "\(count) saved · \(sizeText)",
+            zhHans: "已同步 \(count) 个 · \(sizeText)",
+            zhHant: "已同步 \(count) 個 · \(sizeText)",
+            ja: "\(count) 件保存 · \(sizeText)",
+            de: "\(count) gesichert · \(sizeText)"
+        )
+    }
+    public func computeArtifactSyncSavedBanner(_ count: Int, sizeText: String) -> String {
+        t(
+            en: "Pulled \(count) output file(s) (\(sizeText)) to your Mac",
+            zhHans: "已增量拉回本地 \(count) 个产物文件（\(sizeText)）",
+            zhHant: "已增量拉回本機 \(count) 個產物檔案（\(sizeText)）",
+            ja: "\(count) 件の成果物（\(sizeText)）を Mac に同期済み",
+            de: "\(count) Ausgabedatei(en) (\(sizeText)) lokal gesichert"
+        )
+    }
     public var computeConfigKeysHelp: String { t(en: "Tokens are saved atomically with 0600 permissions inside Himalaya's private support directory and scrubbed after remote injection.", zhHans: "令牌以 0600 私有权限原子保存在应用目录，注入云端后立即清除明文记录，不会触发系统钥匙串弹窗。", zhHant: "權杖以 0600 私有權限原子儲存在應用目錄，注入雲端後立即清除明文紀錄。", ja: "トークンは 0600 権限でアプリ専用領域に安全保存され、注入後ただちに消去されます。", de: "Tokens werden mit 0600-Rechten privat gespeichert und nach der Injektion gelöscht.") }
 
     // Sheets (OAuth Copy-Paste, Secrets, Stop Confirm, Unknown VRAM)

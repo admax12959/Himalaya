@@ -35,6 +35,9 @@ public struct ComputeModuleView: View {
     public var body: some View {
         let isConfigRoute = (viewModel.activeRoute == .configCenter)
         let isCompact = viewModel.stageUXMachine.isCompactLayout
+        let showRecentRuns = viewModel.pipelineMachine.state == .idle
+            && !viewModel.autoRetryMachine.state.isActive
+            && !viewModel.recentRuns.isEmpty
 
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.compute.rawValue,
@@ -73,10 +76,13 @@ public struct ComputeModuleView: View {
                         onOpenLogs: onOpenLogs
                     )
 
-                    ComputeRecentRunsView(
-                        viewModel: viewModel,
-                        l10n: l10n
-                    )
+                    if showRecentRuns {
+                        ComputeRecentRunsView(
+                            viewModel: viewModel,
+                            l10n: l10n
+                        )
+                        .transition(.opacity)
+                    }
                 }
             }
             .onGeometryChange(for: CGFloat.self) { @Sendable proxy in
@@ -85,6 +91,7 @@ public struct ComputeModuleView: View {
                 viewModel.updateContentWidth(width)
             }
             .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.activeRoute)
+            .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: showRecentRuns)
         }
         .headerBadge {
             if !isConfigRoute {
@@ -93,19 +100,8 @@ public struct ComputeModuleView: View {
         }
         .headerUtilities {
             if isConfigRoute {
-                HStack(spacing: 8) {
-                    HimalayaSecondaryButton(l10n.computeConfigBack, systemImage: "chevron.left") {
-                        viewModel.returnToStageFromConfigCenter()
-                    }
-                    // Single right-aligned Check All button; idle spinner slot collapses to 0pt preserving centered text
-                    ComputeCheckAllHeaderButton(
-                        title: viewModel.preflightCheckMachine.isChecking
-                            ? l10n.computeConfigCancelCheck
-                            : l10n.computeConfigCheckAll,
-                        isChecking: viewModel.preflightCheckMachine.isChecking
-                    ) {
-                        viewModel.startCheckAllConfigItems()
-                    }
+                HimalayaSecondaryButton(l10n.computeConfigBack, systemImage: "chevron.left") {
+                    viewModel.returnToStageFromConfigCenter()
                 }
             } else {
                 HStack(spacing: 6) {
@@ -386,63 +382,6 @@ private struct ComputeConfigHeaderButton: View {
         .buttonStyle(HimalayaPressButtonStyle())
         .help(helpText)
         .accessibilityLabel(helpText)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-    }
-}
-
-private struct ComputeCheckAllHeaderButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let title: String
-    let isChecking: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
-
-        Button {
-            HimalayaHaptics.tap()
-            action()
-        } label: {
-            HStack(spacing: 0) {
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: isChecking,
-                    isConfirmed: false,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark),
-                    spinnerTint: theme.accent,
-                    trailingSpacing: 6
-                )
-                Text(title)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-            }
-            .padding(.horizontal, 12)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(
-                isHovered
-                    ? HimalayaColor.controlSurfaceHover(isDark)
-                    : HimalayaColor.controlSurface(isDark),
-                in: shape
-            )
-            .overlay(
-                shape.strokeBorder(
-                    HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                    lineWidth: 1
-                )
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
     }
