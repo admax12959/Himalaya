@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Observation
 import os
@@ -1352,5 +1353,153 @@ struct ComputeViewModelTests {
         #expect(vm2.savedCustomModels(for: .llm).isEmpty)
         #expect(!vm2.isFavoriteCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm))
         #expect(vm2.draftConfig.customModelRepoID == nil)
+    }
+
+    @Test("requiresAsyncShutdownOnAppTerminate enables .terminateNow fast path when idle and shutdownLocalSubprocessesOnAppTerminate flushes persistence before subprocess cleanup")
+    @MainActor
+    func requiresAsyncShutdownFastPathAndPersistenceFlushFirst() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-fast-exit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        let (vm, _) = makeFixture(enableIO: true, paths: paths)
+
+        // 1. Idle ComputeViewModel -> fast path (.terminateNow)
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == false)
+
+        // 2. Pending OAuth flips predicate to true
+        vm.oauthPhase = .requestingURL
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == true)
+        vm.oauthPhase = .idle
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == false)
+
+        // 3. Pending persistence flips predicate to true, and settles BACK to false once the
+        // 200ms debounce + FIFO disk write finish (regression guard against stale persistDebounceTask != nil).
+        vm.draftConfig.localPort = 8124
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == true)
+        for _ in 0..<40 {
+            if !vm.requiresAsyncShutdownOnAppTerminate { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(
+            vm.requiresAsyncShutdownOnAppTerminate == false,
+            "Fast path (.terminateNow) must re-enable automatically after debounced persistence completes"
+        )
+
+        // 4. Subsequent pending persistence flips predicate back to true and shutdown flushes it cleanly
+        vm.draftConfig.localPort = 8123
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == true)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+        #expect(FileManager.default.fileExists(atPath: paths.computeHistoryFileURL.path))
+        let (reloadedVM, _) = makeFixture(enableIO: true, paths: paths)
+        await reloadedVM.bootstrapIfNeeded()
+        #expect(reloadedVM.draftConfig.localPort == 8123)
+        #expect(vm.requiresAsyncShutdownOnAppTerminate == false)
+    }
+
+    @MainActor
+    private static func pumpMainRunLoopOnce() {
+        _ = CFRunLoopRunInMode(.defaultMode, 0.01, true)
+    }
+
+    @Test("Real HimalayaAppDelegate.applicationShouldTerminate takes .terminateNow fast path when idle, .terminateLater when dirty, and rescues hung teardown via off-main watchdog strictly once while flushing persistence first")
+    @MainActor
+    func realAppDelegateTerminationFastPathNormalAndWatchdog() async throws {
+        let app = NSApplication.shared
+
+        // 1. Idle ComputeViewModel -> .terminateNow fast path (zero async replies)
+        let (idleVM, _) = makeFixture(enableIO: false)
+        let fastDelegate = HimalayaAppDelegate()
+        var fastReplyCount = 0
+        fastDelegate.terminationReplyHandler = { _, _ in fastReplyCount += 1 }
+        fastDelegate.setComputeViewModelForTesting(idleVM)
+
+        let fastDecision = fastDelegate.applicationShouldTerminate(app)
+        #expect(fastDecision == .terminateNow)
+        #expect(fastReplyCount == 0)
+
+        // 2. Dirty ComputeViewModel -> .terminateLater flushes persistence and replies strictly once via CFRunLoop(commonModes)
+        let normalDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-delegate-normal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: normalDir) }
+        let normalPaths = AppSupportPaths(rootURL: normalDir)
+        let (normalVM, _) = makeFixture(enableIO: true, paths: normalPaths)
+        normalVM.draftConfig.localPort = 8234
+        #expect(normalVM.requiresAsyncShutdownOnAppTerminate == true)
+
+        let normalDelegate = HimalayaAppDelegate()
+        normalDelegate.terminationShutdownBudgetMs = 2_000
+        var normalReplies: [Bool] = []
+        normalDelegate.terminationReplyHandler = { _, shouldTerminate in
+            normalReplies.append(shouldTerminate)
+        }
+        normalDelegate.setComputeViewModelForTesting(normalVM)
+
+        let normalDecision = normalDelegate.applicationShouldTerminate(app)
+        #expect(normalDecision == .terminateLater)
+
+        let normalDeadline = Date().addingTimeInterval(2.0)
+        while normalReplies.isEmpty && Date() < normalDeadline {
+            Self.pumpMainRunLoopOnce()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(normalReplies == [true], "Normal async teardown must deliver reply(true) strictly once")
+        #expect(FileManager.default.fileExists(atPath: normalPaths.computeHistoryFileURL.path))
+
+        // 3. Hung backend teardown (> budget) -> off-main DispatchSourceTimer watchdog fires without SIGTRAP,
+        //    replies strictly once, AND persistence was already flushed before subprocess cleanup hung.
+        let watchdogDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-delegate-watchdog-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: watchdogDir) }
+        let watchdogPaths = AppSupportPaths(rootURL: watchdogDir)
+        let slowBackend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        await slowBackend.setShutdownLocalSubprocessesDelayMs(350)
+        let (watchdogVM, _) = makeFixture(backend: slowBackend, enableIO: true, paths: watchdogPaths)
+        watchdogVM.draftConfig.localPort = 8345
+        #expect(watchdogVM.requiresAsyncShutdownOnAppTerminate == true)
+
+        let watchdogDelegate = HimalayaAppDelegate()
+        watchdogDelegate.terminationShutdownBudgetMs = 80
+        var watchdogReplies: [Bool] = []
+        watchdogDelegate.terminationReplyHandler = { _, shouldTerminate in
+            watchdogReplies.append(shouldTerminate)
+        }
+        watchdogDelegate.setComputeViewModelForTesting(watchdogVM)
+
+        let watchdogDecision = watchdogDelegate.applicationShouldTerminate(app)
+        #expect(watchdogDecision == .terminateLater)
+
+        let watchdogDeadline = Date().addingTimeInterval(1.5)
+        while watchdogReplies.isEmpty && Date() < watchdogDeadline {
+            Self.pumpMainRunLoopOnce()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(watchdogReplies == [true], "Off-main watchdog must deliver reply(true) when teardown exceeds budget")
+        #expect(
+            FileManager.default.fileExists(atPath: watchdogPaths.computeHistoryFileURL.path),
+            "Persistence must already be flushed to disk BEFORE slow subprocess cleanup is truncated by watchdog"
+        )
+
+        // Wait past the slow 350ms backend delay and confirm zero duplicate replies
+        let settleDeadline = Date().addingTimeInterval(0.45)
+        while Date() < settleDeadline {
+            Self.pumpMainRunLoopOnce()
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(watchdogReplies.count == 1, "Late teardown completion after watchdog must NEVER double-reply")
+
+        // 4. AppLogCenter synchronous termination flush guarantees final upgrade/exit logs reach disk before exit(0)
+        let logDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-log-sync-flush-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: logDir) }
+        let logPaths = AppSupportPaths(rootURL: logDir)
+        let logCenter = AppLogCenter(paths: logPaths, capacity: 32, enableDiskPersistence: true)
+        logCenter.info(category: .app, source: "HimalayaApp", "Application terminating (powerOff=false)")
+        let drained = logCenter.flushPersistenceSynchronously(timeoutMs: 500)
+        #expect(drained == true)
+        let persistedLog = try String(contentsOf: logPaths.appLogURL, encoding: .utf8)
+        #expect(persistedLog.contains("Application terminating (powerOff=false)"))
     }
 }

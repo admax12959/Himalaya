@@ -896,7 +896,7 @@ public enum GitHubReleaseUpdater {
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
-            "Downloading \(release.tagName) (\(safeDMGName)) via \(routeDescription(route))"
+            "Downloading \(release.tagName) (\(safeDMGName), sizeBytes=\(release.dmgAsset.size)) via \(routeDescription(route))"
         )
         var dmgRequest = URLRequest(url: release.dmgAsset.downloadURL)
         dmgRequest.httpMethod = "GET"
@@ -920,6 +920,11 @@ public enum GitHubReleaseUpdater {
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPClientError {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "DMG download failed for \(safeDMGName): \(error.localizedDescription)"
+            )
             switch error {
             case .responseTooLarge(let limit):
                 throw GitHubReleaseUpdaterError.downloadSizeExceeded(limitBytes: limit)
@@ -963,6 +968,11 @@ public enum GitHubReleaseUpdater {
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPClientError {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "SHA-256 checksum fetch failed for \(sha256Asset.name): \(error.localizedDescription)"
+            )
             switch error {
             case .responseTooLarge:
                 throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file exceeds size limit")
@@ -973,9 +983,19 @@ public enum GitHubReleaseUpdater {
             }
         }
         guard (200...299).contains(checksumResponse.statusCode) else {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "SHA-256 checksum download returned HTTP \(checksumResponse.statusCode) for \(sha256Asset.name)"
+            )
             throw GitHubReleaseUpdaterError.networkFailed("Checksum download HTTP \(checksumResponse.statusCode)")
         }
         guard let checksumText = String(data: checksumResponse.data, encoding: .utf8) else {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "SHA-256 checksum verification failed for \(safeDMGName): checksum file is not valid UTF-8"
+            )
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file is not valid UTF-8")
         }
         guard verifySHA256Digest(
@@ -983,9 +1003,14 @@ public enum GitHubReleaseUpdater {
             checksumFileText: checksumText,
             expectedFilename: release.dmgAsset.name
         ) else {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "SHA-256 checksum verification failed for \(safeDMGName): digest mismatch"
+            )
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Digest mismatch for \(release.dmgAsset.name)")
         }
-        AppLogCenter.shared.info(category: .app, source: logSource, "SHA-256 verified for \(safeDMGName)")
+        AppLogCenter.shared.info(category: .app, source: logSource, "SHA-256 verified for \(safeDMGName) (\(downloadResult.bytesWritten) bytes)")
         onStageFraction(.verifyingChecksum, 1.0)
 
         // Stage 3: Mount DMG read-only (-nobrowse -readonly -plist) with cancellation-safe detach
@@ -993,6 +1018,7 @@ public enum GitHubReleaseUpdater {
         onProgress(.mountingDMG, nil)
         AppLogCenter.shared.info(category: .app, source: logSource, "Mounting disk image \(safeDMGName)")
         let mountPoint = try await mountDMGReadOnly(at: dmgFileURL)
+        AppLogCenter.shared.info(category: .app, source: logSource, "Mounted disk image \(safeDMGName)")
         onStageFraction(.mountingDMG, 1.0)
 
         let stagedBundleInWorkDir = workDir.appendingPathComponent("Himalaya.app", isDirectory: true)
@@ -1008,6 +1034,11 @@ public enum GitHubReleaseUpdater {
                 "Verifying code signature of \(mountedAppURL.lastPathComponent)"
             )
             try await verifyCodeSignature(of: mountedAppURL, currentBundleURL: standardizedBundleURL)
+            AppLogCenter.shared.info(
+                category: .app,
+                source: logSource,
+                "Code signature verified for \(mountedAppURL.lastPathComponent)"
+            )
             onStageFraction(.verifyingSignature, 1.0)
 
             // Non-writable / dev / /Volumes fallback (manual trigger only; automatic returned earlier).
@@ -1419,7 +1450,7 @@ public enum GitHubReleaseUpdater {
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
-            "Scheduled atomic relaunch swap for \(targetAppURL.lastPathComponent) (\(manifest.release.tagName))"
+            "Scheduled atomic relaunch swap for \(targetAppURL.lastPathComponent) (version=\(manifest.release.tagName), target=\(targetAppURL.path), script=\(scriptURL.path))"
         )
         return targetAppURL
     }

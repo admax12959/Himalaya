@@ -942,4 +942,31 @@ struct AppUpdateLaunchPromptTests {
         #expect(hydratedStable.lastCheckedAt == nil)
         #expect(!FileManager.default.fileExists(atPath: paths.updateStagingDirectoryURL.path))
     }
+
+    @Test("SafeAppTermination executes beforeSchedule synchronously and delivers terminateAction via CFRunLoop(defaultMode)")
+    @MainActor
+    func safeAppTerminationSchedulesOffMainQueue() {
+        var didRunBeforeSchedule = false
+        let terminated = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        SafeAppTermination.requestSafeTermination(
+            reason: "unit-test",
+            beforeSchedule: {
+                didRunBeforeSchedule = true
+            },
+            terminateAction: {
+                terminated.withLock { $0 = true }
+            }
+        )
+
+        #expect(didRunBeforeSchedule == true)
+        #expect(terminated.withLock { $0 } == false, "terminateAction must be deferred to CFRunLoop(defaultMode), not executed synchronously")
+
+        // Drive main runloop in defaultMode briefly so CFRunLoopPerformBlock fires cleanly
+        let deadline = Date().addingTimeInterval(1.0)
+        while !terminated.withLock({ $0 }) && Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        #expect(terminated.withLock { $0 } == true)
+    }
 }

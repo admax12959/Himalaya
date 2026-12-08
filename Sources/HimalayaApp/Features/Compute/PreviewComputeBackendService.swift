@@ -388,7 +388,16 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         closedCloudflareCount += 1
     }
 
+    public var shutdownLocalSubprocessesDelayMs: Int = 0
+
+    public func setShutdownLocalSubprocessesDelayMs(_ delayMs: Int) {
+        shutdownLocalSubprocessesDelayMs = max(0, delayMs)
+    }
+
     public func shutdownLocalSubprocessesOnly() async {
+        if shutdownLocalSubprocessesDelayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(shutdownLocalSubprocessesDelayMs))
+        }
         shutdownLocalSubprocessesCount += 1
     }
 

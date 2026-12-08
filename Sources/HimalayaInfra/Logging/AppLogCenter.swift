@@ -471,6 +471,14 @@ public final class AppLogCenter: Sendable {
         await persistenceQueue.flush()
     }
 
+    /// Bounded synchronous drain for `applicationWillTerminate` so final upgrade/exit logs
+    /// are persisted to `himalaya.log` before process exit without risking a hang.
+    @discardableResult
+    public func flushPersistenceSynchronously(timeoutMs: Int = 250) -> Bool {
+        guard enableDiskPersistence else { return true }
+        return persistenceQueue.flushSynchronously(timeoutMs: timeoutMs)
+    }
+
     /// Number of full-file atomic compaction rewrites performed by the disk persistence queue.
     public var diskCompactionCount: UInt64 {
         diskState.withLock { $0.compactionCount }

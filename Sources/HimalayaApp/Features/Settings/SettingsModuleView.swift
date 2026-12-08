@@ -707,8 +707,9 @@ private struct SettingsUpdateStatusRowView: View {
                                 l10n.restartToUpdate,
                                 systemImage: "arrow.clockwise.circle",
                                 size: .standard,
-                                isLoading: true,
-                                isDisabled: viewModel.isBusy || viewModel.isRelaunchScheduled
+                                isLoading: viewModel.isLaunchingRelaunchSwap,
+                                isConfirmed: viewModel.isRelaunchScheduled,
+                                isDisabled: true
                             ) {}
                         } else if viewModel.hasSupersedingUpdate {
                             HimalayaPrimaryButton(
@@ -769,7 +770,8 @@ private struct SettingsUpdateStatusRowView: View {
 
                     HimalayaIconButton(
                         systemImage: "doc.text",
-                        helpText: l10n.releaseNotesTitle
+                        helpText: l10n.releaseNotesTitle,
+                        isDisabled: viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled
                     ) {
                         onOpenReleaseNotes()
                     }

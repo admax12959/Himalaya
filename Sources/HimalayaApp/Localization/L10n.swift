@@ -1453,6 +1453,7 @@ public struct L10n: Sendable, Equatable {
     public var updatePromptRemindLater: String { t(en: "Remind Later", zhHans: "稍后提醒", zhHant: "稍後提醒", ja: "あとで通知", de: "Später") }
     public var updatePromptRestartNow: String { t(en: "Restart & Update", zhHans: "立即重启并更新", zhHant: "立即重啟並更新", ja: "再起動して更新", de: "Neu starten & Aktualisieren") }
     public var updatePromptRelaunchScheduled: String { t(en: "Update Scheduled", zhHans: "已安排原子升级", zhHant: "已安排原子升級", ja: "更新を予約しました", de: "Update geplant") }
+    public var updatePromptRestarting: String { t(en: "Restarting…", zhHans: "正在重启…", zhHant: "正在重啟…", ja: "再起動中…", de: "Wird neu gestartet…") }
     public var updatePromptSkipSaveFailed: String {
         t(
             en: "Could not save preference; this version was not skipped.",

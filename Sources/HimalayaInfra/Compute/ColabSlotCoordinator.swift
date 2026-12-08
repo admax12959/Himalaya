@@ -316,6 +316,7 @@ public actor ColabSlotCoordinator {
     private var cachedAccounts: [ComputeAccountSummary]?
     private var verifiedActiveSlotID: String?
     private var pendingOAuth: PendingOAuthSession?
+    private var hasUncommittedBeginAddTransaction = false
     private var inFlightBeginCollector: OAuthSessionStreamCollector?
     private var inFlightBeginProcess: StreamingProcessSession?
 
@@ -746,7 +747,7 @@ public actor ColabSlotCoordinator {
         reauthorizingAccountID: String?
     ) async throws -> ComputeOAuthBeginResult {
         try await withSlotLock {
-            if pendingOAuth != nil {
+            if pendingOAuth != nil || hasUncommittedBeginAddTransaction {
                 await cleanupPendingOAuthUnlocked(runRollback: true)
             }
             verifiedActiveSlotID = nil
@@ -756,12 +757,14 @@ public actor ColabSlotCoordinator {
             let (colabURL, _) = try validateToolchainForNetwork(toolchain: toolchain, proxyConfig: proxyConfig)
 
             _ = try await runKeyringBridge(action: "begin-add")
+            hasUncommittedBeginAddTransaction = true
 
             let tempDir: URL
             do {
                 tempDir = try makeEphemeralOAuthConfigDir(prefix: "oauth")
             } catch {
                 _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
                 throw ComputeBackendError.backendFailure(code: "oauth_temp_dir_failed")
             }
             let tempConfigFile = tempDir.appendingPathComponent("colab-state.json", isDirectory: false)
@@ -775,6 +778,7 @@ public actor ColabSlotCoordinator {
             } catch {
                 try? FileManager.default.removeItem(at: tempDir)
                 _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
                 throw error
             }
 
@@ -793,6 +797,7 @@ public actor ColabSlotCoordinator {
             } catch {
                 try? FileManager.default.removeItem(at: tempDir)
                 _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
                 throw ComputeBackendError.toolchainMissing
             }
 
@@ -826,6 +831,7 @@ public actor ColabSlotCoordinator {
                 drainTask.cancel()
                 try? FileManager.default.removeItem(at: tempDir)
                 _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
                 if error is CancellationError {
                     throw ComputeBackendError.cancelled
                 }
@@ -841,6 +847,7 @@ public actor ColabSlotCoordinator {
                 drainTask.cancel()
                 try? FileManager.default.removeItem(at: tempDir)
                 _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
                 throw ComputeBackendError.cancelled
             }
 
@@ -947,6 +954,7 @@ public actor ColabSlotCoordinator {
 
             do {
                 _ = try await runKeyringBridge(action: "commit-add", accountID: resolvedAccountID, allowAutoRecovery: false)
+                hasUncommittedBeginAddTransaction = false
             } catch {
                 await cleanupPendingOAuthUnlocked(runRollback: true)
                 throw error
@@ -1103,6 +1111,8 @@ public actor ColabSlotCoordinator {
 
     private func cleanupPendingOAuthUnlocked(runRollback: Bool) async {
         verifiedActiveSlotID = nil
+        let hadPendingOAuth = (pendingOAuth != nil)
+        let hadBeginAddTransaction = hasUncommittedBeginAddTransaction
         if let pending = pendingOAuth {
             pendingOAuth = nil
             pending.collector.cancelPendingURLWaiter(with: .cancelled)
@@ -1111,7 +1121,8 @@ public actor ColabSlotCoordinator {
             pending.drainTask.cancel()
             try? FileManager.default.removeItem(at: pending.tempConfigDir)
         }
-        if runRollback {
+        hasUncommittedBeginAddTransaction = false
+        if runRollback && (hadPendingOAuth || hadBeginAddTransaction) {
             _ = try? await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
         }
     }

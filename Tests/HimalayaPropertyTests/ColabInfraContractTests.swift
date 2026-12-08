@@ -3166,4 +3166,72 @@ struct ColabInfraContractTests {
         #expect(pyTest.exitCode == 0, "stderr: \(pyTest.stderr)")
         #expect(pyTest.stdout.contains("GGUF_AND_COMFYUI_CONTRACTS_VERIFIED_OK"))
     }
+
+    // MARK: - 14. Zero Cold Keyring Rollback When No Pending OAuth Exists
+
+    @Test("14. ColabSlotCoordinator skips keyring rollback-add on shutdown/cancel when no pending OAuth or begin-add occurred, and rolls back once after begin-add")
+    func slotCoordinatorSkipsColdKeyringRollbackWithoutPendingOAuth() async throws {
+        let dir = try makeTempDir("slot-no-cold-rollback")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let fakeBin = dir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+
+        let fakeColab = fakeBin.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            echo "Open https://accounts.google.com/o/oauth2/auth?client_id=test-no-rollback"
+            read _code
+            exit 0
+            """,
+            at: fakeColab
+        )
+        let fakePy = fakeBin.appendingPathComponent("python3")
+        try writeExecutable("#!/bin/sh\necho '{\"ok\":true}'\n", at: fakePy)
+
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: fakePy,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+
+        let recordedActions = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            processRunner: { _, arguments, _, _ in
+                let action = arguments.last ?? ""
+                recordedActions.withLock { $0.append(action) }
+                return SubprocessOutput(
+                    exitCode: 0,
+                    stdout: "{\"ok\":true,\"has_active_token\":false,\"has_pending_backup\":false,\"legacy_token_file_present\":false}\n",
+                    stderr: "",
+                    timedOut: false
+                )
+            },
+            homeDirectoryURL: dir,
+            logCenter: nil
+        )
+
+        // 1. Fresh coordinator with no OAuth ever started: shutdown and cancel must NEVER spawn Python/Keyring rollback-add
+        await coordinator.shutdownLocalSubprocessesOnly()
+        await coordinator.cancelAccountAuthorization()
+        #expect(recordedActions.withLock { $0 }.isEmpty, "Must not invoke keyring bridge when no pending OAuth or begin-add transaction exists")
+
+        // 2. After beginAccountAuthorization starts a begin-add transaction, shutdown MUST execute rollback-add exactly once
+        let beginResult = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+        #expect(beginResult.authorizationURL.host == "accounts.google.com")
+        #expect(recordedActions.withLock { $0 } == ["begin-add"])
+
+        await coordinator.shutdownLocalSubprocessesOnly()
+        #expect(recordedActions.withLock { $0 } == ["begin-add", "rollback-add"])
+
+        // 3. Subsequent shutdown after cleanup is already complete must again be a zero-subprocess no-op
+        await coordinator.shutdownLocalSubprocessesOnly()
+        #expect(recordedActions.withLock { $0 } == ["begin-add", "rollback-add"])
+    }
 }

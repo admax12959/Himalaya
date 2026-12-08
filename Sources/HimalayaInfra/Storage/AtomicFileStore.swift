@@ -1,5 +1,6 @@
 public import Foundation
 import Darwin
+import os
 
 public enum AtomicFileStoreError: Error, Sendable, Equatable, LocalizedError {
     case symlinkRejected(String)
@@ -178,13 +179,25 @@ public enum AtomicFileStore {
 /// Serial FIFO persistence queue ensuring rapid edits are persisted strictly in order without races.
 public final class FIFOPersistenceQueue: Sendable {
     private let queue: DispatchQueue
+    private let pendingWorkCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+    /// Returns `true` while any enqueued persistence block is still pending or executing.
+    public var hasPendingWork: Bool {
+        pendingWorkCount.withLock { $0 > 0 }
+    }
 
     public init(label: String = "dev.himalaya.persistence.fifo") {
         self.queue = DispatchQueue(label: label, qos: .utility)
     }
 
     public func enqueue(_ work: @escaping @Sendable () -> Void) {
-        queue.async(execute: work)
+        pendingWorkCount.withLock { $0 += 1 }
+        queue.async { [pendingWorkCount] in
+            defer {
+                pendingWorkCount.withLock { $0 = max(0, $0 - 1) }
+            }
+            work()
+        }
     }
 
     public func flush() async {
@@ -193,5 +206,17 @@ public final class FIFOPersistenceQueue: Sendable {
                 continuation.resume()
             }
         }
+    }
+
+    /// Synchronously drains queued work up to `timeoutMs` (used exclusively on app termination
+    /// to prevent queued log/state writes from being dropped right before `exit(0)`).
+    @discardableResult
+    public func flushSynchronously(timeoutMs: Int) -> Bool {
+        guard hasPendingWork else { return true }
+        let sem = DispatchSemaphore(value: 0)
+        queue.async {
+            sem.signal()
+        }
+        return sem.wait(timeout: .now() + .milliseconds(max(1, timeoutMs))) == .success
     }
 }
