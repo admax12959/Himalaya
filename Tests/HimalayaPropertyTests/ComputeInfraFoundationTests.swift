@@ -751,6 +751,66 @@ struct ComputeInfraFoundationTests {
         #expect(missingOut.exitCode == 3)
         #expect(!missingOut.stdout.contains("RAN_UNPROTECTED"))
         #expect(missingOut.stderr.contains("Missing Client.assign symbol"))
+
+        // Case C: --himalaya-account-id remaps keyring to SLOT_SERVICE without falling back to ACTIVE_SERVICE
+        let siteIsolated = dir.appendingPathComponent("site-isolated", isDirectory: true)
+        let siteIsolatedColab = siteIsolated.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: siteIsolatedColab, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteIsolatedColab.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("class Client:\n    def assign(self, *a, **kw):\n        return None\n".utf8), to: siteIsolatedColab.appendingPathComponent("client.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, sys, keyring
+            def main():
+                tok = keyring.get_password("google-colab-cli", "oauth_token")
+                print(json.dumps({"argv": sys.argv[1:], "tok": tok}))
+            """.utf8),
+            to: siteIsolatedColab.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            STORE = {
+                ("google-colab-cli", "oauth_token"): "ACTIVE_A_SECRET",
+                ("dev.himalaya.colab.slot", "acct-B"): "SLOT_B_SECRET",
+            }
+            def get_password(svc, user):
+                return STORE.get((svc, user))
+            def set_password(svc, user, val):
+                STORE[(svc, user)] = val
+            def delete_password(svc, user):
+                STORE.pop((svc, user), None)
+            """.utf8),
+            to: siteIsolated.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+        let slotOK = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.proxyGuard,
+                "--himalaya-account-id", "acct-B",
+                "ssh", "--proxy-mode", "-s", "demo"
+            ],
+            environment: ["PYTHONPATH": siteIsolated.path],
+            timeout: .seconds(15)
+        )
+        #expect(slotOK.exitCode == 0)
+        #expect(slotOK.stdout.contains("SLOT_B_SECRET"))
+        #expect(!slotOK.stdout.contains("ACTIVE_A_SECRET"))
+        #expect(!slotOK.stdout.contains("--himalaya-account-id"))
+
+        let slotMissing = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.proxyGuard,
+                "--himalaya-account-id", "acct-MISSING",
+                "ssh", "--proxy-mode", "-s", "demo"
+            ],
+            environment: ["PYTHONPATH": siteIsolated.path],
+            timeout: .seconds(15)
+        )
+        #expect(slotMissing.exitCode == 3)
+        #expect(!slotMissing.stdout.contains("ACTIVE_A_SECRET"))
     }
 
     @Test("11. drive_mount keeps WS thread alive on EOF/cancel/failure, persists new kernel_id, catches remote cell error, and verifyFuseDriveMount rejects empty fuse.drive")
@@ -1247,8 +1307,8 @@ struct ComputeInfraFoundationTests {
             "FAKE_KEYRING_PATH": keyringFile.path
         ]
 
-        // 1. Endpoint traversal MUST be rejected fail-closed
-        for badEndpoint in ["../other", "ep/123", "ep?foo=bar", "ep..bad"] {
+        // 1. Endpoint traversal and malformed/non-ID endpoints MUST be rejected fail-closed
+        for badEndpoint in ["../other", "ep/123", "ep?foo=bar", "ep..bad", ".leading", "404", "endpoint"] {
             let badOut = await AsyncProcessRunner.run(
                 executable: py,
                 arguments: [
@@ -1263,6 +1323,19 @@ struct ComputeInfraFoundationTests {
             #expect(badOut.exitCode == 2)
             #expect(badOut.stdout.contains("invalid_endpoint"))
         }
+        let leadingDashOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
+                "--config", localStateFile.path,
+                "--endpoint=-leading",
+                "--account-id", "acct-B"
+            ],
+            environment: baseEnv,
+            timeout: .seconds(15)
+        )
+        #expect(leadingDashOut.exitCode == 2)
+        #expect(leadingDashOut.stdout.contains("invalid_endpoint"))
 
         // 2. Cross-account unassign via --account-id acct-B leaves active slot acct-A untouched and refreshes acct-B slot
         let crossOut = await AsyncProcessRunner.run(
@@ -1307,6 +1380,57 @@ struct ComputeInfraFoundationTests {
         let localAfter404 = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: localStateFile))
         #expect(localAfter404.isEmpty)
 
+        // 3b. Single-process polling verification (--verify-timeout) MUST call client.unassign() ONCE even across multiple list_assignments retries
+        let callLogFile = dir.appendingPathComponent("bridge-calls.log")
+        let mockPollClientPy = """
+        import os
+        class _Assign:
+            def __init__(self, endpoint):
+                self.endpoint = endpoint
+        class Prod:
+            pass
+        class Client:
+            _poll_count = 0
+            def __init__(self, prod, session):
+                self.session = session
+            def unassign(self, endpoint):
+                with open(\(String(reflecting: callLogFile.path)), "a", encoding="utf-8") as fh:
+                    fh.write(f"UNASSIGN:{endpoint}\\n")
+            def list_assignments(self):
+                with open(\(String(reflecting: callLogFile.path)), "a", encoding="utf-8") as fh:
+                    fh.write("LIST\\n")
+                Client._poll_count += 1
+                if Client._poll_count < 3:
+                    return [_Assign("ep-slow-stop")]
+                return []
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(mockPollClientPy.utf8),
+            to: fakeSite.appendingPathComponent("colab_cli/client.py"),
+            permissions: 0o600
+        )
+        let pollBridgeOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
+                "--config", localStateFile.path,
+                "--endpoint", "ep-slow-stop",
+                "--account-id", "acct-B",
+                "--verify-timeout", "2.0",
+                "--verify-poll-interval", "0.05"
+            ],
+            environment: baseEnv,
+            timeout: .seconds(15)
+        )
+        #expect(pollBridgeOut.exitCode == 0)
+        #expect(pollBridgeOut.stdout.contains("\"verified_absent\":true"))
+        #expect(pollBridgeOut.stdout.contains("\"attempts\":3"))
+        let bridgeCalls = String(decoding: try AtomicFileStore.readData(at: callLogFile), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        #expect(bridgeCalls.filter { $0.hasPrefix("UNASSIGN:") }.count == 1)
+        #expect(bridgeCalls.filter { $0 == "LIST" }.count == 3)
+
         // 4. PID-file stop script stops an isolated sleeper cleanly via os.kill(pid, SIGTERM)
         let pidFile = dir.appendingPathComponent("workload.pid")
         let sleeper = try StreamingProcessSession.launch(
@@ -1343,15 +1467,19 @@ struct ComputeInfraFoundationTests {
 
         let billingSentinel = dir.appendingPathComponent("colab-was-executed")
         let fakePyNoSocks = binDir.appendingPathComponent("fake-python-no-socks")
-        let fakePyWithSocks = binDir.appendingPathComponent("fake-python-with-socks")
+        let fakePyWithSocks = dir.appendingPathComponent("py dir/fake-python-with-socks")
+        try FileManager.default.createDirectory(at: fakePyWithSocks.deletingLastPathComponent(), withIntermediateDirectories: true)
         let fakeColab = binDir.appendingPathComponent("colab")
         let fakeCloudflared = binDir.appendingPathComponent("cloudflared")
+        let probeCountFile = dir.appendingPathComponent("probe-invocations.txt")
 
         try writeExecutableScript(
             """
             #!/bin/sh
-            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
-              exit 1
+            if [ "$1" = "-c" ]; then
+              echo "call" >> "\(probeCountFile.path)"
+              printf '{"socks":false,"certifi":null}\\n'
+              exit 0
             fi
             exit 0
             """,
@@ -1360,7 +1488,9 @@ struct ComputeInfraFoundationTests {
         try writeExecutableScript(
             """
             #!/bin/sh
-            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
+            if [ "$1" = "-c" ]; then
+              echo "call" >> "\(probeCountFile.path)"
+              printf '{"socks":true,"certifi":null}\\n'
               exit 0
             fi
             exit 0
@@ -1390,6 +1520,24 @@ struct ComputeInfraFoundationTests {
         #expect(snapshotNoSocks.pySocksAvailable == false)
         #expect(snapshotNoSocks.cloudflaredURL == fakeCloudflared.standardizedFileURL)
 
+        let callsAfterFirstResolve = String(decoding: try AtomicFileStore.readData(at: probeCountFile), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+            .count
+        #expect(callsAfterFirstResolve == 1, "socks and certifi MUST be probed in one single Python invocation")
+
+        // Repeated identical resolve MUST hit actor cache with zero subprocess spawns
+        let snapshotCached = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path]
+        )
+        #expect(snapshotCached == snapshotNoSocks)
+        let callsAfterCachedResolve = String(decoding: try AtomicFileStore.readData(at: probeCountFile), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+            .count
+        #expect(callsAfterCachedResolve == 1, "Cache hit must invoke zero Python subprocesses")
+
         let socks5OnlyConfig = ProxyConfig(
             routingMode: .externalProxy,
             portMode: .socks5Only,
@@ -1409,15 +1557,16 @@ struct ComputeInfraFoundationTests {
         )
         try ColabToolchainResolver.validate(snapshot: snapshotNoSocks, for: mixedConfig)
 
-        // With PySocks present (also test pip/uv `'''exec'` wrapper format!)
+        // With PySocks present + double-quoted path with spaces in pip/uv `'''exec'` wrapper format!
         try writeExecutableScript(
             """
             #!/bin/sh
-            '''exec' '\(fakePyWithSocks.path)' "$0" "$@"
+            '''exec' "\(fakePyWithSocks.path)" "$0" "$@"
             ' '''
             """,
             at: fakeColab
         )
+        await resolver.invalidateCache()
         let snapshotWithSocks = await resolver.resolve(
             searchPaths: [binDir],
             environment: ["PATH": binDir.path]
@@ -1427,7 +1576,7 @@ struct ComputeInfraFoundationTests {
         try ColabToolchainResolver.validate(snapshot: snapshotWithSocks, for: socks5OnlyConfig)
     }
 
-    @Test("14. ColabToolchainResolver probes certifi.where() read-only and rejects symlink or traversal escapes")
+    @Test("14. ColabToolchainResolver probes certifi.where() in single JSON probe, accepts ancestor framework symlinks, and rejects leaf symlinks or traversal")
     func toolchainResolverCertifiProbeAndSymlinkValidation() async throws {
         let dir = try makeTempDir("toolchain-certifi")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1444,17 +1593,25 @@ struct ComputeInfraFoundationTests {
         let symlinkPem = dir.appendingPathComponent("link-cacert.pem")
         try FileManager.default.createSymbolicLink(at: symlinkPem, withDestinationURL: validPem)
 
+        // Simulate Homebrew / macOS Python.framework ancestor directory symlink (Versions/Current -> Versions/3.12)
+        // containing a genuine regular PEM file at the leaf (must be ACCEPTED!).
+        let versionsRoot = dir.appendingPathComponent("Python.framework/Versions", isDirectory: true)
+        let realVersionCertDir = versionsRoot.appendingPathComponent("3.12/certifi", isDirectory: true)
+        try FileManager.default.createDirectory(at: realVersionCertDir, withIntermediateDirectories: true)
+        let realFrameworkPem = realVersionCertDir.appendingPathComponent("cacert.pem")
+        try Data("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".utf8).write(to: realFrameworkPem)
+        let currentVersionLink = versionsRoot.appendingPathComponent("Current")
+        try FileManager.default.createSymbolicLink(at: currentVersionLink, withDestinationURL: versionsRoot.appendingPathComponent("3.12", isDirectory: true))
+        let ancestorSymlinkPem = currentVersionLink.appendingPathComponent("certifi/cacert.pem")
+
         let fakePy = binDir.appendingPathComponent("fake-python-certifi")
         let fakeColab = binDir.appendingPathComponent("colab")
 
         try writeExecutableScript(
             """
             #!/bin/sh
-            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
-              exit 0
-            fi
-            if [ "$1" = "-c" ] && [ "$2" = "import certifi; print(certifi.where())" ]; then
-              printf '%s\\n' "$FAKE_CERTIFI_OUT"
+            if [ "$1" = "-c" ]; then
+              printf '{"socks":true,"certifi":"%s"}\\n' "$FAKE_CERTIFI_OUT"
               exit 0
             fi
             exit 0
@@ -1472,7 +1629,16 @@ struct ComputeInfraFoundationTests {
         )
         #expect(validSnap.certifiBundlePath == validPem.standardizedFileURL.path)
 
-        // Symlinked PEM -> fail-closed nil
+        // Regular leaf PEM under ancestor directory symlink (Homebrew/Framework) -> accepted
+        await resolver.invalidateCache()
+        let frameworkSnap = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path, "FAKE_CERTIFI_OUT": ancestorSymlinkPem.path]
+        )
+        #expect(frameworkSnap.certifiBundlePath == ancestorSymlinkPem.path)
+
+        // Leaf symlink PEM -> fail-closed nil
+        await resolver.invalidateCache()
         let symlinkSnap = await resolver.resolve(
             searchPaths: [binDir],
             environment: ["PATH": binDir.path, "FAKE_CERTIFI_OUT": symlinkPem.path]
@@ -1486,11 +1652,22 @@ struct ComputeInfraFoundationTests {
         #expect(ColabToolchainResolver.validateCertifiBundlePath("relative/cacert.pem") == nil)
     }
 
-    @Test("15. StreamingProcessSession clears SIGTERM mask via POSIX_SPAWN_SETSIGMASK and leaks zero FDs across exit/timeout/cancel")
+    @Test("15. StreamingProcessSession clears SIGTERM mask, emits ConnectTimeout SSH args, escapes grandchild FD hold on terminate, and leaks zero FDs per branch")
     func streamingProcessSignalMaskAndZeroFDLeak() async throws {
         func countOpenFDs() -> Int {
             (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
         }
+
+        // 0. OpenSSHTunnelCommandBuilder includes ConnectTimeout
+        let sshArgs = try OpenSSHTunnelCommandBuilder.buildArguments(
+            spec: OpenSSHTunnelSpec(
+                localPort: 18080,
+                remotePort: 8000,
+                proxyCommand: "echo noop",
+                connectTimeoutSeconds: 12
+            )
+        )
+        #expect(sshArgs.contains("ConnectTimeout=12"))
 
         // 1. Verify child receives SIGTERM gracefully (unmasked) well before SIGKILL escalation
         let trapScript = """
@@ -1524,8 +1701,31 @@ struct ComputeInfraFoundationTests {
         #expect(sawReady)
         #expect(sawCaughtSigterm, "Child must inherit unmasked SIGTERM via POSIX_SPAWN_SETSIGMASK")
 
-        // 2. Verify zero FD leak across repeated normal, cancelled, and timed-out launches
-        // Warm up once to stabilize Swift runtime / GCD internal descriptors
+        // 1b. Grandchild FD-holding child terminated cleanly MUST wake Darwin.poll without permanent block
+        let grandchildScript = """
+        sleep 20 &
+        echo CHILD_READY
+        while true; do sleep 0.1; done
+        """
+        let gcStarted = ContinuousClock.now
+        let gcSession = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", grandchildScript],
+                enableStdin: true,
+                timeout: .seconds(15)
+            )
+        )
+        for await event in gcSession.events {
+            if case .stdoutLine(let line) = event, line == "CHILD_READY" {
+                gcSession.terminate(gracePeriodMs: 60)
+            }
+        }
+        let gcExit = await gcSession.waitUntilExited()
+        #expect(gcExit.cancelled)
+        #expect(ContinuousClock.now - gcStarted < .seconds(3), "Grandchild FD holder must not stall waitUntilExited")
+
+        // 2. Verify zero FD leak per branch across normal, timeout, terminate, and grandchild terminate runs
         let warmup = try StreamingProcessSession.launch(
             configuration: StreamingProcessConfiguration(
                 executable: URL(fileURLWithPath: "/bin/echo"),
@@ -1538,46 +1738,53 @@ struct ComputeInfraFoundationTests {
         let baselineFDs = countOpenFDs()
         #expect(baselineFDs > 0)
 
-        // Run 36 launches across normal exit, timeout, and explicit terminate.
-        // Even a single leaked FD per session would grow by >= 36 FDs, well above any
-        // parallel test-runner FD jitter while staying fast (<0.8s).
-        for idx in 0..<36 {
-            let s: StreamingProcessSession
-            if idx % 3 == 0 {
-                s = try StreamingProcessSession.launch(
-                    configuration: StreamingProcessConfiguration(
-                        executable: URL(fileURLWithPath: "/bin/echo"),
-                        arguments: ["ok-\(idx)"],
-                        enableStdin: true
-                    )
+        // Branch A: 12 normal exits
+        for idx in 0..<12 {
+            let s = try StreamingProcessSession.launch(
+                configuration: StreamingProcessConfiguration(
+                    executable: URL(fileURLWithPath: "/bin/echo"),
+                    arguments: ["ok-\(idx)"],
+                    enableStdin: true
                 )
-                try? s.writeStdinLine("ping")
-                s.closeStdin()
-            } else if idx % 3 == 1 {
-                s = try StreamingProcessSession.launch(
-                    configuration: StreamingProcessConfiguration(
-                        executable: URL(fileURLWithPath: "/bin/sleep"),
-                        arguments: ["10"],
-                        enableStdin: true,
-                        timeout: .milliseconds(35)
-                    )
-                )
-            } else {
-                s = try StreamingProcessSession.launch(
-                    configuration: StreamingProcessConfiguration(
-                        executable: URL(fileURLWithPath: "/bin/sleep"),
-                        arguments: ["10"],
-                        enableStdin: true
-                    )
-                )
-                s.terminate(gracePeriodMs: 60)
-            }
+            )
+            try? s.writeStdinLine("ping")
+            s.closeStdin()
             _ = await s.waitUntilExited()
         }
+        try await Task.sleep(for: .milliseconds(50))
+        let fdsAfterNormal = countOpenFDs()
+        #expect(fdsAfterNormal <= baselineFDs + 4, "Normal branch leaked FDs (baseline=\(baselineFDs), after=\(fdsAfterNormal))")
 
-        // Allow brief moment for pipe drain group completion
-        try await Task.sleep(for: .milliseconds(100))
-        let afterFDs = countOpenFDs()
-        #expect(afterFDs <= baselineFDs + 24, "Expected zero FD leak across 36 launches (baseline=\(baselineFDs), after=\(afterFDs))")
+        // Branch B: 12 timeout exits
+        for _ in 0..<12 {
+            let s = try StreamingProcessSession.launch(
+                configuration: StreamingProcessConfiguration(
+                    executable: URL(fileURLWithPath: "/bin/sleep"),
+                    arguments: ["10"],
+                    enableStdin: true,
+                    timeout: .milliseconds(30)
+                )
+            )
+            _ = await s.waitUntilExited()
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        let fdsAfterTimeout = countOpenFDs()
+        #expect(fdsAfterTimeout <= baselineFDs + 4, "Timeout branch leaked FDs (baseline=\(baselineFDs), after=\(fdsAfterTimeout))")
+
+        // Branch C: 12 explicit terminates (including grandchild FD holders)
+        for idx in 0..<12 {
+            let s = try StreamingProcessSession.launch(
+                configuration: StreamingProcessConfiguration(
+                    executable: URL(fileURLWithPath: "/bin/sh"),
+                    arguments: ["-c", idx.isMultiple(of: 2) ? "sleep 10 & sleep 10" : "sleep 10"],
+                    enableStdin: true
+                )
+            )
+            s.terminate(gracePeriodMs: 40)
+            _ = await s.waitUntilExited()
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        let fdsAfterTerminate = countOpenFDs()
+        #expect(fdsAfterTerminate <= baselineFDs + 4, "Terminate branch leaked FDs (baseline=\(baselineFDs), after=\(fdsAfterTerminate))")
     }
 }

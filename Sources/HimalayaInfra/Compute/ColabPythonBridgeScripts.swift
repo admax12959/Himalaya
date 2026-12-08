@@ -343,15 +343,104 @@ if __name__ == "__main__":
     /// `colab ssh --proxy-mode` can NEVER silently provision a new billable VM on reconnect,
     /// even if top-level CLI exception handlers catch `Exception`. If `Client` or `Client.assign`
     /// is missing or non-callable, immediately exits `3` fail-closed.
+    /// - Enforces `--himalaya-account-id <id>` isolation when specified by redirecting `(ACTIVE_SERVICE, ACTIVE_USERNAME)`
+    ///   keyring lookups/refreshes to `(SLOT_SERVICE, account_id)` without mutating global active slot.
     public static let proxyGuard: String = #"""
 import os
 import sys
+
+ACTIVE_SERVICE = "google-colab-cli"
+ACTIVE_USERNAME = "oauth_token"
+SLOT_SERVICE = "dev.himalaya.colab.slot"
 
 
 def _blocked_assign(*_args, **_kwargs):
     sys.stderr.write("[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect\n")
     sys.stderr.flush()
     os._exit(3)
+
+
+def _extract_himalaya_account_id(argv):
+    filtered = []
+    account_id = None
+    idx = 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--himalaya-account-id":
+            if idx + 1 >= len(argv):
+                sys.stderr.write("[himalaya-proxy-guard] Missing value for --himalaya-account-id\n")
+                sys.stderr.flush()
+                os._exit(2)
+            account_id = argv[idx + 1]
+            idx += 2
+            continue
+        if arg.startswith("--himalaya-account-id="):
+            account_id = arg.split("=", 1)[1]
+            idx += 1
+            continue
+        filtered.append(arg)
+        idx += 1
+    return account_id, filtered
+
+
+def _install_slot_keyring_shim(account_id):
+    if not account_id:
+        return
+    try:
+        import keyring as _keyring_mod
+    except BaseException as exc:
+        sys.stderr.write(f"[himalaya-proxy-guard] Missing keyring module for slot ({type(exc).__name__})\n")
+        sys.stderr.flush()
+        os._exit(3)
+
+    orig_get = getattr(_keyring_mod, "get_password", None)
+    orig_set = getattr(_keyring_mod, "set_password", None)
+    orig_del = getattr(_keyring_mod, "delete_password", None)
+    if not callable(orig_get):
+        sys.stderr.write("[himalaya-proxy-guard] Missing keyring.get_password; refusing fail-closed\n")
+        sys.stderr.flush()
+        os._exit(3)
+
+    try:
+        slot_secret = orig_get(SLOT_SERVICE, account_id)
+    except BaseException as exc:
+        sys.stderr.write(f"[himalaya-proxy-guard] Failed reading slot keyring ({type(exc).__name__})\n")
+        sys.stderr.flush()
+        os._exit(3)
+    if not slot_secret:
+        sys.stderr.write("[himalaya-proxy-guard] Slot token missing in keyring; refusing fallback to active slot\n")
+        sys.stderr.flush()
+        os._exit(3)
+
+    def _remap(service, username):
+        if service == ACTIVE_SERVICE and username == ACTIVE_USERNAME:
+            return SLOT_SERVICE, account_id
+        return service, username
+
+    def _patched_get(service, username, *args, **kwargs):
+        mapped_service, mapped_user = _remap(service, username)
+        val = orig_get(mapped_service, mapped_user, *args, **kwargs)
+        if val is None and (service, username) == (ACTIVE_SERVICE, ACTIVE_USERNAME):
+            raise LookupError("slot_not_found")
+        return val
+
+    def _patched_set(service, username, password, *args, **kwargs):
+        if not callable(orig_set):
+            raise RuntimeError("keyring.set_password unavailable")
+        mapped_service, mapped_user = _remap(service, username)
+        return orig_set(mapped_service, mapped_user, password, *args, **kwargs)
+
+    def _patched_del(service, username, *args, **kwargs):
+        if not callable(orig_del):
+            return None
+        mapped_service, mapped_user = _remap(service, username)
+        return orig_del(mapped_service, mapped_user, *args, **kwargs)
+
+    _keyring_mod.get_password = _patched_get
+    if callable(orig_set):
+        _keyring_mod.set_password = _patched_set
+    if callable(orig_del):
+        _keyring_mod.delete_password = _patched_del
 
 
 def _install_websocket_origin_shim():
@@ -394,6 +483,8 @@ def _install_guard():
 
 
 def main():
+    account_id, filtered_args = _extract_himalaya_account_id(sys.argv[1:])
+    _install_slot_keyring_shim(account_id)
     _install_guard()
     try:
         from colab_cli.cli import main as colab_main
@@ -402,7 +493,7 @@ def main():
         sys.stderr.flush()
         os._exit(3)
 
-    sys.argv = ["colab"] + sys.argv[1:]
+    sys.argv = ["colab"] + filtered_args
     colab_main()
 
 
@@ -486,12 +577,96 @@ def _validate_automation_symbols(auto_mod):
         os._exit(3)
 
 
+def _parse_drive_check_from_outputs(outputs):
+    if not isinstance(outputs, list):
+        return None
+    for item in outputs:
+        if not isinstance(item, dict):
+            continue
+        raw_chunks = []
+        text = item.get("text")
+        if isinstance(text, str):
+            raw_chunks.append(text)
+        elif isinstance(text, list):
+            raw_chunks.extend(str(part) for part in text)
+        data = item.get("data")
+        if isinstance(data, dict):
+            plain = data.get("text/plain")
+            if isinstance(plain, str):
+                raw_chunks.append(plain)
+            elif isinstance(plain, list):
+                raw_chunks.extend(str(part) for part in plain)
+        joined = "".join(raw_chunks)
+        for line in joined.splitlines():
+            trimmed = line.strip()
+            if trimmed.startswith("HIMALAYA_DRIVE_CHECK:"):
+                raw_json = trimmed[len("HIMALAYA_DRIVE_CHECK:"):]
+                try:
+                    parsed = json.loads(raw_json)
+                    if isinstance(parsed, dict) and "mounted" in parsed:
+                        return parsed
+                except Exception:
+                    pass
+    return None
+
+
+def _install_slot_keyring_shim(account_id):
+    if not account_id:
+        return
+    import keyring as _keyring_mod
+
+    active_service = "google-colab-cli"
+    active_username = "oauth_token"
+    slot_service = "dev.himalaya.colab.slot"
+
+    orig_get = getattr(_keyring_mod, "get_password", None)
+    orig_set = getattr(_keyring_mod, "set_password", None)
+    orig_del = getattr(_keyring_mod, "delete_password", None)
+    if not callable(orig_get):
+        raise RuntimeError("keyring_unavailable")
+
+    slot_secret = orig_get(slot_service, account_id)
+    if not slot_secret:
+        raise LookupError("slot_not_found")
+
+    def _remap(service, username):
+        if service == active_service and username == active_username:
+            return slot_service, account_id
+        return service, username
+
+    def _patched_get(service, username, *args, **kwargs):
+        ms, mu = _remap(service, username)
+        val = orig_get(ms, mu, *args, **kwargs)
+        if val is None and (service, username) == (active_service, active_username):
+            raise LookupError("slot_not_found")
+        return val
+
+    def _patched_set(service, username, password, *args, **kwargs):
+        if not callable(orig_set):
+            raise RuntimeError("keyring_unavailable")
+        ms, mu = _remap(service, username)
+        return orig_set(ms, mu, password, *args, **kwargs)
+
+    def _patched_del(service, username, *args, **kwargs):
+        if not callable(orig_del):
+            return None
+        ms, mu = _remap(service, username)
+        return orig_del(ms, mu, *args, **kwargs)
+
+    _keyring_mod.get_password = _patched_get
+    if callable(orig_set):
+        _keyring_mod.set_password = _patched_set
+    if callable(orig_del):
+        _keyring_mod.delete_password = _patched_del
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", required=True)
     parser.add_argument("-s", "--session", required=True)
     parser.add_argument("--mount-path", default="/content/drive")
     parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--account-id", default=None)
     try:
         args = parser.parse_args(sys.argv[1:])
     except SystemExit:
@@ -515,9 +690,12 @@ def main():
     cancelled_emitted = False
     propagation_failed = False
     remote_error_ename = None
+    inline_drive_check = None
     captured_ids = {"kernel_id": None, "session_id": None}
 
     try:
+        if args.account_id:
+            _install_slot_keyring_shim(args.account_id)
         import colab_cli.common as common
         import colab_cli.commands.automation as auto_mod
 
@@ -650,12 +828,15 @@ def main():
                 self._himalaya_wrapped_hook = _monitored_hook
 
             def execute_code(self, *e_args, **e_kwargs):
-                nonlocal remote_error_ename
+                nonlocal remote_error_ename, inline_drive_check
                 try:
                     outputs = super().execute_code(*e_args, **e_kwargs)
                 finally:
                     _capture_runtime_ids(self)
                 if not cancelled_emitted and isinstance(outputs, list):
+                    parsed_check = _parse_drive_check_from_outputs(outputs)
+                    if parsed_check is not None:
+                        inline_drive_check = parsed_check
                     for item in outputs:
                         if isinstance(item, dict) and item.get("output_type") == "error":
                             ename = item.get("ename")
@@ -676,7 +857,31 @@ def main():
         auto.open_url_in_browser = lambda _uri: False
         auto.show_drive_auth_url = _intercept_auth_url
 
-        code = f"from google.colab import drive\ndrive.mount({args.mount_path!r})"
+        inline_verify = (
+            "import json as _hj, os as _ho\n"
+            f"_hm = _ho.path.normpath({args.mount_path!r})\n"
+            "_hmp = _ho.environ.get('HIMALAYA_PROC_MOUNTS_PATH', '/proc/mounts')\n"
+            "_hf = False\n"
+            "_hmd = None\n"
+            "try:\n"
+            "    with open(_hmp, 'r', encoding='utf-8', errors='replace') as _fh:\n"
+            "        for _ln in _fh:\n"
+            "            _ps = _ln.split()\n"
+            "            if len(_ps) >= 3 and _ho.path.normpath(_ps[1]) == _hm and _ps[2] == 'fuse.drive':\n"
+            "                _hf = True\n"
+            "                break\n"
+            "    if _hf:\n"
+            "        for _c in ('MyDrive', 'My Drive'):\n"
+            "            _full = _ho.path.join(_hm, _c)\n"
+            "            if _ho.path.isdir(_full):\n"
+            "                _hmd = _full\n"
+            "                break\n"
+            "    _hout = {'mounted': bool(_hf and _hmd is not None), 'mount_point': _hm, 'fuse_present': _hf, 'my_drive_present': _hmd is not None, 'my_drive_path': _hmd}\n"
+            "except Exception as _he:\n"
+            "    _hout = {'mounted': False, 'mount_point': _hm, 'fuse_present': False, 'my_drive_present': False, 'error_type': type(_he).__name__}\n"
+            "print('HIMALAYA_DRIVE_CHECK:' + _hj.dumps(_hout, separators=(',', ':')))\n"
+        )
+        code = f"from google.colab import drive\ndrive.mount({args.mount_path!r})\n" + inline_verify
         auto.run_automation(
             args.session,
             "drivemount",
@@ -693,7 +898,10 @@ def main():
         if remote_error_ename:
             _emit_event({"event": "error", "error_code": "remote_mount_error", "error_type": remote_error_ename, "http_status": None})
             sys.exit(1)
-        _emit_event({"event": "completed", "mount_path": args.mount_path})
+        completed_payload = {"event": "completed", "mount_path": args.mount_path}
+        if inline_drive_check is not None:
+            completed_payload["drive_check"] = inline_drive_check
+        _emit_event(completed_payload)
     except _DriveMountCancelled:
         if not cancelled_emitted:
             _emit_event({"event": "cancelled"})
@@ -704,11 +912,15 @@ def main():
             _emit_event({"event": "error", "error_type": "SystemExit", "http_status": None})
         sys.exit(code)
     except Exception as exc:
-        _emit_event({
+        err_msg = str(exc)
+        err_payload = {
             "event": "error",
             "error_type": type(exc).__name__,
             "http_status": _extract_http_status(exc),
-        })
+        }
+        if err_msg in ("slot_not_found", "keyring_unavailable"):
+            err_payload["error_code"] = err_msg
+        _emit_event(err_payload)
         sys.exit(1)
     finally:
         if common_mod_ref is not None and (captured_ids["kernel_id"] or captured_ids["session_id"]):
@@ -803,9 +1015,16 @@ import json
 import re
 import sys
 import threading
+import time
 
 SLOT_SERVICE = "dev.himalaya.colab.slot"
-ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
+ENDPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,254}[A-Za-z0-9]$")
+
+
+def _is_valid_endpoint(ep):
+    if not ENDPOINT_RE.match(ep) or ".." in ep or ep.isdigit():
+        return False
+    return any(ch in "-_:" or ch.isdigit() for ch in ep)
 
 
 def _emit(payload, exit_code=0):
@@ -895,12 +1114,15 @@ def main():
     parser.add_argument("--account-id", default=None)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--skip-verify", action="store_true")
+    parser.add_argument("--skip-unassign", action="store_true")
+    parser.add_argument("--verify-timeout", type=float, default=0.0)
+    parser.add_argument("--verify-poll-interval", type=float, default=0.25)
     try:
         args = parser.parse_args(sys.argv[1:])
     except SystemExit:
         _emit({"ok": False, "error_code": "invalid_arguments", "error_type": "ArgumentError", "http_status": None}, exit_code=2)
 
-    if not ENDPOINT_RE.match(args.endpoint) or ".." in args.endpoint:
+    if not _is_valid_endpoint(args.endpoint):
         _emit({
             "ok": False,
             "error_code": "invalid_endpoint",
@@ -915,21 +1137,37 @@ def main():
         client = _build_slot_client(args.account_id, args.timeout) if args.account_id else common.state.client
 
         already_gone = False
-        try:
-            client.unassign(args.endpoint)
-        except Exception as unassign_exc:
-            if _extract_http_status(unassign_exc) == 404:
-                already_gone = True
-            else:
-                raise
+        if not args.skip_unassign:
+            try:
+                client.unassign(args.endpoint)
+            except Exception as unassign_exc:
+                if _extract_http_status(unassign_exc) == 404:
+                    already_gone = True
+                else:
+                    raise
 
         pruned_local = _prune_local_store(common, args.endpoint)
 
         verified_absent = False
+        attempts = 0
         if not args.skip_verify:
-            remaining = client.list_assignments() or []
-            remaining_endpoints = {getattr(a, "endpoint", None) for a in remaining}
-            verified_absent = args.endpoint not in remaining_endpoints
+            verify_budget = max(0.0, float(args.verify_timeout))
+            delay = max(0.05, float(args.verify_poll_interval))
+            deadline = time.monotonic() + verify_budget
+            while True:
+                attempts += 1
+                remaining = client.list_assignments() or []
+                remaining_endpoints = {getattr(a, "endpoint", None) for a in remaining}
+                if args.endpoint not in remaining_endpoints:
+                    verified_absent = True
+                    break
+                now = time.monotonic()
+                if verify_budget <= 0.0 or now >= deadline:
+                    break
+                sleep_for = min(delay, max(0.0, deadline - now))
+                if sleep_for > 0:
+                    time.sleep(sleep_for)
+                delay = min(2.0, delay * 1.5)
 
         _emit({
             "ok": True,
@@ -937,6 +1175,7 @@ def main():
             "already_gone": already_gone,
             "pruned_local": pruned_local,
             "verified_absent": verified_absent,
+            "attempts": attempts,
             "http_status": 404 if already_gone else None,
         }, exit_code=0)
     except TimeoutError:
@@ -949,13 +1188,17 @@ def main():
             "http_status": None,
         }, exit_code=1)
     except Exception as exc:
-        _emit({
+        err_code = str(exc) if str(exc) in ("slot_not_found", "invalid_slot_payload") else None
+        payload = {
             "ok": False,
             "endpoint": args.endpoint,
             "verified_absent": False,
             "error_type": type(exc).__name__,
             "http_status": _extract_http_status(exc),
-        }, exit_code=1)
+        }
+        if err_code is not None:
+            payload["error_code"] = err_code
+        _emit(payload, exit_code=1)
 
 
 if __name__ == "__main__":

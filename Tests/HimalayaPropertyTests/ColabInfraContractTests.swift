@@ -731,9 +731,25 @@ struct ColabInfraContractTests {
         try writeExecutable(
             """
             #!\(py.path)
-            import os, signal, sys, time
+            import os, signal, socket, sys, time
             signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            listen_sock = None
+            for i, arg in enumerate(sys.argv):
+                if arg == "-L" and i + 1 < len(sys.argv):
+                    parts = sys.argv[i + 1].split(":")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(("127.0.0.1", int(parts[1])))
+                        s.listen(4)
+                        listen_sock = s
+                        break
             def _on_term(_sig, _frame):
+                if listen_sock is not None:
+                    try:
+                        listen_sock.close()
+                    except Exception:
+                        pass
                 with open("\(orderLog.path)", "a", encoding="utf-8") as fh:
                     fh.write(f"TUNNEL_EXIT:{time.time():.6f}\\n")
                     fh.flush()
@@ -807,7 +823,7 @@ struct ColabInfraContractTests {
             sshExecutableURL: fakeSSH,
             stopVerificationTimeout: .milliseconds(350),
             stopVerificationPollInterval: .milliseconds(70),
-            tunnelStartupGracePeriod: .milliseconds(100),
+            tunnelStartupGracePeriod: .seconds(2),
             logCenter: nil
         )
 
@@ -841,13 +857,14 @@ struct ColabInfraContractTests {
         #expect(await runner.isTunnelLockedForShutdown(endpoint: "m-s-orphan-99") == true)
         #expect(await runner.activeTunnelRecord(for: "m-s-orphan-99") == nil)
 
-        // Verify TUNNEL_EXIT occurred BEFORE UNASSIGN
+        // Verify TUNNEL_EXIT occurred BEFORE UNASSIGN, and single-process verification invoked UNASSIGN exactly ONCE (never repeating writes in poll loop)
         let lines = String(decoding: try AtomicFileStore.readData(at: orderLog), as: UTF8.self)
             .components(separatedBy: .newlines)
             .filter { !$0.isEmpty }
         let tunnelExitIdx = try #require(lines.firstIndex(where: { $0.hasPrefix("TUNNEL_EXIT:") }))
         let unassignIdx = try #require(lines.firstIndex(where: { $0.hasPrefix("UNASSIGN:m-s-orphan-99:") }))
         #expect(tunnelExitIdx < unassignIdx)
+        #expect(lines.filter { $0.hasPrefix("UNASSIGN:m-s-orphan-99:") }.count == 1)
 
         // Active global keyring slot MUST still be Account A (cross-account unassign did NOT switch active slot!)
         let keyringAfter = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
@@ -932,19 +949,36 @@ struct ColabInfraContractTests {
                 hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
                 os.makedirs(hist_dir, exist_ok=True)
                 hist_path = os.path.join(hist_dir, f"{sess}.jsonl")
-                # Simulate google-colab-cli writing raw, repr, single-JSON, and double-JSON escaped secrets
                 secret_val = env_vals[0].split("=", 1)[1] if env_vals else ""
                 inner_json = json.dumps({"env": secret_val, "repr": repr(secret_val)})
                 entry = {"raw": secret_val, "nested": inner_json}
-                with open(hist_path, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(entry) + "\\n")
-                with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
-                    fh.write("1")
 
                 mode = "success"
                 if os.path.exists("\(modeFile.path)"):
                     with open("\(modeFile.path)", "r", encoding="utf-8") as fh:
                         mode = fh.read().strip()
+
+                if mode == "hang_late_write":
+                    import signal
+                    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+                    with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
+                        fh.write(str(os.getpid()))
+                    def _late_flush_on_term(_sig, _frame):
+                        time.sleep(0.12)
+                        with open(hist_path, "a", encoding="utf-8") as fh:
+                            fh.write(json.dumps(entry) + "\\n")
+                            fh.flush()
+                        sys.exit(0)
+                    signal.signal(signal.SIGTERM, _late_flush_on_term)
+                    print("READY_FOR_CANCEL", flush=True)
+                    while True:
+                        time.sleep(0.05)
+
+                # Simulate google-colab-cli writing raw, repr, single-JSON, and double-JSON escaped secrets
+                with open(hist_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry) + "\\n")
+                with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
+                    fh.write("1")
 
                 if mode == "fail":
                     sys.stderr.write("remote bootstrap failed\\n")
@@ -1024,6 +1058,12 @@ struct ColabInfraContractTests {
         #expect(capturedScript.contains("llama-server"))
         #expect(capturedScript.contains("/usr/lib64-nvidia"))
         #expect(capturedScript.contains("MAX_RUN_SECONDS = 10800"))
+        #expect(capturedScript.contains("deadline_epoch = now + MAX_RUN_SECONDS"))
+        #expect(!capturedScript.contains("deadline_epoch = now + max(IDLE_TIMEOUT_S, MAX_RUN_SECONDS)"))
+        #expect(capturedScript.contains("WORKLOAD_READY_FILE"))
+        #expect(capturedScript.contains(".himalaya-llama.ready"))
+        #expect(capturedScript.contains(".himalaya-comfyui.ready"))
+        #expect(capturedScript.contains("QUANT_PREF = \"Q8_0\""))
         #expect(capturedScript.contains("socket.create_connection((\"127.0.0.1\", port)"))
         // Use Python AST to extract the REAL evaluated string constant for `watchdog_src`,
         // proving zero NUL bytes (`\x00`) and clean compilation after outer Python literal evaluation!
@@ -1076,16 +1116,20 @@ struct ColabInfraContractTests {
         let afterFail = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
         #expect(!afterFail.contains("TestSecret"))
 
-        // Path C: Task cancellation while in-flight
+        // Path C: Task cancellation while child flushes secret AFTER SIGTERM (no barrier masking race!)
         try? FileManager.default.removeItem(at: historyWrittenFlag)
-        try AtomicFileStore.writeAtomically(Data("hang".utf8), to: modeFile, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: histURL, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("hang_late_write".utf8), to: modeFile, permissions: 0o600)
         let cancelTask = Task {
             try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
         }
-        _ = try await waitForFile(historyWrittenFlag)
+        let latePIDText = try await waitForFile(historyWrittenFlag)
+        let latePID = try #require(pid_t(latePIDText.trimmingCharacters(in: .whitespacesAndNewlines)))
         cancelTask.cancel()
         _ = try? await cancelTask.value
+        #expect(kill(latePID, 0) != 0, "runStreamingCommand must wait for child exit before returning to redactor")
         let afterCancel = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        #expect(afterCancel.contains("[REDACTED]"))
         #expect(!afterCancel.contains("TestSecret"))
         var st = stat()
         #expect(lstat(histURL.path, &st) == 0)
@@ -1130,8 +1174,23 @@ struct ColabInfraContractTests {
         let fakeSSH = dir.appendingPathComponent("fake-ssh")
         try writeExecutable(
             """
-            #!/bin/sh
-            sleep 30
+            #!\(py.path)
+            import signal, socket, sys, time
+            listen_sock = None
+            for i, arg in enumerate(sys.argv):
+                if arg == "-L" and i + 1 < len(sys.argv):
+                    parts = sys.argv[i + 1].split(":")
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                        s.bind(("127.0.0.1", int(parts[1])))
+                        s.listen(4)
+                        listen_sock = s
+                        break
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            while True:
+                time.sleep(0.05)
             """,
             at: fakeSSH
         )
@@ -1173,7 +1232,7 @@ struct ColabInfraContractTests {
             baseEnvironmentProvider: { baseEnv },
             homeDirectoryURL: fakeHome,
             sshExecutableURL: fakeSSH,
-            tunnelStartupGracePeriod: .milliseconds(100),
+            tunnelStartupGracePeriod: .seconds(2),
             logCenter: nil
         )
         let wiredService = LiveComputeBackendService(
@@ -1673,6 +1732,8 @@ struct ColabInfraContractTests {
                 tos_only = "Terms of Use (https://www.cloudflare.com/website-terms/), please review.\\n"
                 assert extract(tos_only, False) is None
                 assert extract(tos_only, True) is None
+                non_ingress_urls = "Connected via https://github.com/cloudflare/cloudflared and https://argotunnel.com/docs\\n"
+                assert extract(non_ingress_urls, True) is None, "Named tunnel must never treat arbitrary HTTPS log URLs as public inference endpoint"
 
                 named_log = (
                     "INF Terms (https://www.cloudflare.com/website-terms/), starting named tunnel\\n"
@@ -1759,6 +1820,8 @@ struct ColabInfraContractTests {
         #expect(scriptText.contains("start_new_session=True"))
         #expect(scriptText.contains("cloudflared-linux-amd64"))
         #expect(scriptText.contains("EXPOSURE_SECONDS = 1800"))
+        #expect(scriptText.contains(#"cf_env["TUNNEL_TOKEN"] = token"#))
+        #expect(!scriptText.contains(#""--token""#))
 
         // 2. Named Tunnel mode (with CF_TUNNEL_TOKEN) -> extracts custom hostname AND redacts token from history/*.jsonl
         let cfSecret = "eyJ_CF_Named_Secret_Token_99999"
@@ -2361,5 +2424,297 @@ struct ColabInfraContractTests {
             throw NSError(domain: "ColabInfraContractTests", code: 4)
         }
         return Int(UInt16(bigEndian: boundAddr.sin_port))
+    }
+
+    @Test("16. Hardening contracts: pending_backup self-heal, cancellable lock/OAuth, pendingOAuth stop bridge, tunnel fail-closed/port-drop, quoted redaction, Rich Traceback tail, and strict parsers")
+    func hardeningContractsPendingBackupCancelReauthTunnelAndParsers() async throws {
+        let dir = try makeTempDir("hardening-contracts")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let orderLog = dir.appendingPathComponent("events.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        let encodedTokenA = String(decoding: try JSONEncoder().encode(tokenA), as: UTF8.self)
+        let orphanBackupPayload = #"{"present":true,"value":\#(encodedTokenA)}"#
+        let seeded: [String: String] = [
+            "dev.himalaya.colab.slot::__himalaya_pending_add_backup__": orphanBackupPayload,
+            "dev.himalaya.colab.slot::acct-A": tokenA,
+            "dev.himalaya.colab.slot::acct-B": tokenB
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seeded), to: keyringFile, permissions: 0o600)
+
+        let fakeColabCliDir = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeColabCliDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeColabCliDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json
+            class Credentials:
+                def __init__(self, info):
+                    self.info = dict(info)
+                    self.expired = False
+                    self.refresh_token = info.get("refresh_token")
+                @classmethod
+                def from_authorized_user_info(cls, info):
+                    return cls(info)
+            """.utf8),
+            to: siteDir.appendingPathComponent("google/oauth2/credentials.py"),
+            permissions: 0o600
+        )
+        try FileManager.default.createDirectory(at: siteDir.appendingPathComponent("google/auth/transport", isDirectory: true), withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/oauth2/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/auth/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("class Request:\n    pass\nclass AuthorizedSession:\n    def __init__(self, creds):\n        self.creds = creds\n".utf8),
+            to: siteDir.appendingPathComponent("google/auth/transport/requests.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import os
+            class _Assign:
+                def __init__(self, ep):
+                    self.endpoint = ep
+            class Prod:
+                pass
+            class Client:
+                def __init__(self, prod, session):
+                    self.session = session
+                def unassign(self, endpoint):
+                    with open(\(String(reflecting: orderLog.path)), "a", encoding="utf-8") as fh:
+                        fh.write(f"UNASSIGN:{endpoint}\\n")
+                def list_assignments(self):
+                    return []
+            """.utf8),
+            to: fakeColabCliDir.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os
+            class _Store:
+                def list(self):
+                    return {}
+                def remove(self, name):
+                    pass
+            class _State:
+                config_path = ""
+                store = _Store()
+                client = None
+            state = _State()
+            """.utf8),
+            to: fakeColabCliDir.appendingPathComponent("common.py"),
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, sys, keyring
+            args = sys.argv[1:]
+            if "whoami" in args:
+                active = keyring.get_password("google-colab-cli", "oauth_token")
+                if active:
+                    info = json.loads(active)
+                    print("alpha@example.com" if info.get("refresh_token") == "rt-A" else "beta@example.com")
+                    sys.exit(0)
+                sys.stderr.write("https://accounts.google.com/o/oauth2/auth?client_id=test&scope=colab\\n")
+                sys.stderr.flush()
+                code = sys.stdin.readline().strip()
+                if code == "VALID_BETA_CODE":
+                    keyring.set_password("google-colab-cli", "oauth_token", json.dumps({"token":"acc-beta-reauth","refresh_token":"rt-beta-reauth","client_id":"cid"}))
+                    print("beta@example.com")
+                    sys.exit(0)
+                sys.exit(1)
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let fakeSSHNoBind = dir.appendingPathComponent("fake-ssh-nobind")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            trap 'exit 0' TERM
+            sleep 30
+            """,
+            at: fakeSSHNoBind
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = """
+        {
+          "schemaVersion": 1,
+          "accounts": [
+            {"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false},
+            {"id":"acct-B","email":"beta@example.com","isActive":false,"isExpired":false}
+          ]
+        }
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // 1. Orphaned __himalaya_pending_add_backup__ auto-heals via rollback-add when pendingOAuth == nil
+        let recoveredURL = try await coordinator.prepareAccountSlot(accountID: "acct-B")
+        #expect(recoveredURL.lastPathComponent == "colab-state.json")
+        let keyringAfterHeal = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringAfterHeal["dev.himalaya.colab.slot::__himalaya_pending_add_backup__"] == nil)
+        #expect(keyringAfterHeal["google-colab-cli::oauth_token"] == tokenB)
+        let keyStatusAfterHeal = try await coordinator.inspectKeyringStatus()
+        #expect(keyStatusAfterHeal.hasPendingBackup == false)
+
+        // 2. Cancellable acquireSlotLock: while task 1 holds slotLock, cancelled task 2 fails in < 0.4s without waiting for task 1
+        let lockHeldReady = AsyncStream<Void>.makeStream()
+        let holderTask = Task {
+            try await coordinator.withExclusiveAccountSlot(accountID: "acct-A") { _ in
+                lockHeldReady.continuation.yield()
+                try await Task.sleep(for: .seconds(5))
+            }
+        }
+        for await _ in lockHeldReady.stream { break }
+        let cancelStart = ContinuousClock.now
+        let blockedWaiter = Task {
+            _ = try await coordinator.prepareAccountSlot(accountID: "acct-B")
+        }
+        try await Task.sleep(for: .milliseconds(40))
+        blockedWaiter.cancel()
+        do {
+            _ = try await blockedWaiter.value
+            Issue.record("Expected cancelled slot lock waiter to throw")
+        } catch let err as ComputeBackendError {
+            #expect(err == .cancelled)
+        } catch is CancellationError {
+            // acceptable
+        }
+        #expect(ContinuousClock.now - cancelStart < .milliseconds(600))
+        holderTask.cancel()
+        _ = try? await holderTask.value
+
+        // 3. While pendingOAuth != nil, stopAndVerifySession MUST bypass slotLock via direct bridge & stop billable VM
+        _ = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+        #expect(await coordinator.isOAuthInProgress == true)
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSHNoBind,
+            stopVerificationTimeout: .milliseconds(300),
+            stopVerificationPollInterval: .milliseconds(50),
+            tunnelStartupGracePeriod: .milliseconds(150),
+            logCenter: nil
+        )
+        let oauthStop = try await runner.stopAndVerifySession(
+            accountID: "acct-A",
+            endpoint: "m-s-billing-during-oauth",
+            sessionName: "named-sess",
+            saveToDrive: false
+        )
+        #expect(oauthStop.verifiedStopped == true)
+        await coordinator.cancelAccountAuthorization()
+        #expect(await coordinator.isOAuthInProgress == false)
+
+        // 4. Reauth email mismatch does not overwrite acct-A with email owned by acct-B
+        let challenge = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: "acct-A")
+        #expect(challenge.authorizationURL.host == "accounts.google.com")
+        let switchedAcct = try await coordinator.completeAccountAuthorization(
+            authorizationCode: "VALID_BETA_CODE",
+            reauthorizingAccountID: "acct-A"
+        )
+        #expect(switchedAcct.email == "beta@example.com")
+        #expect(switchedAcct.id == "acct-B")
+        let allAccounts = try await coordinator.listAccounts()
+        #expect(allAccounts.filter { $0.email == "beta@example.com" }.count == 1)
+        #expect(allAccounts.first(where: { $0.id == "acct-A" })?.email == "alpha@example.com")
+
+        // 5. openLocalTunnel .graceElapsed fail-closed (no port listener -> terminates process & throws .proxyOffline)
+        let unboundPort = try reserveFreeLoopbackPort()
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: nil,
+                endpoint: "m-s-unbound-1",
+                localPort: unboundPort,
+                remotePort: 8000
+            )
+            Issue.record("Expected openLocalTunnel to fail closed when port never binds during gracePeriod")
+        } catch let err as ComputeBackendError {
+            #expect(err == .proxyOffline)
+        }
+        #expect(await runner.activeTunnelRecord(for: "m-s-unbound-1") == nil)
+
+        // 6. sanitizeLogSummary quoted token redaction & Rich Traceback tail preservation
+        let quotedMsg = "Auth error token='hf_QuoteSecret12345' key=\"MySecretKeyValue\" bare hf_AnotherSecret999999"
+        let scrubbed = ColabCLIRunner.sanitizeLogSummary(quotedMsg, maxChars: 240)
+        #expect(!scrubbed.contains("hf_QuoteSecret12345"))
+        #expect(!scrubbed.contains("MySecretKeyValue"))
+        #expect(!scrubbed.contains("hf_AnotherSecret999999"))
+        #expect(scrubbed.contains("[REDACTED]"))
+
+        let richTraceback = """
+        ╭─────────────────────────────── Traceback (most recent call last) ────────────────────────────────╮
+        │ /opt/homebrew/lib/python3.12/site-packages/colab_cli/cli.py:142 in new                           │
+        │   140     client = common.state.client                                                           │
+        │   141     client.assign(endpoint)                                                                │
+        │   142     # lots of padding frame context to push past 240 characters easily                     │
+        │   143     # extra frame info extra frame info extra frame info extra frame info                  │
+        ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+        RuntimeError: GPU quota temporarily exhausted on backend
+        """
+        let tbSummary = ColabCLIRunner.sanitizeLogSummary(richTraceback, maxChars: 200)
+        #expect(tbSummary.count <= 200)
+        #expect(tbSummary.contains("RuntimeError: GPU quota temporarily exhausted on backend"))
+
+        // 7. Strict endpoint & plain-text session parser rejection
+        #expect(!ColabCLIRunner.isValidEndpoint("-v"))
+        #expect(!ColabCLIRunner.isValidEndpoint("404"))
+        #expect(!ColabCLIRunner.isValidEndpoint("endpoint"))
+        #expect(!ColabCLIRunner.isValidEndpoint("ep..1"))
+        #expect(ColabCLIRunner.isValidEndpoint("m-s-abc123"))
+        #expect(ColabCLIRunner.isValidEndpoint("ep-1"))
+        let noiseSessions = ColabCLIRunner.parseServerSessions(
+            stdout: "An error occurred while contacting server\n404 Not Found\n[?] m-s-real-1 | Hardware: T4 | Shape: Standard\n",
+            accountID: "acct-A",
+            localManagedByEndpoint: [:]
+        )
+        #expect(noiseSessions.count == 1)
+        #expect(noiseSessions.first?.endpoint == "m-s-real-1")
     }
 }

@@ -175,6 +175,7 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
     public let identityFilePath: String?
     public let serverAliveIntervalSeconds: Int
     public let serverAliveCountMax: Int
+    public let connectTimeoutSeconds: Int
     public let sshExecutableURL: URL
 
     public init(
@@ -186,6 +187,7 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
         identityFilePath: String? = nil,
         serverAliveIntervalSeconds: Int = 15,
         serverAliveCountMax: Int = 3,
+        connectTimeoutSeconds: Int = 10,
         sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh")
     ) {
         self.localPort = localPort
@@ -196,6 +198,7 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
         self.identityFilePath = identityFilePath
         self.serverAliveIntervalSeconds = serverAliveIntervalSeconds
         self.serverAliveCountMax = serverAliveCountMax
+        self.connectTimeoutSeconds = connectTimeoutSeconds
         self.sshExecutableURL = sshExecutableURL
     }
 }
@@ -244,6 +247,7 @@ public enum OpenSSHTunnelCommandBuilder {
         let escapedProxyCommand = try escapeProxyCommand(spec.proxyCommand)
         let aliveInterval = min(max(spec.serverAliveIntervalSeconds, 5), 120)
         let aliveCountMax = min(max(spec.serverAliveCountMax, 1), 10)
+        let connectTimeout = min(max(spec.connectTimeoutSeconds, 3), 60)
 
         var args: [String] = [
             "-N",
@@ -253,6 +257,7 @@ public enum OpenSSHTunnelCommandBuilder {
             "-o", "BatchMode=yes",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=\(connectTimeout)",
             "-o", "ServerAliveInterval=\(aliveInterval)",
             "-o", "ServerAliveCountMax=\(aliveCountMax)",
             "-o", "ProxyCommand=\(escapedProxyCommand)",
@@ -767,14 +772,20 @@ public final class StreamingProcessSession: Sendable {
             let maxLineBytes = configuration.maxLineBufferBytes
 
             func emitCompletedLines(from pending: inout Data, isStderr: Bool) {
-                while let nlIndex = pending.firstIndex(of: 0x0A) {
-                    var lineSlice = pending[..<nlIndex]
+                var cursor = pending.startIndex
+                while let nlIndex = pending[cursor...].firstIndex(of: 0x0A) {
+                    var lineSlice = pending[cursor..<nlIndex]
                     if lineSlice.last == 0x0D {
                         lineSlice = lineSlice.dropLast()
                     }
                     let line = String(decoding: lineSlice, as: UTF8.self)
-                    pending.removeSubrange(...nlIndex)
                     continuation.yield(isStderr ? .stderrLine(line) : .stdoutLine(line))
+                    cursor = pending.index(after: nlIndex)
+                }
+                if cursor == pending.endIndex {
+                    pending.removeAll(keepingCapacity: true)
+                } else if cursor > pending.startIndex {
+                    pending.removeSubrange(..<cursor)
                 }
                 if pending.count > maxLineBytes {
                     let overflowLine = String(decoding: pending, as: UTF8.self)
@@ -898,7 +909,7 @@ public final class StreamingProcessSession: Sendable {
         let ms = durationToMilliseconds(timeout)
         let item = DispatchWorkItem {
             let shouldKill = state.withLock { st -> Bool in
-                guard !st.completed && !st.processExited else { return false }
+                guard !st.completed else { return false }
                 st.timedOut = true
                 return true
             }
@@ -932,7 +943,7 @@ public final class StreamingProcessSession: Sendable {
                 _ = Darwin.close(st.stdinWriteFD)
                 st.stdinWriteFD = -1
             }
-            guard !st.completed && !st.processExited && st.pid > 0 else {
+            guard !st.completed && st.pid > 0 else {
                 return (0, nil, false)
             }
             if st.terminating && !immediateKill {
@@ -960,11 +971,18 @@ public final class StreamingProcessSession: Sendable {
             return
         }
 
-        _ = kill(-decision.pid, SIGTERM)
+        let termRC = kill(-decision.pid, SIGTERM)
+        if termRC != 0 && errno == ESRCH {
+            let leaderExited = state.withLock { $0.processExited }
+            if leaderExited {
+                wakePollLoopLocked(state: state)
+                return
+            }
+        }
         let clampedGrace = min(max(gracePeriodMs, 50), 5_000)
         ioQueue.asyncAfter(deadline: .now() + .milliseconds(clampedGrace)) {
             let escalation: (pid: pid_t, snapshot: ProcessIdentitySnapshot?)? = state.withLock { st in
-                guard !st.completed && !st.processExited && st.pid > 0 else { return nil }
+                guard !st.completed && st.pid > 0 else { return nil }
                 return (st.pid, st.identitySnapshot)
             }
             guard let escalation else { return }
