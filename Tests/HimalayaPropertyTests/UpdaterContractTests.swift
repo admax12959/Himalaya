@@ -3249,6 +3249,806 @@ struct UpdaterContractTests {
         #expect(await service2.isBackoffElapsed(now: tNew))
     }
 
+    // MARK: - Release Channels, 5-Stage Ordering, Multi-Channel Parsing, Cache Isolation & Channel Store
+
+    @Test("AppReleaseStage and AppSemanticVersion enforce 5-stage maturity ordering with strict weak ordering & transitivity")
+    func releaseStageAndPrereleaseMaturityOrdering() throws {
+        // 1. 5-stage maturity ordering: nightly < alpha < beta < rc < stable
+        let stageOrder: [AppReleaseStage] = [.nightly, .alpha, .beta, .rc, .stable]
+        #expect(Set(stageOrder) == Set(AppReleaseStage.allCases))
+        for i in 0..<stageOrder.count {
+            #expect(!(stageOrder[i] < stageOrder[i]))
+            #expect(stageOrder[i].isPrerelease == (stageOrder[i] != .stable))
+            for j in (i + 1)..<stageOrder.count {
+                #expect(stageOrder[i] < stageOrder[j])
+                #expect(!(stageOrder[j] < stageOrder[i]))
+            }
+        }
+
+        // 2. Stage classification (including aliases dev/canary, case-insensitivity, and fail-closed unknown tags)
+        let stageCases: [(String, AppReleaseStage, Bool)] = [
+            ("0.13.0", .stable, false),
+            ("v0.13.0+build.42", .stable, false),
+            ("0.13.0-nightly.20261207.1", .nightly, true),
+            ("0.13.0-NIGHTLY.20261207.2", .nightly, true),
+            ("0.13.0-dev.1", .nightly, true),
+            ("0.13.0-canary.3", .nightly, true),
+            ("0.13.0-alpha", .alpha, true),
+            ("0.13.0-alpha.1", .alpha, true),
+            ("0.13.0-beta", .beta, true),
+            ("0.13.0-beta.1", .beta, true),
+            ("0.13.0-BETA.2", .beta, true),
+            ("0.13.0-rc.1", .rc, true),
+            ("0.13.0-RC.2", .rc, true),
+            ("0.13.0-exp.1", .alpha, true),
+            ("0.13.0-stable.1", .alpha, true),
+            ("0.13.0-1", .alpha, true)
+        ]
+        for (raw, expectedStage, expectedPrerelease) in stageCases {
+            let parsed = try #require(AppSemanticVersion(parsing: raw), "Failed parsing \(raw)")
+            #expect(parsed.releaseStage == expectedStage, "Stage mismatch for \(raw)")
+            #expect(parsed.isPrerelease == expectedPrerelease, "isPrerelease mismatch for \(raw)")
+        }
+
+        // 3. Full maturity chain verifying ASCII 'n' > 'b' bug is fixed and numeric < non-numeric is preserved
+        let orderedRaw = [
+            "0.12.9",
+            "0.13.0-1",
+            "0.13.0-2",
+            "0.13.0-canary.1",
+            "0.13.0-dev.1",
+            "0.13.0-nightly.20261207.1",
+            "0.13.0-nightly.20261207.2",
+            "0.13.0-nightly.20261207.10",
+            "0.13.0-nightly.20261208.1",
+            "0.13.0-alpha",
+            "0.13.0-alpha.1",
+            "0.13.0-alpha.beta",
+            "0.13.0-beta",
+            "0.13.0-beta.1",
+            "0.13.0-beta.2",
+            "0.13.0-beta.10",
+            "0.13.0-rc.1",
+            "0.13.0-rc.2",
+            "0.13.0-exp.1",
+            "0.13.0-zzz.1",
+            "0.13.0",
+            "0.14.0-nightly.20261209.1"
+        ]
+        let versions = try orderedRaw.map { try #require(AppSemanticVersion(parsing: $0)) }
+        for i in 0..<versions.count {
+            #expect(!(versions[i] < versions[i]))
+            for j in (i + 1)..<versions.count {
+                #expect(versions[i] < versions[j], "Expected \(versions[i]) < \(versions[j])")
+                #expect(!(versions[j] < versions[i]), "Expected !(\(versions[j]) < \(versions[i]))")
+            }
+        }
+
+        // 4. Exhaustive Cartesian strict weak ordering proof across 16 representative prereleases (4096 triples)
+        let representativePre: [String?] = [
+            nil, "1", "2", "canary.1", "dev.1", "NIGHTLY.1", "nightly.20261207.1", "nightly.20261207.10",
+            "alpha", "alpha.1", "alpha.beta", "BETA.1", "beta.2", "rc.1", "exp.1", "zzz.1"
+        ]
+        let sameCoreVersions = representativePre.map { AppSemanticVersion(major: 0, minor: 13, patch: 0, prerelease: $0) }
+        var checkedTriples = 0
+        for a in sameCoreVersions {
+            #expect(!(a < a))
+            for b in sameCoreVersions {
+                if a == b {
+                    #expect(!(a < b) && !(b < a))
+                } else {
+                    #expect((a < b) != (b < a), "Asymmetry/trichotomy failed for \(a) vs \(b)")
+                }
+                for c in sameCoreVersions {
+                    checkedTriples += 1
+                    if a < b && b < c {
+                        #expect(a < c, "Transitivity failed for \(a) < \(b) < \(c)")
+                    }
+                }
+            }
+        }
+        #expect(checkedTriples == 4096)
+    }
+
+    @Test("AppUpdateChannel enforces 3-channel x draft/prerelease/tag-mismatch fail-closed matrix and model Codable compatibility")
+    func updateChannelFilterMatrixAndModels() throws {
+        let vStable = try #require(AppSemanticVersion(parsing: "0.13.0"))
+        let vRC = try #require(AppSemanticVersion(parsing: "0.13.0-rc.1"))
+        let vBeta = try #require(AppSemanticVersion(parsing: "0.13.0-beta.1"))
+        let vAlpha = try #require(AppSemanticVersion(parsing: "0.13.0-alpha.1"))
+        let vNightly = try #require(AppSemanticVersion(parsing: "0.13.0-nightly.20261208.1"))
+        let vUnknown = try #require(AppSemanticVersion(parsing: "0.13.0-exp.1"))
+        let vNumeric = try #require(AppSemanticVersion(parsing: "0.13.0-1"))
+
+        let matrix: [(version: AppSemanticVersion, ghPre: Bool, stableOK: Bool, betaOK: Bool, nightlyOK: Bool, expectedStage: AppReleaseStage)] = [
+            // Genuine stable
+            (vStable, false, true, true, true, .stable),
+            // Suffix-free tag BUT GitHub marked prerelease=true -> rejected by stable, treated as .beta for beta/nightly
+            (vStable, true, false, true, true, .beta),
+            // RC with either GitHub prerelease flag -> rejected by stable, accepted by beta/nightly
+            (vRC, true, false, true, true, .rc),
+            (vRC, false, false, true, true, .rc),
+            // Beta with either GitHub prerelease flag -> rejected by stable, accepted by beta/nightly
+            (vBeta, true, false, true, true, .beta),
+            (vBeta, false, false, true, true, .beta),
+            // Alpha with either GitHub prerelease flag -> nightly only
+            (vAlpha, true, false, false, true, .alpha),
+            (vAlpha, false, false, false, true, .alpha),
+            // Nightly with either GitHub prerelease flag -> nightly only
+            (vNightly, true, false, false, true, .nightly),
+            (vNightly, false, false, false, true, .nightly),
+            // Unknown / numeric prereleases -> conservative fail-closed (nightly only)
+            (vUnknown, false, false, false, true, .alpha),
+            (vNumeric, false, false, false, true, .alpha)
+        ]
+
+        var assertions = 0
+        for row in matrix {
+            #expect(AppReleaseStage.resolve(version: row.version, isPrerelease: row.ghPre) == row.expectedStage)
+            #expect(AppUpdateChannel.stable.accepts(version: row.version, isGitHubPrerelease: row.ghPre, isDraft: false) == row.stableOK)
+            #expect(AppUpdateChannel.beta.accepts(version: row.version, isGitHubPrerelease: row.ghPre, isDraft: false) == row.betaOK)
+            #expect(AppUpdateChannel.nightly.accepts(version: row.version, isGitHubPrerelease: row.ghPre, isDraft: false) == row.nightlyOK)
+            // Draft MUST ALWAYS be rejected across every channel regardless of version or prerelease flag
+            for ch in AppUpdateChannel.allCases {
+                #expect(!ch.accepts(version: row.version, isGitHubPrerelease: row.ghPre, isDraft: true))
+                assertions += 1
+            }
+        }
+        #expect(assertions == matrix.count * AppUpdateChannel.allCases.count)
+
+        // Legacy GitHubReleaseInfo JSON without `isPrerelease` decodes cleanly and derives isPrerelease from version
+        let legacyStableJSON = Data("""
+        {
+          "tagName": "v0.12.0",
+          "version": {"major": 0, "minor": 12, "patch": 0},
+          "title": "Himalaya v0.12.0",
+          "notes": "Stable notes",
+          "htmlURL": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.0",
+          "dmgAsset": {
+            "name": "Himalaya-v0.12.0-macos-arm64.dmg",
+            "downloadURL": "https://github.com/admax12959/Himalaya/releases/download/v0.12.0/Himalaya-v0.12.0-macos-arm64.dmg",
+            "size": 1024
+          }
+        }
+        """.utf8)
+        let decodedStable = try JSONDecoder().decode(GitHubReleaseInfo.self, from: legacyStableJSON)
+        #expect(!decodedStable.isPrerelease)
+        #expect(decodedStable.releaseStage == .stable)
+        #expect(AppUpdateChannel.stable.accepts(decodedStable))
+
+        let legacyBetaJSON = Data("""
+        {
+          "tagName": "v0.13.0-beta.1",
+          "version": {"major": 0, "minor": 13, "patch": 0, "prerelease": "beta.1"},
+          "title": "Himalaya v0.13.0-beta.1",
+          "notes": "Beta notes",
+          "htmlURL": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-beta.1",
+          "dmgAsset": {
+            "name": "Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+            "downloadURL": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-beta.1/Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+            "size": 1024
+          }
+        }
+        """.utf8)
+        let decodedBeta = try JSONDecoder().decode(GitHubReleaseInfo.self, from: legacyBetaJSON)
+        #expect(decodedBeta.isPrerelease)
+        #expect(decodedBeta.releaseStage == .beta)
+        #expect(!AppUpdateChannel.stable.accepts(decodedBeta))
+        #expect(AppUpdateChannel.beta.accepts(decodedBeta))
+        #expect(AppUpdateChannel.nightly.accepts(decodedBeta))
+
+        // Suffix-free GitHubReleaseInfo flagged prerelease=true -> ReleaseNoteEntry preserves isPrerelease & .beta stage
+        let suffixFreePrerelease = GitHubReleaseInfo(
+            tagName: "v0.13.0",
+            version: vStable,
+            title: "Preview 0.13.0",
+            notes: "Preview",
+            htmlURL: URL(string: "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0")!,
+            dmgAsset: decodedStable.dmgAsset,
+            isPrerelease: true
+        )
+        #expect(suffixFreePrerelease.isPrerelease)
+        #expect(suffixFreePrerelease.releaseStage == .beta)
+        #expect(!AppUpdateChannel.stable.accepts(suffixFreePrerelease))
+        #expect(AppUpdateChannel.beta.accepts(suffixFreePrerelease))
+        let noteEntry = ReleaseNoteEntry(from: suffixFreePrerelease)
+        #expect(noteEntry.isPrerelease)
+        #expect(noteEntry.releaseStage == .beta)
+    }
+
+    @Test("AppSemanticVersion.resolveBundleVersion prioritizes HimalayaReleaseVersion and falls back to CFBundleShortVersionString")
+    func resolveBundleVersionContract() throws {
+        // 1. Prefers HimalayaReleaseVersion over CFBundleShortVersionString (prevents prerelease infinite update loops)
+        let betaPlist: [String: Any] = [
+            "HimalayaReleaseVersion": "0.13.0-beta.1",
+            "CFBundleShortVersionString": "0.13.0"
+        ]
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: betaPlist) == "0.13.0-beta.1")
+
+        // 2. Strips leading v/V and whitespace cleanly
+        let nightlyPlist: [String: Any] = [
+            "HimalayaReleaseVersion": "  v0.13.0-nightly.20261208.1  ",
+            "CFBundleShortVersionString": "0.13.0"
+        ]
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: nightlyPlist) == "0.13.0-nightly.20261208.1")
+
+        // 3. Falls back to CFBundleShortVersionString when HimalayaReleaseVersion is missing, empty, or malformed
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: ["CFBundleShortVersionString": "0.12.0"]) == "0.12.0")
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: ["HimalayaReleaseVersion": "   ", "CFBundleShortVersionString": "0.12.0"]) == "0.12.0")
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: ["HimalayaReleaseVersion": "$(RELEASE_VERSION)", "CFBundleShortVersionString": "0.12.0"]) == "0.12.0")
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: ["HimalayaReleaseVersion": 123, "CFBundleShortVersionString": "v0.12.1"]) == "0.12.1")
+
+        // 4. Returns nil fail-closed when both are missing or invalid
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: nil) == nil)
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: [:]) == nil)
+        #expect(AppSemanticVersion.resolveBundleVersion(infoDictionary: ["HimalayaReleaseVersion": "bad", "CFBundleShortVersionString": "also-bad"]) == nil)
+
+        // 5. Anti-loop / non-miss comparison using resolved version
+        let resolvedBeta = try #require(AppSemanticVersion.resolveBundleVersion(infoDictionary: betaPlist))
+        let running = try #require(AppSemanticVersion(parsing: resolvedBeta))
+        let sameBeta = try #require(AppSemanticVersion(parsing: "v0.13.0-beta.1"))
+        let nextBeta = try #require(AppSemanticVersion(parsing: "v0.13.0-beta.2"))
+        let finalStable = try #require(AppSemanticVersion(parsing: "v0.13.0"))
+        #expect(!(sameBeta > running), "Installed 0.13.0-beta.1 must not loop on v0.13.0-beta.1")
+        #expect(nextBeta > running)
+        #expect(finalStable > running)
+    }
+
+    @Test("parseBestRelease selects highest eligible SemVer from out-of-order GitHub release lists and filters drafts/untrusted/mismatched entries")
+    func parseBestReleaseMultiChannelAndOutOfOrder() throws {
+        // Out-of-order publication: v0.12.1 hotfix published AFTER v0.13.0-beta.1,
+        // plus draft v0.15.0, untrusted HTTP v0.14.0-beta.1, x86-only v0.14.0-rc.1, and nightly v0.14.0-nightly.20261208.1
+        let listJSON = Data("""
+        [
+          {
+            "tag_name": "v0.12.1",
+            "name": "Himalaya v0.12.1 Hotfix",
+            "body": "Hotfix released later than 0.13.0-beta.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.1",
+            "published_at": "2026-12-08T12:00:00Z",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "Himalaya-v0.12.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.1/Himalaya-v0.12.1-macos-arm64.dmg",
+                "size": 20000000
+              },
+              {
+                "name": "Himalaya-v0.12.1-macos-arm64.dmg.sha256",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.1/Himalaya-v0.12.1-macos-arm64.dmg.sha256",
+                "size": 100
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.15.0",
+            "name": "Draft Release",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.15.0",
+            "draft": true,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "Himalaya-v0.15.0-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.15.0/Himalaya-v0.15.0-macos-arm64.dmg",
+                "size": 20000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.14.0-beta.1",
+            "name": "Untrusted HTTP Beta",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-beta.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.14.0-beta.1-macos-arm64.dmg",
+                "browser_download_url": "http://evil.example.com/Himalaya-v0.14.0-beta.1-macos-arm64.dmg",
+                "size": 20000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.14.0-rc.1",
+            "name": "Intel-only RC",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-rc.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.14.0-rc.1-macos-x86_64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.14.0-rc.1/Himalaya-v0.14.0-rc.1-macos-x86_64.dmg",
+                "size": 20000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.13.0-beta.1",
+            "name": "Himalaya v0.13.0-beta.1",
+            "body": "Beta published earlier than 0.12.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-beta.1",
+            "published_at": "2026-12-06T09:00:00Z",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-beta.1/Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "size": 21000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.13.0-nightly.20261208.1",
+            "name": "Himalaya v0.13.0-nightly.20261208.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-nightly.20261208.1",
+            "published_at": "2026-12-08T01:00:00Z",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.13.0-nightly.20261208.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-nightly.20261208.1/Himalaya-v0.13.0-nightly.20261208.1-macos-arm64.dmg",
+                "size": 21000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.14.0-nightly.20261208.1",
+            "name": "Himalaya v0.14.0-nightly.20261208.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-nightly.20261208.1",
+            "published_at": "2026-12-08T02:00:00Z",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.14.0-nightly.20261208.1/Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg",
+                "size": 21000000
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.12.0",
+            "name": "Himalaya v0.12.0",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "Himalaya-v0.12.0-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.0/Himalaya-v0.12.0-macos-arm64.dmg",
+                "size": 19000000
+              }
+            ]
+          }
+        ]
+        """.utf8)
+
+        // arm64: stable -> v0.12.1 (ignores mislabeled prerelease:false v0.14.0-nightly & draft v0.15.0)
+        let stableArm = try #require(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: listJSON, channel: .stable, architecture: "arm64"))
+        #expect(stableArm.tagName == "v0.12.1")
+        #expect(stableArm.releaseStage == .stable)
+        #expect(!stableArm.isPrerelease)
+
+        // arm64: beta -> v0.13.0-beta.1 (beats later-published v0.12.1, skips untrusted v0.14.0-beta.1 & x86-only v0.14.0-rc.1 & nightly)
+        let betaArm = try #require(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: listJSON, channel: .beta, architecture: "arm64"))
+        #expect(betaArm.tagName == "v0.13.0-beta.1")
+        #expect(betaArm.releaseStage == .beta)
+        #expect(betaArm.isPrerelease)
+
+        // x86_64: beta -> v0.14.0-rc.1 (matches x86_64 DMG)
+        let betaX86 = try #require(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: listJSON, channel: .beta, architecture: "x86_64"))
+        #expect(betaX86.tagName == "v0.14.0-rc.1")
+        #expect(betaX86.releaseStage == .rc)
+
+        // arm64: nightly -> v0.14.0-nightly.20261208.1 (highest overall non-draft trusted release)
+        let nightlyArm = try #require(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: listJSON, channel: .nightly, architecture: "arm64"))
+        #expect(nightlyArm.tagName == "v0.14.0-nightly.20261208.1")
+        #expect(nightlyArm.releaseStage == .nightly)
+        #expect(nightlyArm.isPrerelease, "Even when GitHub prerelease flag is false, -nightly tag must normalize isPrerelease=true")
+
+        // Empty or all-prerelease list under .stable returns nil cleanly (no throw)
+        let prereleaseOnlyJSON = Data("""
+        [
+          {
+            "tag_name": "v0.13.0-beta.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-beta.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-beta.1/Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "size": 1000
+              }
+            ]
+          }
+        ]
+        """.utf8)
+        #expect(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: prereleaseOnlyJSON, channel: .stable, architecture: "arm64") == nil)
+        #expect(try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: Data("[]".utf8), channel: .nightly, architecture: "arm64") == nil)
+        #expect(throws: GitHubReleaseUpdaterError.self) {
+            _ = try GitHubReleaseUpdater.parseBestRelease(fromReleasesListJSON: Data("{\"not\":\"an-array\"}".utf8), channel: .beta, architecture: "arm64")
+        }
+    }
+
+    @Test("AppUpdateService isolates ETag caches across channels, falls back fail-closed on mislabeled /releases/latest, discards ineligible staged bundles, and persists channel preference via AppUpdateChannelStore")
+    func updateServiceMultiChannelIsolationAndChannelStore() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-multichannel-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        try paths.ensureBaseDirectories()
+
+        // 1. Legacy release-cache.json (missing `channel`) decodes as `.stable`; unknown `channel` fails closed
+        let legacyCacheJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "repository": "admax12959/Himalaya",
+          "architecture": "arm64",
+          "etag": "\\"legacy-etag\\"",
+          "lastCheckedAt": 0
+        }
+        """.utf8)
+        let decodedLegacyCache = try JSONDecoder().decode(PersistedUpdateCheckCache.self, from: legacyCacheJSON)
+        #expect(decodedLegacyCache.channel == .stable)
+        #expect(decodedLegacyCache.etag == "\"legacy-etag\"")
+
+        let bogusChannelCacheJSON = Data("""
+        {
+          "schemaVersion": 1,
+          "repository": "admax12959/Himalaya",
+          "architecture": "arm64",
+          "channel": "experimental_v99",
+          "etag": "\\"bogus-etag\\"",
+          "lastCheckedAt": 0
+        }
+        """.utf8)
+        #expect(throws: (any Error).self) {
+            _ = try JSONDecoder().decode(PersistedUpdateCheckCache.self, from: bogusChannelCacheJSON)
+        }
+
+        // 2. Multi-channel ETag isolation & endpoint routing
+        let stableReleaseJSON = Data("""
+        {
+          "tag_name": "v0.12.1",
+          "name": "Himalaya v0.12.1",
+          "body": "Stable hotfix",
+          "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.1",
+          "draft": false,
+          "prerelease": false,
+          "assets": [
+            {
+              "name": "Himalaya-v0.12.1-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.1/Himalaya-v0.12.1-macos-arm64.dmg",
+              "size": 1024
+            },
+            {
+              "name": "Himalaya-v0.12.1-macos-arm64.dmg.sha256",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.1/Himalaya-v0.12.1-macos-arm64.dmg.sha256",
+              "size": 90
+            }
+          ]
+        }
+        """.utf8)
+
+        let multiChannelListJSON = Data("""
+        [
+          {
+            "tag_name": "v0.12.1",
+            "name": "Himalaya v0.12.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+              {
+                "name": "Himalaya-v0.12.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.12.1/Himalaya-v0.12.1-macos-arm64.dmg",
+                "size": 1024
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.13.0-beta.1",
+            "name": "Himalaya v0.13.0-beta.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-beta.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-beta.1/Himalaya-v0.13.0-beta.1-macos-arm64.dmg",
+                "size": 1024
+              }
+            ]
+          },
+          {
+            "tag_name": "v0.14.0-nightly.20261208.1",
+            "name": "Himalaya v0.14.0-nightly.20261208.1",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-nightly.20261208.1",
+            "draft": false,
+            "prerelease": true,
+            "assets": [
+              {
+                "name": "Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg",
+                "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.14.0-nightly.20261208.1/Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg",
+                "size": 1024
+              }
+            ]
+          }
+        ]
+        """.utf8)
+
+        let recordedRequests = OSAllocatedUnfairLock<[(path: String, ifNoneMatch: String?)]>(initialState: [])
+        let stageCalls = OSAllocatedUnfairLock<Int>(initialState: 0)
+
+        let service = AppUpdateService(
+            paths: paths,
+            architecture: "arm64",
+            checkInterval: 3600,
+            defaultBackoffInterval: 600,
+            checkTransport: { request, _, _ in
+                let path = (request.url?.path ?? "") + (request.url?.query.map { "?\($0)" } ?? "")
+                let inm = request.value(forHTTPHeaderField: "If-None-Match")
+                recordedRequests.withLock { $0.append((path, inm)) }
+
+                if path.hasSuffix("/releases/latest") {
+                    if inm == "\"etag-stable\"" {
+                        return HTTPByteResponse(statusCode: 304, etag: "\"etag-stable\"", data: Data())
+                    }
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-stable\"", data: stableReleaseJSON)
+                }
+                if path.contains("/releases?per_page=30") {
+                    if inm == "\"etag-beta\"" {
+                        return HTTPByteResponse(statusCode: 304, etag: "\"etag-beta\"", data: Data())
+                    }
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-beta\"", data: multiChannelListJSON)
+                }
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            },
+            stageExecutor: { _, _, _, _, _, _, _, _ in
+                stageCalls.withLock { $0 += 1 }
+                return .skippedNonWritableTarget
+            }
+        )
+
+        let t0 = Date(timeIntervalSince1970: 1_760_000_000)
+        // Stable check #1 -> /releases/latest, caches etag-stable
+        let rStable1 = try await service.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .stable, now: t0)
+        guard case .available(let relStable1) = rStable1 else {
+            Issue.record("Expected stable v0.12.1")
+            return
+        }
+        #expect(relStable1.tagName == "v0.12.1")
+        #expect(await !service.isAutomaticCheckDue(channel: .stable, now: t0.addingTimeInterval(60)))
+        #expect(await service.isAutomaticCheckDue(channel: .beta, now: t0.addingTimeInterval(60)), "Switching channel must not inherit stable throttle")
+
+        // Stable check #2 -> reuses etag-stable (304)
+        let rStable2 = try await service.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .stable, now: t0.addingTimeInterval(120))
+        guard case .available(let relStable2) = rStable2 else {
+            Issue.record("Expected 304 cached v0.12.1")
+            return
+        }
+        #expect(relStable2.tagName == "v0.12.1")
+
+        // Switch to .beta -> MUST NOT send "etag-stable", hits /releases?per_page=30, selects v0.13.0-beta.1
+        let rBeta1 = try await service.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .beta, now: t0.addingTimeInterval(180))
+        guard case .available(let relBeta1) = rBeta1 else {
+            Issue.record("Expected beta v0.13.0-beta.1")
+            return
+        }
+        #expect(relBeta1.tagName == "v0.13.0-beta.1")
+
+        // Re-check .beta -> sends "etag-beta" (304)
+        let rBeta2 = try await service.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .beta, now: t0.addingTimeInterval(240))
+        guard case .available(let relBeta2) = rBeta2 else {
+            Issue.record("Expected 304 cached v0.13.0-beta.1")
+            return
+        }
+        #expect(relBeta2.tagName == "v0.13.0-beta.1")
+
+        // Switch back to .stable -> MUST NOT send "etag-beta", hits /releases/latest fresh
+        let rStable3 = try await service.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .stable, now: t0.addingTimeInterval(300))
+        guard case .available(let relStable3) = rStable3 else {
+            Issue.record("Expected fresh stable v0.12.1")
+            return
+        }
+        #expect(relStable3.tagName == "v0.12.1")
+
+        let log = recordedRequests.withLock { $0 }
+        #expect(log.count == 5)
+        #expect(log[0].path.hasSuffix("/releases/latest") && log[0].ifNoneMatch == nil)
+        #expect(log[1].path.hasSuffix("/releases/latest") && log[1].ifNoneMatch == "\"etag-stable\"")
+        #expect(log[2].path.contains("/releases?per_page=30") && log[2].ifNoneMatch == nil, "Old stable ETag must never leak to beta")
+        #expect(log[3].path.contains("/releases?per_page=30") && log[3].ifNoneMatch == "\"etag-beta\"")
+        #expect(log[4].path.hasSuffix("/releases/latest") && log[4].ifNoneMatch == nil, "Old beta ETag must never leak back to stable")
+
+        // 3. Fail-closed fallback when /releases/latest returns a prerelease payload under .stable channel
+        let mislabeledLatestJSON = Data("""
+        {
+          "tag_name": "v0.13.0-beta.9",
+          "name": "Mislabeled Latest",
+          "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.13.0-beta.9",
+          "draft": false,
+          "prerelease": true,
+          "assets": [
+            {
+              "name": "Himalaya-v0.13.0-beta.9-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.13.0-beta.9/Himalaya-v0.13.0-beta.9-macos-arm64.dmg",
+              "size": 1024
+            }
+          ]
+        }
+        """.utf8)
+        let fallbackPaths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("fallback", isDirectory: true))
+        let fallbackEndpoints = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let fallbackService = AppUpdateService(
+            paths: fallbackPaths,
+            architecture: "arm64",
+            checkTransport: { request, _, _ in
+                let path = (request.url?.path ?? "") + (request.url?.query.map { "?\($0)" } ?? "")
+                fallbackEndpoints.withLock { $0.append(path) }
+                if path.hasSuffix("/releases/latest") {
+                    return HTTPByteResponse(statusCode: 200, etag: "\"bad-latest\"", data: mislabeledLatestJSON)
+                }
+                return HTTPByteResponse(statusCode: 200, etag: "\"list-etag\"", data: multiChannelListJSON)
+            }
+        )
+        let fallbackResult = try await fallbackService.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .stable, now: t0)
+        guard case .available(let fallbackRelease) = fallbackResult else {
+            Issue.record("Expected fail-closed fallback to find v0.12.1")
+            return
+        }
+        #expect(fallbackRelease.tagName == "v0.12.1")
+        #expect(fallbackEndpoints.withLock { $0 }.count == 2)
+        #expect(fallbackEndpoints.withLock { $0 }[0].hasSuffix("/releases/latest"))
+        #expect(fallbackEndpoints.withLock { $0 }[1].contains("/releases?per_page=30"))
+
+        // Empty channel response returns .upToDate rather than crashing or adopting another channel
+        let emptyService = AppUpdateService(
+            paths: AppSupportPaths(rootURL: tempRoot.appendingPathComponent("empty", isDirectory: true)),
+            architecture: "arm64",
+            checkTransport: { _, _, _ in
+                HTTPByteResponse(statusCode: 200, etag: nil, data: Data("[]".utf8))
+            }
+        )
+        let emptyBeta = try await emptyService.checkForUpdate(currentVersionString: "0.12.0", route: .direct, channel: .beta, now: t0)
+        #expect(emptyBeta == .upToDate(current: AppSemanticVersion(major: 0, minor: 12, patch: 0), latestTag: "v0.12.0"))
+
+        // 4. stageUpdate rejects channel-ineligible release fail-closed before touching stageExecutor
+        let nightlyRelease = GitHubReleaseInfo(
+            tagName: "v0.14.0-nightly.20261208.1",
+            version: try #require(AppSemanticVersion(parsing: "0.14.0-nightly.20261208.1")),
+            title: "Nightly",
+            notes: "",
+            htmlURL: URL(string: "https://github.com/admax12959/Himalaya/releases/tag/v0.14.0-nightly.20261208.1")!,
+            dmgAsset: GitHubReleaseAsset(
+                name: "Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg",
+                downloadURL: URL(string: "https://github.com/admax12959/Himalaya/releases/download/v0.14.0-nightly.20261208.1/Himalaya-v0.14.0-nightly.20261208.1-macos-arm64.dmg")!,
+                size: 1024
+            ),
+            isPrerelease: true
+        )
+        let mockApp = tempRoot.appendingPathComponent("MockTarget.app", isDirectory: true)
+        try fm.createDirectory(at: mockApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("running-v0.12.0".utf8).write(to: mockApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+
+        await #expect {
+            _ = try await service.stageUpdate(
+                release: nightlyRelease,
+                currentBundleURL: mockApp,
+                route: .direct,
+                origin: .manual,
+                channel: .stable,
+                onStage: { _, _ in }
+            )
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.invalidReleasePayload = error { return true }
+            return false
+        }
+        #expect(stageCalls.withLock { $0 } == 0, "stageExecutor must never run for a channel-ineligible release")
+
+        // 5. discardIneligibleStagedUpdate & sync-on-quit guard prevent installing nightly bundle after switching back to stable
+        let stagedNightlyApp = paths.updateStagingDirectoryURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagedNightlyApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: stagedNightlyApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("nightly-binary".utf8).write(to: stagedNightlyApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        let nightlyHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedNightlyApp)
+        let nightlyManifest = StagedUpdateManifest(
+            release: nightlyRelease,
+            dmgSHA256: String(repeating: "f", count: 64),
+            criticalFileHashes: nightlyHashes
+        )
+        try AtomicFileStore.writeJSON(nightlyManifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+
+        // Hydrating under .nightly keeps staged bundle
+        let hydratedNightly = await service.hydrateAndCleanup(currentVersionString: "0.12.0", currentBundleURL: mockApp, channel: .nightly, now: t0)
+        #expect(hydratedNightly.stagedManifest?.release.tagName == "v0.14.0-nightly.20261208.1")
+
+        // Sync-on-quit with channel: .stable refuses fail-closed and leaves MockTarget.app untouched
+        let swappedIneligible = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: nightlyManifest,
+            stagedAppURL: stagedNightlyApp,
+            stagingRootURL: paths.updateStagingDirectoryURL,
+            currentBundleURL: mockApp,
+            currentVersionString: "0.12.0",
+            channel: .stable
+        )
+        #expect(!swappedIneligible)
+        #expect(try String(contentsOf: mockApp.appendingPathComponent("Contents/MacOS/Himalaya"), encoding: .utf8) == "running-v0.12.0")
+
+        // switchChannel(to: .stable) persists preference AND discards ineligible nightly staged bundle
+        let discarded = try await service.switchChannel(to: .stable, now: t0)
+        #expect(discarded)
+        #expect(!fm.fileExists(atPath: paths.updateStagingDirectoryURL.path))
+        #expect(service.channelStore.currentChannel == .stable)
+
+        // Staging a stable bundle and discarding for .beta keeps it (since .beta accepts .stable)
+        try fm.createDirectory(at: stagedNightlyApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: stagedNightlyApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("stable-binary".utf8).write(to: stagedNightlyApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        let stableHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedNightlyApp)
+        let stableManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.13.0"),
+            dmgSHA256: String(repeating: "a", count: 64),
+            criticalFileHashes: stableHashes
+        )
+        try AtomicFileStore.writeJSON(stableManifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+        #expect(await !service.discardIneligibleStagedUpdate(for: .beta))
+        #expect(fm.fileExists(atPath: paths.updateStagedManifestURL.path))
+
+        // 6. AppUpdateChannelStore persistence, FIFO ordering, corruption fail-closed, pessimistic rollback & cancellation
+        let storePaths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("channel-store", isDirectory: true))
+        let store = AppUpdateChannelStore(paths: storePaths)
+        #expect(store.currentChannel == .stable)
+
+        try await store.save(.beta, now: t0)
+        #expect(store.currentChannel == .beta)
+        let reloadedStore = AppUpdateChannelStore(paths: storePaths)
+        #expect(reloadedStore.currentChannel == .beta)
+
+        // Strict 0600 permissions check
+        let attrs = try fm.attributesOfItem(atPath: storePaths.updateChannelPreferenceURL.path)
+        let posixPerms = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((posixPerms & 0o777) == 0o600)
+
+        // Corrupted JSON / unknown channel / bad schemaVersion -> fail closed to .stable
+        try Data("{not-valid-json".utf8).write(to: storePaths.updateChannelPreferenceURL)
+        #expect(store.reload() == .stable)
+        try Data("{\"schemaVersion\":1,\"channel\":\"quantum\",\"updatedAt\":0}".utf8).write(to: storePaths.updateChannelPreferenceURL)
+        #expect(store.reload() == .stable)
+        try Data("{\"schemaVersion\":99,\"channel\":\"nightly\",\"updatedAt\":0}".utf8).write(to: storePaths.updateChannelPreferenceURL)
+        #expect(store.reload() == .stable)
+
+        // Restore .nightly, then simulate disk obstacle for pessimistic rollback
+        try await store.save(.nightly, now: t0)
+        #expect(store.currentChannel == .nightly)
+        try fm.removeItem(at: storePaths.updateChannelPreferenceURL)
+        try fm.createDirectory(at: storePaths.updateChannelPreferenceURL, withIntermediateDirectories: true)
+        await #expect(throws: (any Error).self) {
+            try await store.save(.beta, now: t0)
+        }
+        #expect(store.currentChannel == .nightly, "Failed disk write must not mutate committed currentChannel")
+
+        // Pre-cancelled task never mutates disk or memory
+        try fm.removeItem(at: storePaths.updateChannelPreferenceURL)
+        try await store.save(.stable, now: t0)
+        let cancelledTask = Task {
+            try await store.save(.nightly, now: t0)
+        }
+        cancelledTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await cancelledTask.value
+        }
+        await store.flush()
+        #expect(store.currentChannel == .stable)
+        #expect(AppUpdateChannelStore(paths: storePaths).currentChannel == .stable)
+    }
+
     private static func acceptWithTimeout(fd: Int32, timeoutMs: Int32 = 3000) -> Int32 {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let rc = Darwin.poll(&pfd, 1, timeoutMs)

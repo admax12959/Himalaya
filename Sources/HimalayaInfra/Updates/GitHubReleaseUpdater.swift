@@ -99,6 +99,7 @@ public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
 /// atomic relaunch replacement.
 public enum GitHubReleaseUpdater {
     public static let defaultRepository = "admax12959/Himalaya"
+    public static let releasesListPerPage: Int = 30
     public static let maxDownloadBytes: Int64 = 256 * 1024 * 1024
     public static let maxAPIResponseBytes: Int64 = 2 * 1024 * 1024
     public static let maxChecksumBytes: Int64 = 1 * 1024 * 1024
@@ -162,8 +163,13 @@ public enum GitHubReleaseUpdater {
         let assets: [GitHubReleaseAssetDTO]
     }
 
-    /// Parses a GitHub Releases API JSON payload and selects the best matching DMG and `.sha256` asset
-    /// for `architecture` (`arm64` / `x86_64`).
+    internal enum LatestReleaseStableValidationResult: Sendable {
+        case eligible(GitHubReleaseInfo)
+        case ineligiblePrereleaseOrDraft
+    }
+
+    /// Parses a single GitHub Releases API JSON payload and selects the best matching DMG and `.sha256` asset
+    /// for `architecture` (`arm64` / `x86_64`). Rejects draft payloads fail-closed.
     public static func parseLatestRelease(
         from jsonData: Data,
         architecture: String = currentArchitecture
@@ -175,6 +181,106 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.invalidReleasePayload(error.localizedDescription)
         }
 
+        guard dto.draft != true else {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload("Refused draft GitHub release")
+        }
+
+        let normalizedArch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return try parseReleaseDTO(dto, normalizedArch: normalizedArch)
+    }
+
+    /// Validates a single `/releases/latest` payload specifically for `.stable` channel eligibility.
+    ///
+    /// Returns `.ineligiblePrereleaseOrDraft` (triggering fail-closed fallback to `/releases?per_page=30`)
+    /// whenever the payload is marked `draft: true`, `prerelease: true`, or carries a SemVer prerelease suffix.
+    internal static func parseLatestReleaseCheckedForStable(
+        from jsonData: Data,
+        architecture: String = currentArchitecture
+    ) throws -> LatestReleaseStableValidationResult {
+        let dto: GitHubReleaseDTO
+        do {
+            dto = try JSONDecoder().decode(GitHubReleaseDTO.self, from: jsonData)
+        } catch {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload(error.localizedDescription)
+        }
+
+        if dto.draft == true {
+            return .ineligiblePrereleaseOrDraft
+        }
+
+        guard let version = AppSemanticVersion(parsing: dto.tag_name) else {
+            throw GitHubReleaseUpdaterError.invalidVersion(dto.tag_name)
+        }
+
+        guard AppUpdateChannel.stable.accepts(
+            version: version,
+            isGitHubPrerelease: dto.prerelease == true,
+            isDraft: false
+        ) else {
+            return .ineligiblePrereleaseOrDraft
+        }
+
+        let normalizedArch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let release = try parseReleaseDTO(dto, normalizedArch: normalizedArch)
+        guard AppUpdateChannel.stable.accepts(release) else {
+            return .ineligiblePrereleaseOrDraft
+        }
+        return .eligible(release)
+    }
+
+    /// Parses a GitHub `/repos/{owner}/{repo}/releases?per_page=30` JSON array, filters to non-draft
+    /// releases accepted by `channel` with a valid trusted HTTPS DMG asset for `architecture`, and
+    /// returns the single release with the highest `AppSemanticVersion` (immune to out-of-order GitHub
+    /// publication timestamps such as a `v0.12.1` hotfix published after `v0.13.0-beta.1`).
+    public static func parseBestRelease(
+        fromReleasesListJSON jsonData: Data,
+        channel: AppUpdateChannel,
+        architecture: String = currentArchitecture
+    ) throws -> GitHubReleaseInfo? {
+        let dtos: [GitHubReleaseDTO]
+        do {
+            dtos = try JSONDecoder().decode([GitHubReleaseDTO].self, from: jsonData)
+        } catch {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload(error.localizedDescription)
+        }
+
+        let normalizedArch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var best: GitHubReleaseInfo?
+
+        for dto in dtos {
+            if dto.draft == true { continue }
+            guard let version = AppSemanticVersion(parsing: dto.tag_name) else { continue }
+            guard channel.accepts(
+                version: version,
+                isGitHubPrerelease: dto.prerelease == true,
+                isDraft: false
+            ) else {
+                continue
+            }
+            guard let candidate = try? parseReleaseDTO(dto, normalizedArch: normalizedArch),
+                  channel.accepts(candidate)
+            else {
+                continue
+            }
+
+            if let existing = best {
+                if candidate.version > existing.version
+                    || (candidate.version == existing.version && candidate.tagName > existing.tagName)
+                {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
+        }
+
+        return best
+    }
+
+    private static func parseReleaseDTO(
+        _ dto: GitHubReleaseDTO,
+        normalizedArch: String
+    ) throws -> GitHubReleaseInfo {
         guard let version = AppSemanticVersion(parsing: dto.tag_name) else {
             throw GitHubReleaseUpdaterError.invalidVersion(dto.tag_name)
         }
@@ -187,7 +293,6 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.invalidReleasePayload("Invalid HTTPS GitHub html_url")
         }
 
-        let normalizedArch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let dmgCandidates = dto.assets.filter { $0.name.lowercased().hasSuffix(".dmg") }
 
         guard let selectedDMGDTO = selectBestDMGAsset(from: dmgCandidates, architecture: normalizedArch) else {
@@ -208,6 +313,7 @@ public enum GitHubReleaseUpdater {
 
         let trimmedTitle = dto.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let title = trimmedTitle.isEmpty ? dto.tag_name : trimmedTitle
+        let isPrerelease = (dto.prerelease == true) || version.isPrerelease
 
         return GitHubReleaseInfo(
             tagName: dto.tag_name,
@@ -217,7 +323,8 @@ public enum GitHubReleaseUpdater {
             htmlURL: htmlURL,
             dmgAsset: dmgAsset,
             sha256Asset: sha256Asset,
-            publishedAt: dto.published_at
+            publishedAt: dto.published_at,
+            isPrerelease: isPrerelease
         )
     }
 
@@ -361,39 +468,141 @@ public enum GitHubReleaseUpdater {
 
     // MARK: - Direct Update Check (Backward-Compatible Convenience)
 
+    internal static func latestReleaseAPIURL(normalizedRepository: String, originalRepository: String) throws -> URL {
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepository)/releases/latest") else {
+            throw GitHubReleaseUpdaterError.invalidRepository(originalRepository)
+        }
+        return apiURL
+    }
+
+    internal static func releasesListAPIURL(
+        normalizedRepository: String,
+        originalRepository: String,
+        perPage: Int = releasesListPerPage
+    ) throws -> URL {
+        let clampedLimit = max(1, min(100, perPage))
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepository)/releases?per_page=\(clampedLimit)") else {
+            throw GitHubReleaseUpdaterError.invalidRepository(originalRepository)
+        }
+        return apiURL
+    }
+
+    internal static func makeGitHubAPIRequest(url: URL) -> URLRequest {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        return request
+    }
+
     public static func checkForUpdate(
         currentVersionString: String,
         repository: String = defaultRepository,
-        proxyConfig: ProxyConfig? = nil
+        proxyConfig: ProxyConfig? = nil,
+        channel: AppUpdateChannel = .stable
     ) async throws -> AppUpdateCheckResult {
         let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
         return try await checkForUpdate(
             currentVersionString: currentVersionString,
             repository: repository,
-            route: route
+            route: route,
+            channel: channel
         )
     }
 
     public static func checkForUpdate(
         currentVersionString: String,
         repository: String = defaultRepository,
-        route: HTTPProxyRoute
+        route: HTTPProxyRoute,
+        channel: AppUpdateChannel = .stable
     ) async throws -> AppUpdateCheckResult {
         guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
             throw GitHubReleaseUpdaterError.invalidVersion(currentVersionString)
         }
 
         let normalizedRepo = try validateRepository(repository)
-        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepo)/releases/latest") else {
-            throw GitHubReleaseUpdaterError.invalidRepository(repository)
+
+        if channel == .stable {
+            let apiURL = try latestReleaseAPIURL(normalizedRepository: normalizedRepo, originalRepository: repository)
+            let request = makeGitHubAPIRequest(url: apiURL)
+
+            let response: HTTPByteResponse
+            do {
+                response = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                    request: request,
+                    route: route,
+                    allowedHosts: allowedGitHubHosts,
+                    maxBytes: maxAPIResponseBytes,
+                    requestTimeout: 20,
+                    resourceTimeout: 30
+                )
+            } catch let error as HTTPClientError {
+                throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+            }
+
+            if response.statusCode == 403 || response.statusCode == 429 {
+                let retrySeconds = computeRetryAfterSeconds(from: response, now: Date())
+                throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retrySeconds)
+            }
+
+            if response.statusCode == 404 {
+                return try await checkForUpdateFromReleasesList(
+                    currentVersion: currentVersion,
+                    normalizedRepo: normalizedRepo,
+                    originalRepository: repository,
+                    route: route,
+                    channel: .stable
+                )
+            }
+
+            guard (200...299).contains(response.statusCode) else {
+                throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
+            }
+
+            switch try parseLatestReleaseCheckedForStable(from: response.data, architecture: currentArchitecture) {
+            case .eligible(let release):
+                return compare(release: release, against: currentVersion)
+            case .ineligiblePrereleaseOrDraft:
+                AppLogCenter.shared.warning(
+                    category: .app,
+                    source: logSource,
+                    "/releases/latest returned a draft or prerelease payload for stable channel; falling back to /releases list"
+                )
+                return try await checkForUpdateFromReleasesList(
+                    currentVersion: currentVersion,
+                    normalizedRepo: normalizedRepo,
+                    originalRepository: repository,
+                    route: route,
+                    channel: .stable
+                )
+            }
         }
 
-        var request = URLRequest(url: apiURL)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 20
-        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
-        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+        return try await checkForUpdateFromReleasesList(
+            currentVersion: currentVersion,
+            normalizedRepo: normalizedRepo,
+            originalRepository: repository,
+            route: route,
+            channel: channel
+        )
+    }
+
+    private static func checkForUpdateFromReleasesList(
+        currentVersion: AppSemanticVersion,
+        normalizedRepo: String,
+        originalRepository: String,
+        route: HTTPProxyRoute,
+        channel: AppUpdateChannel
+    ) async throws -> AppUpdateCheckResult {
+        let listURL = try releasesListAPIURL(
+            normalizedRepository: normalizedRepo,
+            originalRepository: originalRepository,
+            perPage: releasesListPerPage
+        )
+        let request = makeGitHubAPIRequest(url: listURL)
 
         let response: HTTPByteResponse
         do {
@@ -401,7 +610,7 @@ public enum GitHubReleaseUpdater {
                 request: request,
                 route: route,
                 allowedHosts: allowedGitHubHosts,
-                maxBytes: maxAPIResponseBytes,
+                maxBytes: maxAPIResponseBytes * 2,
                 requestTimeout: 20,
                 resourceTimeout: 30
             )
@@ -418,7 +627,20 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
         }
 
-        let release = try parseLatestRelease(from: response.data, architecture: currentArchitecture)
+        guard let bestRelease = try parseBestRelease(
+            fromReleasesListJSON: response.data,
+            channel: channel,
+            architecture: currentArchitecture
+        ) else {
+            return .upToDate(current: currentVersion, latestTag: currentVersion.tagString)
+        }
+        return compare(release: bestRelease, against: currentVersion)
+    }
+
+    private static func compare(
+        release: GitHubReleaseInfo,
+        against currentVersion: AppSemanticVersion
+    ) -> AppUpdateCheckResult {
         if release.version > currentVersion {
             return .available(release)
         } else {
@@ -948,13 +1170,22 @@ public enum GitHubReleaseUpdater {
         stagedAppURL: URL,
         stagingRootURL: URL,
         currentBundleURL: URL,
-        currentVersionString: String? = nil
+        currentVersionString: String? = nil,
+        channel: AppUpdateChannel? = nil
     ) -> Bool {
         let targetAppURL = currentBundleURL.standardizedFileURL
         let standardizedStagedURL = stagedAppURL.standardizedFileURL
         let standardizedStagingRoot = stagingRootURL.standardizedFileURL
 
         guard canPerformInPlaceSwap(for: targetAppURL) else {
+            return false
+        }
+        if let channel, !channel.accepts(manifest.release) {
+            AppLogCenter.shared.warning(
+                category: .app,
+                source: logSource,
+                "Refused sync-on-quit swap: staged release \(manifest.release.tagName) is ineligible for channel '\(channel.rawValue)'"
+            )
             return false
         }
         guard standardizedStagedURL.path.hasPrefix(standardizedStagingRoot.path + "/") else {

@@ -1,14 +1,118 @@
 public import Foundation
 
+/// Release maturity stage parsed from SemVer prerelease tags or GitHub release metadata.
+/// Ordered strictly by maturity: `nightly < alpha < beta < rc < stable`.
+public enum AppReleaseStage: String, Codable, Sendable, Equatable, Hashable, CaseIterable, Comparable {
+    case nightly
+    case alpha
+    case beta
+    case rc
+    case stable
+
+    public var maturityRank: Int {
+        switch self {
+        case .nightly: return 0
+        case .alpha: return 1
+        case .beta: return 2
+        case .rc: return 3
+        case .stable: return 4
+        }
+    }
+
+    public var isPrerelease: Bool {
+        self != .stable
+    }
+
+    public static func < (lhs: AppReleaseStage, rhs: AppReleaseStage) -> Bool {
+        lhs.maturityRank < rhs.maturityRank
+    }
+
+    /// Resolves effective release stage from a SemVer version combined with GitHub's `prerelease` flag.
+    ///
+    /// - Any prerelease SemVer suffix preserves its parsed stage (`.nightly`/`.alpha`/`.beta`/`.rc`).
+    /// - A suffix-free SemVer version flagged `prerelease: true` on GitHub is treated fail-closed as `.beta`
+    ///   so `.stable` rejects it while `.beta`/`.nightly` can still adopt it.
+    public static func resolve(version: AppSemanticVersion, isPrerelease: Bool) -> AppReleaseStage {
+        let versionStage = version.releaseStage
+        if versionStage != .stable {
+            return versionStage
+        }
+        return isPrerelease ? .beta : .stable
+    }
+}
+
+/// User-selectable update subscription channel (default `.stable`).
+public enum AppUpdateChannel: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case stable
+    case beta
+    case nightly
+
+    /// Pure fail-closed eligibility predicate combining SemVer tag metadata and GitHub release flags.
+    ///
+    /// - `.stable`: requires `!isDraft && !isGitHubPrerelease && version.releaseStage == .stable`.
+    /// - `.beta`: requires `!isDraft` and effective stage in `{.beta, .rc, .stable}` (suffix-free releases
+    ///   marked `prerelease: true` on GitHub resolve to `.beta`, accepted by `.beta`/`.nightly` only).
+    /// - `.nightly`: accepts every non-draft release across all 5 maturity stages.
+    public func accepts(
+        version: AppSemanticVersion,
+        isGitHubPrerelease: Bool,
+        isDraft: Bool = false
+    ) -> Bool {
+        guard !isDraft else { return false }
+        switch self {
+        case .stable:
+            return !isGitHubPrerelease && version.releaseStage == .stable
+        case .beta:
+            switch AppReleaseStage.resolve(version: version, isPrerelease: isGitHubPrerelease) {
+            case .stable, .rc, .beta:
+                return true
+            case .alpha, .nightly:
+                return false
+            }
+        case .nightly:
+            return true
+        }
+    }
+
+    public func accepts(_ release: GitHubReleaseInfo) -> Bool {
+        accepts(
+            version: release.version,
+            isGitHubPrerelease: release.isPrerelease,
+            isDraft: false
+        )
+    }
+}
+
 /// Strict SemVer 2.0.0 version representation for Himalaya app updates.
 ///
 /// Supports optional leading `"v"`/`"V"` prefix, prerelease identifiers (e.g. `"1.2.3-beta.1"`),
 /// and optional build metadata (`"+build"` validated and ignored for precedence).
 public struct AppSemanticVersion: Comparable, Codable, Sendable, Equatable, Hashable, CustomStringConvertible {
+    public static let releaseVersionInfoPlistKey = "HimalayaReleaseVersion"
+    public static let releaseChannelInfoPlistKey = "HimalayaReleaseChannel"
+
     public let major: Int
     public let minor: Int
     public let patch: Int
     public let prerelease: String?
+
+    /// Resolves the canonical running app version string from a bundle's `Info.plist` dictionary.
+    ///
+    /// Prefers `HimalayaReleaseVersion` (preserving prerelease tags such as `0.13.0-beta.1` or
+    /// `0.13.0-nightly.20261207.1`) and falls back to `CFBundleShortVersionString` when missing,
+    /// empty, or malformed. Returns canonical `X.Y.Z[-prerelease]` without a leading `"v"`.
+    public static func resolveBundleVersion(infoDictionary: [String: Any]?) -> String? {
+        guard let infoDictionary else { return nil }
+        for key in [releaseVersionInfoPlistKey, "CFBundleShortVersionString"] {
+            if let raw = infoDictionary[key] as? String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty, let parsed = AppSemanticVersion(parsing: trimmed) {
+                    return parsed.description
+                }
+            }
+        }
+        return nil
+    }
 
     public init(major: Int, minor: Int, patch: Int, prerelease: String? = nil) {
         self.major = max(0, major)
@@ -84,6 +188,34 @@ public struct AppSemanticVersion: Comparable, Codable, Sendable, Equatable, Hash
 
     public var tagString: String {
         "v\(description)"
+    }
+
+    public var isPrerelease: Bool {
+        prerelease != nil
+    }
+
+    /// Release maturity stage derived from the leading prerelease identifier.
+    /// Unknown non-empty prerelease identifiers conservatively map to `.alpha` (fail-closed out of `.stable`/`.beta`).
+    public var releaseStage: AppReleaseStage {
+        guard let prerelease, !prerelease.isEmpty else {
+            return .stable
+        }
+        let firstSegment = prerelease
+            .split(separator: ".", omittingEmptySubsequences: false)
+            .first
+            .map { $0.lowercased() } ?? ""
+        switch firstSegment {
+        case "nightly", "dev", "canary":
+            return .nightly
+        case "alpha":
+            return .alpha
+        case "beta":
+            return .beta
+        case "rc":
+            return .rc
+        default:
+            return .alpha
+        }
     }
 
     public static func < (lhs: AppSemanticVersion, rhs: AppSemanticVersion) -> Bool {
@@ -173,11 +305,36 @@ public struct AppSemanticVersion: Comparable, Codable, Sendable, Equatable, Hash
             case (false, true):
                 return false
             case (false, false):
+                if idx == 0 {
+                    let lRank = prereleaseLeadingRank(lPart)
+                    let rRank = prereleaseLeadingRank(rPart)
+                    if lRank != rRank {
+                        return lRank < rRank
+                    }
+                }
                 return lPart < rPart
             }
         }
 
         return leftParts.count < rightParts.count
+    }
+
+    /// Standard release-stage maturity rank for the leading non-numeric prerelease identifier.
+    /// Combined with ASCII tie-breaking `(rank, identifier)`, this preserves strict total ordering,
+    /// irreflexivity, asymmetry, and transitivity while guaranteeing `nightly < alpha < beta < rc < stable`.
+    private static func prereleaseLeadingRank(_ segment: Substring) -> Int {
+        switch segment.lowercased() {
+        case "nightly", "dev", "canary":
+            return 0
+        case "alpha":
+            return 1
+        case "beta":
+            return 2
+        case "rc":
+            return 3
+        default:
+            return 4
+        }
     }
 
     private static func isASCIIDigit(_ scalar: UnicodeScalar) -> Bool {
@@ -213,6 +370,11 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable, Hashable {
     public let dmgAsset: GitHubReleaseAsset
     public let sha256Asset: GitHubReleaseAsset?
     public let publishedAt: String?
+    public let isPrerelease: Bool
+
+    public var releaseStage: AppReleaseStage {
+        AppReleaseStage.resolve(version: version, isPrerelease: isPrerelease)
+    }
 
     public init(
         tagName: String,
@@ -222,7 +384,8 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable, Hashable {
         htmlURL: URL,
         dmgAsset: GitHubReleaseAsset,
         sha256Asset: GitHubReleaseAsset? = nil,
-        publishedAt: String? = nil
+        publishedAt: String? = nil,
+        isPrerelease: Bool = false
     ) {
         self.tagName = tagName
         self.version = version
@@ -232,6 +395,34 @@ public struct GitHubReleaseInfo: Codable, Sendable, Equatable, Hashable {
         self.dmgAsset = dmgAsset
         self.sha256Asset = sha256Asset
         self.publishedAt = publishedAt
+        self.isPrerelease = isPrerelease || version.isPrerelease
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case tagName
+        case version
+        case title
+        case notes
+        case htmlURL
+        case dmgAsset
+        case sha256Asset
+        case publishedAt
+        case isPrerelease
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedVersion = try c.decode(AppSemanticVersion.self, forKey: .version)
+        self.tagName = try c.decode(String.self, forKey: .tagName)
+        self.version = decodedVersion
+        self.title = try c.decode(String.self, forKey: .title)
+        self.notes = try c.decode(String.self, forKey: .notes)
+        self.htmlURL = try c.decode(URL.self, forKey: .htmlURL)
+        self.dmgAsset = try c.decode(GitHubReleaseAsset.self, forKey: .dmgAsset)
+        self.sha256Asset = try c.decodeIfPresent(GitHubReleaseAsset.self, forKey: .sha256Asset)
+        self.publishedAt = try c.decodeIfPresent(String.self, forKey: .publishedAt)
+        let decodedPrerelease = try c.decodeIfPresent(Bool.self, forKey: .isPrerelease) ?? decodedVersion.isPrerelease
+        self.isPrerelease = decodedPrerelease || decodedVersion.isPrerelease
     }
 }
 
@@ -882,6 +1073,10 @@ public struct ReleaseNoteEntry: Codable, Sendable, Equatable, Hashable, Identifi
 
     public var id: String { tagName }
 
+    public var releaseStage: AppReleaseStage {
+        AppReleaseStage.resolve(version: version, isPrerelease: isPrerelease)
+    }
+
     public init(
         tagName: String,
         version: AppSemanticVersion,
@@ -897,7 +1092,7 @@ public struct ReleaseNoteEntry: Codable, Sendable, Equatable, Hashable, Identifi
         self.notes = notes
         self.htmlURL = htmlURL
         self.publishedAt = publishedAt
-        self.isPrerelease = isPrerelease
+        self.isPrerelease = isPrerelease || version.isPrerelease
     }
 
     public init(from release: GitHubReleaseInfo) {
@@ -908,7 +1103,7 @@ public struct ReleaseNoteEntry: Codable, Sendable, Equatable, Hashable, Identifi
             notes: release.notes,
             htmlURL: release.htmlURL,
             publishedAt: release.publishedAt,
-            isPrerelease: release.version.prerelease != nil
+            isPrerelease: release.isPrerelease || release.version.isPrerelease
         )
     }
 
