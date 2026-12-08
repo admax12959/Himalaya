@@ -1,0 +1,591 @@
+import Darwin
+import Foundation
+import os
+import Testing
+import HimalayaCore
+@testable import HimalayaInfra
+
+@Suite("HuggingFaceCatalogClient, ComputeSecretStore, ColabHistoryRedactor & AppSupportPaths Hardening")
+struct HuggingFaceCatalogAndSecretStoreTests {
+
+    private func makeTempDir(_ label: String) throws -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-hf-sec-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    // MARK: - 1. Real GGUF Repositories Without config.json (Base Model, Inline GGUF, Single Quant, Oversized)
+
+    @Test("Real GGUF repos without own config.json resolve KV via base_model or gguf metadata, deduplicate shard stems, and preserve single-quant weights")
+    func realGGUFRepositoryResolutionAndPartialPreservation() async throws {
+        let proxy = ProxyConfig(routingMode: .externalProxy, portMode: .mixed, host: "127.0.0.1", mixedPort: 7897)
+
+        // Case A: Real HF Hub GGUF repo with non-sized siblings + cardData.base_model + Q6_K/Q6_K_L + imatrix duplicate
+        let requestedPathsA = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let clientA = HuggingFaceCatalogClient(
+            httpTransport: { req, route, hosts, _, _ in
+                #expect(route == .appProxy(proxy, transport: .socks5))
+                #expect(hosts == ["huggingface.co"])
+                let urlStr = req.url?.absoluteString ?? ""
+                requestedPathsA.withLock { $0.append(urlStr) }
+
+                if urlStr == "https://huggingface.co/api/models/bartowski/Qwen3-32B-GGUF" {
+                    let body = """
+                    {
+                      "gated": false,
+                      "cardData": { "base_model": ["Qwen/Qwen3-32B"] },
+                      "siblings": [
+                        {"rfilename": ".gitattributes"},
+                        {"rfilename": "README.md"},
+                        {"rfilename": "Qwen3-32B-Q8_0.gguf"},
+                        {"rfilename": "Qwen3-32B-Q6_K.gguf"},
+                        {"rfilename": "Qwen3-32B-Q6_K_L.gguf"},
+                        {"rfilename": "Qwen3-32B-Q4_K_M-00001-of-00002.gguf"},
+                        {"rfilename": "Qwen3-32B-Q4_K_M-00002-of-00002.gguf"},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00001-of-00003.gguf"},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00002-of-00003.gguf"},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00003-of-00003.gguf"}
+                      ]
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-a1\"", data: Data(body.utf8))
+                }
+                if urlStr == "https://huggingface.co/api/models/bartowski/Qwen3-32B-GGUF?blobs=true" {
+                    let body = """
+                    {
+                      "gated": false,
+                      "siblings": [
+                        {"rfilename": "README.md", "size": 1024},
+                        {"rfilename": "Qwen3-32B-Q8_0.gguf", "lfs": {"size": 37580963840}},
+                        {"rfilename": "Qwen3-32B-Q6_K.gguf", "lfs": {"size": 28991029248}},
+                        {"rfilename": "Qwen3-32B-Q6_K_L.gguf", "lfs": {"size": 30064771072}},
+                        {"rfilename": "Qwen3-32B-Q4_K_M-00001-of-00002.gguf", "lfs": {"size": 10737418240}},
+                        {"rfilename": "Qwen3-32B-Q4_K_M-00002-of-00002.gguf", "lfs": {"size": 11811160064}},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00001-of-00003.gguf", "lfs": {"size": 9663676416}},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00002-of-00003.gguf", "lfs": {"size": 9663676416}},
+                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00003-of-00003.gguf", "lfs": {"size": 9663676416}}
+                      ]
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                }
+                if urlStr == "https://huggingface.co/Qwen/Qwen3-32B/raw/main/config.json" {
+                    let cfg = """
+                    {
+                      "num_hidden_layers": 64,
+                      "hidden_size": 5120,
+                      "num_attention_heads": 64,
+                      "num_key_value_heads": 8,
+                      "head_dim": 128,
+                      "max_position_embeddings": 131072
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(cfg.utf8))
+                }
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            }
+        )
+
+        let metaA = await clientA.fetchModelMetadata(repoID: "bartowski/Qwen3-32B-GGUF", proxyConfig: proxy)
+        #expect(metaA.isGated == false)
+        #expect(metaA.weightsGBByQuant?[.q8_0] == 35.0)
+        // Must pick exact Q6_K (27.0 GiB) and NOT add Q6_K_L (28.0 GiB)!
+        #expect(metaA.weightsGBByQuant?[.q6_K] == 27.0)
+        // Must pick 2-shard stem (10 + 11 = 21.0 GiB) and NOT sum the 3-shard `alt/` duplicate (27 GiB)!
+        #expect(metaA.weightsGBByQuant?[.q4_K_M] == 21.0)
+        // Q8_0 KV at 65536 ctx (since minWeight 21.0 >= 20 GiB): 2 * 64 * (8*128) * 1.0625 * 65536 / GiB = 8.5 GiB
+        #expect(metaA.kvCacheGB == 8.5)
+        let urlsA = requestedPathsA.withLock { $0 }
+        #expect(!urlsA.contains("https://huggingface.co/bartowski/Qwen3-32B-GGUF/raw/main/config.json"),
+                "Must never fire guaranteed-404 own config.json request on GGUF repo")
+
+        // Case B: Inline `gguf` header metadata resolves KV cache in 1 request without any config.json hop
+        let callCountB = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let clientB = HuggingFaceCatalogClient(
+            httpTransport: { req, _, _, _, _ in
+                callCountB.withLock { $0 += 1 }
+                #expect(req.url?.absoluteString == "https://huggingface.co/api/models/unsloth/Qwen2.5-7B-GGUF")
+                let body = """
+                {
+                  "gated": false,
+                  "gguf": {
+                    "architecture": "qwen2",
+                    "context_length": 32768,
+                    "qwen2.block_count": 28,
+                    "qwen2.embedding_length": 3584,
+                    "qwen2.attention.head_count": 28,
+                    "qwen2.attention.head_count_kv": 4
+                  },
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 512},
+                    {"rfilename": "Qwen2.5-7B-Q4_K_M.gguf", "size": 4831838208}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+        )
+        let metaB = await clientB.fetchModelMetadata(repoID: "unsloth/Qwen2.5-7B-GGUF", proxyConfig: proxy)
+        #expect(callCountB.withLock { $0 } == 1)
+        #expect(metaB.weightsGBByQuant == [.q4_K_M: 4.5])
+        #expect(metaB.kvCacheGB == 0.9)
+
+        // Case C: Single-quantization GGUF repo with NO config.json and NO KV dims -> MUST preserve weightsGBByQuant!
+        let clientC = HuggingFaceCatalogClient(
+            httpTransport: { req, _, _, _, _ in
+                let urlStr = req.url?.absoluteString ?? ""
+                if urlStr == "https://huggingface.co/api/models/community/Custom-Single-Q4-GGUF" {
+                    let body = """
+                    {
+                      "gated": false,
+                      "siblings": [
+                        {"rfilename": "README.md", "size": 200},
+                        {"rfilename": "custom-model-Q4_K_M.gguf", "size": 8589934592}
+                      ]
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                }
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            }
+        )
+        let metaC = await clientC.fetchModelMetadata(repoID: "community/Custom-Single-Q4-GGUF", proxyConfig: proxy)
+        #expect(metaC.weightsGBByQuant == [.q4_K_M: 8.0], "Single-quant weights must not be discarded when kvCacheGB is nil")
+        #expect(metaC.kvCacheGB == nil)
+
+        // Case D: Oversized repo (>400 siblings) skips `?blobs=true` 4 MiB truncation and falls back to `/tree/main`
+        let sawBlobsD = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let clientD = HuggingFaceCatalogClient(
+            httpTransport: { req, _, _, _, _ in
+                let urlStr = req.url?.absoluteString ?? ""
+                if urlStr.contains("blobs=true") {
+                    sawBlobsD.withLock { $0 = true }
+                    throw HTTPClientError.responseTooLarge(limit: HuggingFaceCatalogClient.maxMetadataResponseBytes)
+                }
+                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF" {
+                    var siblings: [[String: Any]] = [["rfilename": "README.md"], ["rfilename": "Model-Q8_0.gguf"]]
+                    for idx in 0..<410 {
+                        siblings.append(["rfilename": "sub/extra-\(idx).bin"])
+                    }
+                    let data = try JSONSerialization.data(withJSONObject: ["gated": false, "siblings": siblings])
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: data)
+                }
+                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/main" {
+                    let tree: [[String: Any]] = [
+                        ["type": "file", "path": "Model-Q8_0.gguf", "lfs": ["size": 10_737_418_240]]
+                    ]
+                    let data = try JSONSerialization.data(withJSONObject: tree)
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: data)
+                }
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            }
+        )
+        let metaD = await clientD.fetchModelMetadata(repoID: "giant/Monorepo-GGUF", proxyConfig: proxy)
+        #expect(sawBlobsD.withLock { $0 } == false, "Oversized >400-sibling repo must avoid unconditional ?blobs=true")
+        #expect(metaD.weightsGBByQuant == [.q8_0: 10.0])
+    }
+
+    // MARK: - 2. 100x LRU Cache, ETag 304 Revalidation, Singleflight Coalescing & clearCache()
+
+    @Test("HuggingFaceCatalogClient coalesces concurrent requests, hits LRU cache, revalidates via ETag 304, and supports clearCache")
+    func cacheHitETagRevalidationAndSingleflight() async throws {
+        let proxy = ProxyConfig(routingMode: .direct)
+        let networkCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+
+        let client = HuggingFaceCatalogClient(
+            httpTransport: { req, _, _, _, _ in
+                let ifNoneMatch = req.value(forHTTPHeaderField: "If-None-Match")
+                let urlStr = req.url?.absoluteString ?? ""
+                networkCalls.withLock { $0.append("\(urlStr)|\(ifNoneMatch ?? "-")") }
+                try? await Task.sleep(for: .milliseconds(25))
+                if ifNoneMatch == "\"v1-etag\"" {
+                    return HTTPByteResponse(statusCode: 304, etag: "\"v1-etag\"", data: Data())
+                }
+                let body = """
+                {
+                  "gated": false,
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 100},
+                    {"rfilename": "m-Q4_K_M.gguf", "size": 5368709120}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: "\"v1-etag\"", data: Data(body.utf8))
+            },
+            maxCacheEntries: 4,
+            metadataCacheTTL: 0.08
+        )
+
+        // 1. 8 concurrent calls for the same (repoID, token) -> coalesced into 1 single HTTP request!
+        let concurrentResults = await withTaskGroup(of: ComputeHFModelMetadata.self) { group in
+            for _ in 0..<8 {
+                group.addTask {
+                    await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
+                }
+            }
+            var out: [ComputeHFModelMetadata] = []
+            for await item in group { out.append(item) }
+            return out
+        }
+        #expect(concurrentResults.count == 8)
+        #expect(concurrentResults.allSatisfy { $0.weightsGBByQuant?[.q4_K_M] == 5.0 })
+        #expect(networkCalls.withLock { $0.count } == 1, "Singleflight must coalesce 8 concurrent lookups into 1 request")
+
+        // 2. Immediate repeat within TTL -> 0 new network calls!
+        let cachedHit = await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
+        #expect(cachedHit.weightsGBByQuant?[.q4_K_M] == 5.0)
+        #expect(networkCalls.withLock { $0.count } == 1)
+
+        // 3. Wait for TTL expiry -> sends If-None-Match: "v1-etag" and revalidates on 304!
+        try await Task.sleep(for: .milliseconds(110))
+        let revalidated = await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
+        #expect(revalidated.weightsGBByQuant?[.q4_K_M] == 5.0)
+        let callsAfter304 = networkCalls.withLock { $0 }
+        #expect(callsAfter304.count == 2)
+        #expect(callsAfter304[1].hasSuffix("|\"v1-etag\""))
+
+        // 4. clearCache() drops cached entry so next fetch performs a clean unconditional GET
+        await client.clearCache()
+        _ = await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
+        let callsAfterClear = networkCalls.withLock { $0 }
+        #expect(callsAfterClear.count == 3)
+        #expect(callsAfterClear[2].hasSuffix("|-"))
+    }
+
+    // MARK: - 3. Live GGUF Model Search (`searchGGUFModels`) & Invalid Token 401 Anonymous Fallback
+
+    @Test("searchGGUFModels queries proxy-enforced GGUF catalog endpoint with short-TTL caching and 401 anonymous fallback")
+    func searchGGUFModelsAndAnonymousTokenFallback() async throws {
+        let proxy = ProxyConfig(routingMode: .externalProxy, portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080)
+        let searchRequests = OSAllocatedUnfairLock<[(url: String, auth: String?, route: HTTPProxyRoute)]>(initialState: [])
+
+        let client = HuggingFaceCatalogClient(
+            httpTransport: { req, route, hosts, _, _ in
+                #expect(hosts == ["huggingface.co"])
+                let urlStr = req.url?.absoluteString ?? ""
+                let auth = req.value(forHTTPHeaderField: "Authorization")
+                searchRequests.withLock { $0.append((urlStr, auth, route)) }
+
+                // Simulate expired HF token triggering HTTP 401 on public endpoints; anonymous succeeds!
+                if auth == "Bearer hf_expired_bad" {
+                    return HTTPByteResponse(statusCode: 401, etag: nil, data: Data(#"{"error":"Invalid token"}"#.utf8))
+                }
+
+                if urlStr.contains("search=") {
+                    let payload = """
+                    [
+                      {"id": "bartowski/Qwen3-32B-GGUF", "downloads": 128500, "likes": 340, "gated": false},
+                      {"id": "Qwen/Qwen3-32B-GGUF", "downloads": 95400, "likes": 510, "gated": "auto"},
+                      {"id": "../invalid/traversal", "downloads": 999999, "likes": 1, "gated": false},
+                      {"id": "bartowski/qwen3-32b-gguf", "downloads": 10, "likes": 1, "gated": false}
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                if urlStr == "https://huggingface.co/api/models/Qwen/Public-Model-GGUF" {
+                    let body = """
+                    {
+                      "gated": false,
+                      "siblings": [
+                        {"rfilename": "README.md", "size": 64},
+                        {"rfilename": "pub-Q8_0.gguf", "size": 10737418240}
+                      ]
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                }
+
+                // Private repo returns 401 even anonymously
+                return HTTPByteResponse(statusCode: 401, etag: nil, data: Data())
+            },
+            defaultProxyConfigProvider: { proxy }
+        )
+
+        // Empty query returns [] with zero network requests
+        let empty = try await client.searchGGUFModels(query: "   ", hfToken: nil, limit: 8)
+        #expect(empty.isEmpty)
+        #expect(searchRequests.withLock { $0.isEmpty })
+
+        // Search with expired token falls back anonymously and parses ranked, deduplicated results
+        let found = try await client.searchGGUFModels(query: "qwen3 32b", hfToken: "hf_expired_bad", limit: 5)
+        #expect(found.count == 2)
+        #expect(found[0] == HFModelSearchResult(repoID: "bartowski/Qwen3-32B-GGUF", downloads: 128_500, likes: 340, isGated: false))
+        #expect(found[1] == HFModelSearchResult(repoID: "Qwen/Qwen3-32B-GGUF", downloads: 95_400, likes: 510, isGated: true))
+
+        let recordedAfterFirst = searchRequests.withLock { $0 }
+        #expect(recordedAfterFirst.count == 2, "Expected 401 bearer attempt followed by anonymous fallback")
+        #expect(recordedAfterFirst[0].route == .appProxy(proxy, transport: .socks5))
+        #expect(recordedAfterFirst[0].url.contains("filter=gguf"))
+        #expect(recordedAfterFirst[0].url.contains("sort=downloads"))
+        #expect(recordedAfterFirst[0].url.contains("direction=-1"))
+        #expect(recordedAfterFirst[0].url.contains("limit=5"))
+
+        // Second search for same query hits short-TTL cache (zero new HTTP calls)
+        let cachedSearch = try await client.searchGGUFModels(query: "QWEN3 32B", hfToken: "hf_expired_bad", limit: 5)
+        #expect(cachedSearch == found)
+        #expect(searchRequests.withLock { $0.count } == 2)
+
+        // Metadata lookup on public repo with expired token MUST NOT mislabel isGated = true!
+        let publicMeta = await client.fetchModelMetadata(
+            repoID: "Qwen/Public-Model-GGUF",
+            proxyConfig: proxy,
+            hfToken: "hf_expired_bad"
+        )
+        #expect(publicMeta.isGated == false)
+        #expect(publicMeta.weightsGBByQuant == [.q8_0: 10.0])
+
+        // Truly private repo returning 401 anonymously IS marked isGated = true
+        let privateMeta = await client.fetchModelMetadata(
+            repoID: "secret/Private-Model-GGUF",
+            proxyConfig: proxy,
+            hfToken: "hf_expired_bad"
+        )
+        #expect(privateMeta.isGated == true)
+        #expect(privateMeta.weightsGBByQuant == nil)
+    }
+
+    // MARK: - 4. `verifyToken` Error Unwrapping (`HTTPClientError`, Timeout `-1001`, Cancellation, HTTP 429)
+
+    @Test("verifyToken accurately classifies ProxyAwareHTTPClient wrapped timeouts (-1001), cancellation, invalid proxy, and HTTP 429")
+    func verifyTokenAccurateClassificationAnd429Handling() async throws {
+        let proxy = ProxyConfig(routingMode: .direct)
+
+        // 1. Wrapped URLError(-1001) inside HTTPClientError.networkFailed -> .failed(.timeout) (NOT .offline!)
+        let timeoutClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.networkFailed("URLError(-1001): The request timed out.")
+            }
+        )
+        #expect(await timeoutClient.verifyToken("hf_tok", proxyConfig: proxy) == .failed(.timeout))
+
+        // 2. Invalid proxy configuration -> .failed(.unavailable) (NOT .offline!)
+        let badProxyClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.invalidProxyConfiguration("SOCKS5 port 0 invalid")
+            }
+        )
+        #expect(await badProxyClient.verifyToken("hf_tok", proxyConfig: proxy) == .failed(.unavailable))
+
+        // 3. CancellationError & wrapped URLError(-999) -> .unchecked (NOT .offline!)
+        let cancelClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw CancellationError()
+            }
+        )
+        #expect(await cancelClient.verifyToken("hf_tok", proxyConfig: proxy) == .unchecked)
+
+        let cancelWrappedClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.networkFailed("URLError(-999): cancelled")
+            }
+        )
+        #expect(await cancelWrappedClient.verifyToken("hf_tok", proxyConfig: proxy) == .unchecked)
+
+        // 4. Genuine offline error -> .failed(.offline)
+        let offlineClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.networkFailed("URLError(-1009): The Internet connection appears to be offline.")
+            }
+        )
+        #expect(await offlineClient.verifyToken("hf_tok", proxyConfig: proxy) == .failed(.offline))
+
+        // 5. Transient HTTP 429 with short Retry-After -> retries once and succeeds (.passed)!
+        let attempts429 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let transient429Client = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                let current = attempts429.withLock { val -> Int in
+                    val += 1
+                    return val
+                }
+                if current == 1 {
+                    return HTTPByteResponse(statusCode: 429, etag: nil, data: Data(), retryAfterSeconds: 0.02)
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"name":"ok"}"#.utf8))
+            }
+        )
+        #expect(await transient429Client.verifyToken("hf_tok", proxyConfig: proxy) == .passed)
+        #expect(attempts429.withLock { $0 } == 2)
+
+        // 6. Persistent HTTP 429 with long Retry-After -> returns .failed(.unavailable) promptly (never .invalid/.offline)
+        let persistent429Client = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                HTTPByteResponse(statusCode: 429, etag: nil, data: Data(), retryAfterSeconds: 60.0)
+            }
+        )
+        #expect(await persistent429Client.verifyToken("hf_tok", proxyConfig: proxy) == .failed(.unavailable))
+    }
+
+    // MARK: - 5. ComputeSecretStore Fail-Closed Corruption/Schema Guard & Snapshot Cache
+
+    @Test("ComputeSecretStore fails closed on corrupted JSON or future schemaVersion without erasing sibling tokens")
+    func secretStoreFailClosedOnCorruptionAndUnsupportedSchema() async throws {
+        let dir = try makeTempDir("secret-failclosed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir.appendingPathComponent("support", isDirectory: true))
+        let store = ComputeSecretStore(paths: paths)
+
+        // 1. Save HF token and verify cached reads return exact values
+        try await store.setToken("hf_keepSiblingToken12345", for: .huggingFaceToken)
+        #expect(try store.token(for: .huggingFaceToken) == "hf_keepSiblingToken12345")
+        #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_keepSiblingToken12345")
+        #expect(try store.maskedPreview(for: .huggingFaceToken) == "hf_****2345")
+
+        // 2. Corrupt secrets.json on disk -> setToken for CF_TUNNEL_TOKEN MUST fail closed and NOT overwrite file!
+        let corruptedRaw = "{ broken_json_preserving_evidence: hf_keepSiblingToken12345"
+        try AtomicFileStore.writeAtomically(Data(corruptedRaw.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+
+        await #expect(throws: ComputeSecretStoreError.self) {
+            try await store.setToken("cf_newTokenShouldNotOverwrite", for: .cloudflareTunnelToken)
+        }
+        let diskAfterCorruptAttempt = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
+        #expect(diskAfterCorruptAttempt == corruptedRaw, "Fail-closed store must never wipe corrupted secrets.json")
+
+        // 3. Unsupported future schemaVersion (v2) with unknown fields -> setToken & load MUST fail closed without self-lockout overwrite!
+        let futureV2JSON = """
+        {
+          "schemaVersion": 2,
+          "huggingFaceToken": "hf_v2_token_9999",
+          "futureQuantumKey": "preserve-me"
+        }
+        """
+        try AtomicFileStore.writeAtomically(Data(futureV2JSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+
+        #expect(throws: ComputeSecretStoreError.self) {
+            _ = try store.load()
+        }
+        await #expect(throws: ComputeSecretStoreError.self) {
+            try await store.setToken("cf_attempt_on_v2", for: .cloudflareTunnelToken)
+        }
+        let diskAfterV2Attempt = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
+        #expect(diskAfterV2Attempt == futureV2JSON, "Future schemaVersion payload must remain untouched")
+    }
+
+    // MARK: - 6. ColabHistoryRedactor Single-Pass Streaming, `\/` Escapes, Dotfiles Symlink & Failure Alert
+
+    @Test("ColabHistoryRedactor single-pass matcher scrubs forward-slash JSON escapes, resolves user-UID dotfiles symlinks, and reports redaction errors")
+    func historyRedactorSinglePassForwardSlashAndDotfilesSymlink() async throws {
+        let dir = try makeTempDir("redactor-stream")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Base64 CF token containing `/` serialized with JSON `\/` and double-JSON `\\/` forward-slash escapes
+        let slashCFToken = "eyJh/CF+Slash/Secret==99"
+        let complexHFToken = #"hf_q'w"e\r/t_密钥_88"#
+
+        let jsonWithEscapedSlashes = #"""
+        {"line":1,"raw":"eyJh/CF+Slash/Secret==99","escaped_slash":"eyJh\/CF+Slash\/Secret==99"}
+        {"line":2,"double_slash":"{\"tok\":\"eyJh\\\/CF+Slash\\\/Secret==99\"}","hf":"hf_q'w\"e\\r\/t_\u5bc6\u94a5_88"}
+        """#
+
+        let largePayload = Array(repeating: jsonWithEscapedSlashes, count: 250).joined(separator: "\n")
+        let (scrubbed, replacements) = ColabHistoryRedactor.redactText(
+            largePayload,
+            secrets: [slashCFToken, complexHFToken]
+        )
+        #expect(replacements == 1_000)
+        #expect(!scrubbed.contains("CF+Slash"))
+        #expect(!scrubbed.contains("Secret==99"))
+        #expect(!scrubbed.contains("hf_q"))
+        #expect(!scrubbed.contains("88"))
+
+        // 2. User-owned UID dotfiles directory symlink (`~/.config -> dotfiles/config`) is safely resolved and scrubbed
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let dotfilesConfig = dir.appendingPathComponent("dotfiles/config", isDirectory: true)
+        let historyDir = dotfilesConfig.appendingPathComponent("colab-cli/history", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: historyDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: fakeHome.appendingPathComponent(".config"),
+            withDestinationURL: dotfilesConfig
+        )
+
+        let sessionHistURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "dotfiles-run")
+        let realTargetFile = historyDir.appendingPathComponent("dotfiles-run.jsonl")
+        try AtomicFileStore.writeAtomically(
+            Data("{\"env\":\"\(slashCFToken)\"}\n".utf8),
+            to: realTargetFile,
+            permissions: 0o644
+        )
+
+        let failures = OSAllocatedUnfairLock<[String]>(initialState: [])
+        try await ColabHistoryRedactor.withGuaranteedRedaction(
+            historyFileURL: sessionHistURL,
+            secrets: [slashCFToken],
+            onRedactionFailure: { err in
+                failures.withLock { $0.append(err.localizedDescription) }
+            }
+        ) {
+            // Simulated workload finished
+        }
+        #expect(failures.withLock { $0.isEmpty })
+
+        // Verify dotfiles `.config` symlink was preserved AND real history file was scrubbed with 0o600
+        var linkSt = stat()
+        #expect(lstat(fakeHome.appendingPathComponent(".config").path, &linkSt) == 0)
+        #expect((linkSt.st_mode & S_IFMT) == S_IFLNK)
+
+        var fileSt = stat()
+        #expect(lstat(realTargetFile.path, &fileSt) == 0)
+        #expect((fileSt.st_mode & 0o777) == 0o600)
+        let afterDotfilesScrub = String(decoding: try AtomicFileStore.readData(at: realTargetFile), as: UTF8.self)
+        #expect(afterDotfilesScrub == "{\"env\":\"[REDACTED]\"}\n")
+
+        // 3. Non-regular file (directory placed at `.jsonl` path) triggers explicit `onRedactionFailure` callback (zero silent `try?`)
+        let bogusHistPath = dir.appendingPathComponent("bogus-dir.jsonl", isDirectory: true)
+        try FileManager.default.createDirectory(at: bogusHistPath, withIntermediateDirectories: true)
+        let capturedErrors = OSAllocatedUnfairLock<Int>(initialState: 0)
+        try await ColabHistoryRedactor.withGuaranteedRedaction(
+            historyFileURL: bogusHistPath,
+            secrets: [slashCFToken],
+            onRedactionFailure: { _ in
+                capturedErrors.withLock { $0 += 1 }
+            }
+        ) {}
+        #expect(capturedErrors.withLock { $0 } == 1, "Redaction failure must never be silently swallowed")
+    }
+
+    // MARK: - 7. AppSupportPaths Semantic Errors, APFS Case Disambiguation & Decoupled Compute Directories
+
+    @Test("AppSupportPaths throws AppSupportPathsError.invalidAccountID, prevents APFS case collisions, and isolates ensureComputeDirectories from updates")
+    func appSupportPathsAccountIDAndComputeIsolation() throws {
+        let dir = try makeTempDir("app-paths")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("support", isDirectory: true)
+        let paths = AppSupportPaths(rootURL: root)
+
+        // 1. Semantic AppSupportPathsError.invalidAccountID on traversal, separators, empty, or untrimmed whitespace
+        for invalid in ["", "../escape", "a/b", "..", ".", " acct-1", "acct-1 "] {
+            #expect(throws: AppSupportPathsError.invalidAccountID(invalid)) {
+                _ = try paths.computeAccountDirectoryURL(accountID: invalid)
+            }
+        }
+
+        // 2. Pure lowercase IDs stay verbatim; mixed-case variants never collide on case-insensitive APFS
+        let lowerURL = try paths.computeAccountDirectoryURL(accountID: "acct-1")
+        let titleURL = try paths.computeAccountDirectoryURL(accountID: "Acct-1")
+        let upperURL = try paths.computeAccountDirectoryURL(accountID: "ACCT-1")
+        #expect(lowerURL.lastPathComponent == "acct-1")
+        #expect(lowerURL.lastPathComponent.lowercased() != titleURL.lastPathComponent.lowercased())
+        #expect(titleURL.lastPathComponent.lowercased() != upperURL.lastPathComponent.lowercased())
+        #expect(lowerURL.lastPathComponent.lowercased() != upperURL.lastPathComponent.lowercased())
+
+        // 3. Poisoning `updates` directory with a symlink blocks `ensureBaseDirectories` but NEVER blocks `ensureComputeDirectories`!
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let decoy = dir.appendingPathComponent("decoy-updates", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: paths.updatesDirectoryURL, withDestinationURL: decoy)
+
+        #expect(throws: AtomicFileStoreError.self) {
+            try paths.ensureBaseDirectories()
+        }
+
+        try paths.ensureComputeDirectories()
+        let acctDir = try paths.ensureComputeAccountDirectory(accountID: "Acct-1")
+        var st = stat()
+        #expect(lstat(acctDir.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o700)
+    }
+}

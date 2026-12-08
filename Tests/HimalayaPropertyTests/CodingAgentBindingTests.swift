@@ -472,8 +472,8 @@ struct CodingAgentBindingTests {
 
         #expect(!vm.hasStaleCodingAgentBindings)
         #expect(vm.codingAgentStatuses[.claudeCode]?.phase == .readyToImport)
-        let claudeAfterHeal = try readJSONDict(at: sb.manager.claudeSettingsURL())
-        #expect(claudeAfterHeal["env"] == nil, "Restart stale healing must clear leftover Claude Code env")
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.claudeSettingsURL().path),
+                "Restart stale healing must remove originally-absent empty Claude Code settings.json")
 
         // 3. Start LLM run -> reaches .ready -> automatically imports all 4 installed coding agents!
         vm.setMountDrive(false)
@@ -579,8 +579,7 @@ struct CodingAgentBindingTests {
         #expect(vm.importedCodingAgents.isEmpty)
         #expect(!vm.hasStaleCodingAgentBindings)
         #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
-        let claudeAfter = try readJSONDict(at: sb.manager.claudeSettingsURL())
-        #expect(claudeAfter["env"] == nil)
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.claudeSettingsURL().path))
     }
 
     // MARK: - 7. Audit Regression Tests (fnm/nvm Discovery, Claude Mid-Run User Edit + WAL Rollback, Codex Prepend, Termination Cleanup & External Takeover)
@@ -742,8 +741,8 @@ struct CodingAgentBindingTests {
             await vm.shutdownLocalSubprocessesOnAppTerminate()
             #expect(vm.importedCodingAgents.isEmpty)
             #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
-            let claudeAfter = try readJSONDict(at: sb.manager.claudeSettingsURL())
-            #expect(claudeAfter["env"] == nil, "App termination must clear Claude Code local URL once tunnel closes")
+            #expect(!FileManager.default.fileExists(atPath: sb.manager.claudeSettingsURL().path),
+                    "App termination must clean up originally-absent Claude Code settings.json once tunnel closes")
             #expect((await backend.recordedStoppedEndpoints()).isEmpty, "App termination MUST NEVER stop remote VM")
         }
 
@@ -796,6 +795,390 @@ struct CodingAgentBindingTests {
                 try await Task.sleep(for: .milliseconds(15))
             }
             #expect(vm.importedCodingAgents.count == 4)
+        }
+    }
+
+    // MARK: - 8. Hardening Regression Tests (Reentrancy/Cancellation, Corrupted Ledger, Empty Shell Removal, JSONC, TOML Conflicts, 0o400 & Dotfiles Symlinks)
+
+    @Test("Concurrent importBindings x cleanupBindings serialize cleanly across await without torn Claude snapshots, and cancelled imports write zero dead ports")
+    func concurrentReentrancySerializationAndCancellationSafety() async throws {
+        let sb = try makeSandbox("concurrent-reentrancy")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        // Seed real user Claude Code production credentials that MUST survive interleaved concurrent waves!
+        let userClaudeSeed: [String: Any] = [
+            "theme": "dark",
+            "env": [
+                "ANTHROPIC_BASE_URL": "https://api.anthropic.example.org",
+                "ANTHROPIC_AUTH_TOKEN": "sk-ant-user-precious-prod-secret",
+                "ANTHROPIC_MODEL": "claude-opus-4",
+                "USER_EXTRA": "keep-intact"
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: userClaudeSeed, options: [.prettyPrinted]),
+            to: sb.manager.claudeSettingsURL(),
+            permissions: 0o600
+        )
+
+        // 1. Pre-cancelled Task calling importBindings MUST NOT write any agent config or ledger entry!
+        let cancelledImportTask = Task {
+            await sb.manager.importBindings(
+                agents: Set(CodingAgentKind.allCases),
+                descriptor: makeDescriptor(endpointID: "m-s-cancelled", port: 8999, alias: "himalaya-cancelled")
+            )
+        }
+        cancelledImportTask.cancel()
+        _ = await cancelledImportTask.value
+
+        let afterCancelled = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        let envAfterCancelled = try #require(afterCancelled["env"] as? [String: Any])
+        #expect(envAfterCancelled["ANTHROPIC_AUTH_TOKEN"] as? String == "sk-ant-user-precious-prod-secret")
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.piModelsURL().path))
+
+        // 2. Interleaved concurrent importBindings + cleanupBindings storm across 12 tasks
+        await withTaskGroup(of: Void.self) { group in
+            for idx in 0..<12 {
+                if idx % 2 == 0 {
+                    let port = 8100 + idx
+                    let desc = makeDescriptor(endpointID: "m-s-wave-\(idx)", port: port, alias: "himalaya-wave-\(idx)")
+                    group.addTask {
+                        _ = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: desc)
+                    }
+                } else {
+                    group.addTask {
+                        _ = await sb.manager.cleanupBindings(agents: nil)
+                    }
+                }
+            }
+        }
+
+        // 3. Final cleanup MUST deterministically restore the user's true original Anthropic config (NEVER 127.0.0.1 / himalaya-local!)
+        let finalClean = await sb.manager.cleanupBindings(agents: nil)
+        for agent in CodingAgentKind.allCases {
+            #expect(finalClean[agent]?.phase == .readyToImport)
+        }
+
+        let restoredClaude = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        let restoredEnv = try #require(restoredClaude["env"] as? [String: Any])
+        #expect(restoredEnv["ANTHROPIC_BASE_URL"] as? String == "https://api.anthropic.example.org")
+        #expect(restoredEnv["ANTHROPIC_AUTH_TOKEN"] as? String == "sk-ant-user-precious-prod-secret")
+        #expect(restoredEnv["ANTHROPIC_MODEL"] as? String == "claude-opus-4")
+        #expect(restoredEnv["USER_EXTRA"] as? String == "keep-intact")
+    }
+
+    @Test("Corrupted agent-bindings.json fails closed with 0o600 backup, and untracked himalaya-local/127.0.0.1 residue is never adopted as original user config")
+    func corruptedLedgerFailClosedBackupAndUntrackedResidueGuard() async throws {
+        // Part A: Corrupted agent-bindings.json -> backed up to agent-bindings.corrupt.json (0o600) & fail-closed
+        do {
+            let sb = try makeSandbox("corrupted-ledger")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let initial: [String: Any] = [
+                "env": ["ANTHROPIC_AUTH_TOKEN": "sk-ant-real-key"]
+            ]
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: initial),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+            _ = await sb.manager.importBindings(agents: [.claudeCode], descriptor: makeDescriptor(port: 8000))
+
+            let brokenPayload = "{ corrupted_ledger_payload: true"
+            try AtomicFileStore.writeAtomically(
+                Data(brokenPayload.utf8),
+                to: sb.paths.computeAgentBindingsFileURL,
+                permissions: 0o600
+            )
+
+            // Simulate app restart with a fresh CodingAgentConfigManager reading the corrupted ledger
+            let restartedManager = CodingAgentConfigManager(
+                appSupportPaths: sb.paths,
+                homeDirectoryURL: sb.home,
+                cliSearchPaths: [sb.binDir.path],
+                logCenter: nil
+            )
+
+            let statuses = await restartedManager.currentStatuses(activeEndpointID: nil)
+            #expect(statuses[.claudeCode]?.phase == .failed)
+            #expect(statuses[.claudeCode]?.detailMessage == "corrupted_ledger")
+
+            let importAttempt = await restartedManager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8005)
+            )
+            #expect(importAttempt[.claudeCode]?.phase == .failed)
+            #expect(importAttempt[.claudeCode]?.detailMessage == "corrupted_ledger")
+
+            // Verify 0o600 backup of the corrupted ledger was written and corrupted ledger was NOT clobber-erased
+            var backupStat = stat()
+            #expect(lstat(restartedManager.corruptedLedgerBackupURL.path, &backupStat) == 0)
+            #expect((backupStat.st_mode & 0o777) == 0o600)
+            let backedUpText = String(decoding: try AtomicFileStore.readData(at: restartedManager.corruptedLedgerBackupURL), as: UTF8.self)
+            #expect(backedUpText == brokenPayload)
+        }
+
+        // Part B: Ledger deleted externally while settings.json still has himalaya-local / 127.0.0.1 -> refused fail-closed!
+        do {
+            let sb = try makeSandbox("untracked-residue")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let leftoverManagedSettings: [String: Any] = [
+                "env": [
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8000",
+                    "ANTHROPIC_AUTH_TOKEN": "himalaya-local",
+                    "ANTHROPIC_MODEL": "himalaya-qwen3-32b"
+                ]
+            ]
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: leftoverManagedSettings),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            let attempt = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8011, alias: "himalaya-new")
+            )
+            #expect(attempt[.claudeCode]?.phase == .failed)
+            #expect(attempt[.claudeCode]?.detailMessage == "untracked_managed_residue")
+        }
+    }
+
+    @Test("Importing into an empty home with zero pre-existing config files removes all 5 empty shell files on cleanup even after re-import")
+    func emptyHomeImportReimportAndCleanupDeletesAllShellFiles() async throws {
+        let sb = try makeSandbox("no-seed-clean")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let allConfigURLs = [
+            sb.manager.piModelsURL(),
+            sb.manager.opencodeConfigURL(),
+            sb.manager.codexConfigURL(),
+            sb.manager.codexProfileURL(),
+            sb.manager.claudeSettingsURL()
+        ]
+        for url in allConfigURLs {
+            #expect(!FileManager.default.fileExists(atPath: url.path))
+        }
+
+        // Import #1 creates all 5 config files
+        let first = await sb.manager.importBindings(
+            agents: Set(CodingAgentKind.allCases),
+            descriptor: makeDescriptor(port: 8000, alias: "himalaya-first")
+        )
+        for agent in CodingAgentKind.allCases {
+            #expect(first[agent]?.phase == .imported)
+        }
+        for url in allConfigURLs {
+            #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+
+        // Import #2 (re-import) MUST NOT overwrite `configFileExistedBefore == false` with `true`!
+        let second = await sb.manager.importBindings(
+            agents: Set(CodingAgentKind.allCases),
+            descriptor: makeDescriptor(port: 8002, alias: "himalaya-second")
+        )
+        for agent in CodingAgentKind.allCases {
+            #expect(second[agent]?.phase == .imported)
+        }
+
+        // Cleanup removes ALL 5 files completely — zero `{}` or 0-byte shell files left behind!
+        let cleaned = await sb.manager.cleanupBindings(agents: nil)
+        for agent in CodingAgentKind.allCases {
+            #expect(cleaned[agent]?.phase == .readyToImport)
+        }
+        for url in allConfigURLs {
+            #expect(!FileManager.default.fileExists(atPath: url.path), "Expected \(url.lastPathComponent) deleted on cleanup")
+        }
+    }
+
+    @Test("OpenCode supports JSONC comments and trailing commas while preserving // inside URLs, and rejects unclosed block comments")
+    func openCodeJSONCCommentsAndTrailingCommas() async throws {
+        let sb = try makeSandbox("opencode-jsonc")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let jsoncConfig = """
+        {
+          // User's preferred default model
+          "$schema": "https://opencode.ai/config.json",
+          "model": "anthropic/claude-sonnet-4", /* inline block comment */
+          "provider": {
+            "custom-gw": {
+              "name": "Gateway // Not /* A Comment */",
+              "options": {
+                "baseURL": "https://gateway.example.org/v1",
+              },
+            },
+          },
+        }
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(jsoncConfig.utf8),
+            to: sb.manager.opencodeConfigURL(),
+            permissions: 0o600
+        )
+
+        let imported = await sb.manager.importBindings(agents: [.opencode], descriptor: makeDescriptor(port: 8000))
+        #expect(imported[.opencode]?.phase == .imported)
+
+        let root = try readJSONDict(at: sb.manager.opencodeConfigURL())
+        #expect(root["$schema"] as? String == "https://opencode.ai/config.json")
+        #expect(root["model"] as? String == "anthropic/claude-sonnet-4")
+        let providers = try #require(root["provider"] as? [String: Any])
+        let customGW = try #require(providers["custom-gw"] as? [String: Any])
+        #expect(customGW["name"] as? String == "Gateway // Not /* A Comment */")
+        let customOpts = try #require(customGW["options"] as? [String: Any])
+        #expect(customOpts["baseURL"] as? String == "https://gateway.example.org/v1")
+        #expect(providers["himalaya-colab"] != nil)
+
+        let cleaned = await sb.manager.cleanupBindings(agents: [.opencode])
+        #expect(cleaned[.opencode]?.phase == .readyToImport)
+        let afterClean = try readJSONDict(at: sb.manager.opencodeConfigURL())
+        let providersAfter = try #require(afterClean["provider"] as? [String: Any])
+        #expect(providersAfter["himalaya-colab"] == nil)
+        #expect(providersAfter["custom-gw"] != nil)
+
+        // Unclosed `/*` block comment MUST fail closed without clobbering file
+        let brokenJSONC = "{\n  /* unclosed comment\n  \"model\": \"x\"\n}\n"
+        try AtomicFileStore.writeAtomically(Data(brokenJSONC.utf8), to: sb.manager.opencodeConfigURL(), permissions: 0o600)
+        let failed = await sb.manager.importBindings(agents: [.opencode], descriptor: makeDescriptor(port: 8000))
+        #expect(failed[.opencode]?.phase == .failed)
+        #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.opencodeConfigURL()), as: UTF8.self) == brokenJSONC)
+    }
+
+    @Test("Codex rejects conflicting unmanaged [model_providers.himalaya_colab] table and duplicate root profile keys fail-closed")
+    func codexUnmanagedTableAndDuplicateKeyConflictGuard() async throws {
+        // Case A: User manually wrote an unfenced `[model_providers.himalaya_colab]` in config.toml
+        do {
+            let sb = try makeSandbox("codex-conflict-provider")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let userConflictTOML = """
+            model = "o3"
+
+            [model_providers.himalaya_colab]
+            name = "User Handcrafted Table"
+            base_url = "http://127.0.0.1:9999/v1"
+            """ + "\n"
+            try AtomicFileStore.writeAtomically(Data(userConflictTOML.utf8), to: sb.manager.codexConfigURL(), permissions: 0o600)
+
+            let res = await sb.manager.importBindings(agents: [.codex], descriptor: makeDescriptor(port: 8000))
+            #expect(res[.codex]?.phase == .failed)
+            #expect(res[.codex]?.detailMessage == "conflicting_unmanaged_toml")
+            #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self) == userConflictTOML)
+        }
+
+        // Case B: User manually wrote an unfenced root `model = ...` in himalaya.config.toml
+        do {
+            let sb = try makeSandbox("codex-conflict-profile")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let profileConflictTOML = """
+            model = "user-pinned-o4-mini"
+            [sandbox_workspace_write]
+            network_access = true
+            """ + "\n"
+            try AtomicFileStore.writeAtomically(Data(profileConflictTOML.utf8), to: sb.manager.codexProfileURL(), permissions: 0o600)
+
+            let res = await sb.manager.importBindings(agents: [.codex], descriptor: makeDescriptor(port: 8000))
+            #expect(res[.codex]?.phase == .failed)
+            #expect(res[.codex]?.detailMessage == "conflicting_unmanaged_toml")
+            #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.codexProfileURL()), as: UTF8.self) == profileConflictTOML)
+        }
+    }
+
+    @Test("0o400 read-only configs are respected fail-closed, user-UID dotfiles symlink directories work seamlessly, and Claude non-string env values survive cleanup")
+    func readOnlyProtectionDotfilesSymlinkDirsAndClaudeNonStringEnv() async throws {
+        // Part A: 0o400 read-only protection across all 4 agents (zero overwrite, zero permission escalation)
+        do {
+            let sb = try makeSandbox("readonly-0400")
+            defer {
+                for url in [sb.manager.piModelsURL(), sb.manager.opencodeConfigURL(), sb.manager.codexConfigURL(), sb.manager.claudeSettingsURL()] {
+                    _ = chmod(url.path, 0o600)
+                }
+                try? FileManager.default.removeItem(at: sb.root)
+            }
+
+            let targets = [
+                (sb.manager.piModelsURL(), "{}\n"),
+                (sb.manager.opencodeConfigURL(), "{}\n"),
+                (sb.manager.codexConfigURL(), "model = \"o3\"\n"),
+                (sb.manager.claudeSettingsURL(), "{\"theme\":\"dark\"}\n")
+            ]
+            for (url, content) in targets {
+                try AtomicFileStore.writeAtomically(Data(content.utf8), to: url, permissions: 0o600)
+                #expect(chmod(url.path, 0o400) == 0)
+            }
+
+            let res = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: makeDescriptor(port: 8000))
+            for agent in CodingAgentKind.allCases {
+                #expect(res[agent]?.phase == .failed)
+                #expect(res[agent]?.detailMessage == "readonly_protected")
+            }
+            for (url, content) in targets {
+                var st = stat()
+                #expect(lstat(url.path, &st) == 0)
+                #expect((st.st_mode & 0o777) == 0o400, "Must never escalate 0o400 permissions to 0o600")
+                #expect(String(decoding: try Data(contentsOf: url), as: UTF8.self) == content)
+            }
+        }
+
+        // Part B: User-owned UID dotfiles symlinked directories (`~/.claude`, `~/.codex`, `~/.config/opencode`, `~/.pi`)
+        //         AND Claude non-string `existingEnv[key]` (`null` and integer `42`) preservation
+        do {
+            let sb = try makeSandbox("dotfiles-dirs")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let dotfilesRoot = sb.root.appendingPathComponent("dotfiles", isDirectory: true)
+            let dotPi = dotfilesRoot.appendingPathComponent("pi", isDirectory: true)
+            let dotOpenCode = dotfilesRoot.appendingPathComponent("opencode", isDirectory: true)
+            let dotCodex = dotfilesRoot.appendingPathComponent("codex", isDirectory: true)
+            let dotClaude = dotfilesRoot.appendingPathComponent("claude", isDirectory: true)
+
+            for dir in [dotPi, dotOpenCode, dotCodex, dotClaude, sb.home.appendingPathComponent(".config", isDirectory: true)] {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            }
+
+            try FileManager.default.createSymbolicLink(at: sb.home.appendingPathComponent(".pi"), withDestinationURL: dotPi)
+            try FileManager.default.createSymbolicLink(at: sb.home.appendingPathComponent(".config/opencode"), withDestinationURL: dotOpenCode)
+            try FileManager.default.createSymbolicLink(at: sb.home.appendingPathComponent(".codex"), withDestinationURL: dotCodex)
+            try FileManager.default.createSymbolicLink(at: sb.home.appendingPathComponent(".claude"), withDestinationURL: dotClaude)
+
+            // Seed Claude settings inside symlinked dotfiles directory with non-string JSON values (`null` and `42`)
+            let nonStringClaudeJSON = #"{"env":{"ANTHROPIC_MODEL":null,"ANTHROPIC_AUTH_TOKEN":42,"KEEP_ME":true}}"#
+            try AtomicFileStore.writeAtomically(
+                Data(nonStringClaudeJSON.utf8),
+                to: dotClaude.appendingPathComponent("settings.json"),
+                permissions: 0o600
+            )
+
+            let imported = await sb.manager.importBindings(
+                agents: Set(CodingAgentKind.allCases),
+                descriptor: makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b")
+            )
+            for agent in CodingAgentKind.allCases {
+                #expect(imported[agent]?.phase == .imported, "Expected dotfiles symlink directory import to succeed for \(agent)")
+            }
+
+            // Verify dotfiles directory symlinks remain symlinks
+            for rel in [".pi", ".config/opencode", ".codex", ".claude"] {
+                var st = stat()
+                #expect(lstat(sb.home.appendingPathComponent(rel).path, &st) == 0)
+                #expect((st.st_mode & S_IFMT) == S_IFLNK)
+            }
+
+            let cleaned = await sb.manager.cleanupBindings(agents: nil)
+            for agent in CodingAgentKind.allCases {
+                #expect(cleaned[agent]?.phase == .readyToImport)
+            }
+
+            // Verify non-string `null` and `42` were restored in Claude `env` instead of being deleted as `.absent`!
+            let restoredClaude = try readJSONDict(at: dotClaude.appendingPathComponent("settings.json"))
+            let restoredEnv = try #require(restoredClaude["env"] as? [String: Any])
+            #expect(restoredEnv["ANTHROPIC_MODEL"] is NSNull)
+            #expect(restoredEnv["ANTHROPIC_AUTH_TOKEN"] as? Int == 42)
+            #expect(restoredEnv["ANTHROPIC_BASE_URL"] == nil)
+            #expect(restoredEnv["KEEP_ME"] as? Bool == true)
         }
     }
 }
