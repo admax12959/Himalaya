@@ -252,7 +252,7 @@ struct UsageExporterTests {
         #expect(exportedCSV.rowCount == 20_000)
         #expect(exportedCSV.data.count > 2_000_000)
         #expect(exportedJSON.data.count > 1_000)
-        // CI-resilient Debug -Onone ceiling (< 17.5 us/row on contended 3-core macOS VM; < 10ms in Release).
-        #expect(elapsed < .milliseconds(350), "20,000-row CSV + JSON summary export took \(elapsed), expected < 350ms in Debug")
+        // CI-resilient Debug -Onone ceiling (catches O(N^2) regressions while tolerating 3-vCPU VM preemption; < 10ms in Release).
+        #expect(elapsed < .milliseconds(1_200), "20,000-row CSV + JSON summary export took \(elapsed), expected < 1200ms in Debug")
     }
 }

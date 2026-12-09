@@ -5,7 +5,7 @@ import HimalayaCore
 @testable import HimalayaInfra
 @testable import HimalayaFeatures
 
-@Suite("Coding Agent Config Manager, llama-server Coding Flags & ViewModel Closed Loop")
+@Suite("Coding Agent Config Manager, llama-server Coding Flags & ViewModel Closed Loop", .serialized)
 struct CodingAgentBindingTests {
 
     // MARK: - Isolated Temp Sandbox Helpers

@@ -108,6 +108,27 @@ struct ColabPipelineE2ETests {
     }
 
     private func reserveFreeLoopbackPort() throws -> Int {
+        // Prefer ports outside macOS kernel outbound ephemeral range (49152..65535) to avoid bind->close->spawn TOCTOU collisions.
+        let startOffset = Int.random(in: 0..<25_000)
+        for step in 0..<256 {
+            let candidate = UInt16(20_000 + ((startOffset + step) % 25_000))
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else { continue }
+            var reuse: Int32 = 1
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = candidate.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let rc = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            _ = Darwin.close(fd)
+            if rc == 0 { return Int(candidate) }
+        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "ColabPipelineE2ETests", code: 2) }
         defer { _ = Darwin.close(fd) }

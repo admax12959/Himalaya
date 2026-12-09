@@ -1725,15 +1725,37 @@ struct ComputeInfraFoundationTests {
         #expect(gcExit.cancelled)
         #expect(ContinuousClock.now - gcStarted < .seconds(3), "Grandchild FD holder must not stall waitUntilExited")
 
-        // 2. Verify zero FD leak per branch across normal, timeout, terminate, and grandchild terminate runs
-        let warmup = try StreamingProcessSession.launch(
+        // 2. Verify zero FD leak per branch across normal, timeout, terminate, and grandchild terminate runs.
+        // Warm up normal, timeout (initializes one-time os.Logger/diagnosticd FDs), and terminate paths before sampling baseline.
+        let warmupNormal = try StreamingProcessSession.launch(
             configuration: StreamingProcessConfiguration(
                 executable: URL(fileURLWithPath: "/bin/echo"),
                 arguments: ["warm"],
                 enableStdin: true
             )
         )
-        _ = await warmup.waitUntilExited()
+        _ = await warmupNormal.waitUntilExited()
+
+        let warmupTimeout = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                enableStdin: true,
+                timeout: .milliseconds(15)
+            )
+        )
+        _ = await warmupTimeout.waitUntilExited()
+
+        let warmupTerminate = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["5"],
+                enableStdin: true
+            )
+        )
+        warmupTerminate.terminate(gracePeriodMs: 50)
+        _ = await warmupTerminate.waitUntilExited()
+        try await Task.sleep(for: .milliseconds(50))
 
         let baselineFDs = countOpenFDs()
         #expect(baselineFDs > 0)

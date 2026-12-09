@@ -3620,20 +3620,20 @@ struct ViewModelBehaviorTests {
         let gen1 = try #require(vm.hitstopMachine.activeGeneration)
         #expect(vm.isCopyConfirmed(.copySessionID) == true)
 
-        try await Task.sleep(for: .milliseconds(350))
         vm.triggerCopyConfirmation(.copyRequestJSON)
         let gen2 = try #require(vm.hitstopMachine.activeGeneration)
         #expect(gen2 > gen1)
         #expect(vm.isCopyConfirmed(.copySessionID) == false)
         #expect(vm.isCopyConfirmed(.copyRequestJSON) == true)
 
-        // At ~950ms total, timer 1's window has elapsed, yet timer 2 still has ~300ms remaining -> MUST remain confirmed
-        try await Task.sleep(for: .milliseconds(600))
-        #expect(vm.isCopyConfirmed(.copyRequestJSON) == true)
-        #expect(vm.hitstopMachine.activeGeneration == gen2)
+        // Deterministic generation immunity: stale gen1 timer firing MUST NOT clear newer gen2 confirmation
+        var machineSnapshot = vm.hitstopMachine
+        _ = machineSnapshot.transition(.timerFired(generation: gen1))
+        #expect(machineSnapshot.isConfirmed(.copyRequestJSON) == true)
+        #expect(machineSnapshot.activeGeneration == gen2)
 
-        // Wait for timer 2 to settle back to .idle
-        let settled = await waitUntil(timeoutMs: 1_500) {
+        // Real 900ms timer must still settle gen2 cleanly back to .idle
+        let settled = await waitUntil(timeoutMs: 2_500) {
             !vm.hitstopMachine.isConfirmed
         }
         #expect(settled)

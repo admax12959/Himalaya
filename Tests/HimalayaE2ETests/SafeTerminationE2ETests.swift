@@ -162,7 +162,11 @@ struct SafeTerminationE2ETests {
                 s1.beginSheet(s2, completionHandler: nil)
 
                 Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(60))
+                    let deadline = ContinuousClock.now + .milliseconds(2_000)
+                    while ContinuousClock.now < deadline {
+                        if root.attachedSheet === s1 && s1.attachedSheet === s2 { break }
+                        try? await Task.sleep(for: .milliseconds(15))
+                    }
                     guard root.attachedSheet === s1, s1.attachedSheet === s2 else {
                         fputs("ERROR: nested sheets were not attached\n", stderr)
                         exit(2)

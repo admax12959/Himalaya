@@ -97,14 +97,19 @@ CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 if [[ -d "${CLT_FRAMEWORKS}" ]]; then
     TEST_FLAGS+=(-Xswiftc "-F${CLT_FRAMEWORKS}" -Xlinker "-F${CLT_FRAMEWORKS}")
 fi
-# Partition Stage 3 into four disjoint, exhaustive passes (A ∪ B ∪ C ∪ ¬(A∪B∪C) = 100% of tests)
-# so CPU-bound BFS/Core benchmarks and subprocess-heavy Compute suites never starve FSEvents/timer
-# tests on 3-vCPU CI runners.
+# Partition Stage 3 into five strictly disjoint, exhaustive passes (A ∪ B ∪ C ∪ D ∪ ¬(A∪B∪C∪D) = 100% of tests):
+# 1) Formal BFS/TLA+ proofs
+# 2) ComputeInfraFoundationTests isolated with --no-parallel so process-wide /dev/fd leak checks have zero sibling FD noise
+# 3) CPU-bound Core/Usage/Contract benchmarks
+# 4) Subprocess-heavy Compute, E2E, Release/Updater packaging suites (hdiutil/clang/codesign/python3)
+# 5) Remaining lightweight ViewModel, FSEvents, and timer suites unstarved on 3-vCPU CI runners.
 FORMAL_FILTER='^HimalayaFormalTests\.'
+FD_ISOLATED_FILTER='^HimalayaPropertyTests\.ComputeInfraFoundationTests/'
 CORE_CPU_FILTER='^HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/'
-COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ColabBugRegressionPropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)|HimalayaE2ETests\.(ColabPipelineE2ETests|SafeTerminationE2ETests))/'
-COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ColabBugRegressionPropertyTests|ComputeInfraFoundationTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests)/|HimalayaE2ETests\.(ColabPipelineE2ETests|SafeTerminationE2ETests)/)'
+COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ColabBugRegressionPropertyTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests|ReleasePipelineContractTests|UpdaterContractTests)/|HimalayaE2ETests\.)'
+COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(ComputeInfraFoundationTests|CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ColabBugRegressionPropertyTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests|ReleasePipelineContractTests|UpdaterContractTests)/|HimalayaE2ETests\.)'
 swift test "${TEST_FLAGS[@]}" --filter "${FORMAL_FILTER}"
+swift test "${TEST_FLAGS[@]}" --skip-build --no-parallel --filter "${FD_ISOLATED_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER}"
 swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
@@ -147,8 +152,25 @@ trap cleanup_verify_tmp EXIT
 TMP_CLI_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/himalaya-cli-status.XXXXXX")" && pwd -P)"
 chmod 700 "${TMP_CLI_DIR}"
 
-# Allocate an ephemeral loopback port from 127.0.0.1:0 so --cli-status never touches host daemons or LAN IPs.
-CLI_TEST_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+# Allocate a free loopback port outside macOS kernel outbound ephemeral pool (49152..65535) to avoid TOCTOU collisions.
+CLI_TEST_PORT="$(python3 -c '
+import random, socket
+start = random.randint(20000, 44000)
+for offset in range(1000):
+    port = 20000 + ((start - 20000 + offset) % 25000)
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind(("127.0.0.1", port))
+        print(port)
+        s.close()
+        raise SystemExit(0)
+    except OSError:
+        s.close()
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])
+s.close()
+')"
 
 cat > "${TMP_CLI_DIR}/preferences.json" <<EOF
 {

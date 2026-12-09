@@ -295,7 +295,8 @@ public enum SnapshotRenderer {
     ]
 
     public static func renderAll(to outputDir: URL) throws {
-        _ = NSApplication.shared
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         for spec in standardSpecs {
@@ -402,16 +403,21 @@ public enum SnapshotRenderer {
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
+        let sandboxPaths = AppSupportPaths(
+            rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-snapshot-sandbox", isDirectory: true)
+        )
         let computeVM = ComputeViewModel(
             proxyHub: proxyVM,
             backend: PreviewComputeBackendService(simulatedDelayMs: 0),
             codingAgentManager: PreviewCodingAgentBindingManager(),
+            paths: sandboxPaths,
             enableIO: false,
             l10nProvider: { prefsCtrl.l10n }
         )
         let updateVM = AppUpdateViewModel(
             proxyHub: proxyVM,
             preferencesController: prefsCtrl,
+            paths: sandboxPaths,
             enableIO: false,
             l10nProvider: { prefsCtrl.l10n },
             overrideVersion: "2.0.0",

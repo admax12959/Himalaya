@@ -12,7 +12,7 @@ import HimalayaInfra
 /// - Keyboard shortcuts (`⌘↩`, `Esc`, `G`)
 /// - External takeover cancellation rollback (zero remote unassign, restored to external banner, cost == 0)
 /// - Host termination safety (`shutdownLocalSubprocessesOnAppTerminate` closes local tunnel, NEVER calls `stopAndVerifySession`)
-@Suite("ComputeViewModel Linearizability, Shortcuts, Takeover & Termination Safety")
+@Suite("ComputeViewModel Linearizability, Shortcuts, Takeover & Termination Safety", .serialized)
 struct ComputeViewModelTests {
 
     @MainActor
@@ -370,8 +370,12 @@ struct ComputeViewModelTests {
         vmOK.setMountDrive(false)
         vmOK.requestStartRun()
 
-        for _ in 0..<40 {
-            if case .allocating = vmOK.pipelineMachine.state { break }
+        for _ in 0..<250 {
+            if case .allocating = vmOK.pipelineMachine.state,
+               await backendOK.recordedAllocateRequests().count >= 1
+            {
+                break
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
         if case .allocating = vmOK.pipelineMachine.state {
@@ -380,7 +384,7 @@ struct ComputeViewModelTests {
             Issue.record("Expected .allocating before cancel, got \(vmOK.pipelineMachine.state)")
         }
 
-        for _ in 0..<120 {
+        for _ in 0..<200 {
             if vmOK.pipelineMachine.state == .idle { break }
             try await Task.sleep(for: .milliseconds(15))
         }
@@ -397,8 +401,12 @@ struct ComputeViewModelTests {
         vmFail.setMountDrive(false)
         vmFail.requestStartRun()
 
-        for _ in 0..<40 {
-            if case .allocating = vmFail.pipelineMachine.state { break }
+        for _ in 0..<250 {
+            if case .allocating = vmFail.pipelineMachine.state,
+               await backendFail.recordedAllocateRequests().count >= 1
+            {
+                break
+            }
             try await Task.sleep(for: .milliseconds(10))
         }
         vmFail.requestCancelActiveRun()
@@ -619,14 +627,16 @@ struct ComputeViewModelTests {
         vm.startCheckAllConfigItems()
         #expect(vm.preflightCheckMachine.inFlightItems.count == 6)
 
-        for _ in 0..<100 {
+        for _ in 0..<300 {
             if !vm.preflightCheckMachine.isChecking { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let elapsed = ContinuousClock.now - start
 
         #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
-        #expect(elapsed < .milliseconds(420), "6 parallel 90ms checks must finish well below sequential 540ms (elapsed=\(elapsed))")
+        let maxConcurrent = await backend.recordedMaxConcurrentCheckItems()
+        #expect(maxConcurrent >= 2, "Check All must run multiple checks concurrently (observed maxConcurrent=\(maxConcurrent))")
+        #expect(elapsed < .seconds(3), "6 parallel 90ms checks hung beyond 3s ceiling (elapsed=\(elapsed))")
     }
 
     @Test("Unified app termination shuts down local tunnel, Cloudflare exposure, protocol subprocesses, and flushes persistence without stopping remote VM")
@@ -810,7 +820,11 @@ struct ComputeViewModelTests {
         vm.updateHFModelSearchQuery("llama", debounceMs: 5)
 
         // Wait past slow "qwen" response (120ms) to verify stale result never overwrites "llama"
-        try await Task.sleep(for: .milliseconds(180))
+        for _ in 0..<150 {
+            if !vm.isSearchingHFModels && !vm.hfSearchResults.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(140))
 
         #expect(!vm.isSearchingHFModels)
         #expect(vm.hfSearchError == nil)
@@ -881,7 +895,10 @@ struct ComputeViewModelTests {
         // Secret remove confirmation auto-resets after timeout
         vm.handleRemoveSecretTap(kind: .huggingFace, confirmTimeoutMs: 40)
         #expect(vm.secretRemovePhase == .confirming(.huggingFace))
-        try await Task.sleep(for: .milliseconds(90))
+        for _ in 0..<150 {
+            if vm.secretRemovePhase == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(vm.secretRemovePhase == .idle)
 
         // Proxy config change invalidates .proxy/.cliToolchain and triggers inspectToolchain refresh
@@ -2396,7 +2413,10 @@ struct ComputeViewModelTests {
 
         // Closing Cloudflare explicitly closes ONLY Cloudflare and preserves SSH + GPU
         vm.closeActivePublicExposure(expired: false)
-        try await Task.sleep(for: .milliseconds(40))
+        for _ in 0..<150 {
+            if await backend.recordedClosedCloudflareCount() >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
         #expect(vm.activePublicExposure == nil)
         #expect(vm.tunnelMachine.state.cloudflarePhase == .disabled)
         #expect(vm.tunnelMachine.isSSHConnected, "Closing Cloudflare must keep Local SSH alive")
@@ -3723,13 +3743,17 @@ struct ComputeViewModelTests {
         await vmA.bootstrapIfNeeded()
         vmA.setMountDrive(false)
         vmA.requestStartRun()
-        for _ in 0..<80 {
-            if case .allocating = vmA.pipelineMachine.state { break }
-            try await Task.sleep(for: .milliseconds(5))
+        for _ in 0..<250 {
+            if case .allocating = vmA.pipelineMachine.state,
+               await backendA.recordedAllocateRequests().count >= 1
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
         await backendA.setListSessionsErrorQueue([.backendFailure(code: "transient_list_failure")])
         vmA.requestCancelActiveRun()
-        for _ in 0..<150 {
+        for _ in 0..<200 {
             if case .failed = vmA.pipelineMachine.state { break }
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -3753,12 +3777,16 @@ struct ComputeViewModelTests {
         await vmB.bootstrapIfNeeded()
         vmB.setMountDrive(false)
         vmB.requestStartRun()
-        for _ in 0..<80 {
-            if case .allocating = vmB.pipelineMachine.state { break }
-            try await Task.sleep(for: .milliseconds(5))
+        for _ in 0..<250 {
+            if case .allocating = vmB.pipelineMachine.state,
+               await backendB.recordedAllocateRequests().count >= 1
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
         }
         vmB.requestCancelActiveRun()
-        for _ in 0..<150 {
+        for _ in 0..<200 {
             if vmB.pipelineMachine.state == .idle { break }
             try await Task.sleep(for: .milliseconds(10))
         }

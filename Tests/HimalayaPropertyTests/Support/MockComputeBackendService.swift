@@ -70,6 +70,10 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var bootstrapCalls: [BootstrapCallRecord] = []
     private var bootstrapPlanQueue: [SimulatedBootstrapPlan] = []
     private var checkItemDelayMs: Int?
+    private var inFlightCheckItems = 0
+    private var maxConcurrentCheckItems = 0
+    private var removeSecretCallCount = 0
+    private var hfMetadataStartCountsByRepo: [String: Int] = [:]
     private var inspectToolchainCount = 0
     private var switchAccountCallCount = 0
     private var removeAccountCallCount = 0
@@ -141,6 +145,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedCloudflareOpenAttempts() -> Int { cloudflareOpenAttempts }
     public func recordedLastCloudflareExposureMinutes() -> Int? { lastCloudflareExposureMinutes }
     public func recordedHFMetadataFetchCount(for repoID: String) -> Int { hfMetadataFetchCountsByRepo[repoID, default: 0] }
+    public func recordedHFMetadataStartCount(for repoID: String) -> Int { hfMetadataStartCountsByRepo[repoID, default: 0] }
+    public func recordedRemoveSecretCallCount() -> Int { removeSecretCallCount }
+    public func recordedMaxConcurrentCheckItems() -> Int { maxConcurrentCheckItems }
 
     public func setKernelHeartbeatErrorQueue(_ queue: [ComputeBackendError?]) { kernelHeartbeatErrorQueue = queue }
     public func setArtifactSyncErrorQueue(_ queue: [ComputeBackendError?]) { artifactSyncErrorQueue = queue }
@@ -490,6 +497,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func removeSecret(kind: ComputeSecretKind) async throws {
+        removeSecretCallCount += 1
         if let d = removeSecretDelayMs {
             if d > 0 { try await Task.sleep(for: .milliseconds(d)) }
         } else {
@@ -505,6 +513,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
+        hfMetadataStartCountsByRepo[repoID, default: 0] += 1
         if let d = hfMetadataDelayMsByRepo[repoID] {
             if d > 0 { try await Task.sleep(for: .milliseconds(d)) }
         } else {
@@ -542,6 +551,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {
+        inFlightCheckItems += 1
+        if inFlightCheckItems > maxConcurrentCheckItems { maxConcurrentCheckItems = inFlightCheckItems }
+        defer { inFlightCheckItems -= 1 }
         if let delayMs = checkItemDelayMs {
             if delayMs > 0 { try? await Task.sleep(for: .milliseconds(delayMs)) }
         } else {

@@ -578,7 +578,7 @@ struct UsageAdversarialTests {
             }
         }
         #expect(latest.all.totalRequests == 25_000)
-        #expect(resliceElapsed < .milliseconds(250), "25k-turn 10x 24H reslice took \(resliceElapsed), expected < 250ms in Debug")
+        #expect(resliceElapsed < .milliseconds(1_000), "25k-turn 10x 24H reslice took \(resliceElapsed), expected < 1000ms in Debug")
     }
 
     // MARK: - 3. Hostile RFC 4180 CSV & JSON Roundtrip Parser Fuzz

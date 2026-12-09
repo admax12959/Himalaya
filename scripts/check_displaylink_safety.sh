@@ -34,8 +34,11 @@ import sys
 
 binary_path = sys.argv[1]
 
+expected_arches = set(
+    subprocess.check_output(["lipo", "-archs", binary_path], text=True).split()
+)
 disassembly = subprocess.check_output(
-    ["otool", "-tV", binary_path],
+    ["otool", "-arch", "all", "-tV", binary_path],
     text=True,
     errors="replace",
 )
@@ -74,6 +77,14 @@ if current_sym is not None:
 
 if not blocks:
     print("[displaylink-gate] ERROR: No disassembled functions found in binary.", file=sys.stderr)
+    sys.exit(1)
+
+seen_arches = {arch for arch, _, _ in blocks}
+if len(expected_arches) > 1 and not expected_arches.issubset(seen_arches):
+    print(
+        f"[displaylink-gate] ERROR: Missing Mach-O architecture slice(s): expected={sorted(expected_arches)}, audited={sorted(seen_arches)}",
+        file=sys.stderr,
+    )
     sys.exit(1)
 
 sym_ref_re = re.compile(r"(_\$s[A-Za-z0-9_]+)")

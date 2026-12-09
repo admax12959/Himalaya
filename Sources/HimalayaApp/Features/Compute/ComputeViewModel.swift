@@ -462,10 +462,10 @@ public final class ComputeViewModel {
     public var hasStaleCodingAgentBindings: Bool { !pipelineMachine.isRunning && !staleCodingAgents.isEmpty }
     public var codexLaunchCommand: String { "codex -p \(CodingAgentEndpointDescriptor.codexProfileName)" }
 
-    /// CE #5: NEVER fall back to `http://127.0.0.1:<port>` unless SSH is connected; return CF descriptor or `nil`.
+    /// CE #5 + Carbon audit P0-1: NEVER fall back to `http://127.0.0.1:<port>` unless `.ready` and SSH is connected; return CF descriptor or `nil`.
     public var activeCodingAgentDescriptor: CodingAgentEndpointDescriptor? {
         let exec = effectiveExecutionConfig
-        guard pipelineMachine.isRunning, !pipelineMachine.isChannelUnavailable, exec.recipe == .llm, let ep = pipelineMachine.activeEndpoint else { return nil }
+        guard case .ready(_, let ep, _) = pipelineMachine.state, exec.recipe == .llm else { return nil }
         if tunnelMachine.isSSHConnected {
             return CodingAgentEndpointDescriptor.make(endpointID: ep, localPort: activeTunnelHandle?.localPort ?? exec.localPort, config: exec, modelSpec: activeExecutionModelSpec, measuredVRAMGB: activeMeasuredVRAMGB)
         }
