@@ -2,400 +2,195 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-/// Progressive-disclosure popover for configuring Scheduled Window GPU Sniping ("定时抢卡").
-/// Contains strictly 4 clean control groups:
-/// 1. Time window (`HH:mm` start/end, midnight wrap indicator, Once/Daily).
-/// 2. Probe cadence (`~30s` / `~60s` / `~120s`, noting `±25%` jitter).
-/// 3. Compatible GPU fallback ladder (VRAM-safe via `SniperCandidate.buildCompatibleLadder` + relax `--high-mem`).
-/// 4. Guardrails & keep-awake (max probes up to 360, prevent Mac sleep with lid-close note, defer idle shutdown while enforcing `balanceFloorCU`).
+/// Progressive-disclosure popover for Scheduled Window GPU Sniping ("定时抢卡").
+/// CE #14: Wired through `ComputePopoverToken.sniperSchedule` & `ComputeStageUXMachine` so all Compute popovers share one mutex and `Escape` dismisses it.
 struct ComputeSniperSchedulePopover: View {
     @Bindable var viewModel: ComputeViewModel
     let l10n: L10n
-    @Binding var isPresented: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
 
-    @State private var startTimeDate: Date = ComputeSniperSchedulePopover.dateForMinute(60)
-    @State private var endTimeDate: Date = ComputeSniperSchedulePopover.dateForMinute(360)
+    @State private var startTimeDate = ComputeSniperSchedulePopover.dateForMinute(60)
+    @State private var endTimeDate = ComputeSniperSchedulePopover.dateForMinute(360)
     @State private var recurrence: SniperRecurrence = .once
     @State private var cadence: SniperCadence = .balanced
-    @State private var allowFallbackTiers: Bool = true
-    @State private var allowRelaxHighMem: Bool = true
-    @State private var maxWindowAttempts: Int = SniperScheduleConfig.defaultWindowAttempts
-    @State private var keepMacAwakeInWindow: Bool = true
-    @State private var extendIdleGuardOnGrab: Bool = true
+    @State private var allowFallbackTiers = true
+    @State private var allowRelaxHighMem = true
+    @State private var maxWindowAttempts = SniperScheduleConfig.defaultWindowAttempts
+    @State private var keepMacAwakeInWindow = true
+    @State private var extendIdleGuardOnGrab = true
 
+    private static let sharedCalendar = Calendar.autoupdatingCurrent
     private var startMinute: Int { Self.minuteOfDay(from: startTimeDate) }
     private var endMinute: Int { Self.minuteOfDay(from: endTimeDate) }
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let resolvedSchedule = SniperWindowSchedule(
-            startMinute: startMinute,
-            endMinute: endMinute,
-            recurrence: recurrence
-        )
+        let resolvedSchedule = SniperWindowSchedule(startMinute: startMinute, endMinute: endMinute, recurrence: recurrence)
         let previewLadder = SniperCandidate.buildCompatibleLadder(
-            from: viewModel.draftConfig,
-            model: viewModel.currentModelSpec,
-            allowFallbackTiers: allowFallbackTiers,
-            allowRelaxHighMem: allowRelaxHighMem
+            from: viewModel.draftConfig, model: viewModel.currentModelSpec,
+            allowFallbackTiers: allowFallbackTiers, allowRelaxHighMem: allowRelaxHighMem
         )
         let bestHours = viewModel.sniperBestHoursSummary
-        let canEditOrArm = !viewModel.pipelineMachine.isBusy
+        let canArm = !viewModel.pipelineMachine.isBusy
 
-        VStack(alignment: .leading, spacing: 12) {
-            headerSection(bestHours: bestHours, isDark: isDark)
+        ComputePopoverContainer(width: 356, padding: 14, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    HimalayaIcon("clock.badge.checkmark", size: 14).foregroundStyle(theme.accent).accessibilityHidden(true)
+                    Text(l10n.computeSniperPopoverTitle).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    Spacer()
+                }
+                if !bestHours.isEmpty {
+                    let summary = bestHours.map { String(format: "%02d:00 (%d%%)", $0.hourOfDay, Int(($0.winRate * 100.0).rounded())) }.joined(separator: " · ")
+                    Text(l10n.computeSniperBestHoursHint(summary)).font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark)).fixedSize(horizontal: false, vertical: true)
+                }
+            }
 
             HimalayaRowDivider()
-
-            // Group 1: Time Window & Repeat
             windowGroup(resolvedSchedule: resolvedSchedule, isDark: isDark)
-
             HimalayaRowDivider()
-
-            // Group 2: Probe Cadence
             cadenceGroup(isDark: isDark)
-
             HimalayaRowDivider()
-
-            // Group 3: Compatible GPU Fallback Ladder
             fallbackGroup(ladder: previewLadder, isDark: isDark)
-
             HimalayaRowDivider()
-
-            // Group 4: Guardrails & Keep-Awake
             guardrailsGroup(isDark: isDark)
-
             HimalayaRowDivider()
 
-            footerActions(resolvedSchedule: resolvedSchedule, canArm: canEditOrArm)
-        }
-        .padding(14)
-        .frame(width: 356)
-        .onAppear {
-            syncFromViewModel()
-        }
-    }
-
-    // MARK: - Header & Historical Best-Hour Hint
-
-    @ViewBuilder
-    private func headerSection(bestHours: [SniperHourWinRateSummary], isDark: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                HimalayaIcon("clock.badge.checkmark", size: 14)
-                    .foregroundStyle(theme.accent)
-                    .accessibilityHidden(true)
-                Text(l10n.computeSniperPopoverTitle)
-                    .font(.system(size: 13.5, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                Spacer()
-            }
-
-            if !bestHours.isEmpty {
-                let summary = bestHours.map { item in
-                    let pct = Int((item.winRate * 100.0).rounded())
-                    return String(format: "%02d:00 (%d%%)", item.hourOfDay, pct)
-                }.joined(separator: " · ")
-
-                Text(l10n.computeSniperBestHoursHint(summary))
-                    .font(.system(size: 11))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                    .fixedSize(horizontal: false, vertical: true)
+                HimalayaSecondaryButton(l10n.computeSniperSaveOnlyAction, isDisabled: resolvedSchedule == nil) {
+                    guard let valid = resolvedSchedule else { return }
+                    commitConfig(schedule: valid); HimalayaHaptics.snap(); viewModel.sendUXEvent(.closePopover)
+                }
+                Spacer(minLength: 6)
+                HimalayaPrimaryButton(l10n.computeSniperArmAction, systemImage: "clock.badge.checkmark", size: .standard, isDisabled: resolvedSchedule == nil || !canArm) {
+                    guard let valid = resolvedSchedule else { return }
+                    commitConfig(schedule: valid); HimalayaHaptics.tap(); viewModel.sendUXEvent(.closePopover); viewModel.startWindowedSniper()
+                }
             }
         }
+        .onAppear { syncFromViewModel() }
     }
 
-    // MARK: - Group 1: Time Window & Repeat
-
-    @ViewBuilder
     private func windowGroup(resolvedSchedule: SniperWindowSchedule?, isDark: Bool) -> some View {
-        let recurrenceOptions: [HimalayaSegmentedOption<SniperRecurrence>] = SniperRecurrence.allCases.map { item in
-            HimalayaSegmentedOption(item, title: l10n.computeSniperRecurrenceOption(item))
-        }
-
         VStack(alignment: .leading, spacing: 8) {
-            Text(l10n.computeSniperGroupWindowTitle)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-
+            Text(l10n.computeSniperGroupWindowTitle).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark))
             HStack(spacing: 10) {
-                HStack(spacing: 6) {
-                    Text(l10n.computeSniperStartTimeLabel)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    DatePicker(
-                        l10n.computeSniperStartTimeLabel,
-                        selection: $startTimeDate,
-                        displayedComponents: .hourAndMinute
-                    )
-                    .labelsHidden()
-                    .datePickerStyle(.compact)
-                }
-
+                timePicker(label: l10n.computeSniperStartTimeLabel, selection: $startTimeDate, isDark: isDark)
                 Spacer(minLength: 4)
-
-                HStack(spacing: 6) {
-                    Text(l10n.computeSniperEndTimeLabel)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    DatePicker(
-                        l10n.computeSniperEndTimeLabel,
-                        selection: $endTimeDate,
-                        displayedComponents: .hourAndMinute
-                    )
-                    .labelsHidden()
-                    .datePickerStyle(.compact)
-                }
+                timePicker(label: l10n.computeSniperEndTimeLabel, selection: $endTimeDate, isDark: isDark)
             }
-
             HStack(spacing: 8) {
-                Text(l10n.computeSniperRecurrenceLabel)
-                    .font(.system(size: 12))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Text(l10n.computeSniperRecurrenceLabel).font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
                 Spacer()
-                HimalayaSegmentedControl(options: recurrenceOptions, selection: $recurrence)
+                HimalayaSegmentedControl(options: SniperRecurrence.allCases.map { HimalayaSegmentedOption($0, title: l10n.computeSniperRecurrenceOption($0)) }, selection: $recurrence)
             }
-
             if let valid = resolvedSchedule {
-                let hours = valid.durationMinutes / 60
-                let mins = valid.durationMinutes % 60
                 HStack(spacing: 6) {
-                    Text(l10n.computeSniperWindowDurationCaption(hours: hours, minutes: mins))
-                        .font(.system(size: 11))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    Text(l10n.computeSniperWindowDurationCaption(hours: valid.durationMinutes / 60, minutes: valid.durationMinutes % 60))
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark))
                     if valid.crossesMidnight {
-                        Text("· \(l10n.computeSniperCrossesMidnightNote)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        Text("· \(l10n.computeSniperCrossesMidnightNote)").font(.system(size: 11, weight: .medium)).foregroundStyle(HimalayaColor.statusAmber(isDark))
                     }
                 }
             } else {
-                Text(l10n.computeSniperInvalidWindowError)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                Text(l10n.computeSniperInvalidWindowError).font(.system(size: 11, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
             }
         }
     }
 
-    // MARK: - Group 2: Probe Cadence
-
-    @ViewBuilder
-    private func cadenceGroup(isDark: Bool) -> some View {
-        let cadenceOptions: [HimalayaSegmentedOption<SniperCadence>] = SniperCadence.allCases.map { item in
-            HimalayaSegmentedOption(item, title: l10n.computeSniperCadenceShort(item))
+    private func timePicker(label: String, selection: Binding<Date>, isDark: Bool) -> some View {
+        HStack(spacing: 6) {
+            Text(label).font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+            DatePicker(label, selection: selection, displayedComponents: .hourAndMinute).labelsHidden().datePickerStyle(.compact)
         }
+    }
 
+    private func cadenceGroup(isDark: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(l10n.computeSniperGroupCadenceTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                Text(l10n.computeSniperGroupCadenceTitle).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark))
                 Spacer()
-                HimalayaSegmentedControl(options: cadenceOptions, selection: $cadence)
+                HimalayaSegmentedControl(options: SniperCadence.allCases.map { HimalayaSegmentedOption($0, title: l10n.computeSniperCadenceShort($0)) }, selection: $cadence)
             }
-
-            Text(l10n.computeSniperCadenceJitterNote)
-                .font(.system(size: 11))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .fixedSize(horizontal: false, vertical: true)
+            Text(l10n.computeSniperCadenceJitterNote).font(.system(size: 11)).foregroundStyle(HimalayaColor.textTertiary(isDark)).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    // MARK: - Group 3: Compatible GPU Fallback Ladder
-
-    @ViewBuilder
     private func fallbackGroup(ladder: [SniperCandidate], isDark: Bool) -> some View {
         let showRelaxHighMem = viewModel.draftConfig.requestHighMem && viewModel.draftConfig.accelerator.supportsHighMem
-        let ladderText = ladder.map(Self.formatCandidate).joined(separator: " → ")
-
-        VStack(alignment: .leading, spacing: 8) {
-            Text(l10n.computeSniperGroupFallbackTitle)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-
-            HStack(spacing: 8) {
-                Text(l10n.computeSniperFallbackToggle)
-                    .font(.system(size: 12))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Toggle(l10n.computeSniperFallbackToggle, isOn: $allowFallbackTiers)
-                    .labelsHidden()
-                    .toggleStyle(HimalayaSwitchToggleStyle())
-            }
-
-            if showRelaxHighMem {
-                HStack(spacing: 8) {
-                    Text(l10n.computeSniperRelaxHighMemToggle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Toggle(l10n.computeSniperRelaxHighMemToggle, isOn: $allowRelaxHighMem)
-                        .labelsHidden()
-                        .toggleStyle(HimalayaSwitchToggleStyle())
-                }
-            }
-
-            Text(l10n.computeSniperLadderPreview(ladderText))
-                .font(.system(size: 11))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .fixedSize(horizontal: false, vertical: true)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.computeSniperGroupFallbackTitle).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+            toggleRow(l10n.computeSniperFallbackToggle, isOn: $allowFallbackTiers, secondary: false, isDark: isDark)
+            if showRelaxHighMem { toggleRow(l10n.computeSniperRelaxHighMemToggle, isOn: $allowRelaxHighMem, secondary: true, isDark: isDark) }
+            Text(l10n.computeSniperLadderPreview(ladder.map(Self.formatCandidate).joined(separator: " → ")))
+                .font(.system(size: 11)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark)).fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    // MARK: - Group 4: Guardrails & Keep-Awake
-
-    @ViewBuilder
     private func guardrailsGroup(isDark: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(l10n.computeSniperGroupGuardrailsTitle)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-
+            Text(l10n.computeSniperGroupGuardrailsTitle).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark))
             HStack(spacing: 8) {
-                Text(l10n.computeSniperMaxAttemptsLabel)
-                    .font(.system(size: 12))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                Text(l10n.computeSniperMaxAttemptsLabel).font(.system(size: 12)).foregroundStyle(HimalayaColor.textPrimary(isDark))
                 Spacer()
-                Text("\(maxWindowAttempts)")
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                Stepper(
-                    l10n.computeSniperMaxAttemptsLabel,
-                    value: $maxWindowAttempts,
-                    in: SniperScheduleConfig.minWindowAttempts...SniperScheduleConfig.maxWindowAttemptsLimit,
-                    step: 30
-                )
-                .labelsHidden()
+                Text("\(maxWindowAttempts)").font(.system(size: 12, weight: .semibold)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Stepper(l10n.computeSniperMaxAttemptsLabel, value: $maxWindowAttempts, in: SniperScheduleConfig.minWindowAttempts...SniperScheduleConfig.maxWindowAttemptsLimit, step: 30).labelsHidden()
             }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(l10n.computeSniperKeepAwakeToggle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    Spacer()
-                    Toggle(l10n.computeSniperKeepAwakeToggle, isOn: $keepMacAwakeInWindow)
-                        .labelsHidden()
-                        .toggleStyle(HimalayaSwitchToggleStyle())
-                }
-                Text(l10n.computeSniperKeepAwakeLidNote)
-                    .font(.system(size: 11))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            }
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 8) {
-                    Text(l10n.computeSniperDeferIdleToggle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    Spacer()
-                    Toggle(l10n.computeSniperDeferIdleToggle, isOn: $extendIdleGuardOnGrab)
-                        .labelsHidden()
-                        .toggleStyle(HimalayaSwitchToggleStyle())
-                }
-                Text(l10n.computeSniperDeferIdleFloorNote)
-                    .font(.system(size: 11))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            }
+            toggleRow(l10n.computeSniperKeepAwakeToggle, note: l10n.computeSniperKeepAwakeLidNote, isOn: $keepMacAwakeInWindow, secondary: false, isDark: isDark)
+            toggleRow(l10n.computeSniperDeferIdleToggle, note: l10n.computeSniperDeferIdleFloorNote, isOn: $extendIdleGuardOnGrab, secondary: false, isDark: isDark)
         }
     }
 
-    // MARK: - Footer Actions
-
-    @ViewBuilder
-    private func footerActions(resolvedSchedule: SniperWindowSchedule?, canArm: Bool) -> some View {
-        HStack(spacing: 8) {
-            HimalayaSecondaryButton(l10n.computeSniperSaveOnlyAction, isDisabled: resolvedSchedule == nil) {
-                guard let valid = resolvedSchedule else { return }
-                commitConfig(schedule: valid)
-                HimalayaHaptics.snap()
-                isPresented = false
+    private func toggleRow(_ label: String, note: String? = nil, isOn: Binding<Bool>, secondary: Bool, isDark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 8) {
+                Text(label).font(.system(size: 12)).foregroundStyle(secondary ? HimalayaColor.textSecondary(isDark) : HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer()
+                Toggle(label, isOn: isOn).labelsHidden().toggleStyle(HimalayaSwitchToggleStyle())
             }
-
-            Spacer(minLength: 6)
-
-            HimalayaPrimaryButton(
-                l10n.computeSniperArmAction,
-                systemImage: "clock.badge.checkmark",
-                size: .standard,
-                isDisabled: resolvedSchedule == nil || !canArm
-            ) {
-                guard let valid = resolvedSchedule else { return }
-                commitConfig(schedule: valid)
-                HimalayaHaptics.tap()
-                isPresented = false
-                viewModel.startWindowedSniper()
+            if let note {
+                Text(note).font(.system(size: 11)).foregroundStyle(HimalayaColor.textTertiary(isDark))
             }
         }
     }
-
-    // MARK: - Helpers
 
     private func syncFromViewModel() {
         let cfg = viewModel.sniperScheduleConfig
-        startTimeDate = Self.dateForMinute(cfg.schedule.startMinute)
-        endTimeDate = Self.dateForMinute(cfg.schedule.endMinute)
-        recurrence = cfg.schedule.recurrence
-        cadence = cfg.cadence
-        allowFallbackTiers = cfg.allowFallbackTiers
-        allowRelaxHighMem = cfg.allowRelaxHighMem
-        maxWindowAttempts = cfg.maxWindowAttempts
-        keepMacAwakeInWindow = cfg.keepMacAwakeInWindow
+        startTimeDate = Self.dateForMinute(cfg.schedule.startMinute); endTimeDate = Self.dateForMinute(cfg.schedule.endMinute)
+        recurrence = cfg.schedule.recurrence; cadence = cfg.cadence
+        allowFallbackTiers = cfg.allowFallbackTiers; allowRelaxHighMem = cfg.allowRelaxHighMem
+        maxWindowAttempts = cfg.maxWindowAttempts; keepMacAwakeInWindow = cfg.keepMacAwakeInWindow
         extendIdleGuardOnGrab = cfg.extendIdleGuardOnGrab
     }
 
     private func commitConfig(schedule: SniperWindowSchedule) {
-        let updated = SniperScheduleConfig(
-            enabled: viewModel.sniperScheduleConfig.enabled,
-            schedule: schedule,
-            cadence: cadence,
-            allowFallbackTiers: allowFallbackTiers,
-            allowRelaxHighMem: allowRelaxHighMem,
-            keepMacAwakeInWindow: keepMacAwakeInWindow,
-            extendIdleGuardOnGrab: extendIdleGuardOnGrab,
+        viewModel.updateSniperScheduleConfig(SniperScheduleConfig(
+            enabled: viewModel.sniperScheduleConfig.enabled, schedule: schedule, cadence: cadence,
+            allowFallbackTiers: allowFallbackTiers, allowRelaxHighMem: allowRelaxHighMem,
+            keepMacAwakeInWindow: keepMacAwakeInWindow, extendIdleGuardOnGrab: extendIdleGuardOnGrab,
             maxWindowAttempts: maxWindowAttempts
-        )
-        viewModel.updateSniperScheduleConfig(updated)
+        ))
     }
 
     private static func dateForMinute(_ minuteOfDay: Int) -> Date {
-        let cal = Calendar.current
-        let dayStart = cal.startOfDay(for: Date())
+        let dayStart = sharedCalendar.startOfDay(for: Date())
         let mins = max(0, min(SniperWindowSchedule.minutesPerDay - 1, minuteOfDay))
-        return cal.date(bySettingHour: mins / 60, minute: mins % 60, second: 0, of: dayStart) ?? dayStart
+        return sharedCalendar.date(bySettingHour: mins / 60, minute: mins % 60, second: 0, of: dayStart) ?? dayStart
     }
 
     private static func minuteOfDay(from date: Date) -> Int {
-        let cal = Calendar.current
-        let h = cal.component(.hour, from: date)
-        let m = cal.component(.minute, from: date)
-        return h * 60 + m
+        sharedCalendar.component(.hour, from: date) * 60 + sharedCalendar.component(.minute, from: date)
     }
 
     static func formatCandidate(_ candidate: SniperCandidate) -> String {
-        var name = candidate.accelerator.cliFlagValue
-        if candidate.require80GB {
-            name += " (80G)"
-        } else if candidate.requestHighMem {
-            name += " (HM)"
-        }
-        return name
+        candidate.accelerator.cliFlagValue + (candidate.require80GB ? " (80G)" : (candidate.requestHighMem ? " (HM)" : ""))
     }
 
     static func formatWindowRange(_ schedule: SniperWindowSchedule) -> String {
-        let sh = schedule.startMinute / 60
-        let sm = schedule.startMinute % 60
-        let eh = schedule.endMinute / 60
-        let em = schedule.endMinute % 60
-        return String(format: "%02d:%02d–%02d:%02d", sh, sm, eh, em)
+        String(format: "%02d:%02d–%02d:%02d", schedule.startMinute / 60, schedule.startMinute % 60, schedule.endMinute / 60, schedule.endMinute % 60)
     }
 }

@@ -30,11 +30,11 @@ struct ComputeViewModelTests {
 
     @MainActor
     private func makeFixture(
-        backend: PreviewComputeBackendService = PreviewComputeBackendService(simulatedDelayMs: 5),
+        backend: MockComputeBackendService = MockComputeBackendService(simulatedDelayMs: 5),
         enableIO: Bool = false,
         paths customPaths: AppSupportPaths? = nil,
         activityController: (any SystemActivityAsserting)? = nil
-    ) -> (ComputeViewModel, PreviewComputeBackendService) {
+    ) -> (ComputeViewModel, MockComputeBackendService) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("himalaya-compute-vm-\(UUID().uuidString)", isDirectory: true)
         let paths = customPaths ?? AppSupportPaths(rootURL: dir)
@@ -79,7 +79,7 @@ struct ComputeViewModelTests {
     @Test("Full new run lifecycle with Drive mount -> Ready -> shutdownLocalSubprocessesOnAppTerminate NEVER stops remote VM")
     @MainActor
     func launchLifecycleAndSafeTermination() async throws {
-        let (vm, backend) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 1))
+        let (vm, backend) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 1))
         await vm.bootstrapIfNeeded()
 
         // Skip Drive for instant automated progression to Ready
@@ -119,7 +119,7 @@ struct ComputeViewModelTests {
             accountID: "preview-acct-1"
         )
         // Use a slower delay so we can cancel mid-reattach
-        let backend = PreviewComputeBackendService(
+        let backend = MockComputeBackendService(
             sessions: [externalSession],
             simulatedDelayMs: 120
         )
@@ -189,7 +189,7 @@ struct ComputeViewModelTests {
     @Test("Config Center Check All runs sequentially and respects monotonic probeGeneration cancellation")
     @MainActor
     func configCheckAllSequentialAndLinearizable() async throws {
-        let (vm, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 5))
+        let (vm, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 5))
         await vm.bootstrapIfNeeded()
 
         #expect(vm.preflightCheckMachine.readinessSummary == .incompleteUnchecked(uncheckedCount: 6))
@@ -272,7 +272,7 @@ struct ComputeViewModelTests {
             ageMinutes: 5,
             accountID: "preview-acct-1"
         )
-        let backend = PreviewComputeBackendService(sessions: [managed], simulatedDelayMs: 80)
+        let backend = MockComputeBackendService(sessions: [managed], simulatedDelayMs: 80)
         let (vm, _) = makeFixture(backend: backend)
 
         await vm.bootstrapIfNeeded()
@@ -309,7 +309,7 @@ struct ComputeViewModelTests {
     @MainActor
     func runningCostGuardsTriggerWindDown() async throws {
         // 1. Max run duration guard
-        let (vm1, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 1))
+        let (vm1, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 1))
         await vm1.bootstrapIfNeeded()
         vm1.setMountDrive(false)
         vm1.requestStartRun()
@@ -333,7 +333,7 @@ struct ComputeViewModelTests {
         }
 
         // 2. Balance floor guard
-        let (vm2, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 1))
+        let (vm2, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 1))
         await vm2.bootstrapIfNeeded()
         vm2.guardsConfig.balanceFloorCU = 10.0
         vm2.setMountDrive(false)
@@ -363,7 +363,7 @@ struct ComputeViewModelTests {
     @MainActor
     func inFlightAllocatingCancelReconcilesOrphan() async throws {
         // Case A: orphan lands and stop verifies -> destroyed and returns to .idle
-        let backendOK = PreviewComputeBackendService(simulatedDelayMs: 120)
+        let backendOK = MockComputeBackendService(simulatedDelayMs: 120)
         await backendOK.setLandOrphanOnAllocateStart(true)
         let (vmOK, _) = makeFixture(backend: backendOK)
         await vmOK.bootstrapIfNeeded()
@@ -389,7 +389,7 @@ struct ComputeViewModelTests {
         #expect(stoppedOK.contains(where: { $0.hasPrefix("m-s-orphan-") }), "Must destroy late-landed orphan VM")
 
         // Case B: orphan lands and stop verification fails -> MUST fail closed to .failed(.stopUnverified)
-        let backendFail = PreviewComputeBackendService(simulatedDelayMs: 120)
+        let backendFail = MockComputeBackendService(simulatedDelayMs: 120)
         await backendFail.setLandOrphanOnAllocateStart(true)
         await backendFail.setStopVerificationShouldSucceed(false)
         let (vmFail, _) = makeFixture(backend: backendFail)
@@ -432,7 +432,7 @@ struct ComputeViewModelTests {
 
         let vm1 = ComputeViewModel(
             proxyHub: proxyHub,
-            backend: PreviewComputeBackendService(simulatedDelayMs: 1),
+            backend: MockComputeBackendService(simulatedDelayMs: 1),
             paths: paths,
             logCenter: AppLogCenter(capacity: 32),
             enableIO: true,
@@ -448,7 +448,7 @@ struct ComputeViewModelTests {
 
         let vm2 = ComputeViewModel(
             proxyHub: proxyHub,
-            backend: PreviewComputeBackendService(simulatedDelayMs: 1),
+            backend: MockComputeBackendService(simulatedDelayMs: 1),
             paths: paths,
             logCenter: AppLogCenter(capacity: 32),
             enableIO: true,
@@ -561,7 +561,7 @@ struct ComputeViewModelTests {
     @Test("Running meter patrol auto-detects dead local tunnel for reconnect and auto-dismisses expired public exposure")
     @MainActor
     func runningPatrolDetectsDeadTunnelAndExpiresPublicExposure() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
         vm.setMountDrive(false)
@@ -610,7 +610,7 @@ struct ComputeViewModelTests {
     @Test("Config Center Check All executes all 6 checks concurrently via activeCheckTasks fan-out")
     @MainActor
     func configCheckAllRunsInParallelFanOut() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         await backend.setCheckItemDelayMs(90)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
@@ -643,7 +643,7 @@ struct ComputeViewModelTests {
             overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
             autoStartTasks: false
         )
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
         let vm = ComputeViewModel(
             proxyHub: proxyHub,
             backend: backend,
@@ -682,7 +682,7 @@ struct ComputeViewModelTests {
     func forbidsAccountSwitchAndRemoveWhilePipelineBusy() async throws {
         let acct1 = ComputeAccountSummary(id: "acct-1", email: "one@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 80.0)
         let acct2 = ComputeAccountSummary(id: "acct-2", email: "two@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 60.0)
-        let backend = PreviewComputeBackendService(accounts: [acct1, acct2], simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(accounts: [acct1, acct2], simulatedDelayMs: 1)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -719,7 +719,7 @@ struct ComputeViewModelTests {
     @Test("Terminal transitions clear activeAllocationAccelerator and activeMeasuredVRAMGB; billed cancel never displays cancelledNoCharge")
     @MainActor
     func terminalCleanupAndBilledCancelTruth() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -773,7 +773,7 @@ struct ComputeViewModelTests {
     @Test("Skipping Drive cancels pending drive helper and preserves draftConfig.saveBeforeShutdown")
     @MainActor
     func skipDrivePreservesDraftPreferenceAndCancelsBackendHelper() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -799,7 +799,7 @@ struct ComputeViewModelTests {
     @Test("Live HF GGUF search enforces monotonic hfSearchGeneration anti-reordering")
     @MainActor
     func liveHFSearchRejectsStaleOutOfOrderResponses() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         await backend.setHFSearchDelayMs(120, forQuery: "qwen")
         await backend.setHFSearchDelayMs(5, forQuery: "llama")
         let (vm, _) = makeFixture(backend: backend)
@@ -821,7 +821,7 @@ struct ComputeViewModelTests {
     @Test("Pessimistic Config Center sheets keep sheet open on failure with progressive disclosure code and close on success")
     @MainActor
     func pessimisticSecretSheetShowsErrorAndClosesOnlyOnSuccess() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         await backend.setSaveSecretError(.backendFailure(code: "secret_store_corrupt"))
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
@@ -860,7 +860,7 @@ struct ComputeViewModelTests {
     @Test("Port draft validation never writes 0 on invalid input, secret remove confirms auto-expire, proxy change refreshes toolchain, and 5-language duration formats cleanly")
     @MainActor
     func portValidationSecretTimeoutProxyRefreshAndFiveLangDuration() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -982,7 +982,7 @@ struct ComputeViewModelTests {
             lastKnownBalanceCU: nil,
             lastSyncedAt: nil
         )
-        let backend = PreviewComputeBackendService(accounts: [unsyncedAccount], simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(accounts: [unsyncedAccount], simulatedDelayMs: 5)
         await backend.setFetchUsageError(.proxyOffline)
         let (vm, _) = makeFixture(backend: backend)
 
@@ -1029,7 +1029,7 @@ struct ComputeViewModelTests {
     func decoupledDriveMountOrderDiffersBetweenLLMNotebookAndComfyUI() async throws {
         // 1. LLM with mountDrive == true -> bootstrap runs BEFORE requestDriveMount
         do {
-            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let backend = MockComputeBackendService(simulatedDelayMs: 5)
             let (vm, _) = makeFixture(backend: backend)
             await vm.bootstrapIfNeeded()
             vm.selectRecipe(.llm)
@@ -1067,7 +1067,7 @@ struct ComputeViewModelTests {
 
         // 2. Notebook with mountDrive == true -> bootstrap runs BEFORE requestDriveMount
         do {
-            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let backend = MockComputeBackendService(simulatedDelayMs: 5)
             let (vm, _) = makeFixture(backend: backend)
             await vm.bootstrapIfNeeded()
             vm.selectRecipe(.notebook)
@@ -1095,7 +1095,7 @@ struct ComputeViewModelTests {
 
         // 3. ComfyUI with mountDrive == true -> requestDriveMount runs BEFORE bootstrap
         do {
-            let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+            let backend = MockComputeBackendService(simulatedDelayMs: 5)
             let (vm, _) = makeFixture(backend: backend)
             await vm.bootstrapIfNeeded()
             vm.selectRecipe(.comfyui)
@@ -1135,7 +1135,7 @@ struct ComputeViewModelTests {
     @Test("ComputeLiveTelemetryModel isolates 1Hz meter, 4Hz progress, and 1Hz Drive countdown ticks from parent ComputeViewModel observation")
     @MainActor
     func liveTelemetrySubModelIsolatesHighFrequencyUpdatesFromStageCardObservation() async throws {
-        let (vm, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 5))
+        let (vm, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 5))
         await vm.bootstrapIfNeeded()
 
         // Drive a real run into `.mountingDrive` + `.awaitingUserConsent` so 1Hz countdown ticks and
@@ -1295,7 +1295,7 @@ struct ComputeViewModelTests {
     @Test("ComputeViewModel immediate sniper ('抢算力') recovers automatically from 503 GPU shortage and surfaces human-readable error without duplicate title")
     @MainActor
     func immediateSniperRecoversFrom503ShortageAndShowsReadableError() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         await backend.setAllocateErrorQueue([.allocationCapacity503, nil])
         let (vm, _) = makeFixture(backend: backend)
         let testNowLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
@@ -1509,7 +1509,7 @@ struct ComputeViewModelTests {
             .appendingPathComponent("himalaya-delegate-watchdog-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: watchdogDir) }
         let watchdogPaths = AppSupportPaths(rootURL: watchdogDir)
-        let slowBackend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let slowBackend = MockComputeBackendService(simulatedDelayMs: 1)
         await slowBackend.setShutdownLocalSubprocessesDelayMs(350)
         let (watchdogVM, _) = makeFixture(backend: slowBackend, enableIO: true, paths: watchdogPaths)
         watchdogVM.draftConfig.localPort = 8345
@@ -1566,7 +1566,7 @@ struct ComputeViewModelTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let paths = AppSupportPaths(rootURL: dir)
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
         await backend.setSimulatedArtifactSyncResult(downloadedFiles: 2, downloadedBytes: 2_097_152)
 
         let (vm, _) = makeFixture(backend: backend, enableIO: true, paths: paths)
@@ -1633,7 +1633,7 @@ struct ComputeViewModelTests {
     @Test("Kernel heartbeat proxyGuardBlockedAssign transitions active session to .sessionLost without losing rescued artifact count, and LLM skips artifact sync")
     @MainActor
     func heartbeatGuardTransitionsSessionLostAndLLMSkipsArtifactSync() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
         await backend.setSimulatedArtifactSyncResult(downloadedFiles: 3, downloadedBytes: 3_145_728)
         let (vm, _) = makeFixture(backend: backend, enableIO: false)
         vm.kernelHeartbeatInterval = .milliseconds(35)
@@ -1679,7 +1679,7 @@ struct ComputeViewModelTests {
     @Test("Event-driven Config Center auto-checks on first entry and after secret mutations, stamps lastConfigCheckedAt, and Esc stops auto-retry directly to standby")
     @MainActor
     func eventDrivenConfigChecksAndAutoRetryEscapeToStandby() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -1812,7 +1812,7 @@ struct ComputeViewModelTests {
     @Test("Scheduled sniper arms before window, asserts SystemActivityAsserting, reconciles on wake, isolates activeExecutionConfig, and preserves draftConfig")
     @MainActor
     func scheduledSniperArmedWakeReconciliationAndConfigIsolation() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let activityMock = MockSystemActivityAsserter()
         let (vm, _) = makeFixture(backend: backend, activityController: activityMock)
 
@@ -1933,7 +1933,7 @@ struct ComputeViewModelTests {
         var utcCal = Calendar(identifier: .gregorian)
         utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
 
-        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend1 = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm1, _) = makeFixture(backend: backend1, enableIO: true, paths: paths)
         vm1.calendar = utcCal
         let tBefore = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 0, minute: 30))!
@@ -1948,7 +1948,7 @@ struct ComputeViewModelTests {
         await vm1.shutdownLocalSubprocessesOnAppTerminate()
 
         // Reopen at 04:00 UTC (after 03:00 window end) -> must fail-closed to .windowExpired with 0 allocate calls
-        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend2 = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm2, _) = makeFixture(backend: backend2, enableIO: true, paths: paths)
         vm2.calendar = utcCal
         let tAfter = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 4, minute: 0))!
@@ -1963,7 +1963,7 @@ struct ComputeViewModelTests {
     @Test("Sniper circuit-breaks immediately on 403 and after 3x 429, while tolerating transient balanceUnknown with usage refresh")
     @MainActor
     func sniperCircuitBreakersAndTransientBalanceTolerance() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let activityMock = MockSystemActivityAsserter()
         let (vm, _) = makeFixture(backend: backend, activityController: activityMock)
         let nowLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
@@ -2019,7 +2019,7 @@ struct ComputeViewModelTests {
             lastKnownBalanceCU: nil,
             lastSyncedAt: nil
         )
-        let transientBackend = PreviewComputeBackendService(accounts: [acctNoBalance], simulatedDelayMs: 5)
+        let transientBackend = MockComputeBackendService(accounts: [acctNoBalance], simulatedDelayMs: 5)
         await transientBackend.setFetchUsageError(.proxyOffline)
         let (vmTransient, _) = makeFixture(backend: transientBackend, activityController: activityMock)
         vmTransient.clockProvider = { nowLock.withLock { $0 } }
@@ -2056,7 +2056,7 @@ struct ComputeViewModelTests {
     @Test("Overnight deferIdleRecovery extends idle/maxRun override to 1440m while NEVER bypassing balanceFloorCU, and remote bootstrap backfills VRAM")
     @MainActor
     func deferIdleGuardStillEnforcesBalanceFloorAndBootstrapBackfillsVRAM() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         await backend.setSimulatedAllocationVRAMGB(40.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
 
@@ -2156,7 +2156,7 @@ struct ComputeViewModelTests {
             initialState: utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 0, minute: 30))!
         )
 
-        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend1 = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm1, _) = makeFixture(backend: backend1, enableIO: true, paths: paths)
         vm1.calendar = utcCal
         vm1.clockProvider = { nowLock.withLock { $0 } }
@@ -2191,7 +2191,7 @@ struct ComputeViewModelTests {
         await vm1.flushPersistenceForTesting()
         await vm1.shutdownLocalSubprocessesOnAppTerminate()
 
-        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend2 = MockComputeBackendService(simulatedDelayMs: 5)
         let (vm2, _) = makeFixture(backend: backend2, enableIO: true, paths: paths)
         vm2.calendar = utcCal
         let tReload = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 4, minute: 5))!
@@ -2211,7 +2211,7 @@ struct ComputeViewModelTests {
     @Test("Dual-channel fault isolation: SSH fails + Cloudflare succeeds reaches .ready without stopping GPU, exposes Cloudflare URL, and allows independent SSH recovery")
     @MainActor
     func dualChannelSSHFailsCloudflareSucceedsReachesReadyAndRecoversSSH() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailTunnelOpen(true)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
@@ -2265,7 +2265,7 @@ struct ComputeViewModelTests {
     @Test("Dual-channel fault isolation: Cloudflare fails + SSH succeeds reaches .ready and 1-click Cloudflare retry recovers without dropping SSH")
     @MainActor
     func dualChannelCloudflareFailsSSHSucceedsAndOneClickRetryRecoversCloudflare() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailCloudflareExposure(true)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
@@ -2312,7 +2312,7 @@ struct ComputeViewModelTests {
     @Test("Preserve-GPU-First: both SSH and Cloudflare failing enters .channelUnavailable without stopping GPU, keeps heartbeat alive, recovers to .ready, and explicit stop verifies teardown")
     @MainActor
     func preserveGPUFirstChannelUnavailableKeepsHeartbeatRecoversAndStopsCleanly() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailTunnelOpen(true)
         await backend.setShouldFailCloudflareExposure(true)
         let (vm, _) = makeFixture(backend: backend)
@@ -2372,7 +2372,7 @@ struct ComputeViewModelTests {
     @Test("Session-lifetime Cloudflare (expiresAt == nil) never auto-expires; explicit closeCloudflareChannel closes ONLY Cloudflare while keeping SSH + GPU ready")
     @MainActor
     func sessionLifetimeCloudflareNeverAutoExpiresAndClosePreservesSSH() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -2395,7 +2395,7 @@ struct ComputeViewModelTests {
         #expect(vm.activePublicExposure?.isSessionLifetime == true)
 
         // Closing Cloudflare explicitly closes ONLY Cloudflare and preserves SSH + GPU
-        vm.closeCloudflareChannel()
+        vm.closeActivePublicExposure(expired: false)
         try await Task.sleep(for: .milliseconds(40))
         #expect(vm.activePublicExposure == nil)
         #expect(vm.tunnelMachine.state.cloudflarePhase == .disabled)
@@ -2426,7 +2426,7 @@ struct ComputeViewModelTests {
             + "\u{001B}[31mFATAL_SSH_TAIL_MARKER: kex_exchange_identification failed with ya29.secret_oauth_token_abcdef123456\u{001B}[0m"
         #expect(longStderrDetail.count > 400)
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSSHTunnelErrorQueue(
             Array(repeating: ComputeBackendError.sshTunnelFailed(exitCode: 255, detail: longStderrDetail), count: 6)
         )
@@ -2538,7 +2538,7 @@ struct ComputeViewModelTests {
     @Test("Cloudflare restart via retryOrEnableCloudflareChannel suppresses racing closeCloudflareExposure RPC and swaps cleanly to new URL")
     @MainActor
     func cloudflareRestartSuppressesRacingCloseExposureRPC() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setCloudflarePublicURLQueue([
             URL(string: "https://first-quick-tunnel.trycloudflare.com")!,
             URL(string: "https://second-quick-tunnel.trycloudflare.com")!
@@ -2590,7 +2590,7 @@ struct ComputeViewModelTests {
     @Test("retryAllChannels failing back to .channelUnavailable keeps both live billing meter and kernel heartbeat alive with zero zombie tasks")
     @MainActor
     func retryAllChannelsFailingBackToChannelUnavailableKeepsMeterAndHeartbeatAlive() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailTunnelOpen(true)
         await backend.setShouldFailCloudflareExposure(true)
         await backend.setSSHTunnelDelayMs(15)
@@ -2680,14 +2680,14 @@ struct ComputeViewModelTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let paths = AppSupportPaths(rootURL: dir)
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailTunnelOpen(true)
         await backend.setCloudflarePublicURLQueue([
             URL(string: "https://cf-initial-bind.trycloudflare.com")!,
             URL(string: "https://cf-restarted-bind.trycloudflare.com")!
         ])
 
-        let agentManager = PreviewCodingAgentBindingManager()
+        let agentManager = MockCodingAgentBindingManager()
         let proxyHub = ProxyHubViewModel(
             paths: paths,
             enableIO: false,
@@ -2782,10 +2782,10 @@ struct ComputeViewModelTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let paths = AppSupportPaths(rootURL: dir)
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
-        let agentManager = PreviewCodingAgentBindingManager()
+        let agentManager = MockCodingAgentBindingManager()
         let proxyHub = ProxyHubViewModel(
             paths: paths,
             enableIO: false,
@@ -2891,7 +2891,7 @@ struct ComputeViewModelTests {
     @Test("In-place model hot-swap hard-blocks VRAM overflow (A100 40GB blocks Qwen3-32B Q8_0 without calling bootstrapWorkload)")
     @MainActor
     func modelHotSwapBlocksVRAMOverflow() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(40.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(40.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -2945,7 +2945,7 @@ struct ComputeViewModelTests {
     @Test("Download-stage hot-swap failure preserves GPU, old serving model, and dual channels (zero stopSession)")
     @MainActor
     func modelHotSwapDownloadFailurePreservesGPUAndOldModel() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -3015,7 +3015,7 @@ struct ComputeViewModelTests {
     @Test("Server-start OOM failure preserves GPU with oldModelStillServing == false and one-click restore recovers previous model")
     @MainActor
     func modelHotSwapOOMFailurePreservesGPUAndOneClickRestoresPrevious() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -3097,7 +3097,7 @@ struct ComputeViewModelTests {
     @Test("Canceling hot-swap during download returns cleanly to idle while keeping previous model and GPU alive")
     @MainActor
     func modelHotSwapCancelDuringDownloadPreservesOldModelAndGPU() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -3161,7 +3161,7 @@ struct ComputeViewModelTests {
     @Test("Stopping GPU while hot-swap is in flight automatically aborts swap with zero zombie state")
     @MainActor
     func stoppingGPUAbortsInFlightModelHotSwapCleanly() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -3229,10 +3229,10 @@ struct ComputeViewModelTests {
         defer { try? FileManager.default.removeItem(at: dir) }
         let paths = AppSupportPaths(rootURL: dir)
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
-        let agentManager = PreviewCodingAgentBindingManager()
+        let agentManager = MockCodingAgentBindingManager()
         let proxyHub = ProxyHubViewModel(
             paths: paths,
             enableIO: false,
@@ -3333,7 +3333,7 @@ struct ComputeViewModelTests {
             ageMinutes: 5,
             accountID: "preview-acct-1"
         )
-        let backend = PreviewComputeBackendService(sessions: [externalT4], simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(sessions: [externalT4], simulatedDelayMs: 2)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -3381,7 +3381,7 @@ struct ComputeViewModelTests {
     @Test("Audit P0-1 & P2-1: Structured hf_not_found_404, hf_auth_401, and Tier-2 post-stop disk_insufficient preserve GPU with exact failure taxonomy")
     @MainActor
     func modelHotSwapStructuredErrorCodesAndTier2DownloadFailureTaxonomy() async throws {
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
         await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
         let (vm, _) = makeFixture(backend: backend)
@@ -3492,7 +3492,7 @@ struct ComputeViewModelTests {
         let repoID = "bartowski/Qwen3-30B-A3B-GGUF"
 
         // Session 1: Add & favorite custom model while online; metadata is fetched & persisted to disk.
-        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend1 = MockComputeBackendService(simulatedDelayMs: 2)
         await backend1.setSimulatedHFMetadata(
             ComputeHFModelMetadata(
                 repoID: repoID,
@@ -3511,7 +3511,7 @@ struct ComputeViewModelTests {
         let vm1 = ComputeViewModel(
             proxyHub: proxyHub1,
             backend: backend1,
-            codingAgentManager: PreviewCodingAgentBindingManager(),
+            codingAgentManager: MockCodingAgentBindingManager(),
             paths: paths,
             logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
             enableIO: true,
@@ -3537,7 +3537,7 @@ struct ComputeViewModelTests {
 
         // Session 2: Cold restart with degraded/offline HF backend returning nil metadata.
         // Persisted metadata MUST restore immediately and MUST NOT be clobbered by empty fallback.
-        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend2 = MockComputeBackendService(simulatedDelayMs: 2)
         // backend2 has no simulated metadata -> returns unknownMetadata(weights: nil, kv: nil)
         let proxyHub2 = ProxyHubViewModel(
             paths: paths,
@@ -3548,7 +3548,7 @@ struct ComputeViewModelTests {
         let vm2 = ComputeViewModel(
             proxyHub: proxyHub2,
             backend: backend2,
-            codingAgentManager: PreviewCodingAgentBindingManager(),
+            codingAgentManager: MockCodingAgentBindingManager(),
             paths: paths,
             logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
             enableIO: true,
@@ -3577,7 +3577,7 @@ struct ComputeViewModelTests {
         let repoA = "org-a/Alpha-14B-GGUF"
         let repoB = "org-b/Beta-32B-GGUF"
 
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
         let proxyHub = ProxyHubViewModel(
             paths: paths,
             enableIO: false,
@@ -3587,7 +3587,7 @@ struct ComputeViewModelTests {
         let vm = ComputeViewModel(
             proxyHub: proxyHub,
             backend: backend,
-            codingAgentManager: PreviewCodingAgentBindingManager(),
+            codingAgentManager: MockCodingAgentBindingManager(),
             paths: paths,
             logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
             enableIO: true,
@@ -3631,6 +3631,407 @@ struct ComputeViewModelTests {
         #expect(vm.customModelsByID[repoA]?.weightsGBByQuant?[.q4_K_M] == 9.2)
         #expect(vm.customModelsByID[repoB]?.weightsGBByQuant?[.q4_K_M] == 19.4)
         #expect(vm.currentVRAMEstimate.breakdown != nil)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    // MARK: - Wave 2B Counterexample Regression Suite (CE #1–#12, CE #14 & Lossy Persistence)
+
+    @Test("CE #1: Intermediate refreshUsageAndSessions during .reattaching(.externalTakeover) preserves external GPU on cancel")
+    @MainActor
+    func ce1ExternalTakeoverRefreshThenCancelPreservesExternalBanner() async throws {
+        let extSession = ColabServerSession(
+            endpoint: "m-s-ext-ce1", sessionName: nil, accelerator: .a100,
+            hardwareLabel: "A100", isHighMem: false, origin: .externalBrowser,
+            estimatedCUPerHour: 13.0, ageMinutes: 12, accountID: "preview-acct-1"
+        )
+        let backend = MockComputeBackendService(sessions: [extSession], simulatedDelayMs: 5)
+        await backend.setSSHTunnelDelayMs(120)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+        #expect(vm.orphanBannerMachine.endpoints == ["m-s-ext-ce1"])
+
+        vm.requestTakeoverExternalSession(endpoint: "m-s-ext-ce1")
+        for _ in 0..<80 {
+            if case .reattaching(_, "m-s-ext-ce1", .externalTakeover) = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        // Trigger intermediate refresh while actively attaching; external session metadata must stay intact.
+        await vm.refreshUsageAndSessions(for: "preview-acct-1")
+        #expect(vm.externalSessionsByEndpoint["m-s-ext-ce1"]?.endpoint == "m-s-ext-ce1")
+
+        vm.requestCancelActiveRun()
+        for _ in 0..<120 {
+            if vm.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.orphanBannerMachine.endpoints.contains("m-s-ext-ce1"))
+        #expect(vm.externalSessionsByEndpoint["m-s-ext-ce1"]?.accelerator == .a100)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #2: Unexpected backend .cancelled during model hot-swap .swapping never deadlocks modelSwapMachine")
+    @MainActor
+    func ce2ModelHotSwapUnexpectedCancelledErrorDoesNotDeadlock() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") { vm.selectBuiltInModel(qwen32b) }
+        vm.requestStartRun()
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.25, oldServerStopped: false)],
+                error: .cancelled,
+                stepDelayMs: 5
+            )
+        ])
+        let target = ComputeModelSwapTarget(recipe: .llm, modelID: "qwen25-14b", quantization: .q8_0, displayName: "Qwen2.5-14B")
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<150 {
+            if !vm.modelSwapMachine.isBusy { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!vm.modelSwapMachine.isBusy)
+        if case .failed(_, _, let failedTarget, _, _, _) = vm.modelSwapMachine.state {
+            #expect(failedTarget == target)
+        } else {
+            Issue.record("Expected clean .failed exit on unexpected backend .cancelled, got \(vm.modelSwapMachine.state)")
+        }
+        #expect(vm.telemetry.modelSwapProgress == nil)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #3: In-flight allocation cancel fails closed on listServerSessions error and stops unnamed late-landed orphan")
+    @MainActor
+    func ce3InFlightAllocationCancelFailsClosedAndCatchesUnnamedOrphan() async throws {
+        // Part A: listServerSessions error during cancel MUST fail closed (.stopUnverified), NEVER .cancelledNoCharge.
+        let backendA = MockComputeBackendService(simulatedDelayMs: 120)
+        let (vmA, _) = makeFixture(backend: backendA)
+        await vmA.bootstrapIfNeeded()
+        vmA.setMountDrive(false)
+        vmA.requestStartRun()
+        for _ in 0..<80 {
+            if case .allocating = vmA.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await backendA.setListSessionsErrorQueue([.backendFailure(code: "transient_list_failure")])
+        vmA.requestCancelActiveRun()
+        for _ in 0..<150 {
+            if case .failed = vmA.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if case .failed(.stopUnverified) = vmA.pipelineMachine.state {
+            // Expected fail-closed state
+        } else {
+            Issue.record("Expected .failed(.stopUnverified) on listServerSessions failure, got \(vmA.pipelineMachine.state)")
+        }
+        #expect(vmA.footerNotice != .cancelledNoCharge)
+        await vmA.shutdownLocalSubprocessesOnAppTerminate()
+
+        // Part B: newly appeared unnamed orphan endpoint not in pre-allocation snapshot MUST be stopped & verified.
+        let backendB = MockComputeBackendService(simulatedDelayMs: 120)
+        let unnamedOrphan = ColabServerSession(
+            endpoint: "m-s-unnamed-late-ce3", sessionName: nil, accelerator: .t4,
+            hardwareLabel: "T4", isHighMem: false, origin: .unnamedExternal,
+            estimatedCUPerHour: 1.9, ageMinutes: 0, accountID: "preview-acct-1"
+        )
+        await backendB.setCustomOrphanSessionOnAllocateStart(unnamedOrphan)
+        let (vmB, _) = makeFixture(backend: backendB)
+        await vmB.bootstrapIfNeeded()
+        vmB.setMountDrive(false)
+        vmB.requestStartRun()
+        for _ in 0..<80 {
+            if case .allocating = vmB.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        vmB.requestCancelActiveRun()
+        for _ in 0..<150 {
+            if vmB.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vmB.pipelineMachine.state == .idle)
+        #expect(vmB.footerNotice == .cancelledNoCharge)
+        #expect(await backendB.recordedStoppedEndpoints().contains("m-s-unnamed-late-ce3"))
+        await vmB.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #4 & CE #7: .appRestartRecovery unlocks endpoint before tunnel open and preserves live accelerator")
+    @MainActor
+    func ce4And7AppRestartRecoveryUnlocksEndpointAndPreservesAccelerator() async throws {
+        let managed = ColabServerSession(
+            endpoint: "m-s-managed-ce47", sessionName: "himalaya-llm-42", accelerator: .a100,
+            hardwareLabel: "A100", isHighMem: true, origin: .managedByHimalaya,
+            estimatedCUPerHour: 13.0, ageMinutes: 5, accountID: "preview-acct-1"
+        )
+        let backend = MockComputeBackendService(sessions: [managed], simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        vm.selectAccelerator(.t4) // Draft differs from live managed A100
+        await vm.bootstrapIfNeeded()
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await backend.recordedUnlockedEndpoints().contains("m-s-managed-ce47"))
+        #expect(vm.activeAllocationAccelerator == .a100)
+        #expect(vm.activeExecutionConfig?.accelerator == .a100)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #5: Cloudflare restart when SSH is failed transitions to .channelUnavailable and returns nil CodingAgentDescriptor")
+    @MainActor
+    func ce5CloudflareRestartWhenSSHFailedTransitionsChannelUnavailable() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        await backend.setShouldFailTunnelOpen(true)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isCloudflareActive,
+               vm.tunnelMachine.state.sshPhase == .failed
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(vm.tunnelMachine.state.sshPhase == .failed)
+        #expect(vm.activeCodingAgentDescriptor?.baseURLRoot.contains("trycloudflare.com") == true)
+
+        // Slow down CF restart so we can observe the intermediate unavailable window.
+        await backend.setCloudflareDelayMs(120)
+        vm.retryOrEnableCloudflareChannel()
+        #expect(!vm.tunnelMachine.isAnyChannelUsable)
+        #expect(vm.pipelineMachine.isChannelUnavailable)
+        // CE #5: NEVER fall back to 127.0.0.1 when neither SSH nor CF is active.
+        #expect(vm.activeCodingAgentDescriptor == nil)
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isCloudflareActive { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(vm.activeCodingAgentDescriptor?.baseURLRoot.contains("trycloudflare.com") == true)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #6: Already-imported Coding Agents rebind across SSH-to-CF failover even when autoImportOnReady is false")
+    @MainActor
+    func ce6ImportedCodingAgentsRebindWhenAutoImportDisabled() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        let agentMgr = MockCodingAgentBindingManager(installedAgents: [.pi: "/usr/local/bin/pi"])
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-ce6-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub, backend: backend, codingAgentManager: agentMgr,
+            paths: paths, logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+        )
+        vm.agentPreferences.autoImportOnReady = false
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, vm.tunnelMachine.isCloudflareActive { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        // Auto-import was disabled, so .pi is not imported yet.
+        #expect(vm.codingAgentStatuses[.pi]?.phase == .readyToImport)
+
+        // User manually imports .pi (bound to SSH 127.0.0.1).
+        vm.importSelectedCodingAgents()
+        for _ in 0..<100 {
+            if vm.codingAgentStatuses[.pi]?.phase == .imported { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await agentMgr.binding(for: .pi)?.baseURLRoot.contains("127.0.0.1") == true)
+
+        // Now fail SSH so active descriptor fails over to Cloudflare URL.
+        await backend.setShouldFailTunnelOpen(true)
+        vm.simulateTunnelDropForActiveRun(manual: false)
+        for _ in 0..<150 {
+            if await agentMgr.binding(for: .pi)?.baseURLRoot.contains("trycloudflare.com") == true { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await agentMgr.binding(for: .pi)?.baseURLRoot.contains("trycloudflare.com") == true)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #8, CE #10, CE #11, CE #12 & CE #14: Renewal/sync reset, CF URL redaction, secret remove generation guard, and sniper popover mutex")
+    @MainActor
+    func ce8To14GuardsRedactionAndPopoverMutex() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        let cfURL = URL(string: "https://secret-live-ce11.trycloudflare.com")!
+        await backend.setCloudflarePublicURLQueue([cfURL])
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // CE #14: Unified Sniper Popover Mutex & Escape Dismissal
+        vm.sendUXEvent(.openPopover(.sniperSchedule))
+        #expect(vm.stageUXMachine.popoverPhase.activeToken == .sniperSchedule)
+        vm.sendUXEvent(.openPopover(.gpu))
+        #expect(vm.stageUXMachine.popoverPhase.activeToken == .gpu)
+        vm.sendUXEvent(.openPopover(.sniperSchedule))
+        #expect(vm.handleEscape() == true)
+        #expect(!vm.stageUXMachine.popoverPhase.isVisible)
+
+        // CE #12: Stale removeSecret cannot overwrite newer saveSecret
+        await backend.setRemoveSecretDelayMs(100)
+        vm.handleRemoveSecretTap(kind: .huggingFace) // arm confirm
+        vm.handleRemoveSecretTap(kind: .huggingFace) // fire slow remove
+        try await Task.sleep(for: .milliseconds(15))
+        vm.saveSecret(kind: .huggingFace, value: "hf_fresh_token_9999")
+        for _ in 0..<120 {
+            if vm.configSheetActionPhase == .idle && vm.hasHFToken { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(vm.hasHFToken == true)
+
+        // CE #11 & CE #10 & CE #8: Active run CF redaction + pre-stop artifact sync error resets phase
+        vm.selectRecipe(.comfyui)
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.artifactSyncConfig.enabled = true
+        vm.requestStartRun()
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isCloudflareActive { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let bundle = vm.buildDiagnosticBundle(l10n: L10n(.zhHans))
+        #expect(!bundle.contains("secret-live-ce11.trycloudflare.com"))
+        #expect(!bundle.contains("secret-live-ce11"))
+
+        await backend.setArtifactSyncErrorQueue([.backendFailure(code: "sync_failed")])
+        vm.confirmWindDownStop(reason: .manualStop)
+        for _ in 0..<150 {
+            if case .receipt = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.artifactSyncPhase != .syncing)
+        #expect(vm.renewalPhase == .idle)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("CE #9: Draft mutations, loadRecentRun, and account switch/remove cancel armed sniper")
+    @MainActor
+    func ce9DraftAndAccountMutationsCancelArmedSniper() async throws {
+        let acct1 = ComputeAccountSummary(id: "acct-1", email: "one@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let acct2 = ComputeAccountSummary(id: "acct-2", email: "two@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acct1, acct2], simulatedDelayMs: 2)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+        vm.selectAccelerator(.a100)
+
+        let armWindow: () -> Void = {
+            var cfg = vm.sniperScheduleConfig
+            cfg.schedule = SniperWindowSchedule(startMinute: 0, endMinute: 60, recurrence: .daily)!
+            vm.updateSniperScheduleConfig(cfg)
+            let now = vm.calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+            vm.clockProvider = { now }
+            vm.startWindowedSniper()
+            #expect(vm.sniperMachine.state.isArmed)
+        }
+
+        armWindow(); vm.setRequire80GB(true); #expect(vm.sniperMachine.state == .idle)
+        armWindow(); vm.setRequestHighMem(true); #expect(vm.sniperMachine.state == .idle)
+        armWindow(); vm.selectQuantization(.q4_K_M); #expect(vm.sniperMachine.state == .idle)
+        armWindow()
+        let entry = ComputeRunHistoryEntry(
+            title: "T4 · Qwen", startedAt: Date(), durationSeconds: 60, estimatedCostCU: 0.1,
+            outcome: .stoppedWithoutSaving, recipe: .llm, draftSnapshot: ComputeDraftConfig.defaultConfig(for: .llm)
+        )
+        vm.loadRecentRun(entry)
+        #expect(vm.sniperMachine.state == .idle)
+
+        armWindow(); vm.confirmSwitchAccount(acct2); #expect(vm.sniperMachine.state == .idle)
+        for _ in 0..<80 { if vm.activeAccount?.id == "acct-2" { break }; try await Task.sleep(for: .milliseconds(10)) }
+        armWindow(); vm.confirmRemoveAccount(acct1); #expect(vm.sniperMachine.state == .idle)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Lossy persistence preserves draftConfig, guardsConfig, and savedCustomModels when a recentRuns entry is corrupted")
+    @MainActor
+    func lossyPersistenceSurvivesCorruptedRecentRunEntry() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-lossy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        try paths.ensureComputeDirectories()
+
+        var draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        draft.accelerator = .a100
+        draft.localPort = 9123
+        var guards = ComputeGuardsConfig()
+        guards.balanceFloorCU = 7.5
+        let custom = ComputeCustomModelEntry(recipe: .llm, repoID: "org/KeepMe-GGUF")!
+        let validRun = ComputeRunHistoryEntry(
+            title: "A100 · Keep", startedAt: Date(), durationSeconds: 120, estimatedCostCU: 0.4,
+            outcome: .stoppedWithoutSaving, recipe: .llm, draftSnapshot: draft
+        )
+
+        let enc = JSONEncoder()
+        let draftObj = try JSONSerialization.jsonObject(with: enc.encode(draft))
+        let guardsObj = try JSONSerialization.jsonObject(with: enc.encode(guards))
+        let customObj = try JSONSerialization.jsonObject(with: enc.encode([custom]))
+        let validRunObj = try JSONSerialization.jsonObject(with: enc.encode(validRun))
+        let payload: [String: Any] = [
+            "draftConfig": draftObj,
+            "guardsConfig": guardsObj,
+            "savedCustomModels": customObj,
+            "recentRuns": [validRunObj, ["corrupted": 12345]],
+            "sniperTelemetry": ["records": "not-an-array"],
+            "armedSniperState": ["broken": true]
+        ]
+        let raw = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted])
+        try raw.write(to: paths.computeHistoryFileURL)
+
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub, backend: backend, codingAgentManager: MockCodingAgentBindingManager(),
+            paths: paths, logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: true, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+
+        #expect(vm.draftConfig.accelerator == .a100)
+        #expect(vm.draftConfig.localPort == 9123)
+        #expect(vm.guardsConfig.balanceFloorCU == 7.5)
+        #expect(vm.savedCustomModels.map(\.repoID) == ["org/KeepMe-GGUF"])
+        #expect(vm.recentRuns.count == 1)
+        #expect(vm.recentRuns.first?.title == "A100 · Keep")
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }

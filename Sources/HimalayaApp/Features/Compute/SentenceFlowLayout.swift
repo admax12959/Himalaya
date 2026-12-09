@@ -2,16 +2,19 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-// MARK: - Native Nonisolated Flow Layout (DisplayLink-Safe, Zero GeometryReader)
+// MARK: - Native Nonisolated Flow Layout (DisplayLink-Safe, Cached Row Layout — P10)
 
-/// Custom `nonisolated` SwiftUI `Layout` that flows Chinese/English sentence connectors and
-/// interactive token pills across lines with consistent line height and zero vertical jump.
 public struct SentenceFlowLayout: Layout, Sendable {
     public let horizontalSpacing: CGFloat
     public let lineSpacing: CGFloat
 
+    fileprivate struct RowItem: Sendable { let index: Int; let size: CGSize }
+    fileprivate struct Row: Sendable { var items: [RowItem] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
+
     public struct Cache: Sendable {
         var intrinsicSizes: [CGSize] = []
+        var lastMaxWidth: CGFloat?
+        fileprivate var cachedRows: [Row] = []
     }
 
     public nonisolated init(horizontalSpacing: CGFloat = 2, lineSpacing: CGFloat = 10) {
@@ -25,145 +28,81 @@ public struct SentenceFlowLayout: Layout, Sendable {
 
     public nonisolated func updateCache(_ cache: inout Cache, subviews: Subviews) {
         cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+        cache.lastMaxWidth = nil
+        cache.cachedRows = []
     }
 
-    public nonisolated func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) -> CGSize {
-        if cache.intrinsicSizes.count != subviews.count {
-            cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
-        }
-        let maxWidth: CGFloat = if let w = proposal.width, w.isFinite, w > 0 {
-            w
-        } else {
-            .greatestFiniteMagnitude
-        }
-        let rows = computeRows(maxWidth: maxWidth, intrinsicSizes: cache.intrinsicSizes)
-        var totalHeight: CGFloat = 0
-        var widestRow: CGFloat = 0
-
-        for (rowIndex, row) in rows.enumerated() {
-            if rowIndex > 0 {
-                totalHeight += lineSpacing
-            }
+    public nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        let maxWidth: CGFloat = (proposal.width.map { $0.isFinite && $0 > 0 ? $0 : .greatestFiniteMagnitude }) ?? .greatestFiniteMagnitude
+        let rows = resolvedRows(maxWidth: maxWidth, subviews: subviews, cache: &cache)
+        var totalHeight: CGFloat = 0, widestRow: CGFloat = 0
+        for (idx, row) in rows.enumerated() {
+            if idx > 0 { totalHeight += lineSpacing }
             totalHeight += row.height
             widestRow = max(widestRow, row.width)
         }
-        let resolvedWidth: CGFloat = if let w = proposal.width, w.isFinite, w >= 0 {
-            w
-        } else {
-            widestRow
-        }
-        return CGSize(
-            width: resolvedWidth.isFinite ? max(0, resolvedWidth) : 0,
-            height: totalHeight.isFinite ? max(0, totalHeight) : 0
-        )
+        let resolvedWidth = (proposal.width.map { $0.isFinite && $0 >= 0 ? $0 : widestRow }) ?? widestRow
+        return CGSize(width: resolvedWidth.isFinite ? max(0, resolvedWidth) : 0, height: totalHeight.isFinite ? max(0, totalHeight) : 0)
     }
 
-    public nonisolated func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout Cache
-    ) {
-        guard bounds.minX.isFinite,
-              bounds.minY.isFinite,
-              bounds.width.isFinite,
-              bounds.height.isFinite,
-              bounds.width >= 0,
-              bounds.height >= 0
-        else { return }
-
-        if cache.intrinsicSizes.count != subviews.count {
-            cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
-        }
-        let rows = computeRows(maxWidth: bounds.width, intrinsicSizes: cache.intrinsicSizes)
+    public nonisolated func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) {
+        guard bounds.minX.isFinite, bounds.minY.isFinite, bounds.width.isFinite, bounds.height.isFinite, bounds.width >= 0, bounds.height >= 0 else { return }
+        let rows = resolvedRows(maxWidth: bounds.width, subviews: subviews, cache: &cache)
         var cursorY = bounds.minY
-
         for row in rows {
             var cursorX = bounds.minX
             for item in row.items {
-                let clampedWidth = min(item.size.width, bounds.width)
-                let itemHeight = item.size.height
-                let yOffset = floor(max(0, row.height - itemHeight) * 0.5)
-                let placeX = cursorX
-                let placeY = cursorY + yOffset
-
-                guard placeX.isFinite,
-                      placeY.isFinite,
-                      clampedWidth.isFinite,
-                      itemHeight.isFinite,
-                      clampedWidth >= 0,
-                      itemHeight >= 0
-                else { continue }
-
-                subviews[item.index].place(
-                    at: CGPoint(x: placeX, y: placeY),
-                    anchor: .topLeading,
-                    proposal: ProposedViewSize(width: clampedWidth, height: itemHeight)
-                )
-                cursorX += clampedWidth + horizontalSpacing
+                let w = min(item.size.width, bounds.width), h = item.size.height
+                let y = cursorY + floor(max(0, row.height - h) * 0.5)
+                guard cursorX.isFinite, y.isFinite, w.isFinite, h.isFinite, w >= 0, h >= 0 else { continue }
+                subviews[item.index].place(at: CGPoint(x: cursorX, y: y), anchor: .topLeading, proposal: ProposedViewSize(width: w, height: h))
+                cursorX += w + horizontalSpacing
             }
             cursorY += row.height + lineSpacing
         }
     }
 
-    private struct RowItem {
-        let index: Int
-        let size: CGSize
-    }
-
-    private struct Row {
-        var items: [RowItem] = []
-        var width: CGFloat = 0
-        var height: CGFloat = 0
+    private nonisolated func resolvedRows(maxWidth: CGFloat, subviews: Subviews, cache: inout Cache) -> [Row] {
+        if cache.intrinsicSizes.count != subviews.count {
+            cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+            cache.lastMaxWidth = nil
+        }
+        if let last = cache.lastMaxWidth, last == maxWidth {
+            return cache.cachedRows
+        }
+        let rows = computeRows(maxWidth: maxWidth, intrinsicSizes: cache.intrinsicSizes)
+        cache.lastMaxWidth = maxWidth
+        cache.cachedRows = rows
+        return rows
     }
 
     private nonisolated func measureIntrinsicSizes(subviews: Subviews) -> [CGSize] {
-        subviews.map { subview in
-            sanitizeSize(subview.sizeThatFits(.unspecified))
-        }
+        subviews.map { sanitizeSize($0.sizeThatFits(.unspecified)) }
     }
 
     private nonisolated func sanitizeSize(_ raw: CGSize) -> CGSize {
-        let width = (raw.width.isFinite && raw.width > 0) ? raw.width : 0
-        let height = (raw.height.isFinite && raw.height > 0) ? raw.height : 0
-        return CGSize(width: width, height: height)
+        CGSize(width: (raw.width.isFinite && raw.width > 0) ? raw.width : 0, height: (raw.height.isFinite && raw.height > 0) ? raw.height : 0)
     }
 
     private nonisolated func computeRows(maxWidth: CGFloat, intrinsicSizes: [CGSize]) -> [Row] {
         guard !intrinsicSizes.isEmpty else { return [] }
-        let hasFiniteLimit = maxWidth.isFinite && maxWidth > 0 && maxWidth < .greatestFiniteMagnitude
-        let limit = hasFiniteLimit ? maxWidth : CGFloat.greatestFiniteMagnitude
-        var rows: [Row] = []
-        var current = Row()
-
+        let hasLimit = maxWidth.isFinite && maxWidth > 0 && maxWidth < .greatestFiniteMagnitude
+        let limit = hasLimit ? maxWidth : CGFloat.greatestFiniteMagnitude
+        var rows: [Row] = [], current = Row()
         for (index, rawSize) in intrinsicSizes.enumerated() {
             let clean = sanitizeSize(rawSize)
-            let clampedWidth = hasFiniteLimit ? min(clean.width, limit) : clean.width
-            let size = CGSize(width: clampedWidth, height: clean.height)
-            let proposedWidth = current.items.isEmpty
-                ? size.width
-                : current.width + horizontalSpacing + size.width
-
+            let size = CGSize(width: hasLimit ? min(clean.width, limit) : clean.width, height: clean.height)
+            let proposedWidth = current.items.isEmpty ? size.width : current.width + horizontalSpacing + size.width
             if !current.items.isEmpty && proposedWidth > limit {
                 rows.append(current)
-                current = Row(
-                    items: [RowItem(index: index, size: size)],
-                    width: size.width,
-                    height: size.height
-                )
+                current = Row(items: [RowItem(index: index, size: size)], width: size.width, height: size.height)
             } else {
                 current.items.append(RowItem(index: index, size: size))
                 current.width = proposedWidth
                 current.height = max(current.height, size.height)
             }
         }
-        if !current.items.isEmpty {
-            rows.append(current)
-        }
+        if !current.items.isEmpty { rows.append(current) }
         return rows
     }
 }
@@ -171,28 +110,13 @@ public struct SentenceFlowLayout: Layout, Sendable {
 // MARK: - Sentence Rendering Mode & Step Progress State
 
 public enum ComputeSentenceRenderMode: Equatable, Sendable {
-    case editable
-    case progress(activeStep: ComputeSentenceStep)
-    case receipt
+    case editable, progress(activeStep: ComputeSentenceStep), receipt
 }
 
-public enum ComputeSentenceStep: Int, Equatable, Sendable, CaseIterable {
-    case gpu = 0
-    case drive = 1
-    case model = 2
-    case port = 3
-}
+public enum ComputeSentenceStep: Int, Equatable, Sendable, CaseIterable { case gpu = 0, drive = 1, model = 2, port = 3 }
 
 public enum ComputeTokenProgressVisual: Equatable, Sendable {
-    case editable
-    case pending
-    case active(isWarning: Bool)
-    case done
-    case skipped
-    case receipt
-    case hotSwappable
-    case hotSwapping
-    case hotSwapConfirmed
+    case editable, pending, active(isWarning: Bool), done, skipped, receipt, hotSwappable, hotSwapping, hotSwapConfirmed
 }
 
 // MARK: - V9 Single-Sentence Composer (Editable / Progress / Receipt)
@@ -202,9 +126,9 @@ struct ComputeSentenceComposerView: View {
     let l10n: L10n
     let mode: ComputeSentenceRenderMode
     let isCompact: Bool
+    var precomputedEstimate: ComputeVRAMEstimate? = nil
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -213,241 +137,117 @@ struct ComputeSentenceComposerView: View {
         let isReceipt = (mode == .receipt)
         let fontSize: CGFloat = isReceipt ? 15 : (isCompact ? 18 : 20)
         let lineSpacing: CGFloat = isReceipt ? 4 : (isCompact ? 8 : 10)
-        let connectorColor: Color = isReceipt
-            ? HimalayaColor.textSecondary(isDark)
-            : HimalayaColor.textSecondary(isDark)
+        let connectorColor = HimalayaColor.textSecondary(isDark)
         let isFlashActive = viewModel.stageUXMachine.hitstopPhase.isPresetFlashActive
-
-        let gpuLabel = formattedGPULabel(config: config)
-        let driveLabel = config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive
-        let portLabel = l10n.computeTokenLocalPort(config.localPort)
-        let idleLabel = l10n.computeTokenIdleMinutes(config.idleShutdownMinutes)
-        let shutdownLabel = resolvedShutdownLabel(config: config)
-        let showStrict40GBClause = config.effectiveRequire80GB
-        let showPublicAddon = config.enableCloudflareTunnel
 
         let isHotSwappableReceipt = isReceipt && viewModel.canHotSwapModelInCurrentState
         let modelToken: ComputePopoverToken = isHotSwappableReceipt ? .hotSwapModel : .model
-        let modelVisual: ComputeTokenProgressVisual = resolvedModelTokenVisual(isHotSwappableReceipt: isHotSwappableReceipt)
-        let modelTitle: String = resolvedModelDisplayTitle(config: config, isHotSwappableReceipt: isHotSwappableReceipt)
-        let modelHelp: String = isHotSwappableReceipt ? l10n.computeHotSwapHelpText : modelHelpText(config: config)
+        let modelVisual = resolvedModelTokenVisual(isHotSwappableReceipt: isHotSwappableReceipt)
+        let modelTitle = resolvedModelDisplayTitle(config: config, isHotSwappableReceipt: isHotSwappableReceipt)
+        let modelHelp = isHotSwappableReceipt ? l10n.computeHotSwapHelpText : modelHelpText(config: config)
+        let shutdownLabel = resolvedShutdownLabel(config: config)
 
         SentenceFlowLayout(horizontalSpacing: isReceipt ? 1 : 2, lineSpacing: lineSpacing) {
-            connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor, isReceipt: isReceipt)
+            connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor)
+            pill(.gpu, title: formattedGPULabel(config: config), help: l10n.computeHelpGPU, visual: tokenVisual(for: .gpu, skipped: false), size: fontSize, flashing: isFlashActive)
 
-            ComputeSentenceTokenPill(
-                token: .gpu,
-                title: gpuLabel,
-                helpText: l10n.computeHelpGPU,
-                visual: tokenVisual(for: .gpu, skipped: false),
-                fontSize: fontSize,
-                isInvalid: false,
-                isFlashing: isFlashActive,
-                viewModel: viewModel,
-                l10n: l10n
-            )
+            if config.effectiveRequire80GB { connectorText(l10n.computeSentenceNo40GB, size: fontSize, color: connectorColor) }
+            connectorText(l10n.computeSentenceComma, size: fontSize, color: connectorColor)
+            pill(.drive, title: config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive, help: l10n.computeHelpDrive, visual: tokenVisual(for: .drive, skipped: !config.mountDrive), size: fontSize, flashing: isFlashActive)
 
-            if showStrict40GBClause {
-                connectorText(l10n.computeSentenceNo40GB, size: fontSize, color: connectorColor, isReceipt: isReceipt)
+            connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor)
+            pill(modelToken, title: modelTitle, help: modelHelp, visual: modelVisual, size: fontSize, flashing: isFlashActive)
+
+            connectorText(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix, size: fontSize, color: connectorColor)
+            pill(.port, title: l10n.computeTokenLocalPort(config.localPort), help: l10n.computeHelpPort, visual: tokenVisual(for: .port, skipped: false), size: fontSize, invalid: !config.isPortValid, flashing: isFlashActive)
+
+            if config.enableCloudflareTunnel {
+                connectorText(l10n.computeTokenPublicLinkAddon(config.cloudflareExposureMinutes), size: fontSize, color: HimalayaColor.textTertiary(isDark))
             }
-
-            connectorText(l10n.computeSentenceComma, size: fontSize, color: connectorColor, isReceipt: isReceipt)
-
-            ComputeSentenceTokenPill(
-                token: .drive,
-                title: driveLabel,
-                helpText: l10n.computeHelpDrive,
-                visual: tokenVisual(for: .drive, skipped: !config.mountDrive),
-                fontSize: fontSize,
-                isInvalid: false,
-                isFlashing: isFlashActive,
-                viewModel: viewModel,
-                l10n: l10n
-            )
-
-            connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor, isReceipt: isReceipt)
-
-            ComputeSentenceTokenPill(
-                token: modelToken,
-                title: modelTitle,
-                helpText: modelHelp,
-                visual: modelVisual,
-                fontSize: fontSize,
-                isInvalid: false,
-                isFlashing: isFlashActive,
-                viewModel: viewModel,
-                l10n: l10n
-            )
-
-            connectorText(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix, size: fontSize, color: connectorColor, isReceipt: isReceipt)
-
-            ComputeSentenceTokenPill(
-                token: .port,
-                title: portLabel,
-                helpText: l10n.computeHelpPort,
-                visual: tokenVisual(for: .port, skipped: false),
-                fontSize: fontSize,
-                isInvalid: !config.isPortValid,
-                isFlashing: isFlashActive,
-                viewModel: viewModel,
-                l10n: l10n
-            )
-
-            if showPublicAddon {
-                connectorText(
-                    l10n.computeTokenPublicLinkAddon(config.cloudflareExposureMinutes),
-                    size: fontSize,
-                    color: HimalayaColor.textTertiary(isDark),
-                    isReceipt: isReceipt
-                )
-            }
-
-            connectorText(l10n.computeSentenceViaPortSuffix, size: fontSize, color: connectorColor, isReceipt: isReceipt)
+            connectorText(l10n.computeSentenceViaPortSuffix, size: fontSize, color: connectorColor)
 
             if !isReceipt {
-                connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor, isReceipt: false)
-
-                ComputeSentenceTokenPill(
-                    token: .idleTimeout,
-                    title: idleLabel,
-                    helpText: l10n.computeHelpIdle,
-                    visual: mode == .editable ? .editable : .pending,
-                    fontSize: fontSize,
-                    isInvalid: false,
-                    isFlashing: isFlashActive,
-                    viewModel: viewModel,
-                    l10n: l10n
-                )
-
-                connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor, isReceipt: false)
+                connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor)
+                pill(.idleTimeout, title: l10n.computeTokenIdleMinutes(config.idleShutdownMinutes), help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor)
 
                 if config.mountDrive {
-                    ComputeSentenceTokenPill(
-                        token: .shutdownAction,
-                        title: shutdownLabel,
-                        helpText: l10n.computeHelpShutdown,
-                        visual: mode == .editable ? .editable : .pending,
-                        fontSize: fontSize,
-                        isInvalid: false,
-                        isFlashing: isFlashActive,
-                        viewModel: viewModel,
-                        l10n: l10n
-                    )
+                    pill(.shutdownAction, title: shutdownLabel, help: l10n.computeHelpShutdown, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
                 } else {
-                    Text(shutdownLabel)
-                        .font(.system(size: fontSize, weight: .semibold, design: .default))
-                        .foregroundStyle(
-                            mode == .editable
-                                ? HimalayaColor.textPrimary(isDark)
-                                : HimalayaColor.textTertiary(isDark)
-                        )
-                        .fixedSize()
+                    Text(shutdownLabel).font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(mode == .editable ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark)).fixedSize()
                 }
-
-                connectorText(l10n.computeSentencePeriod, size: fontSize, color: connectorColor, isReceipt: false)
+                connectorText(l10n.computeSentencePeriod, size: fontSize, color: connectorColor)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: mode)
     }
 
-    private func connectorText(_ text: String, size: CGFloat, color: Color, isReceipt: Bool) -> some View {
-        Text(text)
-            .font(.system(size: size, weight: isReceipt ? .regular : .regular))
-            .foregroundStyle(color)
-            .fixedSize()
+    private func pill(_ token: ComputePopoverToken, title: String, help: String, visual: ComputeTokenProgressVisual, size: CGFloat, invalid: Bool = false, flashing: Bool) -> some View {
+        ComputeSentenceTokenPill(token: token, title: title, helpText: help, visual: visual, fontSize: size, isInvalid: invalid, isFlashing: flashing, viewModel: viewModel, l10n: l10n)
+    }
+
+    private func connectorText(_ text: String, size: CGFloat, color: Color) -> some View {
+        Text(text).font(.system(size: size, weight: .regular)).foregroundStyle(color).fixedSize()
     }
 
     private func tokenVisual(for step: ComputeSentenceStep, skipped: Bool) -> ComputeTokenProgressVisual {
         switch mode {
-        case .editable:
-            return .editable
-        case .receipt:
-            return .receipt
+        case .editable: return .editable
+        case .receipt: return .receipt
         case .progress(let activeStep):
-            if skipped && step == .drive {
-                return .skipped
-            }
-            if step.rawValue < activeStep.rawValue {
-                return .done
-            }
-            if step == activeStep {
-                let isWarn = (step == .drive && viewModel.driveConsentMachine.isInFlight)
-                return .active(isWarning: isWarn)
-            }
+            if skipped && step == .drive { return .skipped }
+            if step.rawValue < activeStep.rawValue { return .done }
+            if step == activeStep { return .active(isWarning: step == .drive && viewModel.driveConsentMachine.isInFlight) }
             return .pending
         }
     }
 
     private func formattedGPULabel(config: ComputeDraftConfig) -> String {
         let gpu = viewModel.activeAllocationAccelerator ?? config.accelerator
-        let vram: Int = if let measured = viewModel.activeMeasuredVRAMGB, measured > 0 {
-            Int(measured.rounded())
-        } else {
-            Int(gpu.nominalVRAMGB.rounded())
-        }
+        let vram = Int(((viewModel.activeMeasuredVRAMGB.flatMap { $0 > 0 ? $0 : nil }) ?? gpu.nominalVRAMGB).rounded())
         return "\(gpu.cliFlagValue) · \(vram) GB"
     }
 
     private func resolvedModelTokenVisual(isHotSwappableReceipt: Bool) -> ComputeTokenProgressVisual {
-        guard isHotSwappableReceipt else {
-            return tokenVisual(for: .model, skipped: false)
-        }
+        guard isHotSwappableReceipt else { return tokenVisual(for: .model, skipped: false) }
         switch viewModel.modelSwapMachine.state {
-        case .swapping, .canceling:
-            return .hotSwapping
-        case .succeeded:
-            return .hotSwapConfirmed
-        case .idle, .failed:
-            return .hotSwappable
+        case .swapping, .canceling: return .hotSwapping
+        case .succeeded: return .hotSwapConfirmed
+        case .idle, .failed: return .hotSwappable
         }
     }
 
     private func resolvedModelDisplayTitle(config: ComputeDraftConfig, isHotSwappableReceipt: Bool) -> String {
-        if isHotSwappableReceipt,
-           viewModel.modelSwapMachine.isBusy,
-           let target = viewModel.modelSwapMachine.activeTarget
-        {
-            return formattedModelLabel(config: target.applying(to: config))
+        if isHotSwappableReceipt, viewModel.modelSwapMachine.isBusy, let target = viewModel.modelSwapMachine.activeTarget {
+            return formattedModelLabel(config: target.applying(to: config), allowCachedEstimate: false)
         }
-        return formattedModelLabel(config: config)
+        return formattedModelLabel(config: config, allowCachedEstimate: true)
     }
 
-    private func formattedModelLabel(config: ComputeDraftConfig) -> String {
-        let name: String
-        if let custom = config.customModelRepoID, !custom.isEmpty {
-            name = viewModel.customModelEntry(repoID: custom, recipe: config.recipe)?.displayName
-                ?? ComputeCustomModelEntry.defaultDisplayName(for: custom)
+    private func formattedModelLabel(config: ComputeDraftConfig, allowCachedEstimate: Bool) -> String {
+        let name: String = if let custom = config.customModelRepoID, !custom.isEmpty {
+            viewModel.customModelEntry(repoID: custom, recipe: config.recipe)?.displayName ?? ComputeCustomModelEntry.defaultDisplayName(for: custom)
         } else if config.modelID == "nb-blank" {
-            name = l10n.computeBlankNotebookName
+            l10n.computeBlankNotebookName
         } else {
-            name = viewModel.modelSpec(for: config)?.displayName ?? config.modelID
+            viewModel.modelSpec(for: config)?.displayName ?? config.modelID
         }
-        if config.recipe == .llm {
-            let quantText: String
-            if config.quantization == .auto {
-                let estimate = ComputeVRAMEstimator.estimate(
-                    config: config,
-                    model: viewModel.modelSpec(for: config),
-                    actualMeasuredVRAMGB: viewModel.activeMeasuredVRAMGB
-                )
-                if let resolved = estimate.breakdown?.selectedQuantization {
-                    quantText = resolved.rawValue
-                } else {
-                    quantText = l10n.computePopQuantAuto
-                }
-            } else {
-                quantText = config.quantization.rawValue
-            }
-            return "\(name) · \(quantText)"
+        guard config.recipe == .llm else { return name }
+        let quantText: String
+        if config.quantization == .auto {
+            let estimate = (allowCachedEstimate ? precomputedEstimate : nil)
+                ?? ComputeVRAMEstimator.estimate(config: config, model: viewModel.modelSpec(for: config), actualMeasuredVRAMGB: viewModel.activeMeasuredVRAMGB)
+            quantText = estimate.breakdown?.selectedQuantization.rawValue ?? l10n.computePopQuantAuto
+        } else {
+            quantText = config.quantization.rawValue
         }
-        return name
+        return "\(name) · \(quantText)"
     }
 
     private func modelHelpText(config: ComputeDraftConfig) -> String {
-        if let custom = config.customModelRepoID, !custom.isEmpty {
-            return "\(custom) · \(l10n.computeHelpModel)"
-        }
+        if let custom = config.customModelRepoID, !custom.isEmpty { return "\(custom) · \(l10n.computeHelpModel)" }
         return l10n.computeHelpModel
     }
 
@@ -460,14 +260,12 @@ struct ComputeSentenceComposerView: View {
     }
 
     private func resolvedShutdownLabel(config: ComputeDraftConfig) -> String {
-        if !config.effectiveSaveBeforeShutdown {
-            return l10n.computeTokenStopDirect
-        }
+        guard config.effectiveSaveBeforeShutdown else { return l10n.computeTokenStopDirect }
         return config.recipe == .comfyui ? l10n.computeTokenSaveWorksAndStop : l10n.computeTokenSaveAndStop
     }
 }
 
-// MARK: - Interactive Sentence Token Pill
+// MARK: - Interactive Sentence Token Pill (P2: Isolated Popover Observation via ComputeTokenPopoverTrigger)
 
 private struct ComputeSentenceTokenPill: View {
     let token: ComputePopoverToken
@@ -484,271 +282,85 @@ private struct ComputeSentenceTokenPill: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var isHovered = false
-    @State private var isPopoverShown = false
-    @State private var isClickOpened = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
-
-    private var isActivePopover: Bool {
-        viewModel.stageUXMachine.popoverPhase.activeToken == token
-    }
-
     var body: some View {
         let isDark = colorScheme == .dark
+        let accent = theme.accent
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
 
-        GroupContent(
-            visual: visual,
-            title: title,
-            fontSize: fontSize,
-            isDark: isDark,
-            isInvalid: isInvalid,
-            isFlashing: isFlashing,
-            isHovered: isHovered || isActivePopover,
-            accent: theme.accent,
-            shape: shape,
-            helpText: helpText
-        ) {
-            HimalayaHaptics.tap()
-            isClickOpened = true
-            viewModel.sendUXEvent(.openPopover(token))
-        }
-        .onHover { hovering in
-            isHovered = hovering
-            if isActivePopover {
-                if hovering {
-                    viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(token))
-                } else if !isClickOpened {
-                    viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
-                }
-            }
-        }
-        .popover(isPresented: $isPopoverShown, arrowEdge: .bottom) {
-            ComputeTokenPopoverRouter(
-                token: token,
-                viewModel: viewModel,
-                l10n: l10n
-            )
-            .onHover { hovering in
-                if hovering {
-                    viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(token))
-                } else if !isClickOpened {
-                    viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
-                }
-            }
-        }
-        .onChange(of: isActivePopover) { _, active in
-            if active {
-                isClickOpened = true
-            }
-            if isPopoverShown != active {
-                isPopoverShown = active
-            }
-        }
-        .onChange(of: isPopoverShown) { _, shown in
-            if !shown {
-                isClickOpened = false
-                if isActivePopover {
-                    viewModel.sendUXEvent(.closePopover)
-                }
-            }
+        ComputeTokenPopoverTrigger(token: token, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { isHovered, isActive, open in
+            pillContent(isDark: isDark, accent: accent, shape: shape, isHovered: isHovered || isActive, onTap: open)
         }
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: visual)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isFlashing)
     }
 
     @ViewBuilder
-    private func GroupContent(
-        visual: ComputeTokenProgressVisual,
-        title: String,
-        fontSize: CGFloat,
-        isDark: Bool,
-        isInvalid: Bool,
-        isFlashing: Bool,
-        isHovered: Bool,
-        accent: Color,
-        shape: RoundedRectangle,
-        helpText: String,
-        onTap: @escaping () -> Void
-    ) -> some View {
+    private func pillContent(isDark: Bool, accent: Color, shape: RoundedRectangle, isHovered: Bool, onTap: @escaping () -> Void) -> some View {
         switch visual {
         case .editable:
-            let baseAlpha = isDark ? 0.14 : 0.10
-            let hoverAlpha = isDark ? 0.20 : 0.16
-            let fgColor = isInvalid ? HimalayaColor.statusRed(isDark) : accent
-            let bgColor = isInvalid
+            let fg = isInvalid ? HimalayaColor.statusRed(isDark) : accent
+            let bg = isInvalid
                 ? HimalayaColor.statusRed(isDark).opacity(0.12)
-                : accent.opacity(isFlashing ? 0.24 : (isHovered ? hoverAlpha : baseAlpha))
-
-            Button(action: onTap) {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(fgColor)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    HimalayaIcon("chevron.down", size: 9)
-                        .foregroundStyle(fgColor.opacity(isHovered ? 0.90 : 0.42))
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 6)
-                .frame(height: 30)
-                .background(bgColor, in: shape)
-                .overlay(
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HimalayaPressButtonStyle())
-            .focusEffectDisabled()
-            .focused($isFocused)
-            .onChange(of: isFocused) { _, focused in
-                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-            }
-            .help(helpText)
-            .accessibilityLabel("\(title), \(helpText)")
-
-        case .receipt:
-            Text(title)
-                .font(.system(size: fontSize, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 2)
+                : accent.opacity(isFlashing ? 0.24 : (isHovered ? (isDark ? 0.20 : 0.16) : (isDark ? 0.14 : 0.10)))
+            interactiveButton(icon: "chevron.down", iconSize: 9, iconOpacity: isHovered ? 0.90 : 0.42, fg: fg, bg: bg, border: nil, height: 30, hPad: 6, shape: shape, onTap: onTap)
 
         case .hotSwappable:
-            let baseAlpha = isDark ? 0.13 : 0.09
-            let hoverAlpha = isDark ? 0.20 : 0.15
-            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            let bg = accent.opacity(isHovered ? (isDark ? 0.20 : 0.15) : (isDark ? 0.13 : 0.09))
+            interactiveButton(icon: "arrow.triangle.2.circlepath", iconSize: 10, iconOpacity: isHovered ? 0.95 : 0.68, fg: accent, bg: bg, border: accent.opacity(isHovered ? 0.34 : 0.22), height: 26, hPad: 7, shape: shape, onTap: onTap)
 
-            Button(action: onTap) {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    HimalayaIcon("arrow.triangle.2.circlepath", size: 10)
-                        .foregroundStyle(accent.opacity(isHovered ? 0.95 : 0.68))
-                        .accessibilityHidden(true)
-                }
-                .padding(.horizontal, 7)
-                .frame(height: 26)
-                .background(accent.opacity(isHovered ? hoverAlpha : baseAlpha), in: pillShape)
-                .overlay(
-                    pillShape.strokeBorder(accent.opacity(isHovered ? 0.34 : 0.22), lineWidth: 1)
-                )
-                .overlay(
-                    HimalayaFocusRing(shape: pillShape, isVisible: isKeyboardFocused)
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HimalayaPressButtonStyle())
-            .focusEffectDisabled()
-            .focused($isFocused)
-            .onChange(of: isFocused) { _, focused in
-                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-            }
-            .help(helpText)
-            .accessibilityLabel("\(title), \(helpText)")
+        case .receipt:
+            Text(title).font(.system(size: fontSize, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1).truncationMode(.middle).padding(.horizontal, 2)
 
-        case .hotSwapping:
-            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-            HStack(spacing: 5) {
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: true,
-                    isConfirmed: false,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark),
-                    spinnerTint: accent
-                )
-                Text(title)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+        case .hotSwapping, .hotSwapConfirmed:
+            let isConfirmed = (visual == .hotSwapConfirmed)
+            let tint = isConfirmed ? HimalayaColor.statusGreen(isDark) : accent
+            HStack(spacing: isConfirmed ? 4 : 5) {
+                LeadingIndicatorSlot(idleContent: .none, isLoading: !isConfirmed, isConfirmed: isConfirmed, checkmarkSize: 11, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: accent)
+                Text(title).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(tint).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 7)
-            .frame(height: 26)
-            .background(accent.opacity(isDark ? 0.14 : 0.10), in: pillShape)
-            .overlay(
-                pillShape.strokeBorder(accent.opacity(0.24), lineWidth: 1)
-            )
-            .help(helpText)
-
-        case .hotSwapConfirmed:
-            let green = HimalayaColor.statusGreen(isDark)
-            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-            HStack(spacing: 4) {
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: false,
-                    isConfirmed: true,
-                    checkmarkSize: 11,
-                    checkmarkColor: green
-                )
-                Text(title)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(green)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .padding(.horizontal, 7)
-            .frame(height: 26)
-            .background(green.opacity(isDark ? 0.14 : 0.10), in: pillShape)
-            .overlay(
-                pillShape.strokeBorder(green.opacity(0.28), lineWidth: 1)
-            )
+            .padding(.horizontal, 7).frame(height: 26)
+            .background(tint.opacity(isDark ? 0.14 : 0.10), in: shape)
+            .overlay(shape.strokeBorder(tint.opacity(isConfirmed ? 0.28 : 0.24), lineWidth: 1))
             .help(helpText)
 
         case .pending, .skipped:
-            Text(title)
-                .font(.system(size: fontSize, weight: .semibold))
+            Text(title).font(.system(size: fontSize, weight: .semibold))
                 .foregroundStyle(visual == .skipped ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 3)
-                .frame(height: 28)
+                .lineLimit(1).truncationMode(.middle).padding(.horizontal, 3).frame(height: 28)
 
         case .done:
             HStack(spacing: 4) {
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: false,
-                    isConfirmed: true,
-                    checkmarkSize: 11,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark)
-                )
-                Text(title)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                LeadingIndicatorSlot(idleContent: .none, isLoading: false, isConfirmed: true, checkmarkSize: 11, checkmarkColor: HimalayaColor.statusGreen(isDark))
+                Text(title).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 3)
-            .frame(height: 28)
+            .padding(.horizontal, 3).frame(height: 28)
 
         case .active(let isWarning):
             let activeColor = isWarning ? HimalayaColor.statusAmber(isDark) : accent
-            let bgAlpha = isDark ? 0.14 : 0.10
             HStack(spacing: 4) {
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: true,
-                    isConfirmed: false,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark),
-                    spinnerTint: activeColor
-                )
-                Text(title)
-                    .font(.system(size: fontSize, weight: .semibold))
-                    .foregroundStyle(activeColor)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: activeColor)
+                Text(title).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(activeColor).lineLimit(1).truncationMode(.middle)
             }
-            .padding(.horizontal, 5)
-            .frame(height: 28)
-            .background(activeColor.opacity(bgAlpha), in: shape)
+            .padding(.horizontal, 5).frame(height: 28)
+            .background(activeColor.opacity(isDark ? 0.14 : 0.10), in: shape)
         }
+    }
+
+    private func interactiveButton(icon: String, iconSize: CGFloat, iconOpacity: Double, fg: Color, bg: Color, border: Color?, height: CGFloat, hPad: CGFloat, shape: RoundedRectangle, onTap: @escaping () -> Void) -> some View {
+        Button(action: onTap) {
+            HStack(spacing: 4) {
+                Text(title).font(.system(size: fontSize, weight: .semibold)).foregroundStyle(fg).lineLimit(1).truncationMode(.middle)
+                HimalayaIcon(icon, size: iconSize).foregroundStyle(fg.opacity(iconOpacity)).accessibilityHidden(true)
+            }
+            .padding(.horizontal, hPad).frame(height: height)
+            .background(bg, in: shape)
+            .overlay(shape.strokeBorder(border ?? .clear, lineWidth: border == nil ? 0 : 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .himalayaKeyboardFocusRing(shape: shape)
+        .help(helpText)
+        .accessibilityLabel("\(title), \(helpText)")
     }
 }

@@ -450,7 +450,7 @@ struct CodingAgentBindingTests {
             overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
             autoStartTasks: false
         )
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
 
         // 1. Seed a stale leftover Claude Code binding from a prior crashed session
         let staleDesc = makeDescriptor(endpointID: "m-s-crashed-old", port: 8000, alias: "himalaya-old")
@@ -545,7 +545,7 @@ struct CodingAgentBindingTests {
             overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
             autoStartTasks: false
         )
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
         let vm = ComputeViewModel(
             proxyHub: proxyHub,
             backend: backend,
@@ -594,7 +594,7 @@ struct CodingAgentBindingTests {
             overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
             autoStartTasks: false
         )
-        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
         await backend.setShouldFailTunnelOpen(true)
         let vm = ComputeViewModel(
             proxyHub: proxyHub,
@@ -772,7 +772,7 @@ struct CodingAgentBindingTests {
                 overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
                 autoStartTasks: false
             )
-            let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+            let backend = MockComputeBackendService(simulatedDelayMs: 1)
             let vm = ComputeViewModel(
                 proxyHub: proxyHub,
                 backend: backend,
@@ -821,7 +821,7 @@ struct CodingAgentBindingTests {
                 overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
                 autoStartTasks: false
             )
-            let backend = PreviewComputeBackendService(sessions: [extSession], simulatedDelayMs: 1)
+            let backend = MockComputeBackendService(sessions: [extSession], simulatedDelayMs: 1)
             let vm = ComputeViewModel(
                 proxyHub: proxyHub,
                 backend: backend,
