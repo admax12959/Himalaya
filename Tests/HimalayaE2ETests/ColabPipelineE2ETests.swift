@@ -1308,7 +1308,8 @@ struct ColabPipelineE2ETests {
             baseEnvironmentProvider: { baseEnv },
             customColabPath: fakeColab.path,
             sshExecutableURL: fakeSSH,
-            tunnelStartupGracePeriod: .milliseconds(600)
+            // 1s (reported as seconds == 1): slack for a loaded CI host so the fake ssh exit-255 is observed before the grace window ends.
+            tunnelStartupGracePeriod: .milliseconds(1000)
         )
         let acct = try #require(try await service.adoptActiveKeyringAccount())
 

@@ -57,6 +57,9 @@ public struct HimalayaSheetChrome<
     public let closeHelpText: String
     public let isCloseDisabled: Bool
     public let showsStatusStrip: Bool
+    /// `false` hides the trailing Cancel button for pages whose footer already offers an explicit exit (Done / Back);
+    /// the header close button (and its `.cancelAction` shortcut) always remains.
+    public let showsCancelButton: Bool
     public let onClose: () -> Void
 
     private let subheader: Subheader
@@ -74,6 +77,7 @@ public struct HimalayaSheetChrome<
         closeHelpText: String? = nil,
         isCloseDisabled: Bool = false,
         showsStatusStrip: Bool = true,
+        showsCancelButton: Bool = true,
         onClose: @escaping () -> Void,
         @ViewBuilder subheader: () -> Subheader,
         @ViewBuilder statusStrip: () -> StatusStrip,
@@ -89,6 +93,7 @@ public struct HimalayaSheetChrome<
         self.closeHelpText = closeHelpText ?? cancelTitle
         self.isCloseDisabled = isCloseDisabled
         self.showsStatusStrip = showsStatusStrip
+        self.showsCancelButton = showsCancelButton
         self.onClose = onClose
         self.subheader = subheader()
         self.statusStrip = statusStrip()
@@ -187,12 +192,14 @@ public struct HimalayaSheetChrome<
 
                 Spacer(minLength: 12)
 
-                HimalayaSecondaryButton(
-                    cancelTitle,
-                    isDisabled: isCloseDisabled,
-                    action: handleClose
-                )
-                .keyboardShortcut(.cancelAction)
+                if showsCancelButton {
+                    HimalayaSecondaryButton(
+                        cancelTitle,
+                        isDisabled: isCloseDisabled,
+                        action: handleClose
+                    )
+                    .keyboardShortcut(.cancelAction)
+                }
 
                 if PrimaryFooter.self != EmptyView.self {
                     primaryFooter

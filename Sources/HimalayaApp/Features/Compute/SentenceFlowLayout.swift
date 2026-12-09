@@ -167,9 +167,14 @@ struct ComputeSentenceComposerView: View {
             connectorText(l10n.computeSentenceViaPortSuffix, size: fontSize, color: connectorColor)
 
             if !isReceipt {
-                connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor)
-                pill(.idleTimeout, title: l10n.computeTokenIdleMinutes(config.idleShutdownMinutes), help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
-                connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor)
+                if config.idleShutdownMinutes <= 0 {
+                    pill(.idleTimeout, title: l10n.computeTokenIdleNever, help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                    connectorText(l10n.computeSentenceIdleNeverMid, size: fontSize, color: connectorColor)
+                } else {
+                    connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor)
+                    pill(.idleTimeout, title: l10n.computeTokenIdleMinutes(config.idleShutdownMinutes), help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                    connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor)
+                }
 
                 if config.mountDrive {
                     pill(.shutdownAction, title: shutdownLabel, help: l10n.computeHelpShutdown, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)

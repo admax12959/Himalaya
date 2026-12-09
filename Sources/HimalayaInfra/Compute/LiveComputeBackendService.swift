@@ -25,8 +25,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let toolchainResolver: ColabToolchainResolver
     private let proxyProber: ProxyProber
     private let baseEnvironmentProvider: @Sendable () -> [String: String]
-    private let customColabPath: String?
-    private let customCloudflaredPath: String?
+    private let customColabPathBox: OSAllocatedUnfairLock<String?>
     private let checkTimeout: Duration
     private let toolchainCacheTTL: Duration
     private let logCenter: AppLogCenter?
@@ -48,7 +47,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser,
         baseEnvironmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         customColabPath: String? = nil,
-        customCloudflaredPath: String? = nil,
+        customCloudflaredPath _: String? = nil,
         sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
         sshKeygenExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
         checkTimeout: Duration = .seconds(10),
@@ -65,15 +64,15 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.toolchainResolver = toolchainResolver
         self.hfCatalogClient = hfCatalogClient
         self.baseEnvironmentProvider = baseEnvironmentProvider
-        self.customColabPath = customColabPath
-        self.customCloudflaredPath = customCloudflaredPath
+        let colabPathBox = OSAllocatedUnfairLock<String?>(initialState: Self.normalizedCustomPath(customColabPath))
+        self.customColabPathBox = colabPathBox
         self.checkTimeout = checkTimeout
         self.toolchainCacheTTL = max(.zero, toolchainCacheTTL)
         self.proxyProber = proxyProber ?? { await ProxyHealthProbe.probe(config: $0, timeoutMs: 2_500) }
         let store = secretStore ?? ComputeSecretStore(paths: appSupportPaths)
         self.secretStore = store
         let toolchainProvider: @Sendable () async -> ColabToolchainSnapshot = {
-            await toolchainResolver.resolve(customColabPath: customColabPath, customCloudflaredPath: customCloudflaredPath, environment: baseEnvironmentProvider())
+            await toolchainResolver.resolve(customColabPath: colabPathBox.withLock { $0 }, environment: baseEnvironmentProvider())
         }
         let coord = slotCoordinator ?? ColabSlotCoordinator(
             paths: appSupportPaths, proxyConfigProvider: proxyConfigProvider, toolchainProvider: toolchainProvider,
@@ -186,9 +185,10 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
 
     public func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport {
         triggerStartupHistoryScrubIfNeeded()
+        healStaleCustomColabPath()
         let proxyConfig = proxyConfigProvider()
         let needPySocks = requiresPySocks || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy)
-        let sig = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(customColabPath ?? "")|\(customCloudflaredPath ?? "")"
+        let sig = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(customColabPathBox.withLock { $0 } ?? "")"
         if !forceRefresh, toolchainCacheTTL > .zero {
             let now = ContinuousClock.now
             if let hit = toolchainCacheLock.withLock({ st -> ComputeToolchainReport? in
@@ -204,16 +204,27 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             if let v = snapshot.colabCLIVersion { return v }
             return snapshot.colabExecutableURL != nil ? await cliRunner.probeColabVersion() : nil
         }()
-        async let krProbe: Bool = {
-            guard snapshot.cliPythonURL != nil, let st = try? await slotCoordinator.inspectKeyringStatus() else { return false }
-            return !st.legacyTokenFilePresent && !st.hasPendingBackup
+        async let krProbe: (available: Bool, timedOut: Bool) = {
+            guard snapshot.cliPythonURL != nil else { return (false, false) }
+            switch await slotCoordinator.probeKeyringStatus() {
+            case .status(let st): return (!st.legacyTokenFilePresent && !st.hasPendingBackup, false)
+            case .timedOut: return (false, true)
+            case .unavailable: return (false, false)
+            }
         }()
-        let (sshStatus, version, keyringOK) = await (sshProbe, verProbe, krProbe)
+        let (sshStatus, version, keyring) = await (sshProbe, verProbe, krProbe)
         if needPySocks && !snapshot.pySocksAvailable { logWarning("PySocks unavailable while SOCKS5-only routing is active") }
+        if keyring.timedOut { logWarning("Keyring probe timed out (a macOS Keychain access prompt may be waiting)") }
+        let compatibility = ColabToolchainCompatibility.evaluate(
+            hasExecutable: snapshot.colabExecutableURL != nil, hasPython: snapshot.cliPythonURL != nil, version: version,
+            missingSymbols: snapshot.missingSymbols, hasPySocks: snapshot.pySocksAvailable, requiresPySocks: needPySocks
+        )
         let report = ComputeToolchainReport(
             colabExecutablePath: snapshot.colabExecutableURL?.path, cliPythonPath: snapshot.cliPythonURL?.path,
             colabVersion: version, hasPySocks: snapshot.pySocksAvailable,
-            cloudflaredPath: snapshot.cloudflaredURL?.path, sshKeyStatus: sshStatus, isKeyringAvailable: keyringOK
+            cloudflaredPath: nil, sshKeyStatus: sshStatus, isKeyringAvailable: keyring.available,
+            missingBridgeSymbols: snapshot.missingSymbols, installSource: snapshot.installSource, isKeyringTimedOut: keyring.timedOut,
+            uvExecutablePath: snapshot.uvExecutableURL?.path, uvVersion: snapshot.uvVersion, compatibility: compatibility
         )
         toolchainCacheLock.withLock { st in
             st = (toolchainCacheTTL > .zero && Self.isHealthyForCacheReuse(report, requiresPySocks: needPySocks))
@@ -241,6 +252,38 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             group.cancelAll()
             return first
         }
+    }
+
+    // MARK: - Toolchain Lifecycle
+
+    public func invalidateToolchainCache() async {
+        toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
+        await toolchainResolver.invalidateCache()
+    }
+
+    /// Takes effect immediately: the next resolve (including slot/runner providers) sees the new path.
+    public func updateCustomColabPath(_ path: String?) async {
+        customColabPathBox.withLock { $0 = Self.normalizedCustomPath(path) }
+        await invalidateToolchainCache()
+    }
+
+    public func purgeAllAccountsAndKeychain() async throws {
+        try await slotCoordinator.purgeAllAccountsAndKeychain()
+        await invalidateToolchainCache()
+    }
+
+    /// Drains the resident assign worker and local subprocesses, then drops cached toolchain state so nothing keeps
+    /// executing (or trusting) the interpreter that is about to be replaced.
+    public func prepareToolchainMutation() async {
+        await shutdownLocalSubprocessesOnly()
+        await slotCoordinator.invalidateActiveSlotVerification()
+        await invalidateToolchainCache()
+    }
+
+    /// The effective user-chosen CLI path (after any stale-path self-heal) so the App can persist/clear it in sync.
+    public func currentCustomColabPath() async -> String? {
+        healStaleCustomColabPath()
+        return customColabPathBox.withLock { $0 }
     }
 
     public func shutdownLocalSubprocessesOnly() async {
@@ -298,10 +341,21 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     private func checkCLIToolchain(requiresPySocks: Bool) async -> ComputeCheckStatus {
+        healStaleCustomColabPath()
+        await invalidateToolchainCache()
         let snapshot = await resolveToolchainSnapshot()
-        guard snapshot.isColabReady else { return .failed(.unavailable) }
         let config = proxyConfigProvider()
-        return (requiresPySocks || (config.usesExternalProxy && !config.supportsHTTPProxy)) && !snapshot.pySocksAvailable ? .failed(.missingPySocks) : .passed
+        let needPySocks = requiresPySocks || (config.usesExternalProxy && !config.supportsHTTPProxy)
+        let version: String? = if let v = snapshot.colabCLIVersion { v } else if snapshot.colabExecutableURL != nil { await cliRunner.probeColabVersion() } else { nil }
+        switch ColabToolchainCompatibility.evaluate(
+            hasExecutable: snapshot.colabExecutableURL != nil, hasPython: snapshot.cliPythonURL != nil, version: version,
+            missingSymbols: snapshot.missingSymbols, hasPySocks: snapshot.pySocksAvailable, requiresPySocks: needPySocks
+        ) {
+        case .notInstalled, .brokenPython: return .failed(.unavailable)
+        case .incompatible: return .failed(.invalid)
+        case .missingPySocks: return .failed(.missingPySocks)
+        case .compatible, .compatibleUnverified, .updateAvailable: return .passed
+        }
     }
 
     private func checkKeyring() async -> ComputeCheckStatus {
@@ -332,7 +386,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
 
     private static func isHealthyForCacheReuse(_ r: ComputeToolchainReport, requiresPySocks: Bool) -> Bool {
         guard let c = r.colabExecutablePath, let p = r.cliPythonPath, r.isKeyringAvailable,
-              r.sshKeyStatus == .ed25519Ready || r.sshKeyStatus == .ecdsaReady, !requiresPySocks || r.hasPySocks,
+              r.isColabCLIReady, r.sshKeyStatus == .ed25519Ready || r.sshKeyStatus == .ecdsaReady, !requiresPySocks || r.hasPySocks,
               FileManager.default.isExecutableFile(atPath: c), FileManager.default.isExecutableFile(atPath: p) else { return false }
         return true
     }
@@ -362,7 +416,25 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     private func resolveToolchainSnapshot() async -> ColabToolchainSnapshot {
-        await toolchainResolver.resolve(customColabPath: customColabPath, customCloudflaredPath: customCloudflaredPath, environment: baseEnvironmentProvider())
+        await toolchainResolver.resolve(customColabPath: customColabPathBox.withLock { $0 }, environment: baseEnvironmentProvider())
+    }
+
+    /// A custom path whose file vanished (deleted/moved) would otherwise pin the resolver to "not installed" forever,
+    /// even after a reinstall into the standard location; clear it so normal discovery resumes.
+    private func healStaleCustomColabPath() {
+        guard let path = customColabPathBox.withLock({ $0 }) else { return }
+        let expanded = (path as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        let usable = FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir) && !isDir.boolValue && FileManager.default.isExecutableFile(atPath: expanded)
+        guard !usable else { return }
+        customColabPathBox.withLock { if $0 == path { $0 = nil } }
+        toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
+        logWarning("Cleared stale custom colab path (file is no longer executable)")
+    }
+
+    private static func normalizedCustomPath(_ raw: String?) -> String? {
+        guard let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }
+        return t
     }
 
     private func mapSecretErrors<T>(defaultCode: String, _ body: () async throws -> T) async throws -> T {

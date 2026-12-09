@@ -162,7 +162,7 @@ def main():
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--timeout", type=float, default=10.0)
     p.add_argument("--known", action="append", default=[])
-    p.add_argument("action", choices=["status", "begin-add", "commit-add", "rollback-add", "switch-slot", "delete-slot"])
+    p.add_argument("action", choices=["status", "begin-add", "commit-add", "rollback-add", "switch-slot", "delete-slot", "purge-all-slots"])
     p.add_argument("account_id", nargs="?")
     try: args = p.parse_args(sys.argv[1:])
     except SystemExit: _emit({"ok": False, "error_code": "invalid_arguments", "error_type": "ArgumentError"}, 2)
@@ -232,6 +232,13 @@ def main():
                     _emit({"ok": False, "error_code": "cannot_delete_active_slot", "error_type": "PermissionError"}, 2)
             if not _del_ver(keyring, t, SLOT_SERVICE, args.account_id): _emit({"ok": False, "error_code": "slot_delete_failed", "error_type": "RuntimeError"}, 1)
             _emit({"ok": True, "account_id": args.account_id}, 0)
+        if args.action == "purge-all-slots":
+            # L2 uninstall: unconditionally clears every known slot, the active token and any pending backup (no active-slot guard).
+            targets = [(SLOT_SERVICE, kid) for kid in dict.fromkeys(k for k in args.known if k)]
+            targets += [(ACTIVE_SERVICE, ACTIVE_USERNAME), (SLOT_SERVICE, PENDING_BACKUP_USERNAME)]
+            failed = [1 for s, u in targets if not _del_ver(keyring, t, s, u)]
+            if failed: _emit({"ok": False, "error_code": "purge_failed", "error_type": "RuntimeError"}, 1)
+            _emit({"ok": True, "purged_slots": len(targets) - 2}, 0)
     except TimeoutError: _emit({"ok": False, "error_code": "keyring_timeout", "error_type": "TimeoutError", "http_status": None}, 1)
     except Exception as exc:
         ec = "keyring_write_verification_failed" if (isinstance(exc, RuntimeError) and exc.args and exc.args[0] == "keyring_write_verification_failed") else "keyring_error"

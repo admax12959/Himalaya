@@ -1,8 +1,6 @@
-import AppKit
 import Darwin
 public import Foundation
 public import HimalayaCore
-import UniformTypeIdentifiers
 
 /// Discovered local Antigravity CLI (`agy`) binary metadata.
 public struct DiscoveredAgyCLI: Codable, Sendable, Equatable, Hashable {
@@ -372,13 +370,10 @@ public struct AgyCLISessionStopper: Sendable {
 /// Builds topology-aware `agy` CLI launch plans and opens an interactive macOS terminal session
 /// via a self-cleaning `0700` `.command` script (zero AppleScript Automation prompts).
 public enum AgyCLILauncher {
-    public typealias TerminalAppResolver = @Sendable (AgyTerminalPreference) -> URL?
+    public typealias TerminalAppResolver = TerminalScriptLauncher.TerminalAppResolver
     public typealias FileStatusChecker = @Sendable (String) -> (exists: Bool, isDirectory: Bool, isExecutable: Bool)
 
-    public static let defaultTerminalAppURL = URL(
-        fileURLWithPath: "/System/Applications/Utilities/Terminal.app",
-        isDirectory: true
-    )
+    public static let defaultTerminalAppURL = TerminalScriptLauncher.defaultTerminalAppURL
 
     public static let defaultFileStatusChecker: FileStatusChecker = { path in
         let fm = FileManager.default
@@ -388,13 +383,9 @@ public enum AgyCLILauncher {
         return (exists: exists, isDirectory: isDir.boolValue, isExecutable: executable)
     }
 
-    public static let defaultTerminalAppResolver: TerminalAppResolver = { preference in
-        resolveTerminalAppURL(for: preference)
-    }
+    public static let defaultTerminalAppResolver: TerminalAppResolver = TerminalScriptLauncher.defaultTerminalAppResolver
 
-    /// Resolves the macOS `.app` bundle URL for `preference` strictly read-only.
-    /// For `.systemDefault`, resolves the LaunchServices default handler for `.command` scripts first,
-    /// falling back to `Terminal.app`; `.terminal` stays pinned strictly to `com.apple.Terminal`.
+    /// Resolves the macOS `.app` bundle URL for `preference` strictly read-only (see `TerminalScriptLauncher`).
     public static func resolveTerminalAppURL(
         for preference: AgyTerminalPreference,
         bundleURLProvider: (@Sendable (String) -> URL?)? = nil,
@@ -403,69 +394,12 @@ public enum AgyCLILauncher {
             FileManager.default.fileExists(atPath: path)
         }
     ) -> URL? {
-        let resolveBundleURL: @Sendable (String) -> URL? = bundleURLProvider ?? { bundleID in
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        }
-
-        if preference == .systemDefault {
-            let resolveDefaultCommandHandler: @Sendable () -> URL? = defaultCommandHandlerProvider ?? {
-                if let contentType = UTType(filenameExtension: "command"),
-                   let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: contentType)
-                {
-                    return handlerURL
-                }
-                let probeURL = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("himalaya-launch-probe.command", isDirectory: false)
-                return NSWorkspace.shared.urlForApplication(toOpen: probeURL)
-            }
-            if let defaultURL = resolveDefaultCommandHandler(), fileExists(defaultURL.path) {
-                return defaultURL.standardizedFileURL
-            }
-        }
-
-        let candidates: (bundleIDs: [String], fallbackPaths: [String])
-        switch preference {
-        case .systemDefault, .terminal:
-            candidates = (
-                bundleIDs: ["com.apple.Terminal"],
-                fallbackPaths: [defaultTerminalAppURL.path]
-            )
-        case .iTerm2:
-            candidates = (
-                bundleIDs: ["com.googlecode.iterm2"],
-                fallbackPaths: ["/Applications/iTerm.app"]
-            )
-        case .ghostty:
-            candidates = (
-                bundleIDs: ["com.mitchellh.ghostty"],
-                fallbackPaths: ["/Applications/Ghostty.app"]
-            )
-        case .warp:
-            candidates = (
-                bundleIDs: ["dev.warp.Warp-Stable", "dev.warp.Warp"],
-                fallbackPaths: ["/Applications/Warp.app"]
-            )
-        case .kitty:
-            candidates = (
-                bundleIDs: ["net.kovidgoyal.kitty"],
-                fallbackPaths: ["/Applications/kitty.app"]
-            )
-        case .alacritty:
-            candidates = (
-                bundleIDs: ["org.alacritty", "io.alacritty"],
-                fallbackPaths: ["/Applications/Alacritty.app"]
-            )
-        }
-
-        for bundleID in candidates.bundleIDs {
-            if let url = resolveBundleURL(bundleID), fileExists(url.path) {
-                return url.standardizedFileURL
-            }
-        }
-        for path in candidates.fallbackPaths where fileExists(path) {
-            return URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
-        }
-        return nil
+        TerminalScriptLauncher.resolveTerminalAppURL(
+            for: preference,
+            bundleURLProvider: bundleURLProvider,
+            defaultCommandHandlerProvider: defaultCommandHandlerProvider,
+            fileExists: fileExists
+        )
     }
 
     /// Resolves the effective `agy` executable path: validated `config.launchOverrides.customAgyPath`
@@ -720,23 +654,11 @@ public enum AgyCLILauncher {
         for plan: AgyCLILaunchPlan,
         in directory: URL? = nil
     ) throws -> URL {
-        let fm = FileManager.default
-        let baseDir = directory ?? fm.temporaryDirectory.appendingPathComponent("himalaya-agy-launch", isDirectory: true)
+        let baseDir = directory ?? FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-agy-launch", isDirectory: true)
         do {
-            try AtomicFileStore.rejectIfSymlink(at: baseDir)
-            try fm.createDirectory(
-                at: baseDir,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
-            )
-            try AtomicFileStore.rejectIfSymlink(at: baseDir)
-            try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: baseDir.path)
-            let scriptURL = baseDir.appendingPathComponent("agy-login-\(UUID().uuidString).command", isDirectory: false)
-            let data = Data(plan.terminalScriptContents.utf8)
-            try AtomicFileStore.writeAtomically(data, to: scriptURL, permissions: 0o700)
-            return scriptURL
+            return try TerminalScriptLauncher.writeCommandScript(contents: plan.terminalScriptContents, filePrefix: "agy-login", in: baseDir)
         } catch {
-            throw AgyCLILaunchError.scriptWriteFailed(error.localizedDescription)
+            throw mapLaunchError(error)
         }
     }
 
@@ -751,45 +673,29 @@ public enum AgyCLILauncher {
         terminalAppResolver: TerminalAppResolver? = nil,
         terminalOpener: (@MainActor (URL) async throws -> Void)? = nil
     ) async throws -> URL {
-        let scriptURL = try await Task.detached(priority: .userInitiated) {
-            try writeEphemeralCommandScript(for: plan, in: scriptDirectory)
-        }.value
-        if let terminalOpener {
-            do {
-                try await terminalOpener(scriptURL)
-                return scriptURL
-            } catch {
-                try? FileManager.default.removeItem(at: scriptURL)
-                throw error
-            }
-        }
-
-        let resolver = terminalAppResolver ?? defaultTerminalAppResolver
-        let resolvedTerminalURL: URL
-        if let explicit = terminalAppURL, FileManager.default.fileExists(atPath: explicit.path) {
-            resolvedTerminalURL = explicit
-        } else if let resolved = resolver(plan.terminalPreference) {
-            resolvedTerminalURL = resolved
-        } else {
-            try? FileManager.default.removeItem(at: scriptURL)
-            if plan.terminalPreference == .systemDefault || plan.terminalPreference == .terminal {
-                throw AgyCLILaunchError.terminalAppNotFound
-            }
-            throw AgyCLILaunchError.preferredTerminalNotFound(plan.terminalPreference)
-        }
-
         do {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            _ = try await NSWorkspace.shared.open(
-                [scriptURL],
-                withApplicationAt: resolvedTerminalURL,
-                configuration: configuration
+            return try await TerminalScriptLauncher.open(
+                contents: plan.terminalScriptContents,
+                filePrefix: "agy-login",
+                scriptDirectory: scriptDirectory ?? FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-agy-launch", isDirectory: true),
+                terminalPreference: plan.terminalPreference,
+                terminalAppURL: terminalAppURL,
+                terminalAppResolver: terminalAppResolver,
+                terminalOpener: terminalOpener
             )
-            return scriptURL
         } catch {
-            try? FileManager.default.removeItem(at: scriptURL)
-            throw AgyCLILaunchError.launchFailed(error.localizedDescription)
+            throw mapLaunchError(error)
+        }
+    }
+
+    /// Maps generic terminal-launch failures onto the stable `AgyCLILaunchError` surface (other errors pass through).
+    private static func mapLaunchError(_ error: any Error) -> any Error {
+        guard let launchError = error as? TerminalScriptLaunchError else { return error }
+        switch launchError {
+        case .terminalAppNotFound: return AgyCLILaunchError.terminalAppNotFound
+        case .preferredTerminalNotFound(let preference): return AgyCLILaunchError.preferredTerminalNotFound(preference)
+        case .scriptWriteFailed(let detail): return AgyCLILaunchError.scriptWriteFailed(detail)
+        case .launchFailed(let detail): return AgyCLILaunchError.launchFailed(detail)
         }
     }
 

@@ -5422,7 +5422,7 @@ public struct L10n: Sendable, Equatable {
         )
     }
     public var computeBlockOffline: String { t(en: "Network or proxy unavailable", zhHans: "网络或代理不可用", zhHant: "網路或代理無法使用", ja: "ネットワークまたはプロキシが利用不可", de: "Netzwerk oder Proxy nicht erreichbar") }
-    public var computeBlockPySocks: String { t(en: "SOCKS5 mode needs PySocks in the CLI Python environment", zhHans: "当前仅 SOCKS5 代理需要为命令行环境安装 PySocks 依赖", zhHant: "目前僅 SOCKS5 代理需要安裝 PySocks 依賴", ja: "SOCKS5 専用モードには PySocks が必要です", de: "SOCKS5-Modus erfordert PySocks in der CLI-Umgebung") }
+    public var computeBlockPySocks: String { t(en: "Colab tools need a quick repair to use your SOCKS5 proxy", zhHans: "Colab 工具需要修复一下才能通过 SOCKS5 代理使用", zhHant: "Colab 工具需要修復一下才能透過 SOCKS5 代理使用", ja: "SOCKS5 プロキシを使うには Colab ツールの修復が必要です", de: "Die Colab-Tools brauchen eine kurze Reparatur für Ihren SOCKS5-Proxy") }
     public var computeBlockCLIMissing: String { t(en: "Colab command-line tool not found", zhHans: "未检测到 Colab 命令行工具", zhHant: "未偵測到 Colab 命令列工具", ja: "Colab コマンドラインツールが見つかりません", de: "Colab-Befehlszeilentool nicht gefunden") }
     public var computeBlockKeyringLocked: String { t(en: "System Keychain is locked", zhHans: "系统钥匙串已锁定，请先解锁", zhHant: "系統鑰匙圈已鎖定，請先解鎖", ja: "キーチェーンがロックされています", de: "Schlüsselbund ist gesperrt") }
     public var computeBlockNoAccount: String { t(en: "Sign in to a Google Colab account first", zhHans: "请先登录 Google 账号", zhHant: "請先登入 Google 帳號", ja: "先に Google アカウントへサインインしてください", de: "Bitte zuerst mit einem Google-Konto anmelden") }
@@ -5862,7 +5862,7 @@ public struct L10n: Sendable, Equatable {
         case .offline:
             return t(en: "Offline", zhHans: "网络不可用", zhHant: "網路無法使用", ja: "オフライン", de: "Offline")
         case .missingPySocks:
-            return t(en: "Missing PySocks", zhHans: "缺少 PySocks", zhHant: "缺少 PySocks", ja: "PySocks 不足", de: "PySocks fehlt")
+            return t(en: "Proxy add-on missing", zhHans: "缺少代理组件", zhHant: "缺少代理元件", ja: "プロキシ用コンポーネント不足", de: "Proxy-Komponente fehlt")
         case .rsaOnlyKey:
             return t(en: "RSA-only unsupported", zhHans: "仅 RSA 不支持", zhHant: "僅 RSA 不支援", ja: "RSA のみ非対応", de: "Nur RSA nicht unterstützt")
         case .unavailable:
@@ -6486,5 +6486,270 @@ public struct L10n: Sendable, Equatable {
                 de: "Backend-Fehler beim Modellwechsel im laufenden Betrieb"
             )
         }
+    }
+}
+
+// MARK: - Colab Toolchain Manager (install · update · repair · uninstall)
+
+extension L10n {
+    public var toolchainSheetTitle: String { t(en: "Colab Tools", zhHans: "Colab 工具", zhHant: "Colab 工具", ja: "Colab ツール", de: "Colab-Tools") }
+    public var toolchainCheckingStatus: String { t(en: "Checking Colab tools…", zhHans: "正在检查 Colab 工具…", zhHant: "正在檢查 Colab 工具…", ja: "Colab ツールを確認しています…", de: "Colab-Tools werden geprüft …") }
+
+    // Install page
+    public var toolchainInstallTitle: String { t(en: "Install Colab Tools", zhHans: "安装 Colab 工具", zhHant: "安裝 Colab 工具", ja: "Colab ツールをインストール", de: "Colab-Tools installieren") }
+    public var toolchainReinstallTitle: String { t(en: "Reinstall Colab Tools", zhHans: "重新安装 Colab 工具", zhHant: "重新安裝 Colab 工具", ja: "Colab ツールを再インストール", de: "Colab-Tools neu installieren") }
+    public var toolchainInstallSubtitle: String { t(en: "Cloud Compute uses Google's official Colab command-line tool", zhHans: "云算力需要 Google 官方的 Colab 命令行工具", zhHant: "雲算力需要 Google 官方的 Colab 命令列工具", ja: "クラウド計算には Google 公式の Colab コマンドラインツールが必要です", de: "Cloud-Rechenleistung nutzt das offizielle Colab-Befehlszeilentool von Google") }
+    public var toolchainFastReinstallNote: String { t(en: "An existing setup was found, so this will be quick (about 10–20 seconds).", zhHans: "检测到已有安装环境，重装很快（约 10–20 秒）。", zhHant: "偵測到已有安裝環境，重裝很快（約 10–20 秒）。", ja: "既存の環境が見つかったため、すぐに終わります（約 10〜20 秒）。", de: "Eine vorhandene Umgebung wurde gefunden – das geht schnell (ca. 10–20 Sekunden).") }
+    public var toolchainReinstallKeepsSignInNote: String { t(en: "Your Google sign-in was kept, so you can start right after installing.", zhHans: "你的 Google 登录仍然保留，装好后即可直接使用。", zhHant: "你的 Google 登入仍然保留，裝好後即可直接使用。", ja: "Google のログインは保持されています。インストール後すぐに使えます。", de: "Ihre Google-Anmeldung wurde behalten – nach der Installation geht es direkt los.") }
+    public var toolchainInstallReassurance: String { t(en: "Takes about 1–3 minutes. No password needed, and the Python that ships with macOS stays untouched.", zhHans: "大约需要 1–3 分钟。无需输入密码，也不会改动系统自带的 Python。", zhHant: "大約需要 1–3 分鐘。無需輸入密碼，也不會改動系統內建的 Python。", ja: "所要時間は約 1〜3 分です。パスワードは不要で、macOS 標準の Python は変更しません。", de: "Dauert etwa 1–3 Minuten. Kein Passwort nötig, das mit macOS gelieferte Python bleibt unverändert.") }
+    public var toolchainInstallInTerminalAction: String { t(en: "Install in Terminal", zhHans: "在终端中安装", zhHant: "在終端機中安裝", ja: "ターミナルでインストール", de: "Im Terminal installieren") }
+    public var toolchainManualInstallTitle: String { t(en: "Install it yourself", zhHans: "自己动手安装", zhHant: "自己動手安裝", ja: "自分でインストール", de: "Selbst installieren") }
+    public var toolchainManualInstallHint: String { t(en: "Paste this single line into your own terminal, or point Himalaya at a colab file you already have.", zhHans: "把这一行命令粘贴到你自己的终端运行，或直接选择已有的 colab 文件。", zhHant: "把這一行指令貼到你自己的終端機執行，或直接選擇已有的 colab 檔案。", ja: "この 1 行をご自身のターミナルに貼り付けて実行するか、既存の colab ファイルを選択してください。", de: "Fügen Sie diese Zeile in Ihr eigenes Terminal ein oder wählen Sie eine vorhandene colab-Datei.") }
+    public var toolchainCopyCommand: String { t(en: "Copy command", zhHans: "复制命令", zhHant: "複製指令", ja: "コマンドをコピー", de: "Befehl kopieren") }
+    public var toolchainChooseExistingColab: String { t(en: "Choose Existing colab File…", zhHans: "选择已有 colab 文件…", zhHant: "選擇已有 colab 檔案…", ja: "既存の colab ファイルを選択…", de: "Vorhandene colab-Datei wählen …") }
+    public var toolchainChooseColabPanelMessage: String { t(en: "Choose the colab command-line program", zhHans: "选择 colab 命令行程序", zhHant: "選擇 colab 命令列程式", ja: "colab コマンドラインプログラムを選択", de: "colab-Befehlszeilenprogramm auswählen") }
+    public var toolchainChooseColabPanelPrompt: String { t(en: "Use This File", zhHans: "使用此文件", zhHant: "使用此檔案", ja: "このファイルを使用", de: "Diese Datei verwenden") }
+    public var toolchainCustomPathInvalid: String { t(en: "That file can't be run as a program. Choose the colab executable itself.", zhHans: "所选文件无法作为程序运行，请选择 colab 程序本身。", zhHant: "所選檔案無法作為程式執行，請選擇 colab 程式本身。", ja: "選択したファイルは実行できません。colab 本体を選択してください。", de: "Diese Datei ist nicht ausführbar. Bitte wählen Sie das colab-Programm selbst.") }
+
+    // Running page
+    public func toolchainRunningTitle(_ op: ColabToolchainOperationKind) -> String {
+        switch op {
+        case .install, .reinstallAfterUninstall: t(en: "Installing Colab Tools…", zhHans: "正在安装 Colab 工具…", zhHant: "正在安裝 Colab 工具…", ja: "Colab ツールをインストール中…", de: "Colab-Tools werden installiert …")
+        case .upgrade, .switchToCompatible: t(en: "Updating Colab Tools…", zhHans: "正在更新 Colab 工具…", zhHant: "正在更新 Colab 工具…", ja: "Colab ツールを更新中…", de: "Colab-Tools werden aktualisiert …")
+        case .repair: t(en: "Repairing Colab Tools…", zhHans: "正在修复 Colab 工具…", zhHant: "正在修復 Colab 工具…", ja: "Colab ツールを修復中…", de: "Colab-Tools werden repariert …")
+        case .uninstall: t(en: "Uninstalling Colab Tools…", zhHans: "正在卸载 Colab 工具…", zhHant: "正在解除安裝 Colab 工具…", ja: "Colab ツールをアンインストール中…", de: "Colab-Tools werden deinstalliert …")
+        }
+    }
+    public var toolchainRunningSubtitle: String { t(en: "Follow along in the Terminal window that just opened", zhHans: "进度显示在刚打开的终端窗口中", zhHant: "進度顯示在剛開啟的終端機視窗中", ja: "開いたターミナルウィンドウで進行状況を確認できます", de: "Den Fortschritt sehen Sie im soeben geöffneten Terminalfenster") }
+    public var toolchainRunningHint: String { t(en: "You can close this window; Himalaya keeps waiting in the background for up to 15 minutes.", zhHans: "可以关闭此窗口，Himalaya 会在后台继续等待（最长 15 分钟）。", zhHant: "可以關閉此視窗，Himalaya 會在背景繼續等待（最長 15 分鐘）。", ja: "このウィンドウは閉じても構いません。Himalaya はバックグラウンドで最大 15 分間待機します。", de: "Sie können dieses Fenster schließen; Himalaya wartet bis zu 15 Minuten im Hintergrund weiter.") }
+    public var toolchainContinueInBackground: String { t(en: "Continue in Background", zhHans: "在后台继续", zhHant: "在背景繼續", ja: "バックグラウンドで続行", de: "Im Hintergrund fortsetzen") }
+    public var toolchainStopWaitingAction: String { t(en: "Stop Waiting", zhHans: "取消等待", zhHant: "取消等待", ja: "待機をやめる", de: "Nicht mehr warten") }
+    public var toolchainViewProgressAction: String { t(en: "View Progress", zhHans: "查看进度", zhHant: "查看進度", ja: "進行状況を表示", de: "Fortschritt anzeigen") }
+
+    public func toolchainStepLabels(for op: ColabToolchainOperationKind) -> [String] {
+        let verify = t(en: "Check that it runs", zhHans: "检查能否正常运行", zhHant: "檢查能否正常執行", ja: "正常に動作するか確認", de: "Funktion prüfen")
+        switch op {
+        case .install, .reinstallAfterUninstall:
+            return [
+                t(en: "Prepare the installer", zhHans: "准备安装工具", zhHant: "準備安裝工具", ja: "インストーラーを準備", de: "Installationshelfer vorbereiten"),
+                t(en: "Download Colab tools and the Python they need", zhHans: "下载 Colab 工具及所需 Python", zhHant: "下載 Colab 工具及所需 Python", ja: "Colab ツールと必要な Python をダウンロード", de: "Colab-Tools und benötigtes Python laden"),
+                verify,
+            ]
+        case .upgrade, .switchToCompatible:
+            return [t(en: "Install the target version", zhHans: "安装目标版本", zhHant: "安裝目標版本", ja: "対象バージョンをインストール", de: "Zielversion installieren"), verify]
+        case .repair:
+            return [t(en: "Rebuild Colab tools", zhHans: "重建 Colab 工具", zhHant: "重建 Colab 工具", ja: "Colab ツールを再構築", de: "Colab-Tools neu aufbauen"), verify]
+        case .uninstall:
+            return [
+                t(en: "Remove Colab tools", zhHans: "卸载 Colab 工具", zhHant: "解除安裝 Colab 工具", ja: "Colab ツールを削除", de: "Colab-Tools entfernen"),
+                t(en: "Confirm removal", zhHans: "验证移除完成", zhHant: "驗證移除完成", ja: "削除を確認", de: "Entfernung bestätigen"),
+            ]
+        }
+    }
+
+    // Ready page
+    public var toolchainReadyTitle: String { t(en: "Colab tools are ready", zhHans: "Colab 工具已就绪", zhHant: "Colab 工具已就緒", ja: "Colab ツールは準備完了です", de: "Colab-Tools sind bereit") }
+    public func toolchainVersionLine(_ version: String) -> String { t(en: "Version \(version)", zhHans: "版本 \(version)", zhHant: "版本 \(version)", ja: "バージョン \(version)", de: "Version \(version)") }
+    public var toolchainUnverifiedNote: String { t(en: "Newer than the version Himalaya has tested", zhHans: "比 Himalaya 验证过的版本更新", zhHant: "比 Himalaya 驗證過的版本更新", ja: "Himalaya の検証済みバージョンより新しい版です", de: "Neuer als die von Himalaya getestete Version") }
+    public func toolchainSourceNote(_ source: ColabToolchainInstallSource) -> String {
+        switch source {
+        case .uvManaged: t(en: "(installed by Himalaya)", zhHans: "（由 Himalaya 安装）", zhHant: "（由 Himalaya 安裝）", ja: "（Himalaya がインストール）", de: "(von Himalaya installiert)")
+        case .pipx: t(en: "(installed with pipx)", zhHans: "（通过 pipx 安装）", zhHant: "（透過 pipx 安裝）", ja: "（pipx でインストール）", de: "(mit pipx installiert)")
+        case .customPath: t(en: "(chosen by you)", zhHans: "（你手动选择）", zhHant: "（你手動選擇）", ja: "（手動で選択）", de: "(von Ihnen gewählt)")
+        case .externalManaged, .unknown: t(en: "(installed elsewhere)", zhHans: "（其他方式安装）", zhHant: "（其他方式安裝）", ja: "（別の方法でインストール）", de: "(anderweitig installiert)")
+        }
+    }
+    public func toolchainLastChecked(_ time: String) -> String { t(en: "Last checked \(time)", zhHans: "上次检查 \(time)", zhHant: "上次檢查 \(time)", ja: "最終確認 \(time)", de: "Zuletzt geprüft \(time)") }
+    public var toolchainRecheckAction: String { t(en: "Check Again", zhHans: "重新检查", zhHant: "重新檢查", ja: "再確認", de: "Erneut prüfen") }
+    public var toolchainKeychainNeeded: String { t(en: "Keychain access needs your OK (click \u{201C}Always Allow\u{201D} in the system dialog).", zhHans: "需要允许访问钥匙串（请在系统弹窗中点击「始终允许」）。", zhHant: "需要允許存取鑰匙圈（請在系統彈窗中點選「永遠允許」）。", ja: "キーチェーンへのアクセス許可が必要です（システムダイアログで「常に許可」をクリック）。", de: "Schlüsselbund-Zugriff muss erlaubt werden (im Systemdialog \u{201E}Immer erlauben\u{201C} klicken).") }
+    public var toolchainMoreTitle: String { t(en: "More", zhHans: "更多", zhHant: "更多", ja: "その他", de: "Mehr") }
+    public var toolchainRepairReinstallAction: String { t(en: "Reinstall (Repair)", zhHans: "重新安装（修复）", zhHant: "重新安裝（修復）", ja: "再インストール（修復）", de: "Neu installieren (Reparatur)") }
+    public var toolchainChooseOtherColab: String { t(en: "Choose colab in Another Location…", zhHans: "选择其他位置的 colab…", zhHant: "選擇其他位置的 colab…", ja: "別の場所の colab を選択…", de: "colab an anderem Ort wählen …") }
+    public var toolchainRestoreAutoDiscovery: String { t(en: "Find Automatically Again", zhHans: "恢复自动查找", zhHant: "恢復自動尋找", ja: "自動検出に戻す", de: "Wieder automatisch suchen") }
+    public var toolchainUninstallEllipsis: String { t(en: "Uninstall…", zhHans: "卸载…", zhHant: "解除安裝…", ja: "アンインストール…", de: "Deinstallieren …") }
+    public var toolchainUnlinkEllipsis: String { t(en: "Unlink…", zhHans: "取消关联…", zhHant: "取消關聯…", ja: "関連付けを解除…", de: "Verknüpfung lösen …") }
+    public var toolchainRevealInFinderEllipsis: String { t(en: "Show in Finder…", zhHans: "在访达中显示…", zhHant: "在 Finder 中顯示…", ja: "Finder で表示…", de: "Im Finder zeigen …") }
+    public var toolchainUnlinkConfirmTitle: String { t(en: "Stop using this colab file?", zhHans: "不再使用这个 colab 文件？", zhHant: "不再使用這個 colab 檔案？", ja: "この colab ファイルの使用をやめますか？", de: "Diese colab-Datei nicht mehr verwenden?") }
+    public var toolchainUnlinkConfirmMessage: String { t(en: "Himalaya will look for Colab tools automatically again. The file itself is not deleted.", zhHans: "Himalaya 会重新自动查找 Colab 工具，不会删除该文件。", zhHant: "Himalaya 會重新自動尋找 Colab 工具，不會刪除該檔案。", ja: "Himalaya は Colab ツールを再び自動検出します。ファイル自体は削除されません。", de: "Himalaya sucht wieder automatisch nach den Colab-Tools. Die Datei selbst wird nicht gelöscht.") }
+    public var toolchainUnlinkConfirmAction: String { t(en: "Unlink", zhHans: "取消关联", zhHant: "取消關聯", ja: "関連付けを解除", de: "Verknüpfung lösen") }
+
+    // Needs-action page
+    public var toolchainUpdateAvailableTitle: String { t(en: "A compatible new version is available", zhHans: "有兼容的新版本可用", zhHant: "有相容的新版本可用", ja: "互換性のある新しいバージョンがあります", de: "Eine kompatible neue Version ist verfügbar") }
+    public var toolchainUpdateKeepsSignIn: String { t(en: "Your Google sign-in stays. If the system then asks for keychain access, click \u{201C}Always Allow\u{201D}.", zhHans: "不会退出你的 Google 登录；完成后系统若询问访问钥匙串，请点「始终允许」。", zhHant: "不會登出你的 Google 帳號；完成後系統若詢問存取鑰匙圈，請點「永遠允許」。", ja: "Google のログインはそのままです。完了後にキーチェーンへのアクセスを求められたら「常に許可」をクリックしてください。", de: "Ihre Google-Anmeldung bleibt erhalten. Fragt das System danach nach Schlüsselbund-Zugriff, klicken Sie \u{201E}Immer erlauben\u{201C}.") }
+    public var toolchainIncompatibleTitle: String { t(en: "This Colab tools version isn't compatible", zhHans: "当前 Colab 工具版本不兼容", zhHant: "目前 Colab 工具版本不相容", ja: "この Colab ツールのバージョンは互換性がありません", de: "Diese Colab-Tools-Version ist nicht kompatibel") }
+    public var toolchainIncompatibleBody: String { t(en: "Switch back to the version Himalaya has tested; your Google sign-in stays.", zhHans: "切回 Himalaya 验证过的版本即可继续使用，不会退出 Google 登录。", zhHant: "切回 Himalaya 驗證過的版本即可繼續使用，不會登出 Google 帳號。", ja: "Himalaya で検証済みのバージョンに戻せば引き続き使えます。Google のログインはそのままです。", de: "Wechseln Sie zur von Himalaya getesteten Version zurück; Ihre Google-Anmeldung bleibt erhalten.") }
+    public var toolchainMissingProxySupportTitle: String { t(en: "Colab tools can't use your proxy yet", zhHans: "Colab 工具暂时无法使用你的代理", zhHant: "Colab 工具暫時無法使用你的代理", ja: "Colab ツールがまだプロキシを利用できません", de: "Die Colab-Tools können Ihren Proxy noch nicht nutzen") }
+    public var toolchainMissingProxySupportBody: String { t(en: "A small proxy component is missing. Repairing adds it in about a minute.", zhHans: "缺少一个代理连接组件，修复一下即可补齐（约 1 分钟）。", zhHant: "缺少一個代理連線元件，修復一下即可補齊（約 1 分鐘）。", ja: "プロキシ接続用の小さなコンポーネントが不足しています。修復すると約 1 分で追加されます。", de: "Eine kleine Proxy-Komponente fehlt. Eine Reparatur ergänzt sie in etwa einer Minute.") }
+    public var toolchainBrokenTitle: String { t(en: "Colab tools need a repair", zhHans: "Colab 工具需要修复", zhHant: "Colab 工具需要修復", ja: "Colab ツールの修復が必要です", de: "Die Colab-Tools müssen repariert werden") }
+    public var toolchainBrokenBody: String { t(en: "Their runtime environment is damaged. Repairing rebuilds it without touching your Google sign-in.", zhHans: "运行环境已损坏，修复会重建它，不影响你的 Google 登录。", zhHant: "執行環境已損壞，修復會重建它，不影響你的 Google 登入。", ja: "実行環境が破損しています。修復で再構築しますが、Google のログインには影響しません。", de: "Die Laufzeitumgebung ist beschädigt. Die Reparatur baut sie neu auf, ohne Ihre Google-Anmeldung zu berühren.") }
+    public func toolchainActionTitle(_ op: ColabToolchainOperationKind) -> String {
+        switch op {
+        case .upgrade(let v): t(en: "Update to \(v)", zhHans: "更新到 \(v)", zhHant: "更新到 \(v)", ja: "\(v) に更新", de: "Auf \(v) aktualisieren")
+        case .switchToCompatible(let v): t(en: "Switch Back to \(v)", zhHans: "切回兼容版本 \(v)", zhHant: "切回相容版本 \(v)", ja: "互換バージョン \(v) に戻す", de: "Zurück zu \(v)")
+        case .repair: t(en: "Repair Colab Tools", zhHans: "修复 Colab 工具", zhHant: "修復 Colab 工具", ja: "Colab ツールを修復", de: "Colab-Tools reparieren")
+        case .install, .reinstallAfterUninstall: toolchainInstallInTerminalAction
+        case .uninstall: toolchainUninstallAction
+        }
+    }
+
+    // Uninstall confirmation
+    public var toolchainUninstallTitle: String { t(en: "Uninstall Colab Tools", zhHans: "卸载 Colab 工具", zhHant: "解除安裝 Colab 工具", ja: "Colab ツールをアンインストール", de: "Colab-Tools deinstallieren") }
+    public var toolchainUninstallSubtitle: String { t(en: "Only Colab tools are removed; nothing else is deleted", zhHans: "只移除 Colab 工具，不会删除其他程序", zhHant: "只移除 Colab 工具，不會刪除其他程式", ja: "Colab ツールのみを削除し、他には影響しません", de: "Nur die Colab-Tools werden entfernt, sonst nichts") }
+    public var toolchainUninstallL1Title: String { t(en: "Uninstall Colab tools only", zhHans: "仅卸载 Colab 工具", zhHant: "僅解除安裝 Colab 工具", ja: "Colab ツールのみアンインストール", de: "Nur die Colab-Tools deinstallieren") }
+    public var toolchainUninstallL1Caption: String { t(en: "Keeps your Google sign-in, so reinstalling needs no new login", zhHans: "保留 Google 登录，重装不用再登", zhHant: "保留 Google 登入，重裝不用再登入", ja: "Google のログインを保持するため、再インストール後の再ログインは不要です", de: "Die Google-Anmeldung bleibt – nach einer Neuinstallation ist kein Login nötig") }
+    public var toolchainUninstallL2Title: String { t(en: "Also remove Google sign-ins from this Mac", zhHans: "同时清除本机 Google 登录", zhHant: "同時清除本機 Google 登入", ja: "この Mac の Google ログインも削除", de: "Auch Google-Anmeldungen auf diesem Mac entfernen") }
+    public var toolchainNoSignedInAccounts: String { t(en: "No Google account is signed in on this Mac", zhHans: "本机目前没有已登录的 Google 账号", zhHant: "本機目前沒有已登入的 Google 帳號", ja: "この Mac でログイン中の Google アカウントはありません", de: "Auf diesem Mac ist kein Google-Konto angemeldet") }
+    public func toolchainAccountsAndMore(_ shown: String, remaining: Int) -> String { t(en: "\(shown) and \(remaining) more", zhHans: "\(shown) 等 \(remaining) 个", zhHant: "\(shown) 等 \(remaining) 個", ja: "\(shown) ほか \(remaining) 件", de: "\(shown) und \(remaining) weitere") }
+    public var toolchainPurgingAccounts: String { t(en: "Removing Google sign-ins from this Mac…", zhHans: "正在清除本机 Google 登录…", zhHant: "正在清除本機 Google 登入…", ja: "この Mac の Google ログインを削除しています…", de: "Google-Anmeldungen werden von diesem Mac entfernt …") }
+    public var toolchainAccountsAlreadyPurged: String { t(en: "Google sign-ins were removed. Uninstall again to finish.", zhHans: "本机 Google 登录已清除，再点一次卸载即可完成。", zhHant: "本機 Google 登入已清除，再點一次解除安裝即可完成。", ja: "Google のログインは削除されました。もう一度アンインストールすると完了します。", de: "Google-Anmeldungen wurden entfernt. Zum Abschluss erneut deinstallieren.") }
+    public func toolchainPurgeErrorText(_ code: ColabToolchainFailureCode) -> String {
+        switch code {
+        case .timedOut: t(en: "Removing Google sign-ins took too long. Nothing was uninstalled; please try again.", zhHans: "清除 Google 登录超时，未执行卸载，请重试。", zhHant: "清除 Google 登入逾時，未執行解除安裝，請重試。", ja: "Google ログインの削除がタイムアウトしました。アンインストールは行っていません。再試行してください。", de: "Das Entfernen der Google-Anmeldungen dauerte zu lange. Es wurde nichts deinstalliert; bitte erneut versuchen.")
+        case .cancelled: t(en: "Cancelled. Nothing was uninstalled.", zhHans: "已取消，未执行卸载。", zhHant: "已取消，未執行解除安裝。", ja: "キャンセルしました。アンインストールは行っていません。", de: "Abgebrochen. Es wurde nichts deinstalliert.")
+        default: t(en: "Google sign-ins could not be removed. Nothing was uninstalled.", zhHans: "清除 Google 登录没有成功，未执行卸载。", zhHant: "清除 Google 登入沒有成功，未執行解除安裝。", ja: "Google ログインを削除できませんでした。アンインストールは行っていません。", de: "Die Google-Anmeldungen konnten nicht entfernt werden. Es wurde nichts deinstalliert.")
+        }
+    }
+    public var toolchainUninstallAction: String { t(en: "Uninstall", zhHans: "卸载", zhHant: "解除安裝", ja: "アンインストール", de: "Deinstallieren") }
+    public var toolchainUninstallAndSignOutAction: String { t(en: "Uninstall and Sign Out", zhHans: "卸载并清除登录", zhHant: "解除安裝並清除登入", ja: "アンインストールしてログアウト", de: "Deinstallieren und abmelden") }
+    public var toolchainBackAction: String { t(en: "Back", zhHans: "返回", zhHant: "返回", ja: "戻る", de: "Zurück") }
+
+    // Completed page
+    public func toolchainCompletedTitle(_ op: ColabToolchainOperationKind) -> String {
+        switch op {
+        case .install, .reinstallAfterUninstall: t(en: "Colab tools are installed", zhHans: "Colab 工具已安装好", zhHant: "Colab 工具已安裝好", ja: "Colab ツールをインストールしました", de: "Colab-Tools sind installiert")
+        case .upgrade(let v): t(en: "Updated to \(v)", zhHans: "已更新到 \(v)", zhHant: "已更新到 \(v)", ja: "\(v) に更新しました", de: "Auf \(v) aktualisiert")
+        case .switchToCompatible(let v): t(en: "Switched back to \(v)", zhHans: "已切回兼容版本 \(v)", zhHant: "已切回相容版本 \(v)", ja: "互換バージョン \(v) に戻しました", de: "Zurück auf \(v) gewechselt")
+        case .repair: t(en: "Colab tools are repaired", zhHans: "Colab 工具已修复", zhHant: "Colab 工具已修復", ja: "Colab ツールを修復しました", de: "Colab-Tools sind repariert")
+        case .uninstall(false): t(en: "Colab tools uninstalled (Google sign-in kept)", zhHans: "已卸载 Colab 工具（Google 登录已保留）", zhHant: "已解除安裝 Colab 工具（Google 登入已保留）", ja: "Colab ツールをアンインストールしました（Google ログインは保持）", de: "Colab-Tools deinstalliert (Google-Anmeldung behalten)")
+        case .uninstall(true): t(en: "Colab tools uninstalled and Google sign-ins removed", zhHans: "已卸载 Colab 工具并清除本机 Google 登录", zhHant: "已解除安裝 Colab 工具並清除本機 Google 登入", ja: "Colab ツールをアンインストールし、Google ログインを削除しました", de: "Colab-Tools deinstalliert und Google-Anmeldungen entfernt")
+        }
+    }
+    public func toolchainCompletedToast(_ op: ColabToolchainOperationKind) -> String { toolchainCompletedTitle(op) }
+    public var toolchainCompletedKeychainNeeded: String { t(en: "Installed, but keychain access needs your OK (choose \u{201C}Always Allow\u{201D}).", zhHans: "已安装完成，但需要允许访问钥匙串（请选「始终允许」）。", zhHant: "已安裝完成，但需要允許存取鑰匙圈（請選「永遠允許」）。", ja: "インストールは完了しましたが、キーチェーンへのアクセス許可が必要です（「常に許可」を選択）。", de: "Installiert – der Schlüsselbund-Zugriff muss noch erlaubt werden (\u{201E}Immer erlauben\u{201C} wählen).") }
+    public func toolchainRecoveredSignIn(_ email: String) -> String { t(en: "Your previous Google sign-in (\(email)) is back. No need to sign in again.", zhHans: "已找回你之前的 Google 登录（\(email)），无需重新登录。", zhHant: "已找回你之前的 Google 登入（\(email)），無需重新登入。", ja: "以前の Google ログイン（\(email)）を復元しました。再ログインは不要です。", de: "Ihre frühere Google-Anmeldung (\(email)) ist wieder da – keine erneute Anmeldung nötig.") }
+    public var toolchainNextSignInHint: String { t(en: "One last step: sign in with your Google account to start a machine.", zhHans: "最后一步：登录 Google 账号即可开机。", zhHant: "最後一步：登入 Google 帳號即可開機。", ja: "最後に Google アカウントでログインすると起動できます。", de: "Letzter Schritt: Mit Ihrem Google-Konto anmelden, dann kann es losgehen.") }
+    public var toolchainNextSignInAction: String { t(en: "Next: Sign In to Google", zhHans: "下一步：登录 Google", zhHant: "下一步：登入 Google", ja: "次へ：Google にログイン", de: "Weiter: Bei Google anmelden") }
+    public var toolchainDoneAction: String { t(en: "Done", zhHans: "完成", zhHant: "完成", ja: "完了", de: "Fertig") }
+    public var toolchainReinstallEllipsis: String { t(en: "Reinstall…", zhHans: "重新安装…", zhHant: "重新安裝…", ja: "再インストール…", de: "Neu installieren …") }
+    public var toolchainUVCleanupHint: String { t(en: "The helper Himalaya set up for installing is still on this Mac. If you no longer need it, copy the cleanup command and run it in Terminal.", zhHans: "Himalaya 当初为安装准备的辅助工具仍保留在本机；如不再需要，可复制清理命令到终端手动运行。", zhHant: "Himalaya 當初為安裝準備的輔助工具仍保留在本機；如不再需要，可複製清理指令到終端機手動執行。", ja: "Himalaya がインストール用に用意した補助ツールはこの Mac に残っています。不要な場合はクリーンアップコマンドをコピーしてターミナルで実行してください。", de: "Das von Himalaya eingerichtete Installationswerkzeug ist noch auf diesem Mac. Wenn Sie es nicht mehr brauchen, kopieren Sie den Bereinigungsbefehl und führen Sie ihn im Terminal aus.") }
+    public var toolchainCopyCleanupCommand: String { t(en: "Copy cleanup command", zhHans: "复制清理命令", zhHant: "複製清理指令", ja: "クリーンアップコマンドをコピー", de: "Bereinigungsbefehl kopieren") }
+
+    // Failed page
+    public func toolchainFailedTitle(_ op: ColabToolchainOperationKind) -> String {
+        switch op {
+        case .install, .reinstallAfterUninstall: t(en: "Installation didn't finish", zhHans: "安装没有完成", zhHant: "安裝沒有完成", ja: "インストールが完了しませんでした", de: "Installation nicht abgeschlossen")
+        case .upgrade, .switchToCompatible: t(en: "Update didn't finish", zhHans: "更新没有完成", zhHant: "更新沒有完成", ja: "更新が完了しませんでした", de: "Aktualisierung nicht abgeschlossen")
+        case .repair: t(en: "Repair didn't finish", zhHans: "修复没有完成", zhHant: "修復沒有完成", ja: "修復が完了しませんでした", de: "Reparatur nicht abgeschlossen")
+        case .uninstall: t(en: "Uninstall didn't finish", zhHans: "卸载没有完成", zhHant: "解除安裝沒有完成", ja: "アンインストールが完了しませんでした", de: "Deinstallation nicht abgeschlossen")
+        }
+    }
+    public func toolchainFailureMessage(_ code: ColabToolchainFailureCode) -> String {
+        switch code {
+        case .networkUnreachable: t(en: "Couldn't reach the download servers. Check your network or proxy settings.", zhHans: "无法连接下载服务器，请检查网络或代理设置。", zhHant: "無法連線下載伺服器，請檢查網路或代理設定。", ja: "ダウンロードサーバーに接続できません。ネットワークまたはプロキシ設定を確認してください。", de: "Die Download-Server sind nicht erreichbar. Bitte Netzwerk- oder Proxy-Einstellungen prüfen.")
+        case .proxyAuthOrRefused: t(en: "The proxy refused the connection. Make sure your proxy app is running.", zhHans: "代理拒绝了连接，请确认代理软件正在运行。", zhHant: "代理拒絕了連線，請確認代理軟體正在執行。", ja: "プロキシが接続を拒否しました。プロキシアプリが起動しているか確認してください。", de: "Der Proxy hat die Verbindung abgelehnt. Läuft Ihre Proxy-App?")
+        case .uvInstallFailed: t(en: "The installer couldn't be prepared.", zhHans: "安装工具准备失败。", zhHant: "安裝工具準備失敗。", ja: "インストーラーを準備できませんでした。", de: "Der Installationshelfer konnte nicht vorbereitet werden.")
+        case .uvVersionTooOld: t(en: "The installer already on this Mac is too old. Update it and try again.", zhHans: "本机已有的安装工具版本过旧，请更新后重试。", zhHant: "本機已有的安裝工具版本過舊，請更新後重試。", ja: "この Mac にあるインストーラーが古すぎます。更新してから再試行してください。", de: "Der vorhandene Installationshelfer ist zu alt. Bitte aktualisieren und erneut versuchen.")
+        case .cliInstallFailed: t(en: "Colab tools couldn't be downloaded or installed.", zhHans: "Colab 工具下载或安装失败。", zhHant: "Colab 工具下載或安裝失敗。", ja: "Colab ツールをダウンロードまたはインストールできませんでした。", de: "Die Colab-Tools konnten nicht geladen oder installiert werden.")
+        case .uninstallFailed: t(en: "Colab tools couldn't be removed.", zhHans: "Colab 工具没能移除。", zhHant: "Colab 工具沒能移除。", ja: "Colab ツールを削除できませんでした。", de: "Die Colab-Tools konnten nicht entfernt werden.")
+        case .verificationFailed: t(en: "The terminal finished, but Colab tools didn't pass the check afterwards.", zhHans: "终端已执行完毕，但之后检查时 Colab 工具未能正常运行。", zhHant: "終端機已執行完畢，但之後檢查時 Colab 工具未能正常執行。", ja: "ターミナルの処理は終わりましたが、その後の確認で Colab ツールが正常に動作しませんでした。", de: "Das Terminal ist fertig, aber die Colab-Tools haben die anschließende Prüfung nicht bestanden.")
+        case .keychainAccessRequired: t(en: "Keychain access must be allowed before continuing.", zhHans: "需要先允许访问钥匙串才能继续。", zhHant: "需要先允許存取鑰匙圈才能繼續。", ja: "続行するにはキーチェーンへのアクセスを許可してください。", de: "Der Schlüsselbund-Zugriff muss erst erlaubt werden.")
+        case .accountPurgeFailed: t(en: "Google sign-ins on this Mac couldn't be removed.", zhHans: "清除本机 Google 登录没有成功。", zhHant: "清除本機 Google 登入沒有成功。", ja: "この Mac の Google ログインを削除できませんでした。", de: "Die Google-Anmeldungen auf diesem Mac konnten nicht entfernt werden.")
+        case .terminalLaunchFailed: t(en: "The Terminal window couldn't be opened.", zhHans: "无法打开终端窗口。", zhHant: "無法開啟終端機視窗。", ja: "ターミナルウィンドウを開けませんでした。", de: "Das Terminalfenster konnte nicht geöffnet werden.")
+        case .timedOut: t(en: "Still not done after 15 minutes, so Himalaya stopped waiting.", zhHans: "等待超过 15 分钟仍未完成，已停止等待。", zhHant: "等待超過 15 分鐘仍未完成，已停止等待。", ja: "15 分経っても完了しなかったため、待機を終了しました。", de: "Nach 15 Minuten noch nicht fertig – Himalaya wartet nicht mehr.")
+        case .cancelled: toolchainStoppedWaitingTitle
+        }
+    }
+    public func toolchainLogPathDetail(_ path: String) -> String { t(en: "Log: \(path)", zhHans: "日志：\(path)", zhHant: "日誌：\(path)", ja: "ログ：\(path)", de: "Protokoll: \(path)") }
+    public var toolchainOpenLog: String { t(en: "Open Log", zhHans: "打开日志", zhHant: "開啟日誌", ja: "ログを開く", de: "Protokoll öffnen") }
+    public var toolchainChangeProxyAction: String { t(en: "Change Proxy", zhHans: "更改代理", zhHant: "更改代理", ja: "プロキシを変更", de: "Proxy ändern") }
+    public var toolchainStoppedWaitingTitle: String { t(en: "Stopped waiting", zhHans: "已停止等待", zhHant: "已停止等待", ja: "待機を終了しました", de: "Warten beendet") }
+    public var toolchainStoppedWaitingBody: String { t(en: "If the Terminal window is still working, click \u{201C}Check Again\u{201D} once it's done.", zhHans: "如果终端里的操作仍在进行，完成后点「重新检查」即可。", zhHant: "如果終端機裡的操作仍在進行，完成後點「重新檢查」即可。", ja: "ターミナルでの処理が続いている場合は、完了後に「再確認」をクリックしてください。", de: "Arbeitet das Terminal noch, klicken Sie danach auf \u{201E}Erneut prüfen\u{201C}.") }
+
+    // Mutation gate hints (gentle; never offer a force-stop)
+    public func toolchainBlockReasonText(_ reason: ComputeToolchainMutationBlockReason) -> String {
+        switch reason {
+        case .sniperActive: t(en: "Auto-retry is grabbing a GPU. Stop it first, then try again.", zhHans: "自动抢卡进行中，请先停止后再操作。", zhHant: "自動搶卡進行中，請先停止後再操作。", ja: "自動リトライで GPU を確保中です。停止してから操作してください。", de: "Die automatische GPU-Suche läuft. Bitte zuerst stoppen.")
+        case .modelSwapBusy: t(en: "A model switch is in progress. Try again when it's done.", zhHans: "正在切换模型，请稍候再操作。", zhHant: "正在切換模型，請稍候再操作。", ja: "モデルを切り替え中です。完了後に操作してください。", de: "Ein Modellwechsel läuft. Bitte danach erneut versuchen.")
+        case .oauthActive: t(en: "Google sign-in is in progress. Finish or cancel it first.", zhHans: "正在登录 Google，请先完成或取消登录。", zhHant: "正在登入 Google，請先完成或取消登入。", ja: "Google にログイン中です。完了またはキャンセルしてから操作してください。", de: "Die Google-Anmeldung läuft. Bitte zuerst abschließen oder abbrechen.")
+        case .driveConsentActive: t(en: "Google Drive is being connected. Try again in a moment.", zhHans: "正在连接 Google Drive，请稍候再操作。", zhHant: "正在連線 Google Drive，請稍候再操作。", ja: "Google ドライブに接続中です。しばらくしてから操作してください。", de: "Google Drive wird verbunden. Bitte gleich erneut versuchen.")
+        case .pipelineActive: t(en: "A cloud machine is running. Stop it first, then try again.", zhHans: "云端机器正在运行，请先停止后再操作。", zhHant: "雲端機器正在執行，請先停止後再操作。", ja: "クラウドマシンが稼働中です。停止してから操作してください。", de: "Eine Cloud-Maschine läuft. Bitte zuerst stoppen.")
+        case .sessionLostUninstallForbidden: t(en: "The last cloud machine lost contact. Resolve it on the stage before uninstalling.", zhHans: "上一台云端机器失去联系，请先在主页处理后再卸载。", zhHant: "上一台雲端機器失去聯繫，請先在主頁處理後再解除安裝。", ja: "前回のクラウドマシンとの接続が切れています。アンインストールの前にメイン画面で対処してください。", de: "Die letzte Cloud-Maschine ist nicht erreichbar. Bitte vor dem Deinstallieren auf der Hauptseite klären.")
+        }
+    }
+
+    // Network route strip
+    public var toolchainRouteUnconfigured: String { t(en: "Download network not set up yet", zhHans: "还没设置下载网络", zhHant: "還沒設定下載網路", ja: "ダウンロード用のネットワークが未設定です", de: "Download-Netzwerk noch nicht eingerichtet") }
+    public var toolchainRouteChecking: String { t(en: "Checking the network…", zhHans: "正在检查网络…", zhHant: "正在檢查網路…", ja: "ネットワークを確認しています…", de: "Netzwerk wird geprüft …") }
+    public func toolchainRouteProxyReady(_ endpoint: String) -> String { t(en: "Downloading through proxy \(endpoint)", zhHans: "通过代理 \(endpoint) 下载", zhHant: "透過代理 \(endpoint) 下載", ja: "プロキシ \(endpoint) 経由でダウンロード", de: "Download über Proxy \(endpoint)") }
+    public func toolchainRouteProxyUnreachable(_ endpoint: String) -> String { t(en: "Proxy \(endpoint) isn't responding", zhHans: "代理 \(endpoint) 没有响应", zhHant: "代理 \(endpoint) 沒有回應", ja: "プロキシ \(endpoint) が応答しません", de: "Proxy \(endpoint) antwortet nicht") }
+    public func toolchainRouteSocks5Only(_ endpoint: String) -> String { t(en: "Proxy \(endpoint) only offers a SOCKS5 port", zhHans: "代理 \(endpoint) 只提供 SOCKS5 端口", zhHant: "代理 \(endpoint) 只提供 SOCKS5 連接埠", ja: "プロキシ \(endpoint) は SOCKS5 ポートのみです", de: "Proxy \(endpoint) bietet nur einen SOCKS5-Port") }
+    public var toolchainRouteSocks5OnlyDetail: String { t(en: "Turning on an HTTP or mixed port in your proxy app makes downloads more reliable.", zhHans: "建议在代理软件中开启 HTTP 或混合端口，下载更稳定。", zhHant: "建議在代理軟體中開啟 HTTP 或混合連接埠，下載更穩定。", ja: "プロキシアプリで HTTP または混合ポートを有効にすると、ダウンロードが安定します。", de: "Ein HTTP- oder Mixed-Port in Ihrer Proxy-App macht Downloads zuverlässiger.") }
+    public var toolchainRouteDirectReady: String { t(en: "Downloading directly (system network)", zhHans: "直连下载（系统网络）", zhHant: "直連下載（系統網路）", ja: "直接ダウンロード（システムのネットワーク）", de: "Direkter Download (Systemnetzwerk)") }
+    public var toolchainRouteDirectBlocked: String { t(en: "The download servers can't be reached directly", zhHans: "直连无法访问下载服务器", zhHant: "直連無法存取下載伺服器", ja: "ダウンロードサーバーに直接接続できません", de: "Die Download-Server sind direkt nicht erreichbar") }
+    public var toolchainRouteMirrorToggle: String { t(en: "Use third-party mirrors in mainland China instead", zhHans: "改用第三方国内镜像下载", zhHant: "改用第三方中國大陸鏡像下載", ja: "代わりに中国本土のサードパーティミラーを使用", de: "Stattdessen Drittanbieter-Spiegel in Festlandchina nutzen") }
+    public var toolchainRouteMirrorDetail: String { t(en: "Mirrors are run by third parties (Tsinghua University, Nanjing University) and are only used after you tick this box.", zhHans: "镜像由清华大学、南京大学等第三方维护，勾选后才会使用。", zhHant: "鏡像由清華大學、南京大學等第三方維護，勾選後才會使用。", ja: "ミラーは清華大学・南京大学などの第三者が運営しており、チェックを入れた場合のみ使用します。", de: "Die Spiegel werden von Dritten betrieben (Tsinghua-Universität, Universität Nanjing) und nur nach Ihrer Bestätigung genutzt.") }
+    public var toolchainRouteAutoDetect: String { t(en: "Find Proxy Automatically", zhHans: "自动查找代理", zhHant: "自動尋找代理", ja: "プロキシを自動検出", de: "Proxy automatisch finden") }
+    public var toolchainRouteImportSystem: String { t(en: "Import System Proxy", zhHans: "导入系统代理", zhHant: "匯入系統代理", ja: "システムプロキシを取り込む", de: "Systemproxy übernehmen") }
+    public var toolchainRouteOpenSettings: String { t(en: "Open Proxy Settings…", zhHans: "打开代理设置…", zhHant: "開啟代理設定…", ja: "プロキシ設定を開く…", de: "Proxy-Einstellungen öffnen …") }
+    public var toolchainRouteTryDirect: String { t(en: "Try Direct Connection", zhHans: "尝试直连", zhHant: "嘗試直連", ja: "直接接続を試す", de: "Direktverbindung versuchen") }
+    public var toolchainRouteRecheck: String { t(en: "Check Again", zhHans: "重新检测", zhHant: "重新偵測", ja: "再確認", de: "Erneut prüfen") }
+    public var toolchainRouteChange: String { t(en: "Change", zhHans: "更改", zhHant: "更改", ja: "変更", de: "Ändern") }
+    public var toolchainPickProxyCandidate: String { t(en: "Several local proxies were found", zhHans: "找到多个本机代理", zhHant: "找到多個本機代理", ja: "複数のローカルプロキシが見つかりました", de: "Mehrere lokale Proxys gefunden") }
+    public var toolchainChooseAction: String { t(en: "Choose", zhHans: "选择", zhHant: "選擇", ja: "選択", de: "Auswählen") }
+
+    // Stage & config center entry points
+    public var toolchainStageFirstRunHint: String { t(en: "One more step: install Colab tools (about 2 minutes)", zhHans: "还差一步：安装 Colab 工具（约 2 分钟）", zhHant: "還差一步：安裝 Colab 工具（約 2 分鐘）", ja: "あと一歩：Colab ツールをインストール（約 2 分）", de: "Noch ein Schritt: Colab-Tools installieren (ca. 2 Minuten)") }
+    public var toolchainStagePreparing: String { t(en: "Colab tools are being set up; you can start once that's done", zhHans: "Colab 工具正在准备中，完成后即可开机", zhHant: "Colab 工具正在準備中，完成後即可開機", ja: "Colab ツールを準備中です。完了後に起動できます", de: "Die Colab-Tools werden eingerichtet – danach kann es losgehen") }
+    public func toolchainStageProgress(_ op: ColabToolchainOperationKind, step: Int, total: Int) -> String {
+        let title = toolchainRunningTitle(op).trimmingCharacters(in: CharacterSet(charactersIn: "…. "))
+        return t(en: "\(title) · step \(step) of \(total)", zhHans: "\(title) · 第 \(step)/\(total) 步", zhHant: "\(title) · 第 \(step)/\(total) 步", ja: "\(title) · ステップ \(step)/\(total)", de: "\(title) · Schritt \(step) von \(total)")
+    }
+    public var toolchainInstallEllipsisAction: String { t(en: "Install Colab Tools…", zhHans: "安装 Colab 工具…", zhHant: "安裝 Colab 工具…", ja: "Colab ツールをインストール…", de: "Colab-Tools installieren …") }
+    public var toolchainFixAction: String { t(en: "Fix…", zhHans: "去处理…", zhHant: "去處理…", ja: "対処する…", de: "Beheben …") }
+    public var toolchainInstallShortAction: String { t(en: "Install…", zhHans: "安装…", zhHant: "安裝…", ja: "インストール…", de: "Installieren …") }
+    public var toolchainRepairShortAction: String { t(en: "Repair…", zhHans: "修复…", zhHant: "修復…", ja: "修復…", de: "Reparieren …") }
+    public var toolchainUpdateShortAction: String { t(en: "Update…", zhHans: "更新…", zhHant: "更新…", ja: "更新…", de: "Aktualisieren …") }
+    public var toolchainManageShortAction: String { t(en: "Manage…", zhHans: "管理…", zhHant: "管理…", ja: "管理…", de: "Verwalten …") }
+    public var toolchainUpdateBadge: String { t(en: "Update available", zhHans: "可更新", zhHant: "可更新", ja: "更新あり", de: "Update verfügbar") }
+}
+
+// MARK: - Never Idle Shutdown & Unlimited Max Run
+
+extension L10n {
+    public var computeTokenIdleNever: String {
+        t(en: "Never auto-stop", zhHans: "不自动关闭", zhHant: "不自動關閉", ja: "自動終了しない", de: "Nie automatisch stoppen")
+    }
+    public var computeSentenceIdleNeverMid: String {
+        t(en: ", and on manual stop", zhHans: "，手动停止时", zhHant: "，手動停止時", ja: "、手動停止時に", de: ", beim manuellen Stopp")
+    }
+    public var computeIdleNeverOption: String {
+        t(en: "Never (keep running)", zhHans: "不关闭（永久保留）", zhHant: "不關閉（永久保留）", ja: "終了しない（常時維持）", de: "Nie (dauerhaft behalten)")
+    }
+    public func computeIdleNeverMaxRunWarning(_ durationText: String) -> String {
+        t(
+            en: "Max run protection is currently \(durationText)",
+            zhHans: "当前最长运行保护为 \(durationText)",
+            zhHant: "目前最長執行保護為 \(durationText)",
+            ja: "現在の最大稼働保護は \(durationText) です",
+            de: "Max. Laufzeitschutz ist aktuell \(durationText)"
+        )
+    }
+    public var computeSetMaxRunUnlimitedAction: String {
+        t(en: "Set Unlimited", zhHans: "设为不限", zhHant: "設為不限", ja: "無制限にする", de: "Auf unbegrenzt")
+    }
+    public var computeIdleNeverUnlimitedNote: String {
+        t(
+            en: "Himalaya won't shut down automatically (Colab's own session cap still applies; stop manually when done).",
+            zhHans: "Himalaya 不会自动关机（仍受 Colab 自身会话上限限制，需手动停止）。",
+            zhHant: "Himalaya 不會自動關機（仍受 Colab 自身工作階段上限限制，需手動停止）。",
+            ja: "Himalaya は自動停止しません（Colab 自体の上限は適用されます。終了時は手動で停止してください）。",
+            de: "Himalaya schaltet nicht automatisch ab (Colabs eigenes Sitzungslimit gilt weiterhin; bei Bedarf manuell stoppen)."
+        )
+    }
+    public var computeGuardUnlimitedShort: String {
+        t(en: "Unlimited", zhHans: "不限", zhHant: "不限", ja: "無制限", de: "Unbegrenzt")
+    }
+    public var computeGuardNeverShort: String {
+        t(en: "Off", zhHans: "不关闭", zhHant: "不關閉", ja: "オフ", de: "Aus")
     }
 }

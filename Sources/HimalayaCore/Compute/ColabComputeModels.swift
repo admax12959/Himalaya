@@ -416,17 +416,19 @@ public enum ComputePortValidationError: String, Sendable, Equatable, Hashable, C
 public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
     public static let minRunMinutes: Int = 15, maxRunMinutesLimit: Int = 1_440
     public static let minIdleMinutes: Int = 5, maxIdleMinutes: Int = 1_440
+    /// `0` = never reclaim on idle / no run-time cap (instance is kept until the user stops it).
+    public static let neverIdleShutdownMinutes: Int = 0, unlimitedMaxRunMinutes: Int = 0
     public static let sessionLifetimeCloudflareMinutes: Int = 0, minCloudflareMinutes: Int = 5, maxCloudflareMinutes: Int = 1_440
 
-    public var maxRunMinutes: Int { didSet { maxRunMinutes = min(Self.maxRunMinutesLimit, max(Self.minRunMinutes, maxRunMinutes)) } }
+    public var maxRunMinutes: Int { didSet { maxRunMinutes = Self.clampMaxRunMinutes(maxRunMinutes) } }
     public var balanceFloorCU: Double { didSet { balanceFloorCU = nonNegativeFinite(balanceFloorCU) } }
-    public var defaultIdleMinutes: Int { didSet { defaultIdleMinutes = min(Self.maxIdleMinutes, max(Self.minIdleMinutes, defaultIdleMinutes)) } }
+    public var defaultIdleMinutes: Int { didSet { defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes) } }
     public var defaultCloudflareMinutes: Int { didSet { defaultCloudflareMinutes = Self.clampCloudflareMinutes(defaultCloudflareMinutes) } }
 
     public init(maxRunMinutes: Int = 120, balanceFloorCU: Double = 5.0, defaultIdleMinutes: Int = 30, defaultCloudflareMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes) {
-        self.maxRunMinutes = min(Self.maxRunMinutesLimit, max(Self.minRunMinutes, maxRunMinutes))
+        self.maxRunMinutes = Self.clampMaxRunMinutes(maxRunMinutes)
         self.balanceFloorCU = nonNegativeFinite(balanceFloorCU)
-        self.defaultIdleMinutes = min(Self.maxIdleMinutes, max(Self.minIdleMinutes, defaultIdleMinutes))
+        self.defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes)
         self.defaultCloudflareMinutes = Self.clampCloudflareMinutes(defaultCloudflareMinutes)
     }
 
@@ -440,6 +442,14 @@ public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
             defaultIdleMinutes: try c.opt(.defaultIdleMinutes, 30),
             defaultCloudflareMinutes: try c.opt(.defaultCloudflareMinutes, Self.sessionLifetimeCloudflareMinutes)
         )
+    }
+
+    public static func clampIdleMinutes(_ value: Int) -> Int {
+        value <= 0 ? neverIdleShutdownMinutes : min(maxIdleMinutes, max(minIdleMinutes, value))
+    }
+
+    public static func clampMaxRunMinutes(_ value: Int) -> Int {
+        value <= 0 ? unlimitedMaxRunMinutes : min(maxRunMinutesLimit, max(minRunMinutes, value))
     }
 
     public static func clampCloudflareMinutes(_ value: Int) -> Int {
@@ -506,7 +516,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public var customModelRepoID: String? { didSet { customModelRepoID = nonEmptyTrimmed(customModelRepoID) } }
     public var quantization: QuantizationPreset, mountDrive: Bool, localPort: Int, enableCloudflareTunnel: Bool
     public var cloudflareExposureMinutes: Int { didSet { cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes) } }
-    public var idleShutdownMinutes: Int { didSet { idleShutdownMinutes = min(ComputeGuardsConfig.maxIdleMinutes, max(ComputeGuardsConfig.minIdleMinutes, idleShutdownMinutes)) } }
+    public var idleShutdownMinutes: Int { didSet { idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes) } }
     public var saveBeforeShutdown: Bool
 
     public init(
@@ -520,7 +530,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID); self.quantization = quantization
         self.mountDrive = mountDrive; self.localPort = localPort; self.enableCloudflareTunnel = enableCloudflareTunnel
         self.cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes)
-        self.idleShutdownMinutes = min(ComputeGuardsConfig.maxIdleMinutes, max(ComputeGuardsConfig.minIdleMinutes, idleShutdownMinutes))
+        self.idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes)
         self.saveBeforeShutdown = saveBeforeShutdown
     }
 
@@ -842,7 +852,7 @@ public enum ComputeSSHKeyStatus: String, Sendable, Equatable, Hashable, Codable,
 }
 
 public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
-    case networkOffline, socks5MissingPySocks, cliToolchainUnavailable, keyringLocked, noActiveAccount, accountExpired
+    case networkOffline, toolchainBusy, socks5MissingPySocks, cliToolchainUnavailable, keyringLocked, noActiveAccount, accountExpired
     case sshKeyUnsupported(ComputeSSHKeyStatus), missingHFToken(modelName: String), invalidPort(ComputePortValidationError)
     case balanceUnknown(floorCU: Double), balanceBelowFloor(balanceCU: Double, floorCU: Double)
     case insufficientVRAM(requiredGB: Double, capacityGB: Double, suggestedQuant: QuantizationPreset?, canLock80GB: Bool, canUpgradeToA100: Bool)
@@ -872,9 +882,10 @@ public enum ComputeLaunchGateVerdict: Sendable, Equatable, Hashable, Codable {
 public struct ComputeGateInput: Sendable, Equatable, Hashable {
     public let config: ComputeDraftConfig, model: ComputeModelSpec?, guards: ComputeGuardsConfig, activeAccount: ComputeAccountSummary?
     public let isNetworkOnline: Bool, requiresPySocksForProxy: Bool, hasPySocks: Bool, isCLIToolchainAvailable: Bool
-    public let isKeyringUnlocked: Bool, sshKeyStatus: ComputeSSHKeyStatus, hasHFToken: Bool
+    public let isKeyringUnlocked: Bool, sshKeyStatus: ComputeSSHKeyStatus, hasHFToken: Bool, isToolchainMutationInProgress: Bool
 
-    public init(config: ComputeDraftConfig, model: ComputeModelSpec?, guards: ComputeGuardsConfig, activeAccount: ComputeAccountSummary?, isNetworkOnline: Bool, requiresPySocksForProxy: Bool = false, hasPySocks: Bool = true, isCLIToolchainAvailable: Bool = true, isKeyringUnlocked: Bool, sshKeyStatus: ComputeSSHKeyStatus, hasHFToken: Bool) {
+    public init(config: ComputeDraftConfig, model: ComputeModelSpec?, guards: ComputeGuardsConfig, activeAccount: ComputeAccountSummary?, isNetworkOnline: Bool, requiresPySocksForProxy: Bool = false, hasPySocks: Bool = true, isCLIToolchainAvailable: Bool = true, isKeyringUnlocked: Bool, sshKeyStatus: ComputeSSHKeyStatus, hasHFToken: Bool, isToolchainMutationInProgress: Bool = false) {
+        self.isToolchainMutationInProgress = isToolchainMutationInProgress
         self.config = config; self.model = model; self.guards = guards; self.activeAccount = activeAccount
         self.isNetworkOnline = isNetworkOnline; self.requiresPySocksForProxy = requiresPySocksForProxy
         self.hasPySocks = hasPySocks; self.isCLIToolchainAvailable = isCLIToolchainAvailable
@@ -892,6 +903,7 @@ public enum ComputeLaunchGateEvaluator {
 
     public static func evaluate(_ input: ComputeGateInput) -> ComputeLaunchGateVerdict {
         if !input.isNetworkOnline { return .blocked(.networkOffline) }
+        if input.isToolchainMutationInProgress { return .blocked(.toolchainBusy) }
         if !input.isCLIToolchainAvailable { return .blocked(.cliToolchainUnavailable) }
         if input.requiresPySocksForProxy && !input.hasPySocks { return .blocked(.socks5MissingPySocks) }
         if !input.isKeyringUnlocked { return .blocked(.keyringLocked) }
@@ -938,11 +950,20 @@ public enum ComputeLaunchGateEvaluator {
 public struct ComputeToolchainReport: Sendable, Equatable, Hashable, Codable {
     public let colabExecutablePath: String?, cliPythonPath: String?, colabVersion: String?, hasPySocks: Bool
     public let cloudflaredPath: String?, sshKeyStatus: ComputeSSHKeyStatus, isKeyringAvailable: Bool
-    public init(colabExecutablePath: String?, cliPythonPath: String?, colabVersion: String?, hasPySocks: Bool, cloudflaredPath: String?, sshKeyStatus: ComputeSSHKeyStatus, isKeyringAvailable: Bool) {
+    public let missingBridgeSymbols: [String], installSource: ColabToolchainInstallSource, isKeyringTimedOut: Bool
+    public let uvExecutablePath: String?, uvVersion: String?, compatibility: ColabToolchainCompatibility
+
+    /// `compatibility == nil` derives it deterministically from the other fields (PySocks is not required in that case;
+    /// callers that know the route pass an explicit value such as `.missingPySocks`).
+    public init(colabExecutablePath: String?, cliPythonPath: String?, colabVersion: String?, hasPySocks: Bool, cloudflaredPath: String?, sshKeyStatus: ComputeSSHKeyStatus, isKeyringAvailable: Bool, missingBridgeSymbols: [String] = [], installSource: ColabToolchainInstallSource = .unknown, isKeyringTimedOut: Bool = false, uvExecutablePath: String? = nil, uvVersion: String? = nil, compatibility: ColabToolchainCompatibility? = nil) {
         self.colabExecutablePath = colabExecutablePath; self.cliPythonPath = cliPythonPath; self.colabVersion = colabVersion
         self.hasPySocks = hasPySocks; self.cloudflaredPath = cloudflaredPath; self.sshKeyStatus = sshKeyStatus; self.isKeyringAvailable = isKeyringAvailable
+        self.missingBridgeSymbols = missingBridgeSymbols; self.installSource = installSource; self.isKeyringTimedOut = isKeyringTimedOut
+        self.uvExecutablePath = uvExecutablePath; self.uvVersion = uvVersion
+        self.compatibility = compatibility ?? .evaluate(hasExecutable: colabExecutablePath != nil, hasPython: cliPythonPath != nil, version: colabVersion, missingSymbols: missingBridgeSymbols, hasPySocks: hasPySocks, requiresPySocks: false)
     }
-    public var isColabCLIReady: Bool { colabExecutablePath != nil && cliPythonPath != nil }
+    /// Fail-closed: missing bridge symbols or an incompatible version never count as ready.
+    public var isColabCLIReady: Bool { colabExecutablePath != nil && cliPythonPath != nil && missingBridgeSymbols.isEmpty && !compatibility.isIncompatible }
 }
 
 public struct ComputeOAuthBeginResult: Sendable, Equatable, Hashable {
@@ -1384,11 +1405,28 @@ public protocol ComputeBackendService: Sendable {
     func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata
     func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem]
     func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport
+    func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport
     func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus
+
+    func invalidateToolchainCache() async
+    func currentCustomColabPath() async -> String?
+    func updateCustomColabPath(_ path: String?) async
+    /// Removes every stored Colab account (slots + active token). Throws if the backend cannot do it; never silently succeeds by default.
+    func purgeAllAccountsAndKeychain() async throws
+    /// Quiesces local subprocesses/caches before the toolchain is mutated.
+    func prepareToolchainMutation() async
 }
+
+public struct ComputeToolchainOperationUnsupportedError: Error, Sendable, Equatable { public init() {} }
 
 public extension ComputeBackendService {
     func unlockEndpointForReattach(_ endpoint: String) async {}
+    func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport { try await inspectToolchain(requiresPySocks: requiresPySocks) }
+    func invalidateToolchainCache() async {}
+    func currentCustomColabPath() async -> String? { nil }
+    func updateCustomColabPath(_ path: String?) async {}
+    func purgeAllAccountsAndKeychain() async throws { throw ComputeToolchainOperationUnsupportedError() }
+    func prepareToolchainMutation() async {}
 
     func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
         try await bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: false, onProgress: onProgress)

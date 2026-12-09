@@ -1236,7 +1236,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         if config.enableCloudflareTunnel, let cf = try? secretStore.token(for: .cloudflareTunnelToken), !cf.isEmpty { injectedEnv["CF_TUNNEL_TOKEN"] = cf }
         let secretValues = Array(injectedEnv.values)
         let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"], injectedEnv: injectedEnv)
-        let maxRunMinutes = maxRunMinutesOverride.map { max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
+        // `<= 0` means "no max-run limit" (ComputeGuardsConfig.unlimitedMaxRunMinutes); finite values keep the 15 min floor.
+        let maxRunMinutes = maxRunMinutesOverride.map { $0 <= 0 ? ComputeGuardsConfig.unlimitedMaxRunMinutes : max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
             ?? min(Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL), ComputeGuardsConfig.maxRunMinutesLimit)
         let remoteScript = Self.buildRemoteWorkloadScript(
             prelude: prelude, config: config, maxRunMinutes: maxRunMinutes,
@@ -1298,20 +1299,25 @@ public actor ColabCLIRunner: ColabCLIRunning {
         import json, os, time
         dp, hp, cp = "/tmp/himalaya-watchdog.deadline", "/tmp/himalaya-watchdog.heartbeat", "/tmp/himalaya-watchdog.json"
         now = time.time()
-        try: cur = float(open(dp, "r", encoding="utf-8").read().strip())
-        except Exception: cur = now
-        upd = max(cur, now) + \(clamped)
-        open(dp, "w", encoding="utf-8").write(f"{upd:.2f}\\n")
+        try: wcfg = json.load(open(cp, "r", encoding="utf-8")) if os.path.isfile(cp) else None
+        except Exception: wcfg = None
+        unlimited = isinstance(wcfg, dict) and wcfg.get("deadline_epoch") is None and not os.path.isfile(dp)
         try: open(hp, "w", encoding="utf-8").write(f"{now:.2f}\\n")
         except Exception: pass
-        try:
-            cfg = json.load(open(cp, "r", encoding="utf-8")) if os.path.isfile(cp) else {}
-            if not isinstance(cfg, dict): cfg = {}
-            cfg["deadline_epoch"] = upd
-            open(cp + ".tmp", "w", encoding="utf-8").write(json.dumps(cfg))
-            os.replace(cp + ".tmp", cp)
-        except Exception: pass
-        print(f"HIMALAYA_WATCHDOG_DEADLINE:{upd:.2f}")
+        if unlimited:
+            print("HIMALAYA_WATCHDOG_DEADLINE:none")
+        else:
+            try: cur = float(open(dp, "r", encoding="utf-8").read().strip())
+            except Exception: cur = now
+            upd = max(cur, now) + \(clamped)
+            open(dp, "w", encoding="utf-8").write(f"{upd:.2f}\\n")
+            try:
+                cfg = wcfg if isinstance(wcfg, dict) else {}
+                cfg["deadline_epoch"] = upd
+                open(cp + ".tmp", "w", encoding="utf-8").write(json.dumps(cfg))
+                os.replace(cp + ".tmp", cp)
+            except Exception: pass
+            print(f"HIMALAYA_WATCHDOG_DEADLINE:{upd:.2f}")
         """
         _ = try await runColabCLI(
             accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
@@ -2541,8 +2547,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
               let data = try? AtomicFileStore.readData(at: historyFileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let guards = obj["guardsConfig"] as? [String: Any],
-              let raw = intField(guards["maxRunMinutes"]), raw >= 15 else { return fb }
-        return raw
+              let raw = intField(guards["maxRunMinutes"]), raw <= 0 || raw >= 15 else { return fb }
+        return raw <= 0 ? ComputeGuardsConfig.unlimitedMaxRunMinutes : raw
     }
 
     static func resolveGGUFRepoID(_ rawRepo: String) -> String {
@@ -2601,8 +2607,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         SYSTEM_OVERHEAD_GB = \(String(format: "%.2f", ComputeVRAMEstimator.systemOverheadGB))
         MOUNT_DRIVE = \(config.mountDrive ? "True" : "False")
         PORT = \(config.localPort)
-        IDLE_TIMEOUT_S = \(max(300, config.idleShutdownMinutes * 60))
-        MAX_RUN_SECONDS = \(max(15, maxRunMinutes) * 60)
+        IDLE_TIMEOUT_S = \(config.idleShutdownMinutes <= 0 ? 0 : max(300, config.idleShutdownMinutes * 60))
+        MAX_RUN_SECONDS = \(maxRunMinutes <= 0 ? 0 : max(15, maxRunMinutes) * 60)
         PRESERVE_WATCHDOG_DEADLINE = \(preserveWatchdogDeadline ? "True" : "False")
         DISK_SAFETY_MARGIN_BYTES = 4 * 1024 * 1024 * 1024
         DOWNLOAD_PROGRESS_POLL_S = 1.5
@@ -2825,18 +2831,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
         def _install_watchdog():
             _emit("installingWatchdog", 0.08)
             now, existing_dl = time.time(), None
+            unlimited = MAX_RUN_SECONDS <= 0
             if PRESERVE_WATCHDOG_DEADLINE:
                 existing_dl = _read_existing_watchdog_deadline()
                 if _is_pid_alive(_read_pid_file(WATCHDOG_PID_FILE)) and existing_dl is not None:
                     _touch_heartbeat(); _emit("installingWatchdog", 0.2); return
                 _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
-                deadline_epoch = existing_dl if existing_dl is not None else (now + MAX_RUN_SECONDS)
+                deadline_epoch = existing_dl if existing_dl is not None else (None if unlimited else now + MAX_RUN_SECONDS)
             else:
                 _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
                 _remove_workload_ready_file()
-                deadline_epoch = now + MAX_RUN_SECONDS
+                deadline_epoch = None if unlimited else now + MAX_RUN_SECONDS
             if not PRESERVE_WATCHDOG_DEADLINE or existing_dl is None:
-                open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8").write(f"{deadline_epoch:.2f}\\n")
+                if deadline_epoch is None:
+                    try: os.remove(WATCHDOG_DEADLINE_FILE)
+                    except OSError: pass
+                else:
+                    open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8").write(f"{deadline_epoch:.2f}\\n")
             _touch_heartbeat()
             cfg = {"deadline_epoch": deadline_epoch, "idle_timeout_s": IDLE_TIMEOUT_S, "cancelled": False, "runtime_addr": _discover_runtime_addr(), "heartbeat": HEARTBEAT_FILE, "ready_file": WORKLOAD_READY_FILE, "deadline_file": WATCHDOG_DEADLINE_FILE, "log": WATCHDOG_LOG_FILE, "poll_s": 15, "started": now}
             open(WATCHDOG_CFG_FILE, "w", encoding="utf-8").write(json.dumps(cfg))

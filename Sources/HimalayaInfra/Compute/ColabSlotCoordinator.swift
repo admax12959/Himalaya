@@ -17,6 +17,14 @@ public struct ColabKeyringBridgeStatus: Sendable, Equatable, Hashable {
     }
 }
 
+/// Result of a non-throwing keyring probe that distinguishes a blocked keychain (ACL prompt pending) from other failures.
+public enum ColabKeyringProbeOutcome: Sendable, Equatable {
+    case status(ColabKeyringBridgeStatus)
+    /// The bridge did not answer in time (typically a macOS Keychain access dialog is waiting).
+    case timedOut
+    case unavailable
+}
+
 private struct ComputeAccountRegistryPayload: Codable, Sendable, Equatable {
     static let currentSchemaVersion = 1
     let schemaVersion: Int
@@ -135,6 +143,7 @@ public actor ColabSlotCoordinator {
     private var hasUncommittedBeginAddTransaction = false
     private var inFlightBeginCollector: OAuthSessionStreamCollector?
     private var inFlightBeginProcess: StreamingProcessSession?
+    private var lastBridgeCallTimedOut = false
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -266,19 +275,60 @@ public actor ColabSlotCoordinator {
     }
 
     public func inspectKeyringStatus() async throws -> ColabKeyringBridgeStatus {
+        try await slotLock.withLock { try await inspectKeyringStatusUnlocked() }
+    }
+
+    private func inspectKeyringStatusUnlocked() async throws -> ColabKeyringBridgeStatus {
+        var response = try await runKeyringBridge(action: "status")
+        if pendingOAuth == nil && response.hasPendingBackup == true {
+            logWarning("Detected orphaned pending OAuth backup in keyring; running automatic rollback-add recovery")
+            _ = try await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
+            verifiedActiveSlotID = nil
+            response = try await runKeyringBridge(action: "status", allowAutoRecovery: false)
+        }
+        return ColabKeyringBridgeStatus(
+            hasActiveToken: response.hasActiveToken ?? false,
+            hasPendingBackup: response.hasPendingBackup ?? false,
+            legacyTokenFilePresent: response.legacyTokenFilePresent ?? false
+        )
+    }
+
+    /// Same bridge call as `inspectKeyringStatus`, but reports a keychain-blocked timeout as its own outcome.
+    public func probeKeyringStatus() async -> ColabKeyringProbeOutcome {
+        let outcome = try? await slotLock.withLock { () async -> ColabKeyringProbeOutcome in
+            lastBridgeCallTimedOut = false
+            do { return .status(try await inspectKeyringStatusUnlocked()) }
+            catch { return lastBridgeCallTimedOut ? .timedOut : .unavailable }
+        }
+        return outcome ?? .unavailable
+    }
+
+    /// L2 uninstall: pessimistically clears every Keychain slot, the active `google-colab-cli` token and any pending
+    /// backup through the `purge-all-slots` bridge (must run while `colab`'s Python still exists), then removes
+    /// `compute/accounts/*` and the in-memory active-slot state. A failing bridge throws and leaves local state untouched.
+    public func purgeAllAccountsAndKeychain() async throws {
         try await slotLock.withLock {
-            var response = try await runKeyringBridge(action: "status")
-            if pendingOAuth == nil && response.hasPendingBackup == true {
-                logWarning("Detected orphaned pending OAuth backup in keyring; running automatic rollback-add recovery")
-                _ = try await runKeyringBridge(action: "rollback-add", allowAutoRecovery: false)
-                verifiedActiveSlotID = nil
-                response = try await runKeyringBridge(action: "status", allowAutoRecovery: false)
+            await cleanupPendingOAuthUnlocked(runRollback: false)
+            let existing = try await registryLock.withLock { try loadAccountsUnlocked() }
+            // Orphaned per-account directories (registry lost/corrupt) still name Keychain slots that must go.
+            let accountsDir = paths.computeAccountsDirectoryURL
+            let children = (try? FileManager.default.contentsOfDirectory(at: accountsDir, includingPropertiesForKeys: nil)) ?? []
+            let orphanIDs = children.map(\.lastPathComponent).filter { name in
+                !name.hasPrefix(".") && name != accountsRegistryURL.lastPathComponent && (try? paths.computeAccountDirectoryURL(accountID: name)) != nil
             }
-            return ColabKeyringBridgeStatus(
-                hasActiveToken: response.hasActiveToken ?? false,
-                hasPendingBackup: response.hasPendingBackup ?? false,
-                legacyTokenFilePresent: response.legacyTokenFilePresent ?? false
-            )
+            var knownIDs: [String] = []
+            for id in existing.map(\.id) + orphanIDs where !knownIDs.contains(id) { knownIDs.append(id) }
+            _ = try await runKeyringBridge(action: "purge-all-slots", knownIDs: knownIDs, allowAutoRecovery: false)
+            verifiedActiveSlotID = nil
+            await persistenceQueue.flush()
+            try await registryLock.withLock {
+                try AtomicFileStore.rejectIfSymlink(at: accountsRegistryURL)
+                if FileManager.default.fileExists(atPath: accountsRegistryURL.path) { try FileManager.default.removeItem(at: accountsRegistryURL) }
+                cachedAccounts = []
+                let remaining = (try? FileManager.default.contentsOfDirectory(at: accountsDir, includingPropertiesForKeys: nil)) ?? []
+                for child in remaining { try? FileManager.default.removeItem(at: child) } // never follows symlinks
+            }
+            logInfo("Purged all compute account slots and Keychain entries")
         }
     }
 
@@ -604,7 +654,7 @@ public actor ColabSlotCoordinator {
         if let accountID, !accountID.isEmpty { args.append(accountID) }
 
         let output = await processRunner(cliPythonURL, args, env, .seconds(max(2.0, bridgeTimeoutSeconds + 5.0)))
-        if output.timedOut { throw ComputeBackendError.keyringUnavailable }
+        if output.timedOut { lastBridgeCallTimedOut = true; throw ComputeBackendError.keyringUnavailable }
 
         let trimmedStdout = output.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let lastJSONLine = trimmedStdout.components(separatedBy: .newlines).last(where: { !$0.isEmpty }),
@@ -619,6 +669,7 @@ public actor ColabSlotCoordinator {
             verifiedActiveSlotID = nil
             return try await runKeyringBridge(action: action, accountID: accountID, knownIDs: knownIDs, allowAutoRecovery: false)
         }
+        if decoded.errorCode == "keyring_timeout" { lastBridgeCallTimedOut = true }
         throw Self.mapBridgeError(decoded)
     }
 

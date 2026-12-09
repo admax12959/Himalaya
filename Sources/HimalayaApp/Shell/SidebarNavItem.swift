@@ -146,7 +146,7 @@ struct SidebarNavItem: View {
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle(isActive: !isSelected))
+        .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
         .focused($isFocused)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
@@ -172,9 +172,9 @@ struct SidebarNavItem: View {
         }
     }
 
+    /// Re-selecting the current module is forwarded too (it returns the module to its home page).
     private func triggerSelection() {
-        guard !isSelected else { return }
-        HimalayaHaptics.snap()
+        if isSelected { HimalayaHaptics.tap() } else { HimalayaHaptics.snap() }
         onSelect(module.id)
     }
 }

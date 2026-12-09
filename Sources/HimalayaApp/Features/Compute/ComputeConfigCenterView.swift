@@ -235,6 +235,7 @@ struct ComputeConfigCenterView: View {
                         if let version = viewModel.toolchainReport?.colabVersion {
                             Text(version).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark))
                         }
+                        toolchainRowAction(isDark: isDark)
                     }
                     HimalayaRowDivider()
                     LabeledRow(l10n.computeCheckItemName(.keyring)) {
@@ -270,10 +271,36 @@ struct ComputeConfigCenterView: View {
         }
     }
 
+    /// One explicit action per toolchain state; every path opens the single toolchain manager sheet.
+    @ViewBuilder
+    private func toolchainRowAction(isDark: Bool) -> some View {
+        if let report = viewModel.toolchainReport {
+            let compat = report.compatibility
+            if viewModel.isToolchainMutationInProgress {
+                HimalayaSecondaryButton(l10n.toolchainViewProgressAction) { viewModel.openToolchainManager() }
+            } else if compat == .notInstalled {
+                HimalayaSecondaryButton(l10n.toolchainInstallShortAction) { viewModel.openToolchainManager() }
+            } else if case .updateAvailable = compat {
+                HStack(spacing: 5) {
+                    Circle().fill(theme.accent).frame(width: 6, height: 6).accessibilityHidden(true)
+                    Text(l10n.toolchainUpdateBadge).font(.system(size: 12, weight: .medium)).foregroundStyle(theme.accent).lineLimit(1)
+                }
+                .accessibilityElement(children: .combine)
+                HimalayaSecondaryButton(l10n.toolchainUpdateShortAction) { viewModel.openToolchainManager() }
+            } else if compat.isHealthy && report.isColabCLIReady {
+                HimalayaSecondaryButton(l10n.toolchainManageShortAction) { viewModel.openToolchainManager() }
+            } else {
+                HimalayaSecondaryButton(l10n.toolchainRepairShortAction) { viewModel.openToolchainManager() }
+            }
+        }
+    }
+
     private func costGuardsPane(isDark: Bool) -> some View {
         let maxRunOpts = [60: "1h", 120: "2h", 240: "4h", 480: "8h"].sorted(by: { $0.key < $1.key }).map { HimalayaSegmentedOption($0.key, title: $0.value) }
+            + [HimalayaSegmentedOption(ComputeGuardsConfig.unlimitedMaxRunMinutes, title: l10n.computeGuardUnlimitedShort)]
         let floorOpts = [0.0, 5.0, 10.0, 20.0].map { HimalayaSegmentedOption($0, title: "\(Int($0)) CU") }
         let idleOpts = [15, 30, 60].map { HimalayaSegmentedOption($0, title: "\($0)m") }
+            + [HimalayaSegmentedOption(ComputeGuardsConfig.neverIdleShutdownMinutes, title: l10n.computeGuardNeverShort)]
         let cfOpts = [HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort)]
             + [30, 60, 120].map { HimalayaSegmentedOption($0, title: "\($0)m") }
         let syncOpts = [(60, "1m"), (180, "3m"), (300, "5m")].map { HimalayaSegmentedOption($0.0, title: $0.1) }

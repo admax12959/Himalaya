@@ -81,6 +81,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var usageFetchCount = 0
     private var kernelHeartbeatCallCount = 0
     private var artifactSyncCallCount = 0
+    private var extendWatchdogDeadlineCallCount = 0
     private var kernelHeartbeatErrorQueue: [ComputeBackendError?] = []
     private var artifactSyncErrorQueue: [ComputeBackendError?] = []
     private var simulatedArtifactSyncDownloadedFiles = 1
@@ -91,6 +92,21 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var hfMetadataFetchCountsByRepo: [String: Int] = [:]
     private var hfMetadataDelayMsByRepo: [String: Int] = [:]
     public var shutdownLocalSubprocessesDelayMs = 0
+
+    // Toolchain lifecycle spies / fault injection (Wave 4).
+    private var customColabPath: String?
+    private var updateCustomColabPathCalls: [String?] = []
+    private var invalidateToolchainCacheCount = 0
+    private var purgeAllAccountsCallCount = 0
+    private var purgeAllAccountsError: ComputeBackendError?
+    private var purgeAllAccountsDelayMs: Int?
+    private var prepareToolchainMutationCount = 0
+    private var inspectForceRefreshCount = 0
+    private var inspectRequiresPySocksHistory: [Bool] = []
+    private var toolchainReportQueue: [ComputeToolchainReport] = []
+    private var toolchainReportOverride: ComputeToolchainReport?
+    private var toolchainInspectDelayMs: Int?
+    private var toolchainEventLog: [String] = []
 
     public init(
         accounts: [ComputeAccountSummary]? = nil,
@@ -135,6 +151,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedUsageFetchCount() -> Int { usageFetchCount }
     public func recordedKernelHeartbeatCallCount() -> Int { kernelHeartbeatCallCount }
     public func recordedArtifactSyncCallCount() -> Int { artifactSyncCallCount }
+    public func recordedExtendWatchdogDeadlineCallCount() -> Int { extendWatchdogDeadlineCallCount }
     public func recordedLastArtifactSyncRequest() -> ComputeArtifactSyncRequest? { lastArtifactSyncRequest }
     public func recordedLifecycleOrder() -> [String] { lifecycleOrder }
     public func resetRecordedLifecycleOrder() { lifecycleOrder.removeAll() }
@@ -149,6 +166,25 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedRemoveSecretCallCount() -> Int { removeSecretCallCount }
     public func recordedMaxConcurrentCheckItems() -> Int { maxConcurrentCheckItems }
 
+    public func recordedUpdateCustomColabPathCalls() -> [String?] { updateCustomColabPathCalls }
+    public func recordedInvalidateToolchainCacheCount() -> Int { invalidateToolchainCacheCount }
+    public func recordedPurgeAllAccountsCallCount() -> Int { purgeAllAccountsCallCount }
+    public func recordedPrepareToolchainMutationCount() -> Int { prepareToolchainMutationCount }
+    public func recordedInspectForceRefreshCount() -> Int { inspectForceRefreshCount }
+    public func recordedInspectRequiresPySocksHistory() -> [Bool] { inspectRequiresPySocksHistory }
+    /// Ordered `inspect` / `invalidate` / `prepare` / `purge` / `updatePath` events for sequencing assertions.
+    public func recordedToolchainEvents() -> [String] { toolchainEventLog }
+    public func resetRecordedToolchainEvents() { toolchainEventLog.removeAll() }
+    /// Lets a test (e.g. an injected terminal opener) put its own marker into the same ordered log.
+    public func recordExternalToolchainEvent(_ name: String) { toolchainEventLog.append(name) }
+
+    public func setCustomColabPath(_ path: String?) { customColabPath = path }
+    public func setPurgeAllAccountsError(_ error: ComputeBackendError?) { purgeAllAccountsError = error }
+    public func setPurgeAllAccountsDelayMs(_ delayMs: Int?) { purgeAllAccountsDelayMs = delayMs.map { max(0, $0) } }
+    /// Reports returned (FIFO) by `inspectToolchain`; once drained the last one keeps being returned.
+    public func setToolchainReportQueue(_ reports: [ComputeToolchainReport]) { toolchainReportQueue = reports; toolchainReportOverride = reports.last }
+    public func setToolchainReportOverride(_ report: ComputeToolchainReport?) { toolchainReportOverride = report; toolchainReportQueue = [] }
+    public func setToolchainInspectDelayMs(_ delayMs: Int?) { toolchainInspectDelayMs = delayMs.map { max(0, $0) } }
     public func setKernelHeartbeatErrorQueue(_ queue: [ComputeBackendError?]) { kernelHeartbeatErrorQueue = queue }
     public func setArtifactSyncErrorQueue(_ queue: [ComputeBackendError?]) { artifactSyncErrorQueue = queue }
     public func setSimulatedArtifactSyncResult(downloadedFiles: Int, downloadedBytes: Int64) {
@@ -407,6 +443,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
+        extendWatchdogDeadlineCallCount += 1
         try await pace()
     }
 
@@ -539,15 +576,50 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+        try await inspectToolchain(requiresPySocks: requiresPySocks, forceRefresh: false)
+    }
+
+    public func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport {
         inspectToolchainCount += 1
-        try await pace()
+        if forceRefresh { inspectForceRefreshCount += 1 }
+        inspectRequiresPySocksHistory.append(requiresPySocks)
+        toolchainEventLog.append("inspect")
+        if let d = toolchainInspectDelayMs { if d > 0 { try await Task.sleep(for: .milliseconds(d)) } } else { try await pace() }
+        if !toolchainReportQueue.isEmpty { return toolchainReportQueue.removeFirst() }
+        if let override = toolchainReportOverride { return override }
         return ComputeToolchainReport(
             colabExecutablePath: isToolchainAvailable ? "/usr/local/bin/colab" : nil,
             cliPythonPath: isToolchainAvailable ? "/usr/local/bin/python3" : nil,
             colabVersion: isToolchainAvailable ? "0.8.0-preview" : nil,
-            hasPySocks: hasPySocks, cloudflaredPath: "/usr/local/bin/cloudflared",
+            hasPySocks: hasPySocks, cloudflaredPath: nil,
             sshKeyStatus: sshKeyStatus, isKeyringAvailable: isKeyringAvailable
         )
+    }
+
+    public func invalidateToolchainCache() async {
+        invalidateToolchainCacheCount += 1
+        toolchainEventLog.append("invalidate")
+    }
+
+    public func currentCustomColabPath() async -> String? { customColabPath }
+
+    public func updateCustomColabPath(_ path: String?) async {
+        customColabPath = path
+        updateCustomColabPathCalls.append(path)
+        toolchainEventLog.append("updatePath")
+    }
+
+    public func purgeAllAccountsAndKeychain() async throws {
+        purgeAllAccountsCallCount += 1
+        toolchainEventLog.append("purge")
+        if let d = purgeAllAccountsDelayMs, d > 0 { try await Task.sleep(for: .milliseconds(d)) }
+        if let err = purgeAllAccountsError { throw err }
+        accounts.removeAll()
+    }
+
+    public func prepareToolchainMutation() async {
+        prepareToolchainMutationCount += 1
+        toolchainEventLog.append("prepare")
     }
 
     public func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {

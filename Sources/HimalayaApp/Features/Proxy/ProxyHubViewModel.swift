@@ -441,6 +441,7 @@ public final class ProxyHubViewModel {
         hasExplicitConfig = true
         if !wasExplicit {
             persistConfig()
+            onConfigChanged?()
         }
     }
 

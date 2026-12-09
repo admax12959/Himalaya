@@ -524,7 +524,7 @@ private struct ComputeIdlePopoverView: View {
         let options = buildIdleOptions()
         let onSelect: @MainActor @Sendable (Int) -> Void = { [viewModel] m in viewModel.setIdleShutdownMinutes(m); viewModel.sendUXEvent(.closePopover) }
 
-        ComputePopoverContainer(width: 280) {
+        ComputePopoverContainer(width: 292) {
             ComputePopoverHeader(l10n.computePopIdleTitle, isDark: isDark)
             ForEach(options) { @Sendable item in
                 let isSel = (selected == item.minutes)
@@ -538,6 +538,26 @@ private struct ComputeIdlePopoverView: View {
                     }
                 }
             }
+            if selected <= 0 {
+                HimalayaRowDivider()
+                if viewModel.guardsConfig.maxRunMinutes > 0 {
+                    HStack(spacing: 8) {
+                        Text(l10n.computeIdleNeverMaxRunWarning(ComputeViewModel.formatRunnableHoursMinutes(viewModel.guardsConfig.maxRunMinutes * 60, l10n: l10n)))
+                            .font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark)).fixedSize(horizontal: false, vertical: true)
+                        Spacer(minLength: 6)
+                        HimalayaSecondaryButton(l10n.computeSetMaxRunUnlimitedAction) {
+                            viewModel.guardsConfig.maxRunMinutes = ComputeGuardsConfig.unlimitedMaxRunMinutes
+                        }
+                        .fixedSize()
+                    }
+                    .padding(.top, 2)
+                } else {
+                    Text(l10n.computeIdleNeverUnlimitedNote)
+                        .font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 2)
+                }
+            }
         }
     }
 
@@ -546,6 +566,7 @@ private struct ComputeIdlePopoverView: View {
         for minutes in [15, 30, 60] {
             options.append(ComputeIdleChoiceItem(minutes: minutes, label: l10n.computeTokenIdleMinutes(minutes)))
         }
+        options.append(ComputeIdleChoiceItem(minutes: ComputeGuardsConfig.neverIdleShutdownMinutes, label: l10n.computeIdleNeverOption))
         return options
     }
 }

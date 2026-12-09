@@ -24,6 +24,8 @@ final class WorkspaceNavigationState {
     private(set) var searchFocusToken: UInt64 = 0
 
     @ObservationIgnored private var isReplayingHistory = false
+    /// Invoked whenever a module is explicitly selected (including re-selection) to return it to its home route.
+    @ObservationIgnored var onModuleHomeRequested: (@MainActor @Sendable (WorkspaceModuleID) -> Void)?
     private static let maxHistoryDepth = 32
 
     var canGoBack: Bool { !backStack.isEmpty }
@@ -34,6 +36,7 @@ final class WorkspaceNavigationState {
     }
 
     func selectModule(_ module: WorkspaceModuleID) {
+        onModuleHomeRequested?(module)
         guard selectedModule != module else { return }
         selectedModule = module
     }
@@ -115,7 +118,10 @@ struct MainWorkspaceRootView: View {
             autoCollapseSidebar: preferencesController.autoCollapseSidebar,
             isFullScreen: isFullScreen,
             l10n: l10n,
-            moduleBadges: moduleBadges
+            moduleBadges: moduleBadges,
+            onModuleTapped: { [computeViewModel, antigravityViewModel] moduleID in
+                Self.returnToModuleHomeIfNeeded(moduleID, computeViewModel: computeViewModel, antigravityViewModel: antigravityViewModel)
+            }
         ) { moduleID in
             switch moduleID {
             case .proxy:
@@ -165,6 +171,9 @@ struct MainWorkspaceRootView: View {
             }
         }
         .onAppear {
+            navigationState.onModuleHomeRequested = { [computeViewModel, antigravityViewModel] moduleID in
+                Self.returnToModuleHomeIfNeeded(moduleID, computeViewModel: computeViewModel, antigravityViewModel: antigravityViewModel)
+            }
             HimalayaToastCenter.shared.updateTheme(theme)
             HimalayaToastCenter.shared.updateDismissHelpText(l10n.dismiss)
         }
@@ -198,6 +207,22 @@ struct MainWorkspaceRootView: View {
             )
             .preferredColorScheme(preferencesController.preferredColorScheme)
             .environment(\.himalayaTheme, theme)
+        }
+    }
+
+    /// Returns Compute / Antigravity to their home page when the module is tapped or selected via shortcut.
+    private static func returnToModuleHomeIfNeeded(
+        _ moduleID: WorkspaceModuleID,
+        computeViewModel: ComputeViewModel,
+        antigravityViewModel: AntigravityViewModel
+    ) {
+        switch moduleID {
+        case .compute where computeViewModel.activeRoute != .stage:
+            computeViewModel.returnToStageFromConfigCenter()
+        case .antigravity where antigravityViewModel.activeRoute != .cockpit:
+            antigravityViewModel.activeRoute = .cockpit
+        default:
+            break
         }
     }
 }

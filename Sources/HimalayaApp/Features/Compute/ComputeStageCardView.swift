@@ -483,10 +483,17 @@ struct ComputeStageCardView: View {
                 ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 12, regularSpacing: 14, spacerMinLength: 10) {
                     standbyReasonSlot(verdict: verdict, isDark: isDark)
                 } trailing: {
-                    HimalayaPrimaryButton(l10n.computeStartRun, systemImage: "play.fill", size: .hero, isDisabled: verdict.isBlocked, fullWidth: isCompact) {
-                        viewModel.requestStartRun()
+                    if case .blocked(.cliToolchainUnavailable) = verdict, viewModel.isFirstRunToolchainMissing {
+                        // First run: the hero CTA becomes the guided install (neutral, never a red error).
+                        HimalayaPrimaryButton(l10n.toolchainInstallEllipsisAction, systemImage: "arrow.down.circle", size: .hero, fullWidth: isCompact) {
+                            viewModel.openToolchainManager()
+                        }
+                    } else {
+                        HimalayaPrimaryButton(l10n.computeStartRun, systemImage: "play.fill", size: .hero, isDisabled: verdict.isBlocked, fullWidth: isCompact) {
+                            viewModel.requestStartRun()
+                        }
+                        .help(isCompact ? "" : "⌘↩")
                     }
-                    .help(isCompact ? "" : "⌘↩")
                 }
             }
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
@@ -544,6 +551,14 @@ struct ComputeStageCardView: View {
     @ViewBuilder
     private func standbyReasonSlot(verdict: ComputeLaunchGateVerdict, isDark: Bool) -> some View {
         switch verdict {
+        case .blocked(.toolchainBusy):
+            toolchainProgressFooterLine(isDark: isDark)
+        case .blocked(.cliToolchainUnavailable) where viewModel.isFirstRunToolchainMissing:
+            HStack(spacing: 7) {
+                HimalayaIcon("arrow.down.circle", size: 13).foregroundStyle(theme.accent).accessibilityHidden(true)
+                Text(l10n.toolchainStageFirstRunHint)
+                    .font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
+            }
         case .blocked(let reason):
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
@@ -576,6 +591,7 @@ struct ComputeStageCardView: View {
     private func blockReasonText(_ reason: ComputeBlockReason) -> String {
         switch reason {
         case .networkOffline: l10n.computeBlockOffline
+        case .toolchainBusy: l10n.toolchainStagePreparing
         case .socks5MissingPySocks: l10n.computeBlockPySocks
         case .cliToolchainUnavailable: l10n.computeBlockCLIMissing
         case .keyringLocked: l10n.computeBlockKeyringLocked
@@ -598,7 +614,9 @@ struct ComputeStageCardView: View {
                 HimalayaSecondaryButton(l10n.retryAction) { Task { await viewModel.refreshEnvironmentSnapshot() } }
                 HimalayaSecondaryButton(l10n.computeOpenProxySettings, action: onOpenProxySettings)
             case .socks5MissingPySocks, .cliToolchainUnavailable, .keyringLocked:
-                HimalayaSecondaryButton(l10n.computeFixOpenConfig) { viewModel.openConfigCenter(pane: .networkAndEnv) }
+                HimalayaSecondaryButton(l10n.toolchainFixAction) { viewModel.openToolchainManager() }
+            case .toolchainBusy:
+                HimalayaSecondaryButton(l10n.toolchainViewProgressAction) { viewModel.openToolchainManager() }
             case .noActiveAccount:
                 HimalayaSecondaryButton(l10n.computeFixSignIn) { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil) }
             case .accountExpired:
@@ -623,6 +641,27 @@ struct ComputeStageCardView: View {
                     let title = gpu == .a100 ? l10n.computeFixUpgradeA100 : (gpu == .g4 ? l10n.computeFixUpgradeG4 : l10n.computeFixUpgradeGPU(gpu.cliFlagValue))
                     HimalayaSecondaryButton(title) { viewModel.selectAccelerator(gpu); if gpu == .a100 { viewModel.setRequire80GB(true) } }
                 }
+            }
+        }
+    }
+
+    /// Toolchain run continuing in the background after its sheet was closed: one calm line + "View progress" / "Stop waiting".
+    private func toolchainProgressFooterLine(isDark: Bool) -> some View {
+        let text: String = if case .running(_, let op, let steps, _, _, _, _, _) = viewModel.toolchainMachine.canvas {
+            l10n.toolchainStageProgress(op, step: min(steps.count, (steps.firstIndex(of: .active) ?? steps.lastIndex(of: .done) ?? 0) + 1), total: steps.count)
+        } else {
+            l10n.toolchainStagePreparing
+        }
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                LeadingIndicatorSlot(idleContent: .dot(color: theme.accent, diameter: 7), isLoading: true, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
+                Text(text).font(.system(size: 13, weight: .medium)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(isCompact ? 2 : 1).truncationMode(.tail)
+            }
+            .accessibilityElement(children: .combine)
+            SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+                HimalayaSecondaryButton(l10n.toolchainViewProgressAction) { viewModel.openToolchainManager() }
+                HimalayaSecondaryButton(l10n.toolchainStopWaitingAction) { viewModel.cancelToolchainWait() }
             }
         }
     }
@@ -1097,10 +1136,13 @@ private struct ComputeRunningMeterStripView: View {
                 Text("GB").font(.system(size: 12, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
             }
         }
+        let isUnlimited = viewModel.isActiveRunMaxRunUnlimited && viewModel.watchdogDeadlineAt == nil
         let remainingCell = meterCell(label: l10n.computeMeterRemaining) {
             HStack(alignment: .center, spacing: 6) {
-                ComputeMeterRemainingLeaf(telemetry: telemetry, deadline: viewModel.watchdogDeadlineAt, isDark: isDark)
-                renewButton
+                ComputeMeterRemainingLeaf(telemetry: telemetry, deadline: viewModel.watchdogDeadlineAt, isUnlimited: isUnlimited, unlimitedLabel: l10n.computeGuardUnlimitedShort, isDark: isDark)
+                if viewModel.watchdogDeadlineAt != nil {
+                    renewButton
+                }
             }
         }
 
@@ -1159,11 +1201,11 @@ private struct ComputeMeterCostLeaf: View {
 }
 
 private struct ComputeMeterRemainingLeaf: View {
-    let telemetry: ComputeLiveTelemetryModel; let deadline: Date?; let isDark: Bool
+    let telemetry: ComputeLiveTelemetryModel; let deadline: Date?; let isUnlimited: Bool; let unlimitedLabel: String; let isDark: Bool
     var body: some View {
         let _ = telemetry.liveElapsedSeconds
-        let text = deadline.map { ComputeViewModel.formatDuration(max(0, Int($0.timeIntervalSinceNow))) } ?? "—"
-        Text(text).font(.system(size: 19, weight: .semibold)).monospacedDigit().foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1)
+        let text = deadline.map { ComputeViewModel.formatDuration(max(0, Int($0.timeIntervalSinceNow))) } ?? (isUnlimited ? unlimitedLabel : "—")
+        Text(text).font(.system(size: 19, weight: .semibold)).monospacedDigit().foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).minimumScaleFactor(0.8)
     }
 }
 

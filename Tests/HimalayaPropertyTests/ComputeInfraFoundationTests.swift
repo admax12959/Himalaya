@@ -1518,7 +1518,9 @@ struct ComputeInfraFoundationTests {
         #expect(snapshotNoSocks.colabExecutableURL == fakeColab.standardizedFileURL)
         #expect(snapshotNoSocks.cliPythonURL == fakePyNoSocks.standardizedFileURL)
         #expect(snapshotNoSocks.pySocksAvailable == false)
-        #expect(snapshotNoSocks.cloudflaredURL == fakeCloudflared.standardizedFileURL)
+        // Local cloudflared probing was removed: even with an executable on the search path the resolver never reports it.
+        #expect(FileManager.default.isExecutableFile(atPath: fakeCloudflared.path))
+        #expect(snapshotNoSocks.cloudflaredURL == nil)
 
         let callsAfterFirstResolve = String(decoding: try AtomicFileStore.readData(at: probeCountFile), as: UTF8.self)
             .components(separatedBy: .newlines)

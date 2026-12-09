@@ -9,8 +9,9 @@ import SwiftUI
 // MARK: - Backend Factory & Explicit View-Layer Enums
 
 public enum ComputeBackendFactory {
-    public static func makeDefaultService(paths: AppSupportPaths, proxyConfigProvider: @escaping @Sendable () -> ProxyConfig) -> any ComputeBackendService {
-        LiveComputeBackendService(proxyConfigProvider: proxyConfigProvider, logCenter: .shared, appSupportPaths: paths)
+    /// `customColabPath` is the persisted user-chosen CLI (see `ComputeViewModel.persistedCustomColabPath(paths:)`); `nil` means auto-discovery.
+    public static func makeDefaultService(paths: AppSupportPaths, customColabPath: String? = nil, proxyConfigProvider: @escaping @Sendable () -> ProxyConfig) -> any ComputeBackendService {
+        LiveComputeBackendService(proxyConfigProvider: proxyConfigProvider, logCenter: .shared, appSupportPaths: paths, customColabPath: customColabPath)
     }
 }
 
@@ -18,6 +19,7 @@ public enum ComputeRoute: Equatable, Sendable { case stage, configCenter }
 
 public enum ComputeSheetPresentation: Identifiable, Equatable, Sendable {
     case oauth(reauthorizingAccountID: String?), secretEditor(ComputeSecretKind), stopConfirmation, unknownVRAMConfirmation, switchAccount(ComputeAccountSummary), removeAccount(ComputeAccountSummary)
+    case toolchainManager
     public var id: String {
         switch self {
         case .oauth(let id): "oauth-\(id ?? "new")"
@@ -26,6 +28,7 @@ public enum ComputeSheetPresentation: Identifiable, Equatable, Sendable {
         case .unknownVRAMConfirmation: "unknown-vram-confirm"
         case .switchAccount(let a): "switch-\(a.id)"
         case .removeAccount(let a): "remove-\(a.id)"
+        case .toolchainManager: "toolchain-manager"
         }
     }
 }
@@ -77,6 +80,8 @@ private final class ComputeTaskBag {
         case hitstopTimer, receiptTimer, readyConfirmTimer, portDebounce, renewalConfirm, extendWatchdog, secretRemoveTimer
         case oauth, configSheetAction, proxyRefresh, manualUsageRefresh, persistDebounce, activeBootstrap, orphanBulkTimer
         case orphanSettledTimer, codingAgent, codexCopyHitstop, activeModelSwap, modelSwapHitstop
+        case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
+        case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
     }
     enum KeyedSlot: Hashable { case check(ComputeCheckItemID), orphanRowTimer(String), orphanStop(String), secretRemove(ComputeSecretKind) }
 
@@ -128,15 +133,17 @@ private final class ComputeProgressThrottleGate: Sendable {
 private final class ComputeWakeObserverBox: @unchecked Sendable {
     private struct TokenHolder: @unchecked Sendable { let raw: any NSObjectProtocol }
     private let lock = OSAllocatedUnfairLock<TokenHolder?>(initialState: nil)
+    private let center: NotificationCenter
+    init(center: NotificationCenter = NSWorkspace.shared.notificationCenter) { self.center = center }
     func install(_ token: any NSObjectProtocol) {
         let holder = TokenHolder(raw: token)
         if let prev = lock.withLock({ cur -> TokenHolder? in let old = cur; cur = holder; return old }) {
-            NSWorkspace.shared.notificationCenter.removeObserver(prev.raw)
+            center.removeObserver(prev.raw)
         }
     }
     func invalidate() {
         if let prev = lock.withLock({ cur -> TokenHolder? in let old = cur; cur = nil; return old }) {
-            NSWorkspace.shared.notificationCenter.removeObserver(prev.raw)
+            center.removeObserver(prev.raw)
         }
     }
     deinit { invalidate() }
@@ -181,6 +188,7 @@ public final class ComputeViewModel {
             if activeSheet == nil { pendingUnknownVRAMAction = .startRun }
             tasks.cancel(.configSheetAction); configSheetActionGeneration &+= 1
             if configSheetActionPhase != .idle { configSheetActionPhase = .idle }
+            if oldValue == .toolchainManager { handleToolchainSheetDismissed() }
         }
     }
     public var oauthPhase: ComputeOAuthDialogPhase = .idle
@@ -226,7 +234,8 @@ public final class ComputeViewModel {
     }
     public private(set) var sniperTelemetry: SniperTelemetryRingBuffer = SniperTelemetryRingBuffer() { didSet { cachedSniperBestHoursSummary = nil } }
     public private(set) var activeExecutionConfig: ComputeDraftConfig?
-    @ObservationIgnored public private(set) var activeRunMaxRunMinutesOverride: Int?
+    public private(set) var activeRunMaxRunMinutesOverride: Int?
+    private var activeRunInitialMaxRunMinutes: Int?
     public private(set) var wasAcquiredBySniper: Bool = false
     public var effectiveExecutionConfig: ComputeDraftConfig { activeExecutionConfig ?? draftConfig }
 
@@ -243,6 +252,19 @@ public final class ComputeViewModel {
     public private(set) var secretMetadata: [ComputeSecretKind: ComputeSecretMetadata] = [:]
     public private(set) var toolchainReport: ComputeToolchainReport?
     public private(set) var customModelsByID: [String: ComputeModelSpec] = [:]
+
+    // MARK: Colab Toolchain Lifecycle (single canvas FSM + network route + persisted custom CLI path)
+    public private(set) var toolchainMachine = ColabToolchainSetupMachine(canvas: .install(isReinstallAfterUninstall: false, uvAlreadyPresent: false))
+    public private(set) var toolchainRoute: ColabToolchainPreflightRoute = .unconfigured
+    /// Why the last requested toolchain mutation was refused (shown as a gentle hint; never offers a force-stop).
+    public private(set) var toolchainMutationBlockReason: ComputeToolchainMutationBlockReason?
+    public private(set) var isToolchainLaunching = false
+    public private(set) var isToolchainRechecking = false
+    public private(set) var toolchainCustomPathError: String?
+    /// User-chosen `colab` executable; `nil` = automatic discovery. Persisted with the other compute preferences.
+    public private(set) var customColabPath: String? {
+        didSet { if !isRestoringPersistedState && customColabPath != oldValue { schedulePersistState() } }
+    }
 
     // MARK: Active Run Telemetry & Port Input Draft
     public var portInputDraft: String = "8000"
@@ -322,6 +344,17 @@ public final class ComputeViewModel {
     @ObservationIgnored internal var kernelHeartbeatInterval: Duration = .seconds(480)
     @ObservationIgnored internal var meterTickInterval: Duration = .seconds(1)
     @ObservationIgnored internal var artifactSyncIntervalOverride: Duration?
+    @ObservationIgnored internal var toolchainTickInterval: Duration = .seconds(1)
+    @ObservationIgnored internal var toolchainHeadProbe: ColabToolchainInstallerService.HeadProbe = ColabToolchainInstallerService.defaultHeadProbe
+    @ObservationIgnored internal var toolchainTerminalOpener: TerminalScriptLauncher.TerminalOpener?
+    @ObservationIgnored internal var toolchainPurgeTimeoutMs: Int = 30_000
+    @ObservationIgnored private var toolchainMirrorConfirmed = false
+    @ObservationIgnored private var toolchainRouteGeneration: UInt64 = 0
+    @ObservationIgnored private var toolchainRecheckGeneration: UInt64 = 0
+    @ObservationIgnored private var activeToolchainRun: ToolchainRunContext?
+    @ObservationIgnored private var isToolchainPollInFlight = false
+    @ObservationIgnored private let toolchainActivationObserverBox = ComputeWakeObserverBox(center: .default)
+    private struct ToolchainRunContext { let runID: String; let operation: ColabToolchainOperationKind; var didRefreshAccounts: Bool }
     private static let sharedCalendar = Calendar.autoupdatingCurrent
     private enum PendingUnknownVRAMAction: Sendable, Equatable { case startRun, startWindowedSniper, startImmediateSniper }
 
@@ -343,7 +376,7 @@ public final class ComputeViewModel {
         wakeObserverBox.install(token)
     }
 
-    deinit { wakeObserverBox.invalidate() }
+    deinit { wakeObserverBox.invalidate(); toolchainActivationObserverBox.invalidate() }
 
     private func rebuildSavedCustomModelsIndex() {
         var map: [String: ComputeCustomModelEntry] = [:]; map.reserveCapacity(savedCustomModels.count)
@@ -385,6 +418,8 @@ public final class ComputeViewModel {
         SniperCandidate.buildCompatibleLadder(from: draftConfig, model: currentModelSpec, allowFallbackTiers: sniperScheduleConfig.allowFallbackTiers, allowRelaxHighMem: sniperScheduleConfig.allowRelaxHighMem)
     }
     public var sniperBestHoursSummary: [SniperHourWinRateSummary] {
+        access(keyPath: \.sniperTelemetry)
+        access(keyPath: \.draftConfig)
         if let cached = cachedSniperBestHoursSummary { return cached }
         let specific = sniperTelemetry.bestHours(for: draftConfig.accelerator, minSamples: 3, limit: 3)
         let result = specific.isEmpty ? sniperTelemetry.bestHours(for: nil, minSamples: 3, limit: 3) : specific
@@ -407,7 +442,8 @@ public final class ComputeViewModel {
             config: evaluated, model: currentModelSpec, guards: guardsConfig, activeAccount: activeAccount,
             isNetworkOnline: isNetworkOnlineForCompute, requiresPySocksForProxy: requiresPySocksForProxy,
             hasPySocks: toolchainReport?.hasPySocks ?? false, isCLIToolchainAvailable: toolchainReport?.isColabCLIReady ?? false,
-            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? false, sshKeyStatus: toolchainReport?.sshKeyStatus ?? .missing, hasHFToken: hasHFToken
+            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? false, sshKeyStatus: toolchainReport?.sshKeyStatus ?? .missing, hasHFToken: hasHFToken,
+            isToolchainMutationInProgress: isToolchainMutationInProgress
         ))
     }
 
@@ -415,8 +451,9 @@ public final class ComputeViewModel {
         if case .hasProblems = preflightCheckMachine.readinessSummary { return true }
         guard case .blocked(let reason) = launchGateVerdict else { return false }
         switch reason {
-        case .cliToolchainUnavailable, .socks5MissingPySocks, .keyringLocked, .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken: return true
-        case .networkOffline, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM: return false
+        case .cliToolchainUnavailable: return !isFirstRunToolchainMissing
+        case .socks5MissingPySocks, .keyringLocked, .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken: return true
+        case .networkOffline, .toolchainBusy, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM: return false
         }
     }
 
@@ -454,6 +491,8 @@ public final class ComputeViewModel {
         if let cfURL = activeCloudflareAccessURLString, tunnelMachine.isCloudflareActive { return cfURL }
         return localSSHAccessURLString
     }
+    private var effectiveActiveMaxRunMinutes: Int { activeRunMaxRunMinutesOverride ?? activeRunInitialMaxRunMinutes ?? guardsConfig.maxRunMinutes }
+    public var isActiveRunMaxRunUnlimited: Bool { effectiveActiveMaxRunMinutes <= 0 }
     public var effectiveRemainingSeconds: Int? { watchdogDeadlineAt.map { max(0, Int($0.timeIntervalSinceNow)) } }
     public var currentRateCUPerHour: Double { (activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator).estimatedCUPerHour }
     public var installedCodingAgents: [CodingAgentKind] { CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.isInstalled == true } }
@@ -501,15 +540,17 @@ public final class ComputeViewModel {
         var customModelMetadataCache: [String: ComputeModelSpec] = [:]
         var autoRetryOnAllocationFailure: Bool; var sniperScheduleConfig: SniperScheduleConfig
         var sniperTelemetry: SniperTelemetryRingBuffer; var armedSniperState: PersistedArmedSniperState?
+        var customColabPath: String?
 
         private enum LegacyKeys: String, CodingKey { case autoRetryInterval }
 
-        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?) {
+        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?, customColabPath: String? = nil) {
             self.draftConfig = draftConfig; self.guardsConfig = guardsConfig; self.artifactSyncConfig = artifactSyncConfig
             self.recentRuns = recentRuns; self.agentPreferences = agentPreferences; self.savedCustomModels = savedCustomModels
             self.favoriteModelKeys = favoriteModelKeys; self.customModelMetadataCache = customModelMetadataCache
             self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure; self.sniperScheduleConfig = sniperScheduleConfig
             self.sniperTelemetry = sniperTelemetry; self.armedSniperState = armedSniperState
+            self.customColabPath = customColabPath
         }
 
         init(from decoder: any Decoder) throws {
@@ -538,7 +579,17 @@ public final class ComputeViewModel {
             }
             sniperTelemetry = (try? c.decodeIfPresent(SniperTelemetryRingBuffer.self, forKey: .sniperTelemetry)) ?? SniperTelemetryRingBuffer()
             armedSniperState = try? c.decodeIfPresent(PersistedArmedSniperState.self, forKey: .armedSniperState)
+            customColabPath = (try? c.decodeIfPresent(String.self, forKey: .customColabPath)).flatMap { $0 }
         }
+    }
+
+    /// Synchronous, read-only peek used at launch so the backend starts with the persisted CLI path (no other state is decoded).
+    public static func persistedCustomColabPath(paths: AppSupportPaths) -> String? {
+        struct Peek: Decodable { let customColabPath: String? }
+        let url = paths.computeHistoryFileURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let raw = (try? AtomicFileStore.readJSON(Peek.self, from: url))?.customColabPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw?.isEmpty == false ? raw : nil
     }
 
     public func bootstrapIfNeeded() async {
@@ -571,12 +622,13 @@ public final class ComputeViewModel {
 
     public func handleProxyConfigChanged() {
         invalidateCheckItem(.proxy); invalidateCheckItem(.cliToolchain)
-        proxyRefreshGeneration &+= 1; let gen = proxyRefreshGeneration, needsPySocks = requiresPySocksForProxy
+        if activeSheet == .toolchainManager { refreshToolchainRoute() }
+        proxyRefreshGeneration &+= 1; let gen = proxyRefreshGeneration
         tasks.set(.proxyRefresh, task: Task { [weak self] in
             guard let self else { return }
-            let report = try? await self.backend.inspectToolchain(requiresPySocks: needsPySocks)
+            let report = await self.inspectToolchainAndSyncCustomPath(forceRefresh: false)
             guard !Task.isCancelled, self.proxyRefreshGeneration == gen else { return }
-            if let report { self.toolchainReport = report }
+            if let report { self.toolchainReport = report; self.toolchainMachine.refresh(report: report, now: self.clockProvider()) }
             self.prefetchMissingCustomModelMetadata(for: self.effectiveExecutionConfig.recipe)
         })
     }
@@ -600,7 +652,11 @@ public final class ComputeViewModel {
             customModelsByID = loaded.customModelMetadataCache.filter { Self.hasUsefulCustomMetadata($0.value) }
             immediateAutoRetryEnabled = loaded.autoRetryOnAllocationFailure; sniperScheduleConfig = loaded.sniperScheduleConfig
             sniperTelemetry = loaded.sniperTelemetry; portInputDraft = String(draftConfig.localPort)
+            customColabPath = loaded.customColabPath
             isRestoringPersistedState = false; prefetchMissingCustomModelMetadata(for: draftConfig.recipe)
+            if let persistedPath = loaded.customColabPath, await backend.currentCustomColabPath() != persistedPath {
+                await backend.updateCustomColabPath(persistedPath)
+            }
             if let armed = loaded.armedSniperState, !armed.candidates.isEmpty {
                 let now = clockProvider(), gen = _sniperMachine.nextGeneration
                 let rem = max(1, Int(ceil(armed.windowStartAt.timeIntervalSince(now))))
@@ -638,7 +694,8 @@ public final class ComputeViewModel {
             savedCustomModels: savedCustomModels, favoriteModelKeys: favoriteModelKeys,
             customModelMetadataCache: customModelsByID.filter { Self.hasUsefulCustomMetadata($0.value) },
             autoRetryOnAllocationFailure: immediateAutoRetryEnabled, sniperScheduleConfig: sniperScheduleConfig,
-            sniperTelemetry: sniperTelemetry, armedSniperState: currentPersistedArmedSniperState()
+            sniperTelemetry: sniperTelemetry, armedSniperState: currentPersistedArmedSniperState(),
+            customColabPath: customColabPath
         )
         let targetPaths = paths, historyURL = paths.computeHistoryFileURL, capturedLogCenter = logCenter
         persistenceQueue.enqueue {
@@ -683,9 +740,10 @@ public final class ComputeViewModel {
                 guard !Task.isCancelled, envRefreshGeneration == gen else { return }
                 secretMetadata = Dictionary(uniqueKeysWithValues: metaList.map { ($0.kind, $0) })
             }
-            let report = try? await backend.inspectToolchain(requiresPySocks: requiresPySocksForProxy)
+            let report = await inspectToolchainAndSyncCustomPath(forceRefresh: false)
             guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             toolchainReport = report; tasks.cancelAllChecks(); lastConfigCheckedAt = nil
+            if let report { toolchainMachine.refresh(report: report, now: clockProvider()) }
             applyCheckEffects(preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken)))
             if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
             if let active = activeAccount { await refreshUsageAndSessions(for: active.id) }
@@ -857,11 +915,16 @@ public final class ComputeViewModel {
 
     public func savedCustomModels(for recipe: ComputeRecipe) -> [ComputeCustomModelEntry] { savedCustomModels.filter { $0.recipe == recipe } }
     public func customModelEntry(repoID: String, recipe: ComputeRecipe) -> ComputeCustomModelEntry? {
-        savedCustomModelsByKey["\(recipe.rawValue):\(repoID.trimmingCharacters(in: .whitespacesAndNewlines))"]
+        access(keyPath: \.savedCustomModels)
+        return savedCustomModelsByKey["\(recipe.rawValue):\(repoID.trimmingCharacters(in: .whitespacesAndNewlines))"]
     }
-    public func isFavoriteBuiltInModel(_ modelID: String) -> Bool { favoriteModelKeySet.contains(ComputeModelFavoriteKey.builtIn(modelID)) }
+    public func isFavoriteBuiltInModel(_ modelID: String) -> Bool {
+        access(keyPath: \.favoriteModelKeys)
+        return favoriteModelKeySet.contains(ComputeModelFavoriteKey.builtIn(modelID))
+    }
     public func isFavoriteCustomModel(repoID: String, recipe: ComputeRecipe) -> Bool {
-        favoriteModelKeySet.contains(ComputeModelFavoriteKey.custom(recipe: recipe, repoID: repoID))
+        access(keyPath: \.favoriteModelKeys)
+        return favoriteModelKeySet.contains(ComputeModelFavoriteKey.custom(recipe: recipe, repoID: repoID))
     }
 
     @discardableResult
@@ -1076,6 +1139,7 @@ public final class ComputeViewModel {
         if !isSniperLaunchInFlight {
             activeExecutionConfig = draftConfig
             activeRunMaxRunMinutesOverride = nil
+            activeRunInitialMaxRunMinutes = guardsConfig.maxRunMinutes
             activeRunOriginatesFromSniper = false
             wasAcquiredBySniper = false
         }
@@ -1286,7 +1350,7 @@ public final class ComputeViewModel {
 
     private func clearActiveAllocationTelemetry() {
         activeAllocationAccelerator = nil; activeMeasuredVRAMGB = nil; activeExecutionConfig = nil
-        activeRunMaxRunMinutesOverride = nil; activeRunOriginatesFromSniper = false
+        activeRunMaxRunMinutesOverride = nil; activeRunInitialMaxRunMinutes = nil; activeRunOriginatesFromSniper = false
         activeTakeoverOriginSession = nil; lastPublishedCodingAgentDescriptor = nil
         // CE #8 & CE #10: always clear renewalPhase and artifactSyncPhase on telemetry teardown
         renewalPhase = .idle; tasks.cancel(.renewalConfirm); tasks.cancel(.extendWatchdog)
@@ -1347,7 +1411,8 @@ public final class ComputeViewModel {
 
     /// CE #8: guard BOTH `do` and `catch` against stale `runID` so an old renewal failure never clobbers a newer run.
     public func extendActiveSessionWatchdog() {
-        guard pipelineMachine.isRunning, let accountID = activeAccount?.id, let sessionName = activeSessionName, renewalPhase != .renewing else { return }
+        guard pipelineMachine.isRunning, watchdogDeadlineAt != nil, !isActiveRunMaxRunUnlimited,
+              let accountID = activeAccount?.id, let sessionName = activeSessionName, renewalPhase != .renewing else { return }
         renewalPhase = .renewing
         let expectedRunID = pipelineMachine.activeRunID
         tasks.set(.extendWatchdog, task: Task { [weak self] in
@@ -1621,7 +1686,8 @@ public final class ComputeViewModel {
     }
     public func copyConfigurationSummary() {
         let model = currentModelSpec?.displayName ?? draftConfig.modelID
-        copyWithToast("Recipe=\(draftConfig.recipe.rawValue) GPU=\(draftConfig.accelerator.cliFlagValue) Require80GB=\(draftConfig.effectiveRequire80GB) Drive=\(draftConfig.mountDrive) Model=\(model) Quant=\(draftConfig.quantization.rawValue) Port=\(draftConfig.localPort) Idle=\(draftConfig.idleShutdownMinutes)m", toast: l10nProvider().computeSummaryCopiedToast, key: "compute.copy.summary")
+        let idleSummary = draftConfig.idleShutdownMinutes <= 0 ? "never" : "\(draftConfig.idleShutdownMinutes)m"
+        copyWithToast("Recipe=\(draftConfig.recipe.rawValue) GPU=\(draftConfig.accelerator.cliFlagValue) Require80GB=\(draftConfig.effectiveRequire80GB) Drive=\(draftConfig.mountDrive) Model=\(model) Quant=\(draftConfig.quantization.rawValue) Port=\(draftConfig.localPort) Idle=\(idleSummary)", toast: l10nProvider().computeSummaryCopiedToast, key: "compute.copy.summary")
     }
     private func copyWithToast(_ text: String, toast: String, key: String) {
         copyToPasteboard(text); HimalayaToastCenter.shared.show(toast, tone: .success, deduplicationKey: key); HimalayaHaptics.tap()
@@ -1954,7 +2020,7 @@ public final class ComputeViewModel {
         tasks.cancelAll()
         for entry in customModelLookupTasks.values { entry.task.cancel() }
         customModelLookupTasks.removeAll()
-        wakeObserverBox.invalidate()
+        wakeObserverBox.invalidate(); toolchainActivationObserverBox.invalidate(); activeToolchainRun = nil
         activityController.updateActivity(mode: .none, reason: "app_terminate")
         if usageRefreshPhase != .idle { usageRefreshPhase = .idle }
         if renewalPhase != .idle { renewalPhase = .idle }
@@ -2129,7 +2195,7 @@ public final class ComputeViewModel {
             targetConfig.accelerator = resolvedGPU
             if !resolvedGPU.supports80GBStrictFilter { targetConfig.require80GB = false }
         }
-        let maxRunOverride = activeRunMaxRunMinutesOverride
+        let maxRunOverride = activeRunMaxRunMinutesOverride ?? activeRunInitialMaxRunMinutes
         recordTimelineMilestone(stage: "model_swap_start", detail: "swap=\(swapID) target=\(target.displayName) quant=\(target.quantization.rawValue)")
         logCompute(.info, "Starting in-place model hot-swap (swap=\(swapID)): \(target.displayName)")
         let gate = ComputeProgressThrottleGate(initialOldServerStopped: !modelSwapMachine.oldModelStillServing)
@@ -2264,9 +2330,10 @@ public final class ComputeViewModel {
                 execConfig.requestHighMem = candidate.requestHighMem
                 execConfig.require80GB = candidate.require80GB
                 let isWindowed: Bool = if case .probing(_, .windowed, _, _, _, _, _, _, _, _, _, _, _) = _sniperMachine.state { true } else { false }
+                activeRunInitialMaxRunMinutes = guardsConfig.maxRunMinutes
                 if isWindowed && sniperScheduleConfig.extendIdleGuardOnGrab {
-                    execConfig.idleShutdownMinutes = ComputeGuardsConfig.maxIdleMinutes
-                    activeRunMaxRunMinutesOverride = ComputeGuardsConfig.maxRunMinutesLimit
+                    if execConfig.idleShutdownMinutes > 0 { execConfig.idleShutdownMinutes = ComputeGuardsConfig.maxIdleMinutes }
+                    activeRunMaxRunMinutesOverride = guardsConfig.maxRunMinutes > 0 ? ComputeGuardsConfig.maxRunMinutesLimit : nil
                 } else {
                     activeRunMaxRunMinutesOverride = nil
                 }
@@ -2404,8 +2471,8 @@ public final class ComputeViewModel {
                 self.activeAllocationAccelerator = result.accelerator
                 self.lastAllocationError = nil
                 self.billingStartedAt = self.clockProvider()
-                let effectiveMaxRun = self.activeRunMaxRunMinutesOverride ?? self.guardsConfig.maxRunMinutes
-                self.watchdogDeadlineAt = self.clockProvider().addingTimeInterval(TimeInterval(effectiveMaxRun * 60))
+                let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
+                self.watchdogDeadlineAt = effectiveMaxRun > 0 ? self.clockProvider().addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
                 self.logCompute(.info, "Allocated GPU \(result.accelerator.cliFlagValue) (\(Int(result.measuredVRAMGB)) GB) attempt=\(attempt)")
                 self.applyPipelineEffects(self.pipelineMachine.transition(.allocationSucceeded(
                     runID: runID, endpoint: result.endpoint, requiresDriveMount: execConfig.mountDrive,
@@ -2490,6 +2557,9 @@ public final class ComputeViewModel {
         reattachedExec.accelerator = resolvedAccelerator
         if !resolvedAccelerator.supports80GBStrictFilter { reattachedExec.require80GB = false }
         activeExecutionConfig = reattachedExec
+        if activeRunInitialMaxRunMinutes == nil {
+            activeRunInitialMaxRunMinutes = guardsConfig.maxRunMinutes
+        }
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self else { return }
             do {
@@ -2754,7 +2824,8 @@ public final class ComputeViewModel {
                         if case .reattaching = self.pipelineMachine.state {
                             let now = self.clockProvider()
                             self.billingStartedAt = now
-                            self.watchdogDeadlineAt = now.addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
+                            let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
+                            self.watchdogDeadlineAt = effectiveMaxRun > 0 ? now.addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
                         }
                         self.recordTimelineMilestone(stage: "ssh_connected", detail: "port=\(handle.localPort) attempt=\(attempt)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.connectionEstablished(generation: generation)), pipelineRunID: runID)
@@ -3075,14 +3146,17 @@ public final class ComputeViewModel {
     @discardableResult
     public func evaluateRunningCostGuards(now: Date = Date()) -> Bool {
         guard shouldKeepBillingMaintenanceAlive else { return false }
-        if let deadline = watchdogDeadlineAt, now >= deadline {
-            logCompute(.warning, "Max run duration guard reached; winding down automatically")
-            confirmWindDownStop(reason: .maxRunLimitReached); return true
-        }
-        let effectiveMaxRunMinutes = activeRunMaxRunMinutesOverride ?? guardsConfig.maxRunMinutes
-        if liveElapsedSeconds >= effectiveMaxRunMinutes * 60 {
-            logCompute(.warning, "Max run minutes (\(effectiveMaxRunMinutes)m) reached; winding down automatically")
-            confirmWindDownStop(reason: .maxRunLimitReached); return true
+        if let deadline = watchdogDeadlineAt {
+            if now >= deadline {
+                logCompute(.warning, "Max run duration guard reached; winding down automatically")
+                confirmWindDownStop(reason: .maxRunLimitReached); return true
+            }
+        } else {
+            let effectiveMaxRunMinutes = effectiveActiveMaxRunMinutes
+            if effectiveMaxRunMinutes > 0, liveElapsedSeconds >= effectiveMaxRunMinutes * 60 {
+                logCompute(.warning, "Max run minutes (\(effectiveMaxRunMinutes)m) reached; winding down automatically")
+                confirmWindDownStop(reason: .maxRunLimitReached); return true
+            }
         }
         if let base = usageSnapshot?.balanceCU ?? activeAccount?.lastKnownBalanceCU,
            guardsConfig.balanceFloorCU > 0, (base - liveBilledCostCU) <= guardsConfig.balanceFloorCU {
@@ -3129,6 +3203,7 @@ public final class ComputeViewModel {
 
     /// P11: Cached abbreviated display path for UI rendering.
     public var resolvedArtifactSyncBaseDirectoryDisplayPath: String {
+        access(keyPath: \.artifactSyncConfig)
         if let cached = cachedArtifactBaseDisplayPath { return cached }
         let value = (resolvedArtifactSyncBaseDirectoryURL.path as NSString).abbreviatingWithTildeInPath
         cachedArtifactBaseDisplayPath = value
@@ -3418,5 +3493,397 @@ public final class ComputeViewModel {
         if value < 1_000_000 { return String(format: "%.1f KB", Double(value) / 1_000.0) }
         if value < 1_000_000_000 { return String(format: "%.1f MB", Double(value) / 1_000_000.0) }
         return String(format: "%.2f GB", Double(value) / 1_000_000_000.0)
+    }
+}
+
+// MARK: - Colab Toolchain Lifecycle (install / upgrade / repair / uninstall through an interactive terminal script)
+//
+// Single source of truth: `toolchainMachine` (pure FSM). Every run is stamped with a `runID`; stale callbacks are dropped by
+// the machine, and every `.running` canvas exits via snapshot/probe completion, failure, user Cancel or the 15-minute tick.
+
+extension ComputeViewModel {
+    // MARK: Derived state
+
+    /// True while a toolchain mutation (terminal run, launch hand-off or L2 account purge) is in flight; feeds the launch gate.
+    public var isToolchainMutationInProgress: Bool {
+        if isToolchainLaunching { return true }
+        switch toolchainMachine.canvas {
+        case .running: return true
+        case .confirmUninstall(_, _, let purging, _, _): return purging
+        default: return false
+        }
+    }
+
+    /// The running canvas whose sheet was closed: the stage footer shows a one-line progress row instead.
+    public var isToolchainDegradedToStageFooter: Bool {
+        if case .running(_, _, _, _, _, true, _, _) = toolchainMachine.canvas { return true }
+        return false
+    }
+
+    /// First-run "CLI not installed yet": a neutral guided state, never a red error.
+    public var isFirstRunToolchainMissing: Bool {
+        toolchainReport?.compatibility == .notInstalled && !isToolchainMutationInProgress
+    }
+
+    /// Canvases that download something show the `NetworkRouteStrip`.
+    public var toolchainCanvasShowsRoute: Bool {
+        switch toolchainMachine.canvas {
+        case .install, .needsAction: true
+        case .failed(let op, _, _): op.requiresNetwork
+        default: false
+        }
+    }
+
+    public var toolchainUsesMirror: Bool { if case .directBlocked(true) = toolchainRoute { true } else { false } }
+
+    /// Single-line command for "Install it yourself" (credential-free; honours an explicitly saved proxy only).
+    public var toolchainManualInstallCommand: String? {
+        try? ColabToolchainInstallerService.buildManualCopyCommand(
+            operation: .install, proxyConfig: proxyHub.config, hasExplicitProxyConfig: proxyHub.hasExplicitConfig, useChinaMirror: toolchainUsesMirror
+        )
+    }
+
+    // MARK: Sheet entry / exit
+
+    public func openToolchainManager() {
+        toolchainMutationBlockReason = nil; toolchainCustomPathError = nil
+        if case .running = toolchainMachine.canvas {
+            _ = toolchainMachine.setStageFooterDegraded(false)
+        } else if let report = toolchainReport {
+            toolchainMachine.refresh(report: report, now: clockProvider())
+        }
+        sendUXEvent(.closePopover)
+        presentSheet(.toolchainManager)
+        if toolchainCanvasShowsRoute { refreshToolchainRoute() }
+        if !isToolchainMutationInProgress { recheckToolchain() }
+    }
+
+    /// Called for every way the toolchain sheet goes away (close button, Esc, replaced by another sheet).
+    private func handleToolchainSheetDismissed() {
+        toolchainMutationBlockReason = nil; toolchainCustomPathError = nil
+        tasks.cancel(.toolchainRoute)
+        switch toolchainMachine.canvas {
+        case .running: _ = toolchainMachine.setStageFooterDegraded(true)
+        case .confirmUninstall(_, _, true, _, _): _ = toolchainMachine.cancel()
+        case .completed, .failed, .confirmUninstall: returnToolchainToOverview()
+        case .install, .ready, .needsAction: break
+        }
+    }
+
+    /// Back to the inspection-derived canvas (also "Reinstall…" after an uninstall, and "Back" from failed / confirm pages).
+    public func returnToolchainToOverview() {
+        toolchainMutationBlockReason = nil
+        guard let report = toolchainReport else { return }
+        let showedRoute = toolchainCanvasShowsRoute
+        toolchainMachine.returnToOverview(report: report, now: clockProvider())
+        if activeSheet == .toolchainManager, toolchainCanvasShowsRoute, !showedRoute { refreshToolchainRoute() }
+    }
+
+    /// "Next: sign in to Google" on the completed page.
+    public func finishToolchainAndBeginSignIn() {
+        returnToolchainToOverview()
+        beginOAuthAccountFlow(reauthorizingAccountID: nil)
+    }
+
+    // MARK: Inspection
+
+    /// Forced re-inspection (refresh icon / "Check again"). `returnToOverview` also leaves a completed page.
+    public func recheckToolchain(returnToOverview: Bool = false) {
+        toolchainRecheckGeneration &+= 1; let gen = toolchainRecheckGeneration
+        isToolchainRechecking = true
+        tasks.set(.toolchainRecheck, task: Task { [weak self] in
+            guard let self else { return }
+            let report = await self.inspectToolchainAndSyncCustomPath(forceRefresh: true)
+            guard !Task.isCancelled, self.toolchainRecheckGeneration == gen else { return }
+            self.isToolchainRechecking = false
+            guard let report else { return }
+            self.toolchainReport = report
+            let showedRoute = self.toolchainCanvasShowsRoute
+            if returnToOverview { self.toolchainMachine.returnToOverview(report: report, now: self.clockProvider()) }
+            else { self.toolchainMachine.refresh(report: report, now: self.clockProvider()) }
+            if self.activeSheet == .toolchainManager, self.toolchainCanvasShowsRoute, !showedRoute { self.refreshToolchainRoute() }
+        })
+    }
+
+    /// Every inspection is followed by a custom-path sync so a backend self-healed (vanished) path is cleared and persisted.
+    private func inspectToolchainAndSyncCustomPath(forceRefresh: Bool) async -> ComputeToolchainReport? {
+        let report = try? await backend.inspectToolchain(requiresPySocks: requiresPySocksForProxy, forceRefresh: forceRefresh)
+        let effective = await backend.currentCustomColabPath()
+        if effective != customColabPath { customColabPath = effective }
+        return report
+    }
+
+    // MARK: Network route (real HEAD pre-flight; never trusts an unconfirmed default proxy)
+
+    public func refreshToolchainRoute() {
+        toolchainRouteGeneration &+= 1; let gen = toolchainRouteGeneration
+        tasks.cancel(.toolchainRoute)
+        let explicit = proxyHub.hasExplicitConfig
+        guard explicit else { toolchainRoute = .unconfigured; return }
+        toolchainRoute = .checking
+        let config = proxyHub.config, mirror = toolchainMirrorConfirmed, probe = toolchainHeadProbe
+        tasks.set(.toolchainRoute, task: Task { [weak self] in
+            let route = await ColabToolchainInstallerService.preflightNetworkRoute(proxyConfig: config, hasExplicitConfig: explicit, mirrorConfirmed: mirror, headProbe: probe)
+            guard let self, !Task.isCancelled, self.toolchainRouteGeneration == gen else { return }
+            self.toolchainRoute = route
+        })
+    }
+
+    /// `.openSettings` is handled by the view (it needs the shell navigation callback).
+    public func handleToolchainRouteAction(_ action: NetworkRouteStripAction, l10n: L10n) {
+        switch action {
+        case .autoDetect: proxyHub.runAutoScan(l10n: l10n)
+        case .importSystem: proxyHub.importFromSystemProxy(l10n: l10n)
+        case .tryDirect: proxyHub.setRoutingMode(.direct); refreshToolchainRoute()
+        case .recheck: refreshToolchainRoute()
+        case .setMirrorConfirmed(let confirmed):
+            toolchainMirrorConfirmed = confirmed
+            if case .directBlocked = toolchainRoute { toolchainRoute = .directBlocked(mirrorConfirmed: confirmed) }
+        case .openSettings: break
+        }
+    }
+
+    // MARK: Mutation gate
+
+    private func toolchainBlockReason(for operation: ColabToolchainOperationKind) -> ComputeToolchainMutationBlockReason? {
+        let drive = _driveConsentMachine.state
+        return ComputeToolchainMutationGate.blockReason(
+            pipelineState: pipelineMachine.state, isSniperActive: _sniperMachine.state.isActive, isModelSwapBusy: modelSwapMachine.isBusy,
+            isOAuthActive: oauthPhase != .idle, isDriveConsentActive: drive != .idle && !drive.isTerminal, operation: operation
+        )
+    }
+
+    // MARK: Run lifecycle
+
+    /// Install / reinstall / upgrade / switch / repair / uninstall. Gate-checked before and after quiescing the backend.
+    public func startToolchainOperation(_ operation: ColabToolchainOperationKind) {
+        guard !isToolchainLaunching, activeToolchainRun == nil else { return }
+        if let reason = toolchainBlockReason(for: operation) { toolchainMutationBlockReason = reason; return }
+        if operation.requiresNetwork && !toolchainRoute.canLaunchNetworkMutation { return }
+        toolchainMutationBlockReason = nil
+        let source: ColabToolchainInstallSource = operation.isUninstall ? toolchainMachine.previousSource : .uvManaged
+        isToolchainLaunching = true
+        tasks.set(.toolchainLaunch, task: Task { [weak self] in
+            guard let self else { return }
+            defer { self.isToolchainLaunching = false }
+            // A Himalaya-guided install must not stay pinned to an old/stale user-chosen executable.
+            if operation.requiresNetwork, self.customColabPath != nil {
+                await self.backend.updateCustomColabPath(nil); self.customColabPath = nil
+            }
+            await self.backend.prepareToolchainMutation()
+            guard !Task.isCancelled else { return }
+            if let reason = self.toolchainBlockReason(for: operation) { self.toolchainMutationBlockReason = reason; return }
+            let runID = UUID().uuidString.lowercased()
+            let plan: ColabToolchainScriptPlan
+            do {
+                plan = try ColabToolchainInstallerService.buildTerminalScript(
+                    operation: operation, runID: runID, proxyConfig: self.proxyHub.config,
+                    hasExplicitProxyConfig: self.proxyHub.hasExplicitConfig, useChinaMirror: self.toolchainUsesMirror,
+                    installSource: source, paths: self.paths
+                )
+            } catch {
+                self.logCompute(.warning, "Toolchain script build failed for \(operation.tag): \(error)")
+                if self.toolchainMachine.begin(operation, runID: runID, now: self.clockProvider()) {
+                    _ = self.toolchainMachine.reportFailure(runID: runID, code: .terminalLaunchFailed)
+                }
+                return
+            }
+            guard self.toolchainMachine.begin(operation, runID: runID, now: self.clockProvider(), logPath: plan.logPath) else { return }
+            self.logCompute(.info, "Toolchain \(operation.tag) started (run \(runID))")
+            self.startToolchainObservation(runID: runID, operation: operation)
+            do {
+                let pref = self.proxyHub.config.launchOverrides.agyTerminalApp
+                let terminalPref: AgyTerminalPreference = TerminalScriptLauncher.resolveTerminalAppURL(for: pref) != nil ? pref : .systemDefault
+                try await ColabToolchainInstallerService.launchScript(plan: plan, paths: self.paths, terminalPreference: terminalPref, terminalOpener: self.toolchainTerminalOpener)
+            } catch {
+                self.logCompute(.warning, "Toolchain terminal launch failed: \(error)")
+                if self.toolchainMachine.reportFailure(runID: runID, code: .terminalLaunchFailed) { self.settleToolchainRunIfEnded() }
+            }
+        })
+    }
+
+    /// "Stop waiting": exits a running canvas (or an in-flight L2 purge) immediately; the terminal itself is left alone.
+    public func cancelToolchainWait() {
+        guard toolchainMachine.cancel() else { return }
+        settleToolchainRunIfEnded()
+    }
+
+    private func startToolchainObservation(runID: String, operation: ColabToolchainOperationKind) {
+        activeToolchainRun = ToolchainRunContext(runID: runID, operation: operation, didRefreshAccounts: false)
+        let token = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.handleToolchainAppDidBecomeActive() }
+        }
+        toolchainActivationObserverBox.install(token)
+        let tick = toolchainTickInterval
+        tasks.set(.toolchainPoll, task: Task { [weak self] in
+            var iteration = 0
+            while !Task.isCancelled {
+                try? await Task.sleep(for: tick)
+                guard !Task.isCancelled, let self, self.activeToolchainRun?.runID == runID else { return }
+                // 1s tick drives the 15-minute deadlock guard; every 2nd tick reads progress + re-inspects.
+                if self.toolchainMachine.tick(now: self.clockProvider()) { self.settleToolchainRunIfEnded(); return }
+                iteration &+= 1
+                if iteration % 2 == 0 { await self.pollToolchainRun(runID: runID) }
+            }
+        })
+    }
+
+    /// Returning from Terminal usually means the script just finished: poll once after a 300ms debounce.
+    private func handleToolchainAppDidBecomeActive() {
+        guard let runID = activeToolchainRun?.runID else { return }
+        tasks.after(.toolchainActivation, ms: 300) { [weak self] in
+            Task { @MainActor [weak self] in await self?.pollToolchainRun(runID: runID) }
+        }
+    }
+
+    private func pollToolchainRun(runID: String) async {
+        guard !isToolchainPollInFlight, activeToolchainRun?.runID == runID else { return }
+        isToolchainPollInFlight = true
+        defer { isToolchainPollInFlight = false }
+        let paths = self.paths
+        let snapshot = await Task.detached(priority: .utility) { ColabToolchainInstallerService.readProgressSnapshot(paths: paths) }.value
+        guard activeToolchainRun?.runID == runID else { return }
+        if let snapshot { _ = toolchainMachine.apply(snapshot) }
+        if settleToolchainRunIfEnded() { return }
+
+        guard let report = await inspectToolchainAndSyncCustomPath(forceRefresh: true), let run = activeToolchainRun, run.runID == runID else { return }
+        toolchainReport = report
+        // Refresh accounts once the CLI looks healthy so "recovered sign-in" / "Next: sign in" reflect the real keyring.
+        if !run.operation.isUninstall, !run.didRefreshAccounts, report.isColabCLIReady, report.compatibility.isHealthy {
+            activeToolchainRun?.didRefreshAccounts = true
+            await refreshAccountsAfterToolchainChange()
+            guard activeToolchainRun?.runID == runID else { return }
+        }
+        let provenance = await Task.detached(priority: .utility) { ColabToolchainInstallerService.readInstallProvenance(paths: paths) }.value
+        guard activeToolchainRun?.runID == runID else { return }
+        let uvIsHomebrew = report.uvExecutablePath.map { ColabToolchainResolver.isHomebrewManagedPath(URL(fileURLWithPath: $0)) } ?? false
+        _ = toolchainMachine.reportProbe(
+            runID: runID, report: report, activeAccountEmail: activeAccount?.email,
+            uvInstalledByHimalaya: provenance?.uvInstalledByHimalaya ?? false, uvIsHomebrewManaged: uvIsHomebrew
+        )
+        settleToolchainRunIfEnded()
+    }
+
+    /// Exactly-once teardown when the machine has left `.running` for the active run; returns whether the run is over.
+    @discardableResult
+    private func settleToolchainRunIfEnded() -> Bool {
+        guard let run = activeToolchainRun else { return true }
+        if case .running(let id, _, _, _, _, _, _, _) = toolchainMachine.canvas, id == run.runID { return false }
+        activeToolchainRun = nil
+        tasks.cancel(.toolchainActivation); toolchainActivationObserverBox.invalidate()
+        let operation = run.operation
+        tasks.set(.toolchainFinalize, task: Task { [weak self] in await self?.finishToolchainRun(operation: operation) })
+        tasks.cancel(.toolchainPoll)
+        return true
+    }
+
+    private func finishToolchainRun(operation: ColabToolchainOperationKind) async {
+        logCompute(.info, "Toolchain \(operation.tag) ended")
+        await invalidateAndRefreshToolchainAndAccounts(didPurgeAccounts: operation == .uninstall(purgeAccounts: true))
+        guard !Task.isCancelled, activeSheet != .toolchainManager else { return }
+        switch toolchainMachine.canvas {
+        case .completed(let op, _, _, _, _, _):
+            HimalayaToastCenter.shared.show(l10nProvider().toolchainCompletedToast(op), tone: .success)
+            returnToolchainToOverview()
+        case .failed(_, .cancelled, _):
+            returnToolchainToOverview()
+        case .failed:
+            // A background run failed while the sheet was closed: surface it (never silently swallow), unless another sheet is up.
+            if activeSheet == nil { presentSheet(.toolchainManager) }
+        default: break
+        }
+    }
+
+    /// Unified post-mutation refresh: drops caches, refreshes (or clears) accounts, re-inspects, invalidates dependent checks.
+    public func invalidateAndRefreshToolchainAndAccounts(didPurgeAccounts: Bool) async {
+        await backend.invalidateToolchainCache()
+        if didPurgeAccounts { clearAccountStateAfterPurge() } else { await refreshAccountsAfterToolchainChange() }
+        if let report = await inspectToolchainAndSyncCustomPath(forceRefresh: true) {
+            toolchainReport = report
+            // Keep `.failed` intact so the error card stays visible (and `finishToolchainRun` handles background `.cancelled` exit).
+            if case .failed = toolchainMachine.canvas {
+                // Intentionally keep failure canvas until user dismisses, retries, or background cancellation exits it.
+            } else {
+                toolchainMachine.refresh(report: report, now: clockProvider())
+            }
+        }
+        invalidateCheckItem(.cliToolchain); invalidateCheckItem(.keyring); invalidateCheckItem(.account)
+        if let active = activeAccount { await refreshUsageAndSessions(for: active.id) }
+    }
+
+    private func refreshAccountsAfterToolchainChange() async {
+        guard var loaded = try? await backend.listAccounts() else { return }
+        if loaded.isEmpty, let adopted = try? await backend.adoptActiveKeyringAccount() {
+            loaded = (try? await backend.listAccounts()) ?? [adopted]
+        }
+        accounts = loaded
+    }
+
+    private func clearAccountStateAfterPurge() {
+        accounts = []; usageSnapshot = nil; externalSessionsByEndpoint = [:]; managedSessionCacheByEndpoint = [:]
+        hasCompletedInitialSessionScan = false
+        applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut))
+    }
+
+    // MARK: Uninstall (L1 keeps Google sign-in; L2 purges it in-app first, pessimistically)
+
+    public func requestToolchainUninstall() {
+        if let reason = toolchainBlockReason(for: .uninstall(purgeAccounts: false)) { toolchainMutationBlockReason = reason; return }
+        toolchainMutationBlockReason = nil
+        toolchainMachine.openUninstall(accountEmails: accounts.map(\.email))
+    }
+
+    public func setToolchainPurgeAccounts(_ purge: Bool) { toolchainMachine.setPurgeAccounts(purge) }
+
+    public func confirmToolchainUninstall() {
+        guard case .confirmUninstall(let purge, _, false, _, let purged) = toolchainMachine.canvas else { return }
+        let operation = ColabToolchainOperationKind.uninstall(purgeAccounts: purge)
+        if let reason = toolchainBlockReason(for: operation) { toolchainMutationBlockReason = reason; return }
+        toolchainMutationBlockReason = nil
+        guard purge, !purged else { startToolchainOperation(operation); return }
+        let runID = UUID().uuidString.lowercased()
+        guard toolchainMachine.beginPurge(runID: runID) else { return }
+        let backendRef = backend
+        tasks.set(.toolchainPurge, task: Task { [weak self] in
+            var code: ColabToolchainFailureCode?
+            do { try await backendRef.purgeAllAccountsAndKeychain() } catch { code = .accountPurgeFailed }
+            guard let self else { return }
+            // Reality wins even if the UI already timed out / was cancelled: a successful purge always clears local state.
+            if code == nil { self.clearAccountStateAfterPurge(); self.invalidateCheckItem(.account) }
+            self.tasks.cancel(.toolchainPurgeTimeout)
+            guard self.toolchainMachine.finishPurge(runID: runID, error: code) else { return }
+            if let code { self.logCompute(.warning, "Account purge before uninstall failed: \(code.rawValue)"); return }
+            self.startToolchainOperation(operation)
+        })
+        tasks.after(.toolchainPurgeTimeout, ms: toolchainPurgeTimeoutMs) { [weak self] in
+            guard let self, self.toolchainMachine.finishPurge(runID: runID, error: .timedOut) else { return }
+            self.logCompute(.warning, "Account purge before uninstall timed out")
+        }
+    }
+
+    // MARK: Custom CLI path
+
+    public func chooseCustomColabPath(_ path: String) {
+        let expanded = (path as NSString).expandingTildeInPath
+        var isDir: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), !isDir.boolValue, FileManager.default.isExecutableFile(atPath: expanded) else {
+            toolchainCustomPathError = l10nProvider().toolchainCustomPathInvalid; return
+        }
+        applyCustomColabPath(expanded)
+    }
+
+    public func clearCustomColabPath() { applyCustomColabPath(nil) }
+
+    private func applyCustomColabPath(_ path: String?) {
+        if let reason = toolchainBlockReason(for: .repair) { toolchainMutationBlockReason = reason; return }
+        toolchainMutationBlockReason = nil; toolchainCustomPathError = nil
+        tasks.set(.toolchainCustomPath, task: Task { [weak self] in
+            guard let self else { return }
+            await self.backend.updateCustomColabPath(path)
+            guard !Task.isCancelled else { return }
+            self.customColabPath = path
+            self.invalidateCheckItem(.cliToolchain)
+            self.recheckToolchain(returnToOverview: true)
+        })
     }
 }

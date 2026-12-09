@@ -483,7 +483,7 @@ public struct HimalayaDesktopApp: App {
         )
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
         let proxyConfigMirror = OSAllocatedUnfairLock(initialState: proxyVM.config)
-        let computeBackend = ComputeBackendFactory.makeDefaultService(paths: paths) {
+        let computeBackend = ComputeBackendFactory.makeDefaultService(paths: paths, customColabPath: ComputeViewModel.persistedCustomColabPath(paths: paths)) {
             proxyConfigMirror.withLock { $0 }
         }
         let computeVM = ComputeViewModel(

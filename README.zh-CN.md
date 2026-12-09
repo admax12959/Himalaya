@@ -119,6 +119,7 @@
 
 - **像说人话一样编排云端 GPU**：支持 Google Colab 多账号槽位隔离、余额未知自动保护防超支、Google Drive 交互式授权挂载与闲置自动保存关机。
 - **搜模型、算显存、开隧道全自动**：应用内实时检索 **Hugging Face GGUF** 模型并给出**双阶段显存频谱预估**（彻底告别盲目启动 OOM），自动拉起 `llama-server` OpenAI 兼容本地隧道或 **ComfyUI（`uv` 加速）**，按需一键开启 Cloudflare 公网隧道。
+- **Colab 工具引导安装、更新与卸载**：Himalaya 不内置任何二进制。首次使用时在「云算力」点「安装 Colab 工具…」，会在系统终端里用 Astral 官方安装脚本把 Google 官方 `google-colab-cli`（锁定为已验证版本）装进你的用户目录，约 1–3 分钟、无需密码、不改动系统自带 Python；下载前会先真实检测网络，可一键「自动查找代理 / 导入系统代理」，直连受阻时也可在你明确勾选后改用第三方国内镜像。之后在「配置中心 → Colab 工具」随时更新、修复、改用自选的 `colab` 文件，或卸载（默认保留 Google 登录，重装免登；也可勾选同时清除本机登录）。
 - **四大开源编程 Agent 一键接入 & 无痕清理**：云端模型就绪后一键导入 **Claude Code、Codex CLI、OpenCode、Pi**；当你停机、断连或退出 Himalaya（`⌘Q`）时，自动远程核验停机防僵尸计费，并无痕恢复本地配置文件，绝不破坏原有默认模型与密钥。
 
 <div align="center">
@@ -258,6 +259,12 @@ Himalaya（喜马拉雅）最初就是为了解决中国地区 macOS 开发者�
 <summary><strong>Q5：云算力一键接入会覆盖我原本的 Claude Code / Codex / OpenCode / Pi 配置吗？</strong></summary>
 
 不会。Himalaya 使用独立 profile 与原子快照备份机制，仅在云端模型运行时注入临时端点；一旦停机、断连或退出 Himalaya，就会自动无痕清理并还原原状，不触碰你原有的默认模型和个人 API Key。
+</details>
+
+<details>
+<summary><strong>Q6：云算力提示「安装 Colab 工具」，会动我的系统环境吗？卸载干净吗？</strong></summary>
+
+不会动系统环境。安装在你能看到的系统终端里进行，只写入用户目录（`~/.local`），不需要管理员密码，也不改动 macOS 自带的 Python；全程使用你在代理中心明确保存过的代理（从不注入未确认的默认端口），终端窗口关闭后脚本自动删除。若你已用 Homebrew / pipx / conda 等方式装过 `colab`，Himalaya 会直接识别使用，并且绝不删除你自己安装的文件。卸载只移除 Himalaya 装的 Colab 工具，默认保留 Google 登录；勾选「同时清除本机 Google 登录」时会先在 App 内清除登录，成功后才执行卸载。
 </details>
 
 ---

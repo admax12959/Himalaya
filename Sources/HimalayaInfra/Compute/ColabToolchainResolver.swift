@@ -10,10 +10,19 @@ public struct ColabToolchainSnapshot: Sendable, Equatable {
     public let cloudflaredURL: URL?
     public let certifiBundlePath: String?
     public let colabCLIVersion: String?
+    /// `module:symbol` entries of `ColabToolchainPolicy.requiredPrivateSymbols` that the CLI's Python could not import.
+    public let missingSymbols: [String]
+    public let installSource: ColabToolchainInstallSource
+    public let uvExecutableURL: URL?
+    public let uvVersion: String?
+    public let uvIsHomebrewManaged: Bool
 
+    /// `cloudflaredURL` is retained only so existing call sites compile; the resolver never probes it (always `nil`).
     public init(
-        colabExecutableURL: URL?, cliPythonURL: URL?, pySocksAvailable: Bool, cloudflaredURL: URL?,
-        certifiBundlePath: String? = nil, colabCLIVersion: String? = nil
+        colabExecutableURL: URL?, cliPythonURL: URL?, pySocksAvailable: Bool, cloudflaredURL: URL? = nil,
+        certifiBundlePath: String? = nil, colabCLIVersion: String? = nil,
+        missingSymbols: [String] = [], installSource: ColabToolchainInstallSource = .unknown,
+        uvExecutableURL: URL? = nil, uvVersion: String? = nil, uvIsHomebrewManaged: Bool = false
     ) {
         self.colabExecutableURL = colabExecutableURL
         self.cliPythonURL = cliPythonURL
@@ -21,6 +30,11 @@ public struct ColabToolchainSnapshot: Sendable, Equatable {
         self.cloudflaredURL = cloudflaredURL
         self.certifiBundlePath = certifiBundlePath
         self.colabCLIVersion = colabCLIVersion
+        self.missingSymbols = missingSymbols
+        self.installSource = installSource
+        self.uvExecutableURL = uvExecutableURL
+        self.uvVersion = uvVersion
+        self.uvIsHomebrewManaged = uvIsHomebrewManaged
     }
 
     public var isColabReady: Bool { colabExecutableURL != nil && cliPythonURL != nil }
@@ -45,7 +59,6 @@ public actor ColabToolchainResolver {
 
     private struct CacheKey: Hashable, Sendable {
         let customColabPath: String?
-        let customCloudflaredPath: String?
         let explicitSearchPaths: [String]?
         let pathEnv: String
     }
@@ -57,34 +70,46 @@ public actor ColabToolchainResolver {
     private struct CacheEntry: Sendable {
         let colabStat: FileStatIdentity?
         let cliPythonStat: FileStatIdentity?
-        let cloudflaredStat: FileStatIdentity?
+        let uvStat: FileStatIdentity?
         let searchDirStats: [FileStatIdentity?]
         let snapshot: ColabToolchainSnapshot
         var verifiedAt: ContinuousClock.Instant
     }
 
-    private struct CombinedProbePayload: Decodable, Sendable { let socks: Bool?; let certifi: String?; let version: String? }
+    private struct CombinedProbePayload: Decodable, Sendable { let socks: Bool?; let certifi: String?; let version: String?; let missingSymbols: [String]? }
+    private struct PythonProbe: Sendable { let pySocksAvailable: Bool; let certifiBundlePath: String?; let colabCLIVersion: String?; let missingSymbols: [String]; let timedOut: Bool }
+    private struct UVProbe: Sendable { let url: URL?; let version: String?; let isHomebrewManaged: Bool }
     private struct ProbeResult: Sendable { let snapshot: ColabToolchainSnapshot; let entry: CacheEntry; let timedOut: Bool }
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ColabToolchainResolver")
     private static let statCheckTTL: Duration = .seconds(2)
 
-    private static let combinedPythonProbeScript = """
-    import json
-    s, c, v = False, None, None
-    try:
-        import socks; s = True
-    except Exception: pass
-    try:
-        import certifi; p = certifi.where()
-        if isinstance(p, str): c = p
-    except Exception: pass
-    try:
-        import importlib.metadata as m; raw = m.version("google-colab-cli")
-        if isinstance(raw, str) and raw.strip(): v = raw.strip()
-    except Exception: pass
-    print(json.dumps({"socks": s, "certifi": c, "version": v}))
-    """
+    /// One Python invocation answers PySocks, certifi, CLI version and the private-symbol audit (no extra subprocess).
+    private static let combinedPythonProbeScript: String = {
+        let specs = (try? JSONEncoder().encode(ColabToolchainPolicy.requiredPrivateSymbols)).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
+        return """
+        import json, importlib
+        s, c, v, ms = False, None, None, []
+        try:
+            import socks; s = True
+        except Exception: pass
+        try:
+            import certifi; p = certifi.where()
+            if isinstance(p, str): c = p
+        except Exception: pass
+        try:
+            import importlib.metadata as m; raw = m.version("google-colab-cli")
+            if isinstance(raw, str) and raw.strip(): v = raw.strip()
+        except Exception: pass
+        for spec in \(specs):
+            mod, _, attr = spec.partition(":")
+            try:
+                o = importlib.import_module(mod)
+                for part in attr.split("."): o = getattr(o, part)
+            except BaseException: ms.append(spec)
+        print(json.dumps({"socks": s, "certifi": c, "version": v, "missingSymbols": ms}))
+        """
+    }()
 
     private let processRunner: ProcessRunner
     private let probeTimeout: Duration
@@ -110,14 +135,13 @@ public actor ColabToolchainResolver {
 
     public func resolve(
         customColabPath: String? = nil,
-        customCloudflaredPath: String? = nil,
+        customCloudflaredPath _: String? = nil,
         searchPaths: [URL]? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) async -> ColabToolchainSnapshot {
         let dirs = searchPaths ?? Self.defaultSearchDirectories(environment: environment)
         let key = CacheKey(
             customColabPath: Self.normalizedExplicitPath(customColabPath),
-            customCloudflaredPath: Self.normalizedExplicitPath(customCloudflaredPath),
             explicitSearchPaths: searchPaths?.map { $0.standardizedFileURL.path },
             pathEnv: environment["PATH"] ?? ""
         )
@@ -132,23 +156,28 @@ public actor ColabToolchainResolver {
         if let existing = inFlightProbes[key] { return (await existing.value).snapshot }
 
         let runner = processRunner, timeout = probeTimeout
+        let explicitCustom = Self.normalizedExplicitPath(customColabPath) != nil
         let task = Task<ProbeResult, Never> {
             let colabURL = Self.resolveExecutable(named: "colab", explicitPath: customColabPath, searchDirectories: dirs)
             let cliPythonURL = colabURL.flatMap { Self.resolveCLIPython(for: $0, searchDirectories: dirs) }
+            async let uvProbeTask = Self.probeUV(searchDirectories: dirs, environment: environment, processRunner: runner, probeTimeout: timeout)
             let probe = if let cliPythonURL {
                 await Self.runCombinedPythonProbe(cliPythonURL: cliPythonURL, environment: environment, processRunner: runner, probeTimeout: timeout)
             } else {
-                (pySocksAvailable: false, certifiBundlePath: nil as String?, colabCLIVersion: nil as String?, timedOut: false)
+                PythonProbe(pySocksAvailable: false, certifiBundlePath: nil, colabCLIVersion: nil, missingSymbols: [], timedOut: false)
             }
-            let cfURL = Self.resolveExecutable(named: "cloudflared", explicitPath: customCloudflaredPath, searchDirectories: dirs)
+            let uv = await uvProbeTask
             let snapshot = ColabToolchainSnapshot(
                 colabExecutableURL: colabURL, cliPythonURL: cliPythonURL, pySocksAvailable: probe.pySocksAvailable,
-                cloudflaredURL: cfURL, certifiBundlePath: probe.certifiBundlePath, colabCLIVersion: probe.colabCLIVersion
+                certifiBundlePath: probe.certifiBundlePath, colabCLIVersion: probe.colabCLIVersion,
+                missingSymbols: probe.missingSymbols,
+                installSource: Self.detectInstallSource(colabExecutableURL: colabURL, cliPythonURL: cliPythonURL, hasExplicitCustomPath: explicitCustom),
+                uvExecutableURL: uv.url, uvVersion: uv.version, uvIsHomebrewManaged: uv.isHomebrewManaged
             )
             let entry = CacheEntry(
                 colabStat: colabURL.flatMap { Self.statIdentity(at: $0) },
                 cliPythonStat: cliPythonURL.flatMap { Self.statIdentity(at: $0) },
-                cloudflaredStat: cfURL.flatMap { Self.statIdentity(at: $0) },
+                uvStat: uv.url.flatMap { Self.statIdentity(at: $0) },
                 searchDirStats: dirs.map { Self.statIdentity(at: $0) },
                 snapshot: snapshot, verifiedAt: ContinuousClock.now
             )
@@ -196,19 +225,63 @@ public actor ColabToolchainResolver {
 
     private static func runCombinedPythonProbe(
         cliPythonURL: URL, environment: [String: String], processRunner: ProcessRunner, probeTimeout: Duration
-    ) async -> (pySocksAvailable: Bool, certifiBundlePath: String?, colabCLIVersion: String?, timedOut: Bool) {
+    ) async -> PythonProbe {
         let out = await processRunner(cliPythonURL, ["-c", combinedPythonProbeScript], environment, probeTimeout)
         if out.timedOut {
             logger.warning("Combined Python toolchain probe timed out for \(cliPythonURL.lastPathComponent, privacy: .public)")
-            return (false, nil, nil, true)
+            return PythonProbe(pySocksAvailable: false, certifiBundlePath: nil, colabCLIVersion: nil, missingSymbols: [], timedOut: true)
         }
         guard out.exitCode == 0,
               let line = out.stdout.components(separatedBy: .newlines).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines) }).last(where: { $0.hasPrefix("{") && $0.hasSuffix("}") }),
               let data = line.data(using: .utf8),
               let decoded = try? JSONDecoder().decode(CombinedProbePayload.self, from: data)
-        else { return (false, nil, nil, false) }
+        else {
+            // Fail-closed: an interpreter that cannot answer the probe has not proven the bridge symbols exist.
+            return PythonProbe(pySocksAvailable: false, certifiBundlePath: nil, colabCLIVersion: nil, missingSymbols: ColabToolchainPolicy.requiredPrivateSymbols, timedOut: false)
+        }
         let ver = decoded.version?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (decoded.socks ?? false, decoded.certifi.flatMap { validateCertifiBundlePath($0) }, (ver?.isEmpty == false ? ver : nil), false)
+        return PythonProbe(
+            pySocksAvailable: decoded.socks ?? false, certifiBundlePath: decoded.certifi.flatMap { validateCertifiBundlePath($0) },
+            colabCLIVersion: (ver?.isEmpty == false ? ver : nil), missingSymbols: decoded.missingSymbols ?? [], timedOut: false
+        )
+    }
+
+    private static func probeUV(searchDirectories: [URL], environment: [String: String], processRunner: ProcessRunner, probeTimeout: Duration) async -> UVProbe {
+        guard let uvURL = resolveExecutable(named: "uv", explicitPath: nil, searchDirectories: searchDirectories) else {
+            return UVProbe(url: nil, version: nil, isHomebrewManaged: false)
+        }
+        let out = await processRunner(uvURL, ["--version"], environment, probeTimeout)
+        let version: String? = out.timedOut || out.exitCode != 0 ? nil : parseUVVersion(out.stdout)
+        return UVProbe(url: uvURL, version: version, isHomebrewManaged: isHomebrewManagedPath(uvURL))
+    }
+
+    /// `uv 0.5.11 (abc 2024-12-18)` → `0.5.11`.
+    static func parseUVVersion(_ stdout: String) -> String? {
+        let tokens = stdout.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= 2, tokens[0] == "uv", ColabToolchainVersion(String(tokens[1])) != nil else { return nil }
+        return String(tokens[1])
+    }
+
+    public static func isHomebrewManagedPath(_ url: URL) -> Bool {
+        [url.standardizedFileURL.path, url.resolvingSymlinksInPath().path].contains {
+            $0.hasPrefix("/opt/homebrew/") || $0.hasPrefix("/usr/local/Cellar/") || $0.contains("/Cellar/") || $0.hasPrefix("/home/linuxbrew/")
+        }
+    }
+
+    /// Classifies who manages the CLI from its resolved location. An explicit user-chosen path always wins (`.customPath`).
+    static func detectInstallSource(colabExecutableURL: URL?, cliPythonURL: URL?, hasExplicitCustomPath: Bool) -> ColabToolchainInstallSource {
+        guard let colabExecutableURL else { return .unknown }
+        if hasExplicitCustomPath { return .customPath }
+        let candidates = [colabExecutableURL.resolvingSymlinksInPath().standardizedFileURL, cliPythonURL?.standardizedFileURL].compactMap { $0 }
+        func contains(_ parent: String, _ child: String) -> Bool {
+            candidates.contains { url in
+                let parts = url.pathComponents
+                return zip(parts, parts.dropFirst()).contains { $0 == parent && $1 == child }
+            }
+        }
+        if contains("uv", "tools") { return .uvManaged }
+        if contains("pipx", "venvs") { return .pipx }
+        return .externalManaged
     }
 
     private static func normalizedExplicitPath(_ raw: String?) -> String? {
@@ -225,7 +298,7 @@ public actor ColabToolchainResolver {
     private static func isCacheEntryValid(_ e: CacheEntry, searchDirectories: [URL]) -> Bool {
         guard e.searchDirStats.count == searchDirectories.count else { return false }
         for (dir, exp) in zip(searchDirectories, e.searchDirStats) where statIdentity(at: dir) != exp { return false }
-        for (url, exp) in [(e.snapshot.colabExecutableURL, e.colabStat), (e.snapshot.cliPythonURL, e.cliPythonStat), (e.snapshot.cloudflaredURL, e.cloudflaredStat)] {
+        for (url, exp) in [(e.snapshot.colabExecutableURL, e.colabStat), (e.snapshot.cliPythonURL, e.cliPythonStat), (e.snapshot.uvExecutableURL, e.uvStat)] {
             if let url { guard statIdentity(at: url) == exp else { return false } }
             else if exp != nil { return false }
         }
@@ -258,16 +331,20 @@ public actor ColabToolchainResolver {
         return true
     }
 
+    /// User-level tool dirs (where `uv tool install` / the uv installer place binaries) come first so a freshly installed
+    /// Himalaya-managed CLI always wins over an older one found later in `PATH`; `environment["HOME"]` overrides the account home.
     public static func defaultSearchDirectories(environment: [String: String]) -> [URL] {
         var dirs: [URL] = [], seen = Set<String>()
         func add(_ u: URL) { let s = u.standardizedFileURL; if seen.insert(s.path).inserted { dirs.append(s) } }
+        let envHome = environment["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let home = (envHome?.hasPrefix("/") == true) ? URL(fileURLWithPath: envHome ?? "", isDirectory: true) : FileManager.default.homeDirectoryForCurrentUser
+        add(home.appendingPathComponent(".local/bin", isDirectory: true))
+        add(home.appendingPathComponent(".cargo/bin", isDirectory: true))
         for c in (environment["PATH"] ?? "").split(separator: ":") {
             let r = String(c).trimmingCharacters(in: .whitespacesAndNewlines)
             if !r.isEmpty { add(URL(fileURLWithPath: r, isDirectory: true)) }
         }
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        for u in [home.appendingPathComponent(".local/bin", isDirectory: true), home.appendingPathComponent(".cargo/bin", isDirectory: true),
-                  URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true), URL(fileURLWithPath: "/usr/local/bin", isDirectory: true),
+        for u in [URL(fileURLWithPath: "/opt/homebrew/bin", isDirectory: true), URL(fileURLWithPath: "/usr/local/bin", isDirectory: true),
                   URL(fileURLWithPath: "/usr/bin", isDirectory: true)] { add(u) }
         return dirs
     }

@@ -12,6 +12,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var isToolchainAvailable: Bool
     private var isKeyringAvailable: Bool
     private let simulatedDelayMs: Int
+    private var customColabPath: String?
 
     private static let sampleHFSearchResults: [ComputeHFModelSearchItem] = [
         ComputeHFModelSearchItem(repoID: "bartowski/Qwen_Qwen3-32B-GGUF", downloads: 128_400, likes: 620, isGated: false),
@@ -162,8 +163,20 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
-        try await pace(); return ComputeToolchainReport(colabExecutablePath: isToolchainAvailable ? "/usr/local/bin/colab" : nil, cliPythonPath: isToolchainAvailable ? "/usr/local/bin/python3" : nil, colabVersion: isToolchainAvailable ? "0.8.0-preview" : nil, hasPySocks: hasPySocks, cloudflaredPath: "/usr/local/bin/cloudflared", sshKeyStatus: sshKeyStatus, isKeyringAvailable: isKeyringAvailable)
+        try await pace()
+        let path = isToolchainAvailable ? (customColabPath ?? "/opt/himalaya-preview/.local/bin/colab") : nil
+        return ComputeToolchainReport(
+            colabExecutablePath: path, cliPythonPath: isToolchainAvailable ? "/opt/himalaya-preview/.local/share/uv/tools/google-colab-cli/bin/python" : nil,
+            colabVersion: isToolchainAvailable ? ColabToolchainPolicy.testedCLIVersion : nil, hasPySocks: hasPySocks,
+            cloudflaredPath: "/usr/local/bin/cloudflared", sshKeyStatus: sshKeyStatus, isKeyringAvailable: isKeyringAvailable,
+            installSource: isToolchainAvailable ? (customColabPath == nil ? .uvManaged : .customPath) : .unknown,
+            uvExecutablePath: "/opt/himalaya-preview/.local/bin/uv", uvVersion: "0.5.11",
+            compatibility: !isToolchainAvailable ? .notInstalled : (requiresPySocks && !hasPySocks ? .missingPySocks : nil)
+        )
     }
+    public func currentCustomColabPath() async -> String? { customColabPath }
+    public func updateCustomColabPath(_ path: String?) async { customColabPath = path }
+    public func purgeAllAccountsAndKeychain() async throws { try await pace(); accounts = []; sessions = [] }
 
     public func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {
         try? await pace()

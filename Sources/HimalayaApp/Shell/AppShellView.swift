@@ -68,6 +68,8 @@ public struct AppShellView<ModuleContent: View>: View {
     public let isFullScreen: Bool
     public let l10n: L10n
     public let moduleBadges: [WorkspaceModuleID: StatusDotTone]
+    /// Fired on every sidebar tap, including re-tapping the selected module (used to return a module to its home page).
+    public let onModuleTapped: (@MainActor @Sendable (WorkspaceModuleID) -> Void)?
     private let moduleContent: (WorkspaceModuleID) -> ModuleContent
 
     @Environment(\.colorScheme) private var colorScheme
@@ -88,6 +90,7 @@ public struct AppShellView<ModuleContent: View>: View {
         isFullScreen: Bool = false,
         l10n: L10n,
         moduleBadges: [WorkspaceModuleID: StatusDotTone] = [:],
+        onModuleTapped: (@MainActor @Sendable (WorkspaceModuleID) -> Void)? = nil,
         @ViewBuilder moduleContent: @escaping (WorkspaceModuleID) -> ModuleContent
     ) {
         self.primaryModules = primaryModules
@@ -98,6 +101,7 @@ public struct AppShellView<ModuleContent: View>: View {
         self.isFullScreen = isFullScreen
         self.l10n = l10n
         self.moduleBadges = moduleBadges
+        self.onModuleTapped = onModuleTapped
         self.moduleContent = moduleContent
     }
 
@@ -176,9 +180,10 @@ public struct AppShellView<ModuleContent: View>: View {
 
     private func makeSelectAction() -> @MainActor @Sendable (WorkspaceModuleID) -> Void {
         let binding = $selectedModule
+        let onTapped = onModuleTapped
         return { @MainActor moduleID in
-            guard binding.wrappedValue != moduleID else { return }
-            binding.wrappedValue = moduleID
+            onTapped?(moduleID)
+            if binding.wrappedValue != moduleID { binding.wrappedValue = moduleID }
         }
     }
 

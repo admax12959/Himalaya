@@ -1050,18 +1050,22 @@ struct ColabCorePropertyTests {
     func verifyHardenedCodableInvariantsAndHFSearchItem() throws {
         let decoder = JSONDecoder()
 
-        // 1. ComputeGuardsConfig clamps negative/overflowing minutes, allows 0 for session-lifetime CF, and clamps negative balanceFloorCU
+        // 1. ComputeGuardsConfig clamps <= 0 to 0 (unlimited/never/session-lifetime), 1..<min to min, and > max to max, plus non-negative balanceFloorCU
         let guardsJSON = Data(#"{"maxRunMinutes":999999999999,"balanceFloorCU":-42.5,"defaultIdleMinutes":-5,"defaultCloudflareMinutes":0}"#.utf8)
         let guards = try decoder.decode(ComputeGuardsConfig.self, from: guardsJSON)
         #expect(guards.maxRunMinutes == ComputeGuardsConfig.maxRunMinutesLimit)
         #expect(guards.balanceFloorCU == 0.0)
-        #expect(guards.defaultIdleMinutes == ComputeGuardsConfig.minIdleMinutes)
+        #expect(guards.defaultIdleMinutes == ComputeGuardsConfig.neverIdleShutdownMinutes)
         #expect(guards.defaultCloudflareMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes)
-        // Property mutation via didSet also enforces invariants (0 -> session-lifetime, 2 -> 5, 30 -> 30, 99999 -> 1440)
+        // Property mutation via didSet also enforces invariants (<=0 -> 0, 1..<min -> min, >max -> max)
         var mutableGuards = guards
         mutableGuards.maxRunMinutes = -10
+        mutableGuards.defaultIdleMinutes = 2
         mutableGuards.balanceFloorCU = .nan
         mutableGuards.defaultCloudflareMinutes = 2
+        #expect(mutableGuards.maxRunMinutes == ComputeGuardsConfig.unlimitedMaxRunMinutes)
+        #expect(mutableGuards.defaultIdleMinutes == ComputeGuardsConfig.minIdleMinutes)
+        mutableGuards.maxRunMinutes = 5
         #expect(mutableGuards.maxRunMinutes == ComputeGuardsConfig.minRunMinutes)
         #expect(mutableGuards.balanceFloorCU == 0.0)
         #expect(mutableGuards.defaultCloudflareMinutes == ComputeGuardsConfig.minCloudflareMinutes)

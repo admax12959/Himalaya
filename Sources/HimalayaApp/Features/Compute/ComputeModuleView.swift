@@ -71,7 +71,7 @@ public struct ComputeModuleView: View {
             }
         }
         .sheet(item: $viewModel.activeSheet, onDismiss: handleSheetDismissed) { sheet in
-            ComputeSheetRouterView(sheet: sheet, viewModel: viewModel, l10n: l10n)
+            ComputeSheetRouterView(sheet: sheet, viewModel: viewModel, l10n: l10n, onOpenProxySettings: onOpenProxySettings)
         }
         .onChange(of: viewModel.activeSheet) { _, next in
             if case .oauth = next { activeSheetWasOAuth = true } else if next != nil { activeSheetWasOAuth = false }

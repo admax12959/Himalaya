@@ -6,6 +6,7 @@ extension ProxyHubViewModel {
     public func selectExternalPreset(_ preset: ProxyPreset) {
         clearFeedbackBannerIfIdle()
         config.apply(preset: preset)
+        confirmCurrentConfig()
         syncTextFieldsFromConfig()
         logApp(
             .info,
@@ -165,6 +166,7 @@ extension ProxyHubViewModel {
             httpPort: updated.effectiveHttpPort
         )
         config = updated
+        confirmCurrentConfig()
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied pasted proxy endpoint \(parsed.host):\(parsed.port)")
         handleExternalConfigCommitted()
@@ -185,6 +187,7 @@ extension ProxyHubViewModel {
             config.socksPort == port &&
             config.httpPort == port &&
             config.httpsPort == port {
+            confirmCurrentConfig()
             resumeCommittedProbeIfStale()
             return
         }
@@ -485,6 +488,7 @@ extension ProxyHubViewModel {
                     httpPort: updated.effectiveHttpPort
                 )
                 self.config = updated
+                self.confirmCurrentConfig()
                 self.syncTextFieldsFromConfig()
                 self.markProbeStale()
                 self.logApp(
@@ -509,6 +513,7 @@ extension ProxyHubViewModel {
                     httpPort: http
                 )
                 self.config = updated
+                self.confirmCurrentConfig()
                 self.syncTextFieldsFromConfig()
                 self.markProbeStale()
                 let report = await self.probeAndAwait(reason: .configCommitted, l10n: l10n)
@@ -595,6 +600,7 @@ extension ProxyHubViewModel {
         updated.httpPort = candidate.httpPort
         updated.httpsPort = candidate.httpsPort
         config = updated
+        confirmCurrentConfig()
         syncTextFieldsFromConfig()
         logApp(
             .info,

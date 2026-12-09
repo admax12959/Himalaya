@@ -1086,7 +1086,7 @@ struct ColabInfraContractTests {
         #expect(capturedScript.contains("llama-server"))
         #expect(capturedScript.contains("/usr/lib64-nvidia"))
         #expect(capturedScript.contains("MAX_RUN_SECONDS = 10800"))
-        #expect(capturedScript.contains("deadline_epoch = now + MAX_RUN_SECONDS"))
+        #expect(capturedScript.contains("deadline_epoch = None if unlimited else now + MAX_RUN_SECONDS"))
         #expect(!capturedScript.contains("deadline_epoch = now + max(IDLE_TIMEOUT_S, MAX_RUN_SECONDS)"))
         #expect(capturedScript.contains("WORKLOAD_READY_FILE"))
         #expect(capturedScript.contains(".himalaya-llama.ready"))
@@ -1495,9 +1495,8 @@ struct ColabInfraContractTests {
             proxyConfigProvider: { proxyConfig },
             logCenter: nil,
             appSupportPaths: paths,
-            toolchainResolver: ColabToolchainResolver(
-                processRunner: { _, _, _, _ in SubprocessOutput(exitCode: 0, stdout: "", stderr: "") }
-            ),
+            // Healthy JSON symbol probe (version nil → falls back to the fake `colab version`); an empty probe is fail-closed.
+            toolchainResolver: ColabToolchainResolver(processRunner: ToolchainProbeStubs.healthyRunner()),
             secretStore: secretStore,
             hfCatalogClient: hfClient,
             slotCoordinator: coordinator,
@@ -4537,6 +4536,7 @@ struct ColabInfraContractTests {
             proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
             logCenter: nil,
             appSupportPaths: paths,
+            toolchainResolver: ColabToolchainResolver(processRunner: ToolchainProbeStubs.healthyRunner()),
             homeDirectoryURL: fakeHome,
             baseEnvironmentProvider: { baseEnv },
             customColabPath: fakeColab.path,
@@ -4563,6 +4563,7 @@ struct ColabInfraContractTests {
             proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
             logCenter: nil,
             appSupportPaths: paths,
+            toolchainResolver: ColabToolchainResolver(processRunner: ToolchainProbeStubs.healthyRunner()),
             homeDirectoryURL: fakeHome,
             baseEnvironmentProvider: { baseEnv },
             customColabPath: fakeColab.path,

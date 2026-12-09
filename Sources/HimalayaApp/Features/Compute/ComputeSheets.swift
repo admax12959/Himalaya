@@ -7,6 +7,7 @@ import SwiftUI
 
 struct ComputeSheetRouterView: View {
     let sheet: ComputeSheetPresentation; @Bindable var viewModel: ComputeViewModel; let l10n: L10n
+    var onOpenProxySettings: () -> Void = {}
 
     var body: some View {
         switch sheet {
@@ -16,6 +17,7 @@ struct ComputeSheetRouterView: View {
         case .unknownVRAMConfirmation: ComputeUnknownVRAMConfirmationSheet(viewModel: viewModel, l10n: l10n)
         case .switchAccount(let acct): ComputeSwitchAccountSheet(account: acct, viewModel: viewModel, l10n: l10n)
         case .removeAccount(let acct): ComputeRemoveAccountSheet(account: acct, viewModel: viewModel, l10n: l10n)
+        case .toolchainManager: ComputeToolchainSheet(viewModel: viewModel, l10n: l10n, onOpenProxySettings: onOpenProxySettings)
         }
     }
 }

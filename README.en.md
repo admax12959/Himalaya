@@ -90,6 +90,7 @@ If you use **Antigravity** (Google Antigravity App & CLI) alongside **Claude Cod
 ### 4. Cloud Compute — Google Colab GPU & Coding Agents
 - "One sentence, one GPU machine" orchestration with multi-account isolation, real-time Hugging Face GGUF search, two-stage VRAM spectrum estimation, `llama-server` local OpenAI tunnel, ComfyUI (`uv`), and Cloudflare tunnels.
 - One-click import & clean automatic rollback on stop/disconnect/quit for **Claude Code, Codex CLI, OpenCode, and Pi**.
+- Guided Colab CLI setup with zero bundled binaries: "Install Colab Tools…" opens your own Terminal and installs Google's official `google-colab-cli` (pinned to the tested version) into your user folder via Astral's official installer — about 1–3 minutes, no password, system Python untouched. A real network pre-check runs first, with one-click proxy auto-detect / system-proxy import and an opt-in third-party mirror when direct access is blocked. Update, repair, point to your own `colab`, or uninstall (Google sign-in kept by default) from Config Center → Colab Tools.
 
 <div align="center">
   <picture>
@@ -138,6 +139,12 @@ No — zero patching, zero copying, zero re-signing, zero injection. It launches
 <summary><strong>Does Himalaya upload usage logs or keys?</strong></summary>
 
 No. Usage analytics are 100% local read-only, and credentials stay in macOS Keychain.
+</details>
+
+<details>
+<summary><strong>Does installing the Colab tools change my system?</strong></summary>
+
+No. Installation runs visibly in your own Terminal, writes only to your user folder (`~/.local`), needs no admin password and never touches the Python that ships with macOS. Only a proxy you explicitly saved in Proxy Hub is used, and the script deletes itself afterwards. An existing `colab` from Homebrew, pipx or conda is detected and used as-is — Himalaya never deletes files you installed yourself. Uninstalling removes only the Colab tools Himalaya installed and keeps your Google sign-in unless you choose to remove it too.
 </details>
 
 ---
