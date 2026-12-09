@@ -1,3 +1,5 @@
+public import Foundation
+
 // MARK: - 1. ComputePreflightCheckMachine
 
 /// Overall readiness summary rendered at the top of the Configuration & Credentials center.
@@ -686,6 +688,7 @@ public enum ComputeWidthZone: String, Sendable, Equatable, Hashable, Codable, Ca
 public enum ComputePopoverToken: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case gpu
     case model
+    case hotSwapModel
     case drive
     case port
     case cloudflare
@@ -997,32 +1000,145 @@ public struct ComputeStageUXMachine: Sendable, Equatable, Hashable {
     }
 }
 
-// MARK: - 4. ComputeAutoRetryMachine
+// MARK: - 4. ComputeSniperMachine
 
-/// Orthogonal bounded finite state machine governing periodic GPU allocation auto-retry
-/// after transient pre-billing failures (e.g. 503 out-of-capacity, 412 allocation refused, 80GB pool miss).
+/// Allocation probe outcome fed into `ComputeSniperMachine` after an in-flight probe settles.
+public enum SniperProbeOutcome: Sendable, Equatable, Hashable {
+    case capacityMiss503
+    case precondition412(activeAssignments: Int?)
+    case rateLimited429(retryAfterSeconds: Int?)
+    case acceleratorRejected400
+    case proxyOrBalanceTransient
+    case hardBlocked(SniperHardBlockReason)
+
+    /// Translates a `ColabPipelineFailureReason` into the exact sniper outcome (circuit-breaking 401/403).
+    public static func fromPipelineFailureReason(_ reason: ColabPipelineFailureReason) -> SniperProbeOutcome {
+        switch reason {
+        case .allocationCapacity503, .allocationExhausted:
+            return .capacityMiss503
+        case .allocationPrecondition412(let count):
+            return .precondition412(activeAssignments: count)
+        case .allocationRateLimit429(let retryAfter):
+            return .rateLimited429(retryAfterSeconds: retryAfter)
+        case .allocationAcceleratorRejected400:
+            return .acceleratorRejected400
+        case .allocationProxyTransient:
+            return .proxyOrBalanceTransient
+        case .allocationAuthRequired:
+            return .hardBlocked(.oauthAuthorizationRequired)
+        case .allocationQuotaOrDenylisted403(let isDenylisted):
+            return .hardBlocked(isDenylisted ? .denylisted403 : .quotaExceeded403)
+        case .preflightRejected,
+             .driveMountTimedOut,
+             .bootstrapFailed,
+             .exposeFailed,
+             .stopUnverified:
+            return .hardBlocked(.launchGateBlocked)
+        }
+    }
+}
+
+/// Unified 5-state orthogonal finite state machine governing both immediate continuous GPU sniping
+/// and scheduled time-window sniping (`armed` -> `waiting` <-> `probing` -> `stopped` / `idle`).
 ///
-/// Key invariants:
-/// 1. **Bounded liveness**: Caps consecutive auto-retries at `maxAttempts` (default 30), terminating cleanly
-///    in `.exhausted` and always accepting `.cancel` back to `.idle`.
-/// 2. **Monotonic `generation` linearizability**: Stale 1Hz ticks or superseded failure callbacks are dropped as no-ops (`[]`).
-/// 3. **Zero orphan billing**: Strictly orthogonal to `ColabPipelineMachine`; never triggers while billing or on `.stopUnverified`.
-public struct ComputeAutoRetryMachine: Sendable, Equatable, Hashable {
-    public static let defaultMaxAttempts: Int = 30
+/// Key formal invariants (mirrored in `specs/HimalayaMachines.tla` `CombinedColabSpec`):
+/// 1. **Pipeline mutual exclusion**: Never emits `.launchProbe` while `pipelineBusy == true`.
+/// 2. **Window guard**: In `.windowed` mode when `now >= windowEndAt`, never emits `.launchProbe` and never enters `.waiting`.
+///    Any already-in-flight single `.probing` completes boundedly (keeping `.acquired`, or settling to `.windowExpired` / next `.daily` `.armed`).
+/// 3. **Anti-ban circuit breakers**: `429` halts after `maxConsecutive429` (`3`), `412` after `maxConsecutive412` (`3`),
+///    transient proxy/balance blocks after `maxConsecutiveProxyErrors` (`5`), `400` prunes rejected GPU and halts if empty,
+///    and `401`/`403` halt immediately.
+/// 4. **Monotonic `generation` linearizability**: Stale timer ticks or superseded probe callbacks are dropped as no-ops (`[]`).
+/// 5. **Single-grab no-reentry**: `.acquired` stops the sniper cleanly (even for `.daily` schedules) to prevent surprise double billing.
+public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
+    public static let defaultImmediateMaxAttempts: Int = 30
+    public static let hardImmediateMaxAttempts: Int = 120
+    public static let defaultWindowMaxAttempts: Int = 180
+    public static let hardWindowMaxAttempts: Int = 360
+    public static let maxConsecutive429: Int = 3
+    public static let maxConsecutive412: Int = 3
+    public static let maxConsecutiveProxyErrors: Int = 5
+
+    public enum Mode: Sendable, Equatable, Hashable, Codable {
+        case immediate
+        case windowed(SniperWindowSchedule)
+    }
+
+    public enum BackoffReason: Sendable, Equatable, Hashable, Codable {
+        case capacity503
+        case rateLimit429(retryAfterSeconds: Int?)
+        case precondition412
+        case acceleratorFallback400
+        case proxyTransient
+    }
+
+    public enum StopReason: Sendable, Equatable, Hashable, Codable {
+        case acquired
+        case windowExpired(attempts: Int)
+        case exhausted(attempts: Int)
+        case hardBlocked(SniperHardBlockReason)
+        case cancelled
+    }
 
     public enum State: Sendable, Equatable, Hashable {
         case idle
-        case waiting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int, remainingSeconds: Int)
-        case attempting(generation: UInt64, attempt: Int, maxAttempts: Int, intervalSeconds: Int)
-        case exhausted(attempts: Int)
+        case armed(
+            generation: UInt64,
+            schedule: SniperWindowSchedule,
+            cadence: SniperCadence,
+            candidates: [SniperCandidate],
+            maxAttempts: Int,
+            keepMacAwake: Bool,
+            windowStartAt: Date,
+            windowEndAt: Date,
+            remainingToStartSeconds: Int
+        )
+        case waiting(
+            generation: UInt64,
+            mode: Mode,
+            cadence: SniperCadence,
+            candidates: [SniperCandidate],
+            candidateIndex: Int,
+            attempt: Int,
+            maxAttempts: Int,
+            consecutive429: Int,
+            consecutive412: Int,
+            consecutiveProxyErr: Int,
+            keepMacAwake: Bool,
+            nextProbeAt: Date,
+            windowEndAt: Date?,
+            remainingSeconds: Int,
+            backoff: BackoffReason
+        )
+        case probing(
+            generation: UInt64,
+            mode: Mode,
+            cadence: SniperCadence,
+            candidates: [SniperCandidate],
+            candidateIndex: Int,
+            attempt: Int,
+            maxAttempts: Int,
+            consecutive429: Int,
+            consecutive412: Int,
+            consecutiveProxyErr: Int,
+            keepMacAwake: Bool,
+            windowEndAt: Date?,
+            windowExpiredDuringProbe: Bool
+        )
+        case stopped(reason: StopReason)
 
         public var isActive: Bool {
             switch self {
-            case .waiting, .attempting:
+            case .armed, .waiting, .probing:
                 return true
-            case .idle, .exhausted:
+            case .idle, .stopped:
                 return false
             }
+        }
+
+        public var isArmed: Bool {
+            if case .armed = self { return true }
+            return false
         }
 
         public var isWaiting: Bool {
@@ -1030,71 +1146,132 @@ public struct ComputeAutoRetryMachine: Sendable, Equatable, Hashable {
             return false
         }
 
-        public var isAttempting: Bool {
-            if case .attempting = self { return true }
+        public var isProbing: Bool {
+            if case .probing = self { return true }
             return false
         }
 
         public var activeGeneration: UInt64? {
             switch self {
-            case .waiting(let gen, _, _, _, _), .attempting(let gen, _, _, _):
+            case .armed(let gen, _, _, _, _, _, _, _, _),
+                 .waiting(let gen, _, _, _, _, _, _, _, _, _, _, _, _, _, _),
+                 .probing(let gen, _, _, _, _, _, _, _, _, _, _, _, _):
                 return gen
-            case .idle, .exhausted:
+            case .idle, .stopped:
                 return nil
             }
         }
 
-        public var remainingSeconds: Int {
-            if case .waiting(_, _, _, _, let remaining) = self {
-                return remaining
+        public var currentCandidate: SniperCandidate? {
+            switch self {
+            case .armed(_, _, _, let candidates, _, _, _, _, _):
+                return candidates.first
+            case .waiting(_, _, _, let candidates, let idx, _, _, _, _, _, _, _, _, _, _),
+                 .probing(_, _, _, let candidates, let idx, _, _, _, _, _, _, _, _):
+                guard candidates.indices.contains(idx) else { return candidates.first }
+                return candidates[idx]
+            case .idle, .stopped:
+                return nil
             }
-            return 0
         }
 
         public var currentAttempt: Int {
             switch self {
-            case .waiting(_, let attempt, _, _, _), .attempting(_, let attempt, _, _):
+            case .armed:
+                return 0
+            case .waiting(_, _, _, _, _, let attempt, _, _, _, _, _, _, _, _, _),
+                 .probing(_, _, _, _, _, let attempt, _, _, _, _, _, _, _):
                 return attempt
-            case .exhausted(let attempts):
+            case .stopped(.windowExpired(let attempts)),
+                 .stopped(.exhausted(let attempts)):
                 return attempts
-            case .idle:
+            case .idle, .stopped:
                 return 0
             }
         }
 
         public var maxAttempts: Int {
             switch self {
-            case .waiting(_, _, let max, _, _), .attempting(_, _, let max, _):
+            case .armed(_, _, _, _, let max, _, _, _, _),
+                 .waiting(_, _, _, _, _, _, let max, _, _, _, _, _, _, _, _),
+                 .probing(_, _, _, _, _, _, let max, _, _, _, _, _, _):
                 return max
-            case .idle, .exhausted:
-                return ComputeAutoRetryMachine.defaultMaxAttempts
+            case .idle, .stopped:
+                return ComputeSniperMachine.defaultImmediateMaxAttempts
             }
         }
 
-        public var intervalSeconds: Int? {
+        public var remainingSeconds: Int {
             switch self {
-            case .waiting(_, _, _, let interval, _), .attempting(_, _, _, let interval):
-                return interval
-            case .idle, .exhausted:
-                return nil
+            case .armed(_, _, _, _, _, _, _, _, let rem):
+                return rem
+            case .waiting(_, _, _, _, _, _, _, _, _, _, _, _, _, let rem, _):
+                return rem
+            case .idle, .probing, .stopped:
+                return 0
+            }
+        }
+
+        public var activityAssertionMode: SystemActivityAssertionMode {
+            switch self {
+            case .armed(_, _, _, _, _, let keepMacAwake, _, _, _):
+                return keepMacAwake ? .preventAppNapAndIdleSleep : .preventAppNap
+            case .waiting(_, _, _, _, _, _, _, _, _, _, let keepMacAwake, _, _, _, _),
+                 .probing(_, _, _, _, _, _, _, _, _, _, let keepMacAwake, _, _):
+                return keepMacAwake ? .preventAppNapAndIdleSleep : .preventAppNap
+            case .idle, .stopped:
+                return .none
             }
         }
     }
 
     public enum Event: Sendable, Equatable, Hashable {
-        case start(intervalSeconds: Int, maxAttempts: Int = ComputeAutoRetryMachine.defaultMaxAttempts)
-        case updateInterval(intervalSeconds: Int)
-        case tick(generation: UInt64)
-        case triggerNow
-        case retryableFailureOccurred
-        case nonRetryableOutcomeOrAllocated
+        case startImmediate(
+            cadence: SniperCadence,
+            candidates: [SniperCandidate],
+            maxAttempts: Int = ComputeSniperMachine.defaultImmediateMaxAttempts,
+            keepMacAwake: Bool = true,
+            now: Date = Date(),
+            jitterUnit: Double = 0.5,
+            pipelineBusy: Bool = false
+        )
+        case startWindowed(
+            schedule: SniperWindowSchedule,
+            cadence: SniperCadence,
+            candidates: [SniperCandidate],
+            maxAttempts: Int = ComputeSniperMachine.defaultWindowMaxAttempts,
+            keepMacAwake: Bool = true,
+            pipelineBusy: Bool = false,
+            now: Date = Date(),
+            calendar: Calendar = .current
+        )
+        case updateCadence(SniperCadence, now: Date = Date(), jitterUnit: Double = 0.5)
+        case updateKeepMacAwake(Bool)
+        /// Driven by 1Hz timer ticks (with `generation: activeGen`) OR wall-clock sleep/wake recovery (`generation: nil`).
+        case reconcileClock(
+            generation: UInt64?,
+            now: Date,
+            pipelineBusy: Bool = false,
+            calendar: Calendar = .current
+        )
+        case triggerNow(now: Date = Date(), pipelineBusy: Bool = false, calendar: Calendar = .current)
+        case probeSucceeded(generation: UInt64)
+        case probeOutcome(
+            generation: UInt64,
+            outcome: SniperProbeOutcome,
+            now: Date = Date(),
+            jitterUnit: Double = 0.5,
+            calendar: Calendar = .current
+        )
         case cancel
+        case dismissToIdle
     }
 
     public enum Effect: Sendable, Equatable, Hashable {
-        case startCountdownTimer(generation: UInt64)
-        case cancelCountdownTimer
-        case triggerRetryLaunch(generation: UInt64, attempt: Int)
+        case startTickTimer(generation: UInt64)
+        case cancelTickTimer
+        case updateActivityMode(SystemActivityAssertionMode)
+        case launchProbe(generation: UInt64, candidate: SniperCandidate, attempt: Int)
     }
 
     public private(set) var state: State
@@ -1119,131 +1296,693 @@ public struct ComputeAutoRetryMachine: Sendable, Equatable, Hashable {
         return current
     }
 
-    private static func clampedInterval(_ seconds: Int) -> Int {
-        max(5, min(3_600, seconds))
+    private static func clampedImmediateAttempts(_ value: Int) -> Int {
+        max(1, min(hardImmediateMaxAttempts, value))
     }
 
-    private static func clampedMaxAttempts(_ attempts: Int) -> Int {
-        max(1, min(120, attempts))
+    private static func clampedWindowAttempts(_ value: Int) -> Int {
+        max(1, min(hardWindowMaxAttempts, value))
+    }
+
+    private static func positiveSecondsUntil(_ target: Date, from now: Date) -> Int {
+        max(1, Int(ceil(target.timeIntervalSince(now))))
+    }
+
+    private mutating func transitionExpiredWindow(
+        mode: Mode,
+        cadence: SniperCadence,
+        candidates: [SniperCandidate],
+        attemptsCompleted: Int,
+        maxAttempts: Int,
+        keepMacAwake: Bool,
+        now: Date,
+        calendar: Calendar
+    ) -> [Effect] {
+        if case .windowed(let schedule) = mode,
+           schedule.recurrence == .daily,
+           let nextInterval = SniperWindowMath.nextWindow(for: schedule, after: now, calendar: calendar)
+        {
+            let gen = allocateGeneration()
+            let rem = Self.positiveSecondsUntil(nextInterval.start, from: now)
+            state = .armed(
+                generation: gen,
+                schedule: schedule,
+                cadence: cadence,
+                candidates: candidates,
+                maxAttempts: maxAttempts,
+                keepMacAwake: keepMacAwake,
+                windowStartAt: nextInterval.start,
+                windowEndAt: nextInterval.end,
+                remainingToStartSeconds: rem
+            )
+            let actMode: SystemActivityAssertionMode = keepMacAwake ? .preventAppNapAndIdleSleep : .preventAppNap
+            return [.cancelTickTimer, .updateActivityMode(actMode), .startTickTimer(generation: gen)]
+        }
+
+        state = .stopped(reason: .windowExpired(attempts: max(0, attemptsCompleted)))
+        return [.cancelTickTimer, .updateActivityMode(.none)]
     }
 
     public mutating func transition(_ event: Event) -> [Effect] {
         switch (state, event) {
-        case (_, .start(let rawInterval, let rawMax)):
-            let interval = Self.clampedInterval(rawInterval)
-            let maxAttempts = Self.clampedMaxAttempts(rawMax)
+        case (_, .startImmediate(let cadence, let candidates, let rawMax, let keepMacAwake, let now, let jitterUnit, let pipelineBusy)):
+            guard !pipelineBusy else { return [] }
+            guard !candidates.isEmpty else {
+                state = .stopped(reason: .hardBlocked(.acceleratorQuotaUnavailable))
+                return [.cancelTickTimer, .updateActivityMode(.none)]
+            }
+            let maxAttempts = Self.clampedImmediateAttempts(rawMax)
+            let delay = cadence.jitteredDelaySeconds(unitRandom: jitterUnit)
+            let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
             let gen = allocateGeneration()
             state = .waiting(
                 generation: gen,
+                mode: .immediate,
+                cadence: cadence,
+                candidates: candidates,
+                candidateIndex: 0,
                 attempt: 1,
                 maxAttempts: maxAttempts,
-                intervalSeconds: interval,
-                remainingSeconds: interval
+                consecutive429: 0,
+                consecutive412: 0,
+                consecutiveProxyErr: 0,
+                keepMacAwake: keepMacAwake,
+                nextProbeAt: nextProbeAt,
+                windowEndAt: nil,
+                remainingSeconds: delay,
+                backoff: .capacity503
             )
-            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+            let actMode: SystemActivityAssertionMode = keepMacAwake ? .preventAppNapAndIdleSleep : .preventAppNap
+            return [.cancelTickTimer, .updateActivityMode(actMode), .startTickTimer(generation: gen)]
 
-        case (.waiting(_, let attempt, let maxAttempts, _, let remaining), .updateInterval(let rawInterval)):
-            let interval = Self.clampedInterval(rawInterval)
-            let nextRemaining = min(remaining, interval)
-            let gen = allocateGeneration()
-            state = .waiting(
-                generation: gen,
-                attempt: attempt,
-                maxAttempts: maxAttempts,
-                intervalSeconds: interval,
-                remainingSeconds: nextRemaining
-            )
-            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+        case (_, .startWindowed(let schedule, let cadence, let candidates, let rawMax, let keepMacAwake, let pipelineBusy, let now, let calendar)):
+            guard !pipelineBusy else { return [] }
+            guard !candidates.isEmpty else {
+                state = .stopped(reason: .hardBlocked(.acceleratorQuotaUnavailable))
+                return [.cancelTickTimer, .updateActivityMode(.none)]
+            }
+            let maxAttempts = Self.clampedWindowAttempts(rawMax)
+            let resolved = SniperWindowMath.resolveWindow(for: schedule, at: now, calendar: calendar)
+            let actMode: SystemActivityAssertionMode = keepMacAwake ? .preventAppNapAndIdleSleep : .preventAppNap
 
-        case (.attempting(let gen, let attempt, let maxAttempts, _), .updateInterval(let rawInterval)):
-            let interval = Self.clampedInterval(rawInterval)
-            state = .attempting(
+            if let active = resolved.active {
+                let gen = allocateGeneration()
+                if !pipelineBusy {
+                    state = .probing(
+                        generation: gen,
+                        mode: .windowed(schedule),
+                        cadence: cadence,
+                        candidates: candidates,
+                        candidateIndex: 0,
+                        attempt: 1,
+                        maxAttempts: maxAttempts,
+                        consecutive429: 0,
+                        consecutive412: 0,
+                        consecutiveProxyErr: 0,
+                        keepMacAwake: keepMacAwake,
+                        windowEndAt: active.end,
+                        windowExpiredDuringProbe: false
+                    )
+                    return [
+                        .cancelTickTimer,
+                        .updateActivityMode(actMode),
+                        .launchProbe(generation: gen, candidate: candidates[0], attempt: 1)
+                    ]
+                } else {
+                    state = .waiting(
+                        generation: gen,
+                        mode: .windowed(schedule),
+                        cadence: cadence,
+                        candidates: candidates,
+                        candidateIndex: 0,
+                        attempt: 1,
+                        maxAttempts: maxAttempts,
+                        consecutive429: 0,
+                        consecutive412: 0,
+                        consecutiveProxyErr: 0,
+                        keepMacAwake: keepMacAwake,
+                        nextProbeAt: now,
+                        windowEndAt: active.end,
+                        remainingSeconds: 1,
+                        backoff: .capacity503
+                    )
+                    return [.cancelTickTimer, .updateActivityMode(actMode), .startTickTimer(generation: gen)]
+                }
+            }
+
+            if let next = resolved.next {
+                let gen = allocateGeneration()
+                let rem = Self.positiveSecondsUntil(next.start, from: now)
+                state = .armed(
+                    generation: gen,
+                    schedule: schedule,
+                    cadence: cadence,
+                    candidates: candidates,
+                    maxAttempts: maxAttempts,
+                    keepMacAwake: keepMacAwake,
+                    windowStartAt: next.start,
+                    windowEndAt: next.end,
+                    remainingToStartSeconds: rem
+                )
+                return [.cancelTickTimer, .updateActivityMode(actMode), .startTickTimer(generation: gen)]
+            }
+
+            state = .stopped(reason: .windowExpired(attempts: 0))
+            return [.cancelTickTimer, .updateActivityMode(.none)]
+
+        case (.armed(let gen, let schedule, _, let candidates, let maxAttempts, let keepAwake, let startAt, let endAt, let rem), .updateCadence(let newCadence, _, _)):
+            state = .armed(
                 generation: gen,
-                attempt: attempt,
+                schedule: schedule,
+                cadence: newCadence,
+                candidates: candidates,
                 maxAttempts: maxAttempts,
-                intervalSeconds: interval
+                keepMacAwake: keepAwake,
+                windowStartAt: startAt,
+                windowEndAt: endAt,
+                remainingToStartSeconds: rem
             )
             return []
 
-        case (.waiting(let activeGen, let attempt, let maxAttempts, let interval, let remaining), .tick(let gen)):
-            guard gen == activeGen else { return [] }
-            if remaining > 1 {
-                state = .waiting(
-                    generation: activeGen,
-                    attempt: attempt,
-                    maxAttempts: maxAttempts,
-                    intervalSeconds: interval,
-                    remainingSeconds: remaining - 1
-                )
-                return []
-            } else {
-                let launchGen = allocateGeneration()
-                state = .attempting(
-                    generation: launchGen,
-                    attempt: attempt,
-                    maxAttempts: maxAttempts,
-                    intervalSeconds: interval
-                )
-                return [
-                    .cancelCountdownTimer,
-                    .triggerRetryLaunch(generation: launchGen, attempt: attempt)
-                ]
-            }
-
-        case (.waiting(_, let attempt, let maxAttempts, let interval, _), .triggerNow):
-            let launchGen = allocateGeneration()
-            state = .attempting(
-                generation: launchGen,
-                attempt: attempt,
-                maxAttempts: maxAttempts,
-                intervalSeconds: interval
-            )
-            return [
-                .cancelCountdownTimer,
-                .triggerRetryLaunch(generation: launchGen, attempt: attempt)
-            ]
-
-        case (.attempting(_, let attempt, let maxAttempts, let interval), .retryableFailureOccurred):
-            if attempt >= maxAttempts {
-                state = .exhausted(attempts: attempt)
-                return [.cancelCountdownTimer]
-            }
-            let nextAttempt = attempt + 1
+        case (.waiting(_, let mode, let oldCadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, let nextProbeAt, let windowEndAt, let rem, let backoff), .updateCadence(let newCadence, let now, let jitterUnit)):
             let gen = allocateGeneration()
+            let updatedNextProbeAt: Date
+            let updatedRem: Int
+            switch backoff {
+            case .capacity503, .acceleratorFallback400:
+                let newDelay = newCadence.jitteredDelaySeconds(unitRandom: jitterUnit)
+                let candidateNext = now.addingTimeInterval(TimeInterval(newDelay))
+                if newCadence.baseSeconds > oldCadence.baseSeconds {
+                    updatedNextProbeAt = max(nextProbeAt, candidateNext)
+                } else {
+                    updatedNextProbeAt = min(nextProbeAt, candidateNext)
+                }
+                let target = windowEndAt.map { min($0, updatedNextProbeAt) } ?? updatedNextProbeAt
+                updatedRem = Self.positiveSecondsUntil(target, from: now)
+            case .rateLimit429, .precondition412, .proxyTransient:
+                updatedNextProbeAt = nextProbeAt
+                updatedRem = rem
+            }
             state = .waiting(
                 generation: gen,
-                attempt: nextAttempt,
+                mode: mode,
+                cadence: newCadence,
+                candidates: candidates,
+                candidateIndex: idx,
+                attempt: attempt,
                 maxAttempts: maxAttempts,
-                intervalSeconds: interval,
-                remainingSeconds: interval
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                nextProbeAt: updatedNextProbeAt,
+                windowEndAt: windowEndAt,
+                remainingSeconds: updatedRem,
+                backoff: backoff
             )
-            return [.cancelCountdownTimer, .startCountdownTimer(generation: gen)]
+            return [.cancelTickTimer, .startTickTimer(generation: gen)]
 
-        case (.waiting, .nonRetryableOutcomeOrAllocated),
-             (.attempting, .nonRetryableOutcomeOrAllocated),
-             (.exhausted, .nonRetryableOutcomeOrAllocated):
+        case (.probing(let gen, let mode, _, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, let windowEndAt, let expiredFlag), .updateCadence(let newCadence, _, _)):
+            state = .probing(
+                generation: gen,
+                mode: mode,
+                cadence: newCadence,
+                candidates: candidates,
+                candidateIndex: idx,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                windowEndAt: windowEndAt,
+                windowExpiredDuringProbe: expiredFlag
+            )
+            return []
+
+        case (.armed(let gen, let schedule, let cadence, let candidates, let maxAttempts, _, let startAt, let endAt, let rem), .updateKeepMacAwake(let keepAwake)):
+            state = .armed(
+                generation: gen,
+                schedule: schedule,
+                cadence: cadence,
+                candidates: candidates,
+                maxAttempts: maxAttempts,
+                keepMacAwake: keepAwake,
+                windowStartAt: startAt,
+                windowEndAt: endAt,
+                remainingToStartSeconds: rem
+            )
+            return [.updateActivityMode(keepAwake ? .preventAppNapAndIdleSleep : .preventAppNap)]
+
+        case (.waiting(let gen, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, _, let nextProbeAt, let windowEndAt, let rem, let backoff), .updateKeepMacAwake(let keepAwake)):
+            state = .waiting(
+                generation: gen,
+                mode: mode,
+                cadence: cadence,
+                candidates: candidates,
+                candidateIndex: idx,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                nextProbeAt: nextProbeAt,
+                windowEndAt: windowEndAt,
+                remainingSeconds: rem,
+                backoff: backoff
+            )
+            return [.updateActivityMode(keepAwake ? .preventAppNapAndIdleSleep : .preventAppNap)]
+
+        case (.probing(let gen, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, _, let windowEndAt, let expiredFlag), .updateKeepMacAwake(let keepAwake)):
+            state = .probing(
+                generation: gen,
+                mode: mode,
+                cadence: cadence,
+                candidates: candidates,
+                candidateIndex: idx,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                windowEndAt: windowEndAt,
+                windowExpiredDuringProbe: expiredFlag
+            )
+            return [.updateActivityMode(keepAwake ? .preventAppNapAndIdleSleep : .preventAppNap)]
+
+        case (.armed(let activeGen, let schedule, let cadence, let candidates, let maxAttempts, let keepAwake, let startAt, let endAt, _), .reconcileClock(let reqGen, let now, let pipelineBusy, let calendar)):
+            if let reqGen, reqGen != activeGen { return [] }
+            if now >= endAt {
+                return transitionExpiredWindow(
+                    mode: .windowed(schedule),
+                    cadence: cadence,
+                    candidates: candidates,
+                    attemptsCompleted: 0,
+                    maxAttempts: maxAttempts,
+                    keepMacAwake: keepAwake,
+                    now: now,
+                    calendar: calendar
+                )
+            }
+            if now >= startAt {
+                guard !pipelineBusy else {
+                    state = .armed(
+                        generation: activeGen,
+                        schedule: schedule,
+                        cadence: cadence,
+                        candidates: candidates,
+                        maxAttempts: maxAttempts,
+                        keepMacAwake: keepAwake,
+                        windowStartAt: startAt,
+                        windowEndAt: endAt,
+                        remainingToStartSeconds: 1
+                    )
+                    return []
+                }
+                let gen = allocateGeneration()
+                state = .probing(
+                    generation: gen,
+                    mode: .windowed(schedule),
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: 0,
+                    attempt: 1,
+                    maxAttempts: maxAttempts,
+                    consecutive429: 0,
+                    consecutive412: 0,
+                    consecutiveProxyErr: 0,
+                    keepMacAwake: keepAwake,
+                    windowEndAt: endAt,
+                    windowExpiredDuringProbe: false
+                )
+                return [
+                    .cancelTickTimer,
+                    .launchProbe(generation: gen, candidate: candidates[0], attempt: 1)
+                ]
+            }
+            let rem = Self.positiveSecondsUntil(startAt, from: now)
+            state = .armed(
+                generation: activeGen,
+                schedule: schedule,
+                cadence: cadence,
+                candidates: candidates,
+                maxAttempts: maxAttempts,
+                keepMacAwake: keepAwake,
+                windowStartAt: startAt,
+                windowEndAt: endAt,
+                remainingToStartSeconds: rem
+            )
+            return []
+
+        case (.waiting(let activeGen, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, let nextProbeAt, let windowEndAt, _, let backoff), .reconcileClock(let reqGen, let now, let pipelineBusy, let calendar)):
+            if let reqGen, reqGen != activeGen { return [] }
+            if let windowEndAt, now >= windowEndAt {
+                return transitionExpiredWindow(
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    attemptsCompleted: attempt - 1,
+                    maxAttempts: maxAttempts,
+                    keepMacAwake: keepAwake,
+                    now: now,
+                    calendar: calendar
+                )
+            }
+            if now >= nextProbeAt {
+                if !pipelineBusy {
+                    let probeGen = allocateGeneration()
+                    let safeIdx = candidates.indices.contains(idx) ? idx : 0
+                    state = .probing(
+                        generation: probeGen,
+                        mode: mode,
+                        cadence: cadence,
+                        candidates: candidates,
+                        candidateIndex: safeIdx,
+                        attempt: attempt,
+                        maxAttempts: maxAttempts,
+                        consecutive429: c429,
+                        consecutive412: c412,
+                        consecutiveProxyErr: cProxy,
+                        keepMacAwake: keepAwake,
+                        windowEndAt: windowEndAt,
+                        windowExpiredDuringProbe: false
+                    )
+                    return [
+                        .cancelTickTimer,
+                        .launchProbe(generation: probeGen, candidate: candidates[safeIdx], attempt: attempt)
+                    ]
+                } else {
+                    state = .waiting(
+                        generation: activeGen,
+                        mode: mode,
+                        cadence: cadence,
+                        candidates: candidates,
+                        candidateIndex: idx,
+                        attempt: attempt,
+                        maxAttempts: maxAttempts,
+                        consecutive429: c429,
+                        consecutive412: c412,
+                        consecutiveProxyErr: cProxy,
+                        keepMacAwake: keepAwake,
+                        nextProbeAt: nextProbeAt,
+                        windowEndAt: windowEndAt,
+                        remainingSeconds: 1,
+                        backoff: backoff
+                    )
+                    return []
+                }
+            }
+            let target = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+            let rem = Self.positiveSecondsUntil(target, from: now)
+            state = .waiting(
+                generation: activeGen,
+                mode: mode,
+                cadence: cadence,
+                candidates: candidates,
+                candidateIndex: idx,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                nextProbeAt: nextProbeAt,
+                windowEndAt: windowEndAt,
+                remainingSeconds: rem,
+                backoff: backoff
+            )
+            return []
+
+        case (.probing(let activeGen, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, let windowEndAt, let expiredFlag), .reconcileClock(let reqGen, let now, _, _)):
+            if let reqGen, reqGen != activeGen { return [] }
+            if let windowEndAt, now >= windowEndAt, !expiredFlag {
+                state = .probing(
+                    generation: activeGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: idx,
+                    attempt: attempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: c429,
+                    consecutive412: c412,
+                    consecutiveProxyErr: cProxy,
+                    keepMacAwake: keepAwake,
+                    windowEndAt: windowEndAt,
+                    windowExpiredDuringProbe: true
+                )
+            }
+            return []
+
+        case (.waiting(_, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, _, let windowEndAt, _, _), .triggerNow(let now, let pipelineBusy, let calendar)):
+            if let windowEndAt, now >= windowEndAt {
+                return transitionExpiredWindow(
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    attemptsCompleted: attempt - 1,
+                    maxAttempts: maxAttempts,
+                    keepMacAwake: keepAwake,
+                    now: now,
+                    calendar: calendar
+                )
+            }
+            guard !pipelineBusy else { return [] }
+            let probeGen = allocateGeneration()
+            let safeIdx = candidates.indices.contains(idx) ? idx : 0
+            state = .probing(
+                generation: probeGen,
+                mode: mode,
+                cadence: cadence,
+                candidates: candidates,
+                candidateIndex: safeIdx,
+                attempt: attempt,
+                maxAttempts: maxAttempts,
+                consecutive429: c429,
+                consecutive412: c412,
+                consecutiveProxyErr: cProxy,
+                keepMacAwake: keepAwake,
+                windowEndAt: windowEndAt,
+                windowExpiredDuringProbe: false
+            )
+            return [
+                .cancelTickTimer,
+                .launchProbe(generation: probeGen, candidate: candidates[safeIdx], attempt: attempt)
+            ]
+
+        case (.probing(let activeGen, _, _, _, _, _, _, _, _, _, _, _, _), .probeSucceeded(let gen)):
+            guard gen == activeGen else { return [] }
+            state = .stopped(reason: .acquired)
+            return [.cancelTickTimer, .updateActivityMode(.none)]
+
+        case (.probing(let activeGen, let mode, let cadence, let candidates, let idx, let attempt, let maxAttempts, let c429, let c412, let cProxy, let keepAwake, let windowEndAt, let expiredFlag), .probeOutcome(let gen, let outcome, let now, let jitterUnit, let calendar)):
+            guard gen == activeGen else { return [] }
+
+            if case .hardBlocked(let reason) = outcome {
+                state = .stopped(reason: .hardBlocked(reason))
+                return [.cancelTickTimer, .updateActivityMode(.none)]
+            }
+
+            let windowExpired = expiredFlag || (windowEndAt.map { now >= $0 } ?? false)
+            if windowExpired {
+                return transitionExpiredWindow(
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    attemptsCompleted: attempt,
+                    maxAttempts: maxAttempts,
+                    keepMacAwake: keepAwake,
+                    now: now,
+                    calendar: calendar
+                )
+            }
+
+            let safeIdx = candidates.indices.contains(idx) ? idx : 0
+            let nextAttempt = attempt + 1
+
+            switch outcome {
+            case .capacityMiss503:
+                if attempt >= maxAttempts {
+                    state = .stopped(reason: .exhausted(attempts: attempt))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                let nextIdx = (safeIdx + 1) % candidates.count
+                let delay = cadence.jitteredDelaySeconds(unitRandom: jitterUnit)
+                let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
+                let nextGen = allocateGeneration()
+                let effectiveTarget = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+                state = .waiting(
+                    generation: nextGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: nextIdx,
+                    attempt: nextAttempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: 0,
+                    consecutive412: 0,
+                    consecutiveProxyErr: 0,
+                    keepMacAwake: keepAwake,
+                    nextProbeAt: nextProbeAt,
+                    windowEndAt: windowEndAt,
+                    remainingSeconds: Self.positiveSecondsUntil(effectiveTarget, from: now),
+                    backoff: .capacity503
+                )
+                return [.cancelTickTimer, .startTickTimer(generation: nextGen)]
+
+            case .acceleratorRejected400:
+                let rejectedGPU = candidates[safeIdx].accelerator
+                let remaining = candidates.filter { $0.accelerator != rejectedGPU }
+                guard !remaining.isEmpty else {
+                    state = .stopped(reason: .hardBlocked(.acceleratorQuotaUnavailable))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                if attempt >= maxAttempts {
+                    state = .stopped(reason: .exhausted(attempts: attempt))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                let delay = cadence.jitteredDelaySeconds(unitRandom: jitterUnit)
+                let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
+                let nextGen = allocateGeneration()
+                let effectiveTarget = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+                state = .waiting(
+                    generation: nextGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: remaining,
+                    candidateIndex: 0,
+                    attempt: nextAttempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: 0,
+                    consecutive412: 0,
+                    consecutiveProxyErr: 0,
+                    keepMacAwake: keepAwake,
+                    nextProbeAt: nextProbeAt,
+                    windowEndAt: windowEndAt,
+                    remainingSeconds: Self.positiveSecondsUntil(effectiveTarget, from: now),
+                    backoff: .acceleratorFallback400
+                )
+                return [.cancelTickTimer, .startTickTimer(generation: nextGen)]
+
+            case .precondition412:
+                let next412 = c412 + 1
+                if next412 >= Self.maxConsecutive412 {
+                    state = .stopped(reason: .hardBlocked(.precondition412Exhausted))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                if attempt >= maxAttempts {
+                    state = .stopped(reason: .exhausted(attempts: attempt))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                let delay = next412 == 1 ? 180 : 360
+                let nextIdx = (safeIdx + 1) % candidates.count
+                let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
+                let nextGen = allocateGeneration()
+                let effectiveTarget = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+                state = .waiting(
+                    generation: nextGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: nextIdx,
+                    attempt: nextAttempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: 0,
+                    consecutive412: next412,
+                    consecutiveProxyErr: 0,
+                    keepMacAwake: keepAwake,
+                    nextProbeAt: nextProbeAt,
+                    windowEndAt: windowEndAt,
+                    remainingSeconds: Self.positiveSecondsUntil(effectiveTarget, from: now),
+                    backoff: .precondition412
+                )
+                return [.cancelTickTimer, .startTickTimer(generation: nextGen)]
+
+            case .rateLimited429(let retryAfter):
+                let next429 = c429 + 1
+                if next429 >= Self.maxConsecutive429 {
+                    state = .stopped(reason: .hardBlocked(.rateLimit429CircuitBroken))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                if attempt >= maxAttempts {
+                    state = .stopped(reason: .exhausted(attempts: attempt))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                let baseDelay = next429 == 1 ? 120 : 300
+                let delay = max(baseDelay, max(0, retryAfter ?? 0))
+                let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
+                let nextGen = allocateGeneration()
+                let effectiveTarget = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+                state = .waiting(
+                    generation: nextGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: safeIdx,
+                    attempt: nextAttempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: next429,
+                    consecutive412: 0,
+                    consecutiveProxyErr: 0,
+                    keepMacAwake: keepAwake,
+                    nextProbeAt: nextProbeAt,
+                    windowEndAt: windowEndAt,
+                    remainingSeconds: Self.positiveSecondsUntil(effectiveTarget, from: now),
+                    backoff: .rateLimit429(retryAfterSeconds: retryAfter)
+                )
+                return [.cancelTickTimer, .startTickTimer(generation: nextGen)]
+
+            case .proxyOrBalanceTransient:
+                let nextProxy = cProxy + 1
+                if nextProxy >= Self.maxConsecutiveProxyErrors {
+                    state = .stopped(reason: .hardBlocked(.proxyUnavailable))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                if attempt >= maxAttempts {
+                    state = .stopped(reason: .exhausted(attempts: attempt))
+                    return [.cancelTickTimer, .updateActivityMode(.none)]
+                }
+                let delay = 60
+                let nextProbeAt = now.addingTimeInterval(TimeInterval(delay))
+                let nextGen = allocateGeneration()
+                let effectiveTarget = windowEndAt.map { min($0, nextProbeAt) } ?? nextProbeAt
+                state = .waiting(
+                    generation: nextGen,
+                    mode: mode,
+                    cadence: cadence,
+                    candidates: candidates,
+                    candidateIndex: safeIdx,
+                    attempt: nextAttempt,
+                    maxAttempts: maxAttempts,
+                    consecutive429: c429,
+                    consecutive412: c412,
+                    consecutiveProxyErr: nextProxy,
+                    keepMacAwake: keepAwake,
+                    nextProbeAt: nextProbeAt,
+                    windowEndAt: windowEndAt,
+                    remainingSeconds: Self.positiveSecondsUntil(effectiveTarget, from: now),
+                    backoff: .proxyTransient
+                )
+                return [.cancelTickTimer, .startTickTimer(generation: nextGen)]
+
+            case .hardBlocked:
+                return []
+            }
+
+        case (.armed, .cancel),
+             (.waiting, .cancel),
+             (.probing, .cancel):
+            state = .stopped(reason: .cancelled)
+            return [.cancelTickTimer, .updateActivityMode(.none)]
+
+        case (.stopped, .cancel),
+             (.stopped, .dismissToIdle):
             state = .idle
-            return [.cancelCountdownTimer]
+            return [.cancelTickTimer, .updateActivityMode(.none)]
 
-        case (.waiting, .cancel),
-             (.attempting, .cancel),
-             (.exhausted, .cancel):
-            state = .idle
-            return [.cancelCountdownTimer]
-
-        case (.idle, .tick),
-             (.idle, .triggerNow),
-             (.idle, .retryableFailureOccurred),
-             (.idle, .nonRetryableOutcomeOrAllocated),
-             (.idle, .cancel),
-             (.idle, .updateInterval),
-             (.waiting, .retryableFailureOccurred),
-             (.attempting, .tick),
-             (.attempting, .triggerNow),
-             (.exhausted, .tick),
-             (.exhausted, .triggerNow),
-             (.exhausted, .retryableFailureOccurred),
-             (.exhausted, .updateInterval):
+        default:
             return []
         }
     }

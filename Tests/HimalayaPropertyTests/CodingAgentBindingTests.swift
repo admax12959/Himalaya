@@ -565,7 +565,7 @@ struct CodingAgentBindingTests {
         #expect(vm.importedCodingAgents.count == 4)
         #expect(FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
 
-        await backend.setShouldFailTunnelOpen(true)
+        await backend.setSSHTunnelErrorQueue([.sessionLost404])
         vm.simulateTunnelDropForActiveRun(manual: false)
         for _ in 0..<120 {
             if case .sessionLost = vm.pipelineMachine.state, vm.importedCodingAgents.isEmpty { break }
@@ -574,12 +574,65 @@ struct CodingAgentBindingTests {
         if case .sessionLost = vm.pipelineMachine.state {
             // expected
         } else {
-            Issue.record("Expected .sessionLost after reconnect failure, got \(vm.pipelineMachine.state)")
+            Issue.record("Expected .sessionLost after remote HTTP 404 reclamation, got \(vm.pipelineMachine.state)")
         }
         #expect(vm.importedCodingAgents.isEmpty)
         #expect(!vm.hasStaleCodingAgentBindings)
         #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
         #expect(!FileManager.default.fileExists(atPath: sb.manager.claudeSettingsURL().path))
+    }
+
+    @Test("When Local SSH fails and Cloudflare succeeds, Coding Agents seamlessly bind to the active Cloudflare HTTPS URL")
+    @MainActor
+    func cloudflareFallbackBindsCodingAgentsToCloudflareHTTPSURL() async throws {
+        let sb = try makeSandbox("vm-cf-fallback-agents")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let proxyHub = ProxyHubViewModel(
+            paths: sb.paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailTunnelOpen(true)
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: sb.manager,
+            paths: sb.paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if vm.pipelineMachine.isRunning && vm.tunnelMachine.isCloudflareActive && vm.importedCodingAgents.count == 4 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(!vm.tunnelMachine.isSSHConnected)
+        #expect(vm.importedCodingAgents.count == 4)
+
+        let descriptor = try #require(vm.activeCodingAgentDescriptor)
+        #expect(descriptor.baseURLRoot == "https://preview-tunnel.trycloudflare.com")
+        #expect(descriptor.openAIBaseURL == "https://preview-tunnel.trycloudflare.com/v1")
+
+        let claudeRoot = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        let claudeEnv = try #require(claudeRoot["env"] as? [String: Any])
+        #expect(claudeEnv["ANTHROPIC_BASE_URL"] as? String == "https://preview-tunnel.trycloudflare.com")
+
+        let codexConfig = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self)
+        #expect(codexConfig.contains(#"base_url = "https://preview-tunnel.trycloudflare.com/v1""#))
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 
     // MARK: - 7. Audit Regression Tests (fnm/nvm Discovery, Claude Mid-Run User Edit + WAL Rollback, Codex Prepend, Termination Cleanup & External Takeover)

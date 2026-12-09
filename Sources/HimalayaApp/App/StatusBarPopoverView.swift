@@ -673,6 +673,18 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
+        case .channelUnavailable:
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .amber,
+                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeChannelUnavailable)",
+                summaryTone: .amber,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
         case .recoveringTunnel:
             return StatusBarModulePulseItem(
                 moduleID: .compute,

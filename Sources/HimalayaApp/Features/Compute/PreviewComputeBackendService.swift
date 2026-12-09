@@ -5,6 +5,21 @@ import HimalayaCore
 /// `SnapshotRenderer`, `enableIO == false` sandboxes, and unit tests.
 /// NEVER invokes any real `colab` CLI, subprocess, Keyring, or network I/O.
 public actor PreviewComputeBackendService: ComputeBackendService {
+    public struct BootstrapCallRecord: Sendable, Equatable {
+        public let accountID: String
+        public let sessionName: String
+        public let config: ComputeDraftConfig
+        public let maxRunMinutesOverride: Int?
+        public let preserveWatchdogDeadline: Bool
+    }
+
+    public enum SimulatedBootstrapPlan: Sendable {
+        case succeed(steps: [ComputeWorkloadProgress]? = nil, stepDelayMs: Int? = nil)
+        case succeedAfterDelayIgnoringCancel(steps: [ComputeWorkloadProgress], finalDelayMs: Int)
+        case fail(stepsBeforeFailure: [ComputeWorkloadProgress], error: ComputeBackendError, stepDelayMs: Int? = nil)
+        case hangUntilCancelled(stepsBeforeHang: [ComputeWorkloadProgress])
+    }
+
     private var accounts: [ComputeAccountSummary]
     private var sessions: [ColabServerSession]
     private var secrets: [ComputeSecretKind: ComputeSecretMetadata]
@@ -15,7 +30,15 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var simulatedDelayMs: Int
     private var simulatedTunnelAlive = true
     private var shouldFailTunnelOpen = false
+    private var shouldFailCloudflareExposure = false
+    private var sshTunnelErrorQueue: [ComputeBackendError?] = []
+    private var cloudflareExposureErrorQueue: [ComputeBackendError?] = []
+    private var cloudflarePublicURLQueue: [URL] = []
+    private var sshTunnelDelayMs: Int?
+    private var cloudflareDelayMs: Int?
     private var tunnelOpenAttempts = 0
+    private var cloudflareOpenAttempts = 0
+    private var lastCloudflareExposureMinutes: Int?
     private var stoppedEndpoints: [String] = []
     private var closedTunnels: [String] = []
     private var cancelledDriveMounts: [String] = []
@@ -36,6 +59,12 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var fetchUsageErrorToThrow: ComputeBackendError?
     private var listSessionsErrorToThrow: ComputeBackendError?
     private var allocateErrorQueue: [ComputeBackendError?] = []
+    private var allocateRequests: [ComputeAllocationRequest] = []
+    private var simulatedAllocationVRAMGBByAccelerator: [ColabAccelerator: Double] = [:]
+    private var simulatedBootstrapMeasuredVRAMGB: Double?
+    private var lastBootstrapMaxRunMinutesOverride: Int?
+    private var bootstrapCalls: [BootstrapCallRecord] = []
+    private var bootstrapPlanQueue: [SimulatedBootstrapPlan] = []
     private var checkItemDelayMs: Int?
     private var inspectToolchainCount: Int = 0
     private var switchAccountCallCount: Int = 0
@@ -126,6 +155,18 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func setFetchUsageError(_ error: ComputeBackendError?) { fetchUsageErrorToThrow = error }
     public func setListSessionsError(_ error: ComputeBackendError?) { listSessionsErrorToThrow = error }
     public func setAllocateErrorQueue(_ queue: [ComputeBackendError?]) { allocateErrorQueue = queue }
+    public func recordedAllocateRequests() -> [ComputeAllocationRequest] { allocateRequests }
+    public func setSimulatedAllocationVRAMGB(_ vramGB: Double?, for accelerator: ColabAccelerator) {
+        if let vramGB {
+            simulatedAllocationVRAMGBByAccelerator[accelerator] = vramGB
+        } else {
+            simulatedAllocationVRAMGBByAccelerator.removeValue(forKey: accelerator)
+        }
+    }
+    public func setSimulatedBootstrapMeasuredVRAMGB(_ vramGB: Double?) { simulatedBootstrapMeasuredVRAMGB = vramGB }
+    public func recordedLastBootstrapMaxRunMinutesOverride() -> Int? { lastBootstrapMaxRunMinutesOverride }
+    public func recordedBootstrapCalls() -> [BootstrapCallRecord] { bootstrapCalls }
+    public func setBootstrapPlanQueue(_ plans: [SimulatedBootstrapPlan]) { bootstrapPlanQueue = plans }
     public func setCheckItemDelayMs(_ delayMs: Int?) { checkItemDelayMs = delayMs.map { max(0, $0) } }
     public func setAccounts(_ updated: [ComputeAccountSummary]) { accounts = updated }
 
@@ -238,6 +279,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         lifecycleOrder.append("allocate")
+        allocateRequests.append(request)
         if landOrphanOnAllocateStart {
             let orphan = ColabServerSession(
                 endpoint: "m-s-orphan-\(request.sessionName)",
@@ -259,7 +301,12 @@ public actor PreviewComputeBackendService: ComputeBackendService {
                 throw nextError
             }
         }
-        let vram = request.require80GB ? 80.0 : request.accelerator.nominalVRAMGB
+        let vram = simulatedAllocationVRAMGBByAccelerator[request.accelerator]
+            ?? (request.require80GB
+                ? 80.0
+                : (request.requiresBlockingVRAMProbe
+                    ? request.accelerator.nominalVRAMGB
+                    : request.accelerator.conservativeWorstCaseVRAMGB))
         return ComputeAllocationResult(
             endpoint: "m-s-preview-\(request.accelerator.rawValue)",
             sessionName: request.sessionName,
@@ -322,14 +369,157 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         config: ComputeDraftConfig,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
-        lifecycleOrder.append("bootstrap")
-        onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.15))
+        try await bootstrapWorkload(
+            accountID: accountID,
+            sessionName: sessionName,
+            config: config,
+            maxRunMinutesOverride: nil,
+            onProgress: onProgress
+        )
+    }
+
+    public func bootstrapWorkload(
+        accountID: String,
+        sessionName: String,
+        config: ComputeDraftConfig,
+        maxRunMinutesOverride: Int?,
+        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
+    ) async throws {
+        try await bootstrapWorkload(
+            accountID: accountID,
+            sessionName: sessionName,
+            config: config,
+            maxRunMinutesOverride: maxRunMinutesOverride,
+            preserveWatchdogDeadline: false,
+            onProgress: onProgress
+        )
+    }
+
+    public func bootstrapWorkload(
+        accountID: String,
+        sessionName: String,
+        config: ComputeDraftConfig,
+        maxRunMinutesOverride: Int?,
+        preserveWatchdogDeadline: Bool,
+        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
+    ) async throws {
+        lastBootstrapMaxRunMinutesOverride = maxRunMinutesOverride
+        bootstrapCalls.append(
+            BootstrapCallRecord(
+                accountID: accountID,
+                sessionName: sessionName,
+                config: config,
+                maxRunMinutesOverride: maxRunMinutesOverride,
+                preserveWatchdogDeadline: preserveWatchdogDeadline
+            )
+        )
+        lifecycleOrder.append(preserveWatchdogDeadline ? "hotSwapBootstrap" : "bootstrap")
+
+        if !bootstrapPlanQueue.isEmpty {
+            let plan = bootstrapPlanQueue.removeFirst()
+            switch plan {
+            case .succeed(let steps, let stepDelayMs):
+                let sequence = steps ?? [
+                    ComputeWorkloadProgress(
+                        stage: .pullingModel,
+                        fractionCompleted: 0.45,
+                        downloadedGB: 9.2,
+                        totalGB: 19.8,
+                        measuredVRAMGB: simulatedBootstrapMeasuredVRAMGB,
+                        oldServerStopped: false
+                    ),
+                    ComputeWorkloadProgress(
+                        stage: .startingServer,
+                        fractionCompleted: 0.80,
+                        oldServerStopped: true
+                    ),
+                    ComputeWorkloadProgress(
+                        stage: .healthChecking,
+                        fractionCompleted: 1.0,
+                        oldServerStopped: true
+                    )
+                ]
+                for step in sequence {
+                    try Task.checkCancellation()
+                    onProgress(step)
+                    if let d = stepDelayMs {
+                        if d > 0 { try await Task.sleep(for: .milliseconds(d)) }
+                    } else {
+                        try await pace()
+                    }
+                }
+                try Task.checkCancellation()
+                return
+
+            case .succeedAfterDelayIgnoringCancel(let steps, let finalDelayMs):
+                for step in steps {
+                    onProgress(step)
+                }
+                if finalDelayMs > 0 {
+                    // Intentionally swallow cancellation to simulate remote /health == 200 completing
+                    // just before local cancel reached the remote process.
+                    try? await Task.sleep(for: .milliseconds(finalDelayMs))
+                }
+                return
+
+            case .fail(let stepsBeforeFailure, let error, let stepDelayMs):
+                for step in stepsBeforeFailure {
+                    try Task.checkCancellation()
+                    onProgress(step)
+                    if let d = stepDelayMs {
+                        if d > 0 { try await Task.sleep(for: .milliseconds(d)) }
+                    } else {
+                        try await pace()
+                    }
+                }
+                throw error
+
+            case .hangUntilCancelled(let stepsBeforeHang):
+                for step in stepsBeforeHang {
+                    try Task.checkCancellation()
+                    onProgress(step)
+                }
+                while !Task.isCancelled {
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+                throw CancellationError()
+            }
+        }
+
+        onProgress(
+            ComputeWorkloadProgress(
+                stage: .installingWatchdog,
+                fractionCompleted: 0.15,
+                measuredVRAMGB: simulatedBootstrapMeasuredVRAMGB,
+                oldServerStopped: false
+            )
+        )
         try await pace()
-        onProgress(ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.55, downloadedGB: 11.2, totalGB: 20.4))
+        onProgress(
+            ComputeWorkloadProgress(
+                stage: .pullingModel,
+                fractionCompleted: 0.55,
+                downloadedGB: 11.2,
+                totalGB: 20.4,
+                oldServerStopped: false
+            )
+        )
         try await pace()
-        onProgress(ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.85))
+        onProgress(
+            ComputeWorkloadProgress(
+                stage: .startingServer,
+                fractionCompleted: 0.85,
+                oldServerStopped: preserveWatchdogDeadline
+            )
+        )
         try await pace()
-        onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0))
+        onProgress(
+            ComputeWorkloadProgress(
+                stage: .healthChecking,
+                fractionCompleted: 1.0,
+                oldServerStopped: preserveWatchdogDeadline
+            )
+        )
     }
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
@@ -387,9 +577,19 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     ) async throws -> ComputeTunnelHandle {
         lifecycleOrder.append("openTunnel")
         tunnelOpenAttempts += 1
-        try await pace()
-        if shouldFailTunnelOpen {
-            throw ComputeBackendError.backendFailure(code: "simulated_tunnel_open_failed")
+        if let customDelay = sshTunnelDelayMs {
+            if customDelay > 0 {
+                try await Task.sleep(for: .milliseconds(customDelay))
+            }
+        } else {
+            try await pace()
+        }
+        if !sshTunnelErrorQueue.isEmpty {
+            if let injected = sshTunnelErrorQueue.removeFirst() {
+                throw injected
+            }
+        } else if shouldFailTunnelOpen {
+            throw ComputeBackendError.sshTunnelFailed(exitCode: 255, detail: "simulated_tunnel_open_failed")
         }
         simulatedTunnelAlive = true
         let localURL = URL(string: "http://127.0.0.1:\(localPort)")!
@@ -421,8 +621,40 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         shouldFailTunnelOpen = shouldFail
     }
 
+    public func setSSHTunnelErrorQueue(_ queue: [ComputeBackendError?]) {
+        sshTunnelErrorQueue = queue
+    }
+
+    public func setShouldFailCloudflareExposure(_ shouldFail: Bool) {
+        shouldFailCloudflareExposure = shouldFail
+    }
+
+    public func setCloudflareExposureErrorQueue(_ queue: [ComputeBackendError?]) {
+        cloudflareExposureErrorQueue = queue
+    }
+
+    public func setCloudflarePublicURLQueue(_ urls: [URL]) {
+        cloudflarePublicURLQueue = urls
+    }
+
+    public func setSSHTunnelDelayMs(_ delayMs: Int?) {
+        sshTunnelDelayMs = delayMs.map { max(0, $0) }
+    }
+
+    public func setCloudflareDelayMs(_ delayMs: Int?) {
+        cloudflareDelayMs = delayMs.map { max(0, $0) }
+    }
+
     public func recordedTunnelOpenAttempts() -> Int {
         tunnelOpenAttempts
+    }
+
+    public func recordedCloudflareOpenAttempts() -> Int {
+        cloudflareOpenAttempts
+    }
+
+    public func recordedLastCloudflareExposureMinutes() -> Int? {
+        lastCloudflareExposureMinutes
     }
 
     public func openCloudflareExposure(
@@ -431,11 +663,31 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         remotePort: Int,
         exposureMinutes: Int
     ) async throws -> ComputePublicExposureHandle {
-        try await pace()
-        let url = URL(string: "https://preview-tunnel.trycloudflare.com")!
+        cloudflareOpenAttempts += 1
+        lastCloudflareExposureMinutes = exposureMinutes
+        if let customDelay = cloudflareDelayMs {
+            if customDelay > 0 {
+                try await Task.sleep(for: .milliseconds(customDelay))
+            }
+        } else {
+            try await pace()
+        }
+        if !cloudflareExposureErrorQueue.isEmpty {
+            if let injected = cloudflareExposureErrorQueue.removeFirst() {
+                throw injected
+            }
+        } else if shouldFailCloudflareExposure {
+            throw ComputeBackendError.cloudflareTunnelFailed(detail: "simulated_cloudflare_open_failed")
+        }
+        let url = cloudflarePublicURLQueue.isEmpty
+            ? URL(string: "https://preview-tunnel.trycloudflare.com")!
+            : cloudflarePublicURLQueue.removeFirst()
+        let expiresAt: Date? = exposureMinutes <= 0
+            ? nil
+            : Date().addingTimeInterval(TimeInterval(exposureMinutes * 60))
         return ComputePublicExposureHandle(
             publicURL: url,
-            expiresAt: Date().addingTimeInterval(TimeInterval(exposureMinutes * 60)),
+            expiresAt: expiresAt,
             hasQuickAccessKey: true
         )
     }
@@ -489,8 +741,27 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         return sshKeyStatus
     }
 
+    private var simulatedHFMetadataByRepo: [String: ComputeHFModelMetadata] = [:]
+    private var hfMetadataFetchCountsByRepo: [String: Int] = [:]
+
+    public func setSimulatedHFMetadata(_ metadata: ComputeHFModelMetadata?, for repoID: String) {
+        if let metadata {
+            simulatedHFMetadataByRepo[repoID] = metadata
+        } else {
+            simulatedHFMetadataByRepo.removeValue(forKey: repoID)
+        }
+    }
+
+    public func recordedHFMetadataFetchCount(for repoID: String) -> Int {
+        hfMetadataFetchCountsByRepo[repoID, default: 0]
+    }
+
     public func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
         try await pace()
+        hfMetadataFetchCountsByRepo[repoID, default: 0] += 1
+        if let configured = simulatedHFMetadataByRepo[repoID] {
+            return configured
+        }
         return ComputeHFModelMetadata(
             repoID: repoID,
             isGated: false,

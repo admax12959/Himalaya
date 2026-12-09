@@ -1476,7 +1476,17 @@ public struct L10n: Sendable, Equatable {
 
     // MARK: - Logs
     public var logsCopy: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }
-    public var logsCopySelected: String { t(en: "Copy Selected", zhHans: "复制所选", zhHant: "複製所選", ja: "選択行をコピー", de: "Auswahl kopieren") }
+    public var logsCopyAll: String { t(en: "Copy All Visible", zhHans: "复制全部可见", zhHant: "複製全部可見", ja: "表示中をすべてコピー", de: "Alle sichtbaren kopieren") }
+    public func logsCopyAllHelp(_ count: Int) -> String {
+        t(
+            en: "Copy all \(count) visible filtered log entries",
+            zhHans: "复制当前可见的全部 \(count) 条日志",
+            zhHant: "複製目前可見的全部 \(count) 筆日誌",
+            ja: "現在表示中の \(count) 件のログをすべてコピー",
+            de: "Alle \(count) sichtbaren Protokolleinträge kopieren"
+        )
+    }
+    public var logsCopySelected: String { t(en: "Copy Selected Row", zhHans: "复制选中行", zhHant: "複製選取行", ja: "選択行をコピー", de: "Ausgewählte Zeile kopieren") }
     public var logsExport: String { t(en: "Export", zhHans: "导出", zhHant: "匯出", ja: "書き出し", de: "Exportieren") }
     public var logsRevealInFinder: String { t(en: "Reveal Log File in Finder", zhHans: "在 Finder 中显示日志文件", zhHant: "在 Finder 中顯示日誌檔案", ja: "Finder でログファイルを表示", de: "Protokolldatei im Finder zeigen") }
     public var logsClear: String { t(en: "Clear Logs", zhHans: "清空日志", zhHant: "清除日誌", ja: "ログをクリア", de: "Protokolle löschen") }
@@ -1498,6 +1508,15 @@ public struct L10n: Sendable, Equatable {
     public var logsSelectedEntryHeader: String { t(en: "Selected Entry", zhHans: "日志详情", zhHant: "日誌詳情", ja: "選択中のログ", de: "Ausgewählter Eintrag") }
     public var logsCloseDetailHelp: String { t(en: "Close detail (Esc)", zhHans: "收起详情 (Esc)", zhHant: "收合詳情 (Esc)", ja: "詳細を閉じる (Esc)", de: "Details schließen (Esc)") }
     public var logsCopiedToast: String { t(en: "Log copied to clipboard", zhHans: "已复制日志到剪贴板", zhHant: "已複製日誌至剪貼簿", ja: "ログをクリップボードにコピーしました", de: "Protokoll in Zwischenablage kopiert") }
+    public func logsCopiedCountToast(_ count: Int) -> String {
+        t(
+            en: "Copied \(count) log entry(s)",
+            zhHans: "已复制 \(count) 条日志",
+            zhHant: "已複製 \(count) 筆日誌",
+            ja: "\(count) 件のログをコピーしました",
+            de: "\(count) Protokolleinträge kopiert"
+        )
+    }
     public var logsClearedToast: String { t(en: "Logs cleared", zhHans: "日志已清空", zhHant: "日誌已清除", ja: "ログをクリアしました", de: "Protokolle gelöscht") }
 
     public func logsClearConfirmCountdown(_ seconds: Int) -> String {
@@ -5276,6 +5295,7 @@ public struct L10n: Sendable, Equatable {
     public var computeTruthBillingLivePrefix: String { t(en: "Billing", zhHans: "计费中", zhHant: "計費中", ja: "課金中", de: "Abrechnung") }
     public var computeTruthStopped: String { t(en: "Billing stopped", zhHans: "已停止计费", zhHant: "已停止計費", ja: "課金停止済み", de: "Abrechnung gestoppt") }
     public var computeTruthReconnecting: String { t(en: "Billing · reconnecting tunnel", zhHans: "计费中 · 通道恢复中", zhHant: "計費中 · 通道恢復中", ja: "課金中 · 再接続中", de: "Abrechnung · Verbindung wird wiederhergestellt") }
+    public var computeTruthChannelUnavailable: String { t(en: "Billing · GPU preserved (channel down)", zhHans: "计费中 · 显卡已保留（通道暂不可用）", zhHant: "計費中 · 顯示卡已保留（通道暫不可用）", ja: "課金中 · GPU 保持中（チャネル停止）", de: "Abrechnung · GPU aktiv (Kanal getrennt)") }
     public var computeCUPerHourUnit: String { t(en: "CU/hr", zhHans: "CU/小时", zhHant: "CU/小時", ja: "CU/時", de: "CU/Std.") }
 
     // Sentence Connectors & Tokens
@@ -5296,7 +5316,22 @@ public struct L10n: Sendable, Equatable {
         t(en: "local port \(port)", zhHans: "本机 \(port) 端口", zhHant: "本機 \(port) 連接埠", ja: "ローカルポート \(port)", de: "lokalen Port \(port)")
     }
     public func computeTokenPublicLinkAddon(_ minutes: Int) -> String {
-        t(en: "+ \(minutes)m public link", zhHans: "及 \(minutes) 分钟公网链接", zhHant: "及 \(minutes) 分鐘公網連結", ja: "・\(minutes)分公開リンク", de: "+ \(minutes) Min. öffentlicher Link")
+        if minutes <= 0 {
+            return t(
+                en: "+ Cloudflare tunnel (session)",
+                zhHans: "及 Cloudflare 常驻通道",
+                zhHant: "及 Cloudflare 常駐通道",
+                ja: "・Cloudflare 常駐トンネル",
+                de: "+ Cloudflare-Tunnel (Sitzung)"
+            )
+        }
+        return t(
+            en: "+ \(minutes)m Cloudflare link",
+            zhHans: "及 \(minutes) 分钟 Cloudflare 通道",
+            zhHant: "及 \(minutes) 分鐘 Cloudflare 通道",
+            ja: "・\(minutes)分 Cloudflare トンネル",
+            de: "+ \(minutes) Min. Cloudflare-Link"
+        )
     }
     public func computeTokenIdleMinutes(_ minutes: Int) -> String {
         t(en: "\(minutes) min", zhHans: "\(minutes) 分钟", zhHant: "\(minutes) 分鐘", ja: "\(minutes) 分", de: "\(minutes) Min.")
@@ -5348,8 +5383,11 @@ public struct L10n: Sendable, Equatable {
     public var computePopPortTitle: String { t(en: "Local Access & Public Link", zhHans: "本机访问与公网链接", zhHant: "本機存取與公網連結", ja: "ローカルアクセスと公開リンク", de: "Lokaler Zugriff & Öffentlicher Link") }
     public var computePopPortPlaceholder: String { t(en: "1024-65535 (not 8080)", zhHans: "1024-65535（不可用 8080）", zhHant: "1024-65535（不可用 8080）", ja: "1024-65535（8080 不可）", de: "1024-65535 (nicht 8080)") }
     public var computePopPortExplain: String { t(en: "Traffic is forwarded locally over SSH without exposing your machine. Port 8080 is reserved by the cloud runtime.", zhHans: "服务通过本机加密通道映射到本地端口，无需暴露公网。8080 端口被云端运行环境占用，不可使用。", zhHant: "服務透過本機加密通道對應到本地連接埠，無需暴露公網。8080 連接埠被雲端環境佔用，不可使用。", ja: "ローカルポートへ安全に転送されます。8080 はクラウド環境で予約済みのため使用できません。", de: "Der Dienst wird sicher lokal weitergeleitet. Port 8080 ist von der Cloud-Laufzeit reserviert.") }
-    public var computePopPublicToggle: String { t(en: "Also open a temporary public link", zhHans: "同时开一个公网临时链接", zhHant: "同時開啟公網臨時連結", ja: "一時的な公開リンクも開く", de: "Zusätzlich temporären öffentlichen Link öffnen") }
-    public var computePopPublicDuration: String { t(en: "Auto-close link after", zhHans: "链接自动关闭时长", zhHant: "連結自動關閉時長", ja: "自動終了までの時間", de: "Link automatisch schließen nach") }
+    public var computePopPublicToggle: String { t(en: "Also enable Cloudflare tunnel (recommended)", zhHans: "同时开启 Cloudflare 通道（推荐）", zhHant: "同時開啟 Cloudflare 通道（推薦）", ja: "Cloudflare トンネルも有効化（推奨）", de: "Cloudflare-Tunnel ebenfalls aktivieren (empfohlen)") }
+    public var computePopPublicDuration: String { t(en: "Cloudflare tunnel lifetime", zhHans: "Cloudflare 通道有效时长", zhHant: "Cloudflare 通道有效時長", ja: "Cloudflare トンネル有効期間", de: "Cloudflare-Tunnel-Laufzeit") }
+    public var computeCloudflareDurationSessionLifetimeShort: String { t(en: "Session", zhHans: "常驻", zhHant: "常駐", ja: "常駐", de: "Sitzung") }
+    public var computeCloudflareDurationSessionLifetimeNote: String { t(en: "Stays open for the entire GPU session until you close it or stop the machine.", zhHans: "随本次运行常驻（仅主动断开或停机时关闭），不会中途自动断线。", zhHant: "隨本次執行常駐（僅主動中斷或停機時關閉），不會中途自動斷線。", ja: "セッション終了または手動切断まで常駐し、自動で切れません。", de: "Bleibt für die gesamte GPU-Sitzung aktiv, bis Sie ihn schließen oder die Maschine stoppen.") }
+    public var computeCloudflareDurationTimedNote: String { t(en: "Auto-closes Cloudflare after the timer expires without affecting your GPU or SSH.", zhHans: "到达设定时长后自动关闭 Cloudflare 通道，不影响云端显卡与本机 SSH。", zhHant: "到達設定時長後自動關閉 Cloudflare 通道，不影響雲端顯示卡與本機 SSH。", ja: "期限後に Cloudflare のみ自動終了します（GPU・SSH には影響しません）。", de: "Schließt Cloudflare nach Ablauf automatisch ohne GPU oder SSH zu stoppen.") }
     public var computePopIdleTitle: String { t(en: "Idle Auto-Shutdown", zhHans: "闲置自动关机", zhHant: "閒置自動關機", ja: "アイドル自動終了", de: "Automatische Abschaltung bei Leerlauf") }
     public var computePopShutdownTitle: String { t(en: "Before Shutdown", zhHans: "关机前动作", zhHant: "關機前動作", ja: "終了前の動作", de: "Vor dem Beenden") }
     public var computePopShutdownNeedsDrive: String { t(en: "Mount Google Drive first to enable saving before shutdown.", zhHans: "未挂载 Google Drive 时，仅支持直接关机。", zhHant: "未掛載 Google Drive 時，僅支援直接關機。", ja: "Google Drive 未マウント時は直接終了のみ選択できます。", de: "Ohne Google Drive ist nur direktes Beenden möglich.") }
@@ -5489,7 +5527,7 @@ public struct L10n: Sendable, Equatable {
     public var computeStageMountingDrive: String { t(en: "Waiting for Google Drive authorization…", zhHans: "等待完成 Google Drive 授权并验证挂载…", zhHant: "等待完成 Google Drive 授權並驗證掛載…", ja: "Google Drive の認可とマウント確認を待機中…", de: "Warte auf Google-Drive-Freigabe und Prüfung…") }
     public var computeStagePullingModel: String { t(en: "Downloading and preparing model weights…", zhHans: "正在拉取并准备模型权重…", zhHant: "正在拉取並準備模型權重…", ja: "モデル重みをダウンロード中…", de: "Lade Modellgewichte herunter…") }
     public var computeStageStartingService: String { t(en: "Starting inference service and verifying GPU…", zhHans: "正在启动服务并检查显存就绪…", zhHant: "正在啟動服務並檢查顯存就緒…", ja: "サービスを起動し GPU 準備を確認中…", de: "Starte Dienst und prüfe GPU-Bereitschaft…") }
-    public var computeStageExposingTunnel: String { t(en: "Opening encrypted local port tunnel…", zhHans: "正在建立本机加密访问通道…", zhHant: "正在建立本機加密存取通道…", ja: "ローカル暗号化トンネルを構築中…", de: "Öffne verschlüsselten lokalen Tunnel…") }
+    public var computeStageExposingTunnel: String { t(en: "Opening local SSH & Cloudflare channels…", zhHans: "正在并行建立本机 SSH 与 Cloudflare 访问通道…", zhHant: "正在並行建立本機 SSH 與 Cloudflare 存取通道…", ja: "ローカル SSH と Cloudflare トンネルを並列構築中…", de: "Öffne lokalen SSH- und Cloudflare-Kanal parallel…") }
     public var computeStageReattaching: String { t(en: "Reconnecting to running cloud machine…", zhHans: "正在重新接管运行中的云端机器…", zhHant: "正在重新接管執行中的雲端機器…", ja: "稼働中のクラウドマシンへ再接続中…", de: "Verbinde erneut mit laufender Cloud-Maschine…") }
     public var computeStageCanceling: String { t(en: "Cancelling and verifying cleanup…", zhHans: "正在取消并确认释放资源…", zhHant: "正在取消並確認釋放資源…", ja: "キャンセルおよび解放を確認中…", de: "Breche ab und prüfe Freigabe…") }
 
@@ -5507,6 +5545,8 @@ public struct L10n: Sendable, Equatable {
     // Running Stage
     public var computeRunningReadyKicker: String { t(en: "Ready · Local endpoint", zhHans: "已就绪 · 本机访问地址", zhHant: "已就緒 · 本機存取位址", ja: "準備完了 · ローカル接続先", de: "Bereit · Lokaler Endpunkt") }
     public var computeRunningLocalKicker: String { t(en: "Local access address", zhHans: "本机访问地址", zhHant: "本機存取位址", ja: "ローカルアクセス先", de: "Lokale Zugriffsadresse") }
+    public var computeRunningCloudflareReadyKicker: String { t(en: "Ready · via Cloudflare channel", zhHans: "已就绪 · Cloudflare 通道已接管", zhHant: "已就緒 · Cloudflare 通道已接管", ja: "準備完了 · Cloudflare チャネル稼働中", de: "Bereit · über Cloudflare-Kanal") }
+    public var computeRunningCloudflareActiveKicker: String { t(en: "Active access address (Cloudflare)", zhHans: "当前可用地址（Cloudflare 通道）", zhHant: "目前可用位址（Cloudflare 通道）", ja: "利用可能なアドレス（Cloudflare）", de: "Aktive Zugriffsadresse (Cloudflare)") }
     public var computeCopyAddress: String { t(en: "Copy Address", zhHans: "复制地址", zhHant: "複製位址", ja: "アドレスをコピー", de: "Adresse kopieren") }
     public var computeCopiedShort: String { t(en: "Copied", zhHans: "已复制", zhHant: "已複製", ja: "コピー済み", de: "Kopiert") }
     public var computeCopyCurl: String { t(en: "Copy curl", zhHans: "复制 curl", zhHant: "複製 curl", ja: "curl をコピー", de: "curl kopieren") }
@@ -5518,8 +5558,65 @@ public struct L10n: Sendable, Equatable {
     public var computeRenewAction: String { t(en: "Renew", zhHans: "续期", zhHant: "續期", ja: "延長", de: "Verlängern") }
     public var computeRenew2Hours: String { t(en: "Extend by 2 Hours", zhHans: "续期 2 小时", zhHant: "續期 2 小時", ja: "2 時間延長", de: "Um 2 Stunden verlängern") }
     public var computeRenewedShort: String { t(en: "+2h", zhHans: "已续期", zhHant: "已續期", ja: "延長済み", de: "+2 Std.") }
-    public var computePublicLinkLabel: String { t(en: "Public temporary link", zhHans: "公网临时链接", zhHant: "公網臨時連結", ja: "一時公開リンク", de: "Temporärer öffentlicher Link") }
-    public var computeClosePublicLink: String { t(en: "Close Link", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
+    public var computePublicLinkLabel: String { t(en: "Cloudflare channel", zhHans: "Cloudflare 通道", zhHant: "Cloudflare 通道", ja: "Cloudflare チャネル", de: "Cloudflare-Kanal") }
+    public var computeClosePublicLink: String { t(en: "Close", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
+    public var computeChannelSSHLabel: String { t(en: "Local Private Channel (SSH)", zhHans: "本机私密通道（SSH）", zhHant: "本機私密通道（SSH）", ja: "ローカル専用チャネル（SSH）", de: "Lokaler privater Kanal (SSH)") }
+    public var computeChannelCloudflareLabel: String { t(en: "Cloudflare Channel", zhHans: "Cloudflare 通道", zhHant: "Cloudflare 通道", ja: "Cloudflare チャネル", de: "Cloudflare-Kanal") }
+    public var computeChannelCloudflareSessionBadge: String { t(en: "Session-wide", zhHans: "随会话常驻", zhHant: "隨工作階段常駐", ja: "セッション常駐", de: "Sitzungsdauer") }
+    public var computeChannelCloudflareSessionBadgeHelp: String { t(en: "Stays active for the full GPU session until you close this channel or stop the machine.", zhHans: "随本次运行常驻，仅在你手动关闭通道或停止显卡时断开。", zhHant: "隨本次執行常駐，僅在你手動關閉通道或停止顯示卡時中斷。", ja: "このチャネルを手動で閉じるかマシンを停止するまで常駐します。", de: "Bleibt für die gesamte GPU-Sitzung aktiv, bis Sie den Kanal schließen oder die Maschine stoppen.") }
+    public func computeChannelCLIRouteExternal(_ endpoint: String) -> String {
+        t(en: "Python CLI route: external proxy \(endpoint)", zhHans: "Python CLI 链路：经外部代理 \(endpoint)", zhHant: "Python CLI 鏈路：經外部代理 \(endpoint)", ja: "Python CLI 経路：外部プロキシ \(endpoint)", de: "Python-CLI-Route: externer Proxy \(endpoint)")
+    }
+    public var computeChannelCLIRouteDirect: String {
+        t(en: "Python CLI route: direct / system TUN (no proxy env injected)", zhHans: "Python CLI 链路：直连 / 系统 TUN（不注入代理变量）", zhHant: "Python CLI 鏈路：直連 / 系統 TUN（不注入代理變數）", ja: "Python CLI 経路：ダイレクト / システム TUN（プロキシ変数なし）", de: "Python-CLI-Route: Direkt / System-TUN (ohne Proxy-Umgebung)")
+    }
+    public var computeChannelPreserveHelpTitle: String {
+        t(en: "Network Route & Offline GPU Release", zhHans: "链路说明与断网释放显卡", zhHant: "鏈路說明與斷網釋放顯示卡", ja: "通信経路とオフライン時の GPU 解放", de: "Netzwerkroute & Offline-GPU-Freigabe")
+    }
+    public var computeChannelPreserveHelpBody: String {
+        t(
+            en: "• Python CLI & SSH: All colab-cli commands, GPU sniping, and local SSH handshakes follow your Proxy Hub setting automatically (external proxy injects HTTP/HTTPS/ALL_PROXY; direct/TUN injects none).\n• Cloudflare Tunnel: Connects outbound directly from Google Colab to Cloudflare edge, bypassing your local proxy.\n• Releasing GPU if offline: Click \"Stop & Release GPU\" whenever Google API is reachable. If your Mac loses network completely, the remote watchdog auto-stops at the runtime limit, or you can disconnect anytime in colab.research.google.com → View resources.",
+            zhHans: "• Python CLI 与 SSH：所有 colab 命令行、抢卡探测与本地 SSH 握手均自动遵循「代理」页配置（外部代理模式自动注入 HTTP/HTTPS/ALL_PROXY；直连/TUN 模式不注入代理变量）。\n• Cloudflare 通道：由远端 Colab 机器直接外连 Cloudflare 边缘节点，不经过本机代理。\n• 断网或异常如何释放显卡：优先点「停止并释放显卡」；若本机彻底断网，远端独立看门狗到点会自动关机止损，也可随时在浏览器打开 colab.research.google.com → 查看资源 手动断开删除运行时。",
+            zhHant: "• Python CLI 與 SSH：所有 colab 命令列、搶卡探測與本機 SSH 交握皆自動遵循「代理」頁設定；Cloudflare 通道由遠端直連不經本機代理。\n• 斷網如何釋放顯示卡：優先點「停止並釋放顯示卡」；若本機徹底斷網，遠端看門狗到點會自動關機，亦可於 colab.research.google.com → 檢視資源 手動中斷刪除執行階段。",
+            ja: "• Python CLI と SSH：すべての colab CLI・確保・SSH 接続はプロキシ設定に自動追従します。Cloudflare は Colab 側から直接外向き接続します。\n• オフライン時の解放：通信可能なら「停止して GPU を解放」、完全オフラインでも遠隔ウォッチドッグが上限時刻で自動停止するほか、colab.research.google.com の「リソースを表示」から手動削除できます。",
+            de: "• Python-CLI & SSH folgen automatisch Ihrer Proxy-Hub-Konfiguration; Cloudflare verbindet direkt ausgehend von Colab.\n• Offline-Freigabe: Nutzen Sie „Stoppen & GPU freigeben“, oder beenden Sie die Laufzeit jederzeit über colab.research.google.com → Ressourcen anzeigen (zusätzlich stoppt der Remote-Watchdog am Zeitlimit)."
+        )
+    }
+    public var computeChannelUnavailableErrorSummaryFallback: String {
+        t(en: "Both local SSH and Cloudflare channels failed to connect", zhHans: "本机 SSH 与 Cloudflare 通道均未连通", zhHant: "本機 SSH 與 Cloudflare 通道均未連通", ja: "ローカル SSH と Cloudflare チャネルの接続に失敗しました", de: "Lokaler SSH- und Cloudflare-Kanal konnten nicht verbunden werden")
+    }
+    public var computeChannelConnectedShort: String { t(en: "Connected", zhHans: "已连接", zhHant: "已連線", ja: "接続済み", de: "Verbunden") }
+    public var computeChannelActiveShort: String { t(en: "Active", zhHans: "运行中", zhHant: "運作中", ja: "稼働中", de: "Aktiv") }
+    public var computeChannelConnectingShort: String { t(en: "Connecting…", zhHans: "连接中…", zhHant: "連線中…", ja: "接続中…", de: "Verbindet…") }
+    public var computeChannelStartingShort: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
+    public var computeChannelOfflineShort: String { t(en: "Offline", zhHans: "未连接", zhHant: "未連線", ja: "未接続", de: "Getrennt") }
+    public var computeChannelDisabledShort: String { t(en: "Off", zhHans: "未开启", zhHant: "未開啟", ja: "オフ", de: "Aus") }
+    public var computeChannelFailedShort: String { t(en: "Unavailable", zhHans: "暂不可用", zhHant: "暫不可用", ja: "利用不可", de: "Nicht verfügbar") }
+    public var computeChannelExpiredShort: String { t(en: "Timer expired", zhHans: "已到期关闭", zhHant: "已到期關閉", ja: "期限終了", de: "Abgelaufen") }
+    public func computeChannelSSHReconnectingShort(_ attempt: Int) -> String {
+        t(en: "Reconnecting (\(attempt)/5)…", zhHans: "自动重连中 (\(attempt)/5)…", zhHant: "自動重連中 (\(attempt)/5)…", ja: "自動再接続中 (\(attempt)/5)…", de: "Verbinde neu (\(attempt)/5)…")
+    }
+    public var computeChannelSSHOfflineSafeNote: String { t(en: "SSH offline · Cloudflare is serving normally", zhHans: "SSH 暂未连通，Cloudflare 通道正常工作", zhHant: "SSH 暫未連通，Cloudflare 通道正常運作", ja: "SSH 未接続ですが Cloudflare で正常利用できます", de: "SSH getrennt · Cloudflare läuft normal weiter") }
+    public var computeChannelCloudflareDisabledNote: String { t(en: "Off · enable anytime without stopping GPU", zhHans: "未开启，可随时一键开启且不影响显卡", zhHant: "未開啟，可隨時一鍵開啟且不影響顯示卡", ja: "オフ · GPU を止めずにいつでも有効化可能", de: "Aus · jederzeit ohne GPU-Stopp aktivierbar") }
+    public var computeChannelRetrySSHAction: String { t(en: "Reconnect SSH", zhHans: "重连 SSH", zhHant: "重連 SSH", ja: "SSH 再接続", de: "SSH neu verbinden") }
+    public var computeChannelEnableCloudflareAction: String { t(en: "Enable Cloudflare", zhHans: "开启 Cloudflare", zhHant: "開啟 Cloudflare", ja: "Cloudflare を有効化", de: "Cloudflare aktivieren") }
+    public var computeChannelRetryCloudflareAction: String { t(en: "Retry Cloudflare", zhHans: "重试 Cloudflare", zhHant: "重試 Cloudflare", ja: "Cloudflare を再試行", de: "Cloudflare wiederholen") }
+    public var computeChannelRestartAction: String { t(en: "Restart", zhHans: "重启", zhHant: "重啟", ja: "再起動", de: "Neustart") }
+    public var computeChannelRetryAllAction: String { t(en: "Retry All Channels", zhHans: "重试全部通道", zhHant: "重試全部通道", ja: "全チャネルを再試行", de: "Alle Kanäle wiederholen") }
+    public var computeChannelDualHealthy: String { t(en: "Dual channels active (SSH + Cloudflare)", zhHans: "双通道在线（本机 SSH + Cloudflare）", zhHant: "雙通道在線（本機 SSH + Cloudflare）", ja: "デュアルチャネル稼働中（SSH + Cloudflare）", de: "Beide Kanäle aktiv (SSH + Cloudflare)") }
+    public var computeChannelOnlySSHHealthy: String { t(en: "Local SSH channel active", zhHans: "本机 SSH 通道在线", zhHant: "本機 SSH 通道在線", ja: "ローカル SSH チャネル稼働中", de: "Lokaler SSH-Kanal aktiv") }
+    public var computeChannelOnlyCloudflareHealthy: String { t(en: "Cloudflare channel active", zhHans: "Cloudflare 通道在线", zhHant: "Cloudflare 通道在線", ja: "Cloudflare チャネル稼働中", de: "Cloudflare-Kanal aktiv") }
+
+    // Preserve-GPU-First Channel Unavailable Recovery Card
+    public var computeChannelUnavailableBannerTitle: String { t(en: "GPU & Model Preserved in Cloud (Not Stopped)", zhHans: "显卡与模型仍保留在云端（未停机）", zhHant: "顯示卡與模型仍保留在雲端（未停機）", ja: "GPU とモデルはクラウドに保持中（停止していません）", de: "GPU & Modell bleiben in der Cloud erhalten (nicht gestoppt)") }
+    public var computeChannelUnavailableBannerBody: String { t(en: "Both access channels are currently unavailable, but your allocated GPU and loaded model remain intact with live kernel heartbeat protection. Retry either channel directly without re-allocating or re-downloading.", zhHans: "当前本机 SSH 与 Cloudflare 通道均暂未连通，但已抢到的显卡与加载好的模型完好保留在云端，内核心跳仍在持续保活。你可以直接重试任一通道，无需重新抢卡和下载模型。", zhHant: "目前本機 SSH 與 Cloudflare 通道均暫未連通，但已分配的顯示卡與模型完好保留在雲端，核心心跳持續保活。可直接重試任一通道，無需重新搶卡。", ja: "ローカル SSH と Cloudflare チャネルがいずれも未接続ですが、確保済み GPU とロード済みモデルはカーネル心拍保護のもと保持されています。再割り当て不要でそのままチャネルを再試行できます。", de: "Beide Zugriffskanäle sind derzeit nicht erreichbar, aber Ihre zugewiesene GPU und das geladene Modell bleiben per Kernel-Heartbeat aktiv. Sie können jeden Kanal direkt neu verbinden.") }
+    public var computeStopAndReleaseGPUAction: String { t(en: "Stop & Release GPU", zhHans: "停止并释放显卡", zhHant: "停止並釋放顯示卡", ja: "停止して GPU を解放", de: "Stoppen & GPU freigeben") }
+    public var computeCopyDiagnosticBundleAction: String { t(en: "Copy Full Diagnostic Bundle", zhHans: "复制完整诊断包", zhHant: "複製完整診斷包", ja: "完全診断バンドルをコピー", de: "Vollständiges Diagnosepaket kopieren") }
+    public var computeDiagnosticBundleCopiedShort: String { t(en: "Diagnostic Copied", zhHans: "已复制诊断包", zhHant: "已複製診斷包", ja: "診断をコピー済み", de: "Diagnose kopiert") }
+    public var computeDiagnosticBundleCopiedToast: String { t(en: "Full sanitized diagnostic bundle copied to clipboard", zhHans: "已复制完整脱敏诊断包到剪贴板", zhHant: "已複製完整脫敏診斷包至剪貼簿", ja: "マスク済み診断バンドルをクリップボードにコピーしました", de: "Bereinigtes Diagnosepaket in die Zwischenablage kopiert") }
+    public var computeOpenInBrowserHelp: String { t(en: "Open link in browser", zhHans: "在浏览器中打开链接", zhHant: "在瀏覽器中開啟連結", ja: "ブラウザでリンクを開く", de: "Link im Browser öffnen") }
+    public var computeCopySSHAddressHelp: String { t(en: "Copy local SSH address", zhHans: "复制本机 SSH 地址", zhHant: "複製本機 SSH 位址", ja: "ローカル SSH アドレスをコピー", de: "Lokale SSH-Adresse kopieren") }
+    public var computeCopyCloudflareURLHelp: String { t(en: "Copy Cloudflare URL", zhHans: "复制 Cloudflare 链接", zhHant: "複製 Cloudflare 連結", ja: "Cloudflare URL をコピー", de: "Cloudflare-URL kopieren") }
     public var computeHealthHealthy: String { t(en: "Tunnel & machine healthy", zhHans: "通道与机器连接正常", zhHant: "通道與機器連線正常", ja: "トンネル・マシン正常", de: "Tunnel & Maschine aktiv") }
     public var computeHealthButtonHelp: String { t(en: "Inspect tunnel health and reconnect options", zhHans: "查看通道连接状态与重连选项", zhHant: "檢視通道連線狀態與重連選項", ja: "トンネル接続状態と再接続オプションを確認", de: "Tunnelstatus und Verbindungsoptionen prüfen") }
     public func computeHealthReconnecting(attempt: Int) -> String {
@@ -5542,56 +5639,157 @@ public struct L10n: Sendable, Equatable {
     public var computeFailedTitle: String { t(en: "Unable to complete startup", zhHans: "未能完成启动", zhHant: "未能完成啟動", ja: "起動を完了できませんでした", de: "Start konnte nicht abgeschlossen werden") }
     public var computeStopUnverifiedSummary: String { t(en: "Could not confirm remote machine stopped. Please check external billing list or retry.", zhHans: "暂时无法确认远端机器已停止计费，请重试或检查外部计费列表。", zhHant: "暫時無法確認遠端機器已停止計費，請重試或檢查外部計費列表。", ja: "課金停止を確認できませんでした。再試行または外部一覧を確認してください。", de: "Abrechnungsstopp konnte nicht bestätigt werden. Bitte erneut prüfen.") }
 
-    // GPU Allocation Auto-Retry ("抢算力")
+    // GPU Allocation Sniper ("抢算力" & "定时抢卡")
     public var computeAutoRetryToggleLabel: String { t(en: "Auto-retry on GPU shortage", zhHans: "缺卡自动抢算力", zhHant: "缺卡自動搶算力", ja: "GPU 不足時に自動再試行", de: "Bei GPU-Engpass automatisch wiederholen") }
-    public var computeAutoRetryHelp: String { t(en: "When Colab has no matching GPU stock or refuses allocation, Himalaya automatically retries on your chosen interval until a GPU is allocated, you stop it, or the safety limit is reached. No billing occurs while waiting.", zhHans: "云端缺卡或暂时拒绝分配时，按设定间隔自动重新发起申请，直到抢到显卡、手动终止或达到上限；等待期间完全不计费。", zhHant: "雲端缺卡或暫時拒絕分配時，依設定間隔自動重新發起申請，直到搶到顯示卡、手動終止或達到上限；等待期間完全不計費。", ja: "GPU 在庫不足や割り当て拒否時に指定間隔で自動再試行します。待機中は一切課金されません。", de: "Wiederholt GPU-Anfragen bei Engpass automatisch im gewählten Intervall. Während des Wartens fallen keine Kosten an.") }
-    public func computeAutoRetryIntervalShort(_ interval: ComputeAutoRetryInterval) -> String {
-        switch interval {
-        case .seconds30: return t(en: "30s", zhHans: "30秒", zhHant: "30秒", ja: "30秒", de: "30s")
-        case .minute1: return t(en: "1m", zhHans: "1分钟", zhHant: "1分鐘", ja: "1分", de: "1 Min.")
-        case .minutes2: return t(en: "2m", zhHans: "2分钟", zhHant: "2分鐘", ja: "2分", de: "2 Min.")
-        case .minutes5: return t(en: "5m", zhHans: "5分钟", zhHant: "5分鐘", ja: "5分", de: "5 Min.")
+    public var computeAutoRetryHelp: String { t(en: "When Colab has no matching GPU stock or refuses allocation, Himalaya automatically probes with anti-ban jitter until a GPU is acquired, you stop it, or a safety guard halts. No billing occurs while waiting.", zhHans: "云端缺卡或暂时拒绝分配时，按带防风控随机抖动的节奏自动尝试申请，直到抢到显卡、手动终止或触发安全护栏；等待期间完全不计费。", zhHant: "雲端缺卡或暫時拒絕分配時，依帶防風控隨機抖動的節奏自動嘗試申請，直到搶到顯示卡、手動終止或觸發安全護欄；等待期間完全不計費。", ja: "GPU 在庫不足や割り当て拒否時に、BAN 対策のジッター付き間隔で自動再試行します。待機中は一切課金されません。", de: "Wiederholt GPU-Anfragen bei Engpass mit Anti-Ban-Jitter automatisch. Während des Wartens fallen keine Kosten an.") }
+    public func computeSniperCadenceShort(_ cadence: SniperCadence) -> String {
+        switch cadence {
+        case .balanced: return t(en: "~30s", zhHans: "~30秒", zhHant: "~30秒", ja: "約30秒", de: "~30s")
+        case .steady: return t(en: "~60s", zhHans: "~60秒", zhHant: "~60秒", ja: "約60秒", de: "~60s")
+        case .conservative: return t(en: "~120s", zhHans: "~120秒", zhHant: "~120秒", ja: "約120秒", de: "~120s")
         }
+    }
+    public func computeSniperCadenceTitle(_ cadence: SniperCadence) -> String {
+        switch cadence {
+        case .balanced: return t(en: "Balanced (~30s)", zhHans: "均衡 (~30s)", zhHant: "均衡 (~30s)", ja: "バランス (~30s)", de: "Ausgewogen (~30s)")
+        case .steady: return t(en: "Steady (~60s)", zhHans: "稳健 (~60s)", zhHant: "穩健 (~60s)", ja: "安定 (~60s)", de: "Stabil (~60s)")
+        case .conservative: return t(en: "Conservative (~120s)", zhHans: "保守 (~120s)", zhHant: "保守 (~120s)", ja: "控えめ (~120s)", de: "Vorsichtig (~120s)")
+        }
+    }
+    public func computeSniperEveryCadence(_ cadence: SniperCadence) -> String {
+        let short = computeSniperCadenceShort(cadence)
+        return t(en: "Every \(short)", zhHans: "每 \(short)", zhHant: "每 \(short)", ja: "\(short)ごと", de: "Alle \(short)")
     }
     public func computeAutoRetryMaxLimitCaption(_ maxAttempts: Int) -> String {
         t(en: "Up to \(maxAttempts) retries", zhHans: "最多 \(maxAttempts) 次", zhHant: "最多 \(maxAttempts) 次", ja: "最大 \(maxAttempts) 回", de: "Max. \(maxAttempts) Versuche")
     }
     public func computeAutoRetryHeading(gpu: String) -> String {
-        t(en: "Retrying GPU · \(gpu)", zhHans: "正在抢算力 · \(gpu)", zhHant: "正在搶算力 · \(gpu)", ja: "GPU を再試行中 · \(gpu)", de: "GPU wird angefragt · \(gpu)")
+        t(en: "Sniping GPU · \(gpu)", zhHans: "正在抢算力 · \(gpu)", zhHant: "正在搶算力 · \(gpu)", ja: "GPU を取得中 · \(gpu)", de: "GPU wird angefragt · \(gpu)")
     }
-    public func computeAutoRetryEveryInterval(_ interval: ComputeAutoRetryInterval) -> String {
-        let short = computeAutoRetryIntervalShort(interval)
-        return t(en: "Every \(short)", zhHans: "每 \(short)", zhHant: "每 \(short)", ja: "\(short)ごと", de: "Alle \(short)")
-    }
-    public var computeAutoRetryIntervalMenuHelp: String { t(en: "Change retry interval", zhHans: "调整重试间隔", zhHant: "調整重試間隔", ja: "再試行間隔を変更", de: "Wiederholungsintervall ändern") }
-    public var computeAutoRetryExhaustedHeading: String { t(en: "Auto-retry stopped", zhHans: "自动抢算力已终止", zhHant: "自動搶算力已終止", ja: "自動再試行を終了しました", de: "Automatische Wiederholung beendet") }
+    public var computeAutoRetryIntervalMenuHelp: String { t(en: "Change probe cadence", zhHans: "调整探测节奏", zhHant: "調整探測節奏", ja: "再試行間隔を変更", de: "Abfrageintervall ändern") }
+    public var computeAutoRetryExhaustedHeading: String { t(en: "GPU sniper stopped", zhHans: "抢算力已终止", zhHant: "搶算力已終止", ja: "自動再試行を終了しました", de: "Automatische Suche beendet") }
     public func computeAutoRetryAttemptBadge(current: Int, max: Int) -> String {
         t(en: "Attempt \(current)/\(max)", zhHans: "第 \(current)/\(max) 次", zhHant: "第 \(current)/\(max) 次", ja: "\(current)/\(max) 回目", de: "Versuch \(current)/\(max)")
     }
     public var computeAutoRetryNoStockShort: String { t(en: "No stock available", zhHans: "暂无库存", zhHant: "暫無庫存", ja: "在庫なし", de: "Kein Bestand") }
     public func computeAutoRetryWaitingSubtitle(reason: String, remaining: String) -> String {
         t(
-            en: "\(reason), retrying in \(remaining)",
+            en: "\(reason), next probe in \(remaining)",
             zhHans: "\(reason)，\(remaining) 后再次申请",
             zhHant: "\(reason)，\(remaining) 後再次申請",
             ja: "\(reason)、\(remaining) 後に再試行します",
-            de: "\(reason), erneuter Versuch in \(remaining)"
+            de: "\(reason), nächster Versuch in \(remaining)"
         )
     }
     public var computeAutoRetryAttemptingSubtitle: String { t(en: "Requesting GPU from Colab…", zhHans: "正在向云端申请显卡…", zhHant: "正在向雲端申請顯示卡…", ja: "Colab に GPU をリクエスト中…", de: "GPU wird bei Colab angefragt…") }
     public func computeAutoRetryExhaustedSummary(_ attempts: Int) -> String {
-        t(en: "Stopped automatically after \(attempts) consecutive unsuccessful attempts. You can start auto-retry again or switch GPU.", zhHans: "已连续自动重试 \(attempts) 次均未分配到显卡，已自动终止。可重新开启抢算力或更换显卡型号。", zhHant: "已連續自動重試 \(attempts) 次均未分配到顯示卡，已自動終止。可重新開啟搶算力或更換顯示卡型號。", ja: "\(attempts) 回連続で割り当てできなかったため自動終了しました。", de: "Nach \(attempts) erfolglosen Versuchen automatisch beendet.")
+        t(en: "Stopped automatically after \(attempts) consecutive unsuccessful attempts. You can start again or switch GPU.", zhHans: "已连续自动探测 \(attempts) 次均未分配到显卡，已自动终止。可重新开启抢算力或更换显卡型号。", zhHant: "已連續自動探測 \(attempts) 次均未分配到顯示卡，已自動終止。可重新開啟搶算力或更換顯示卡型號。", ja: "\(attempts) 回連続で割り当てできなかったため自動終了しました。", de: "Nach \(attempts) erfolglosen Versuchen automatisch beendet.")
     }
     public func computeAutoRetryStartButton(_ intervalLabel: String) -> String {
-        t(en: "Auto-Retry Every \(intervalLabel)", zhHans: "开启每 \(intervalLabel) 自动抢算力", zhHant: "開啟每 \(intervalLabel) 自動搶算力", ja: "\(intervalLabel) ごとに自動再試行", de: "Alle \(intervalLabel) automatisch wiederholen")
+        t(en: "Snipe Every \(intervalLabel)", zhHans: "开启每 \(intervalLabel) 自动抢算力", zhHant: "開啟每 \(intervalLabel) 自動搶算力", ja: "\(intervalLabel) ごとに自動再試行", de: "Alle \(intervalLabel) automatisch anfragen")
     }
     public var computeAutoRetryStopShort: String { t(en: "Stop", zhHans: "停止", zhHant: "停止", ja: "停止", de: "Stoppen") }
     public var computeAutoRetryApplyNowButton: String { t(en: "Request Now", zhHans: "立即申请", zhHant: "立即申請", ja: "今すぐ申請", de: "Jetzt anfragen") }
     public func computeAutoRetryStartingPrefix(attempt: Int, max: Int) -> String {
-        t(en: "Auto-retry \(attempt)/\(max) · ", zhHans: "抢算力第 \(attempt)/\(max) 次 · ", zhHant: "搶算力第 \(attempt)/\(max) 次 · ", ja: "自動再試行 \(attempt)/\(max) · ", de: "Versuch \(attempt)/\(max) · ")
+        t(en: "Sniper \(attempt)/\(max) · ", zhHans: "抢算力第 \(attempt)/\(max) 次 · ", zhHant: "搶算力第 \(attempt)/\(max) 次 · ", ja: "自動再試行 \(attempt)/\(max) · ", de: "Versuch \(attempt)/\(max) · ")
     }
-    public var computeAutoRetryIntervalLabel: String { t(en: "Interval", zhHans: "重试间隔", zhHant: "重試間隔", ja: "再試行間隔", de: "Intervall") }
-    public var menuBarComputeAutoRetrying: String { t(en: "Auto-retrying…", zhHans: "自动抢算力中…", zhHant: "自動搶算力中…", ja: "自動再試行中…", de: "Wiederholt…") }
+    public var computeAutoRetryIntervalLabel: String { t(en: "Cadence", zhHans: "探测节奏", zhHant: "探測節奏", ja: "試行間隔", de: "Takt") }
+    public var menuBarComputeAutoRetrying: String { t(en: "Sniping GPU…", zhHans: "自动抢算力中…", zhHant: "自動搶算力中…", ja: "自動再試行中…", de: "Fragt GPU an…") }
+
+    // Scheduled Window Sniper ("定时抢卡")
+    public var computeSniperScheduleButton: String { t(en: "Scheduled Sniper", zhHans: "定时抢卡", zhHant: "定時搶卡", ja: "予約スナイプ", de: "Zeitfenster-Sniping") }
+    public var computeSniperScheduleButtonHelp: String { t(en: "Configure an automatic off-peak GPU sniping time window", zhHans: "配置错峰或过夜定时抢卡时间窗与降级策略", zhHant: "設定離峰或過夜定時搶卡時間窗與降級策略", ja: "オフピーク時間帯の自動 GPU 取得スケジュールを設定します", de: "Zeitfenster für automatisches GPU-Sniping konfigurieren") }
+    public var computeSniperPopoverTitle: String { t(en: "Scheduled GPU Sniper", zhHans: "定时持续抢卡", zhHant: "定時持續搶卡", ja: "予約 GPU スナイプ", de: "Geplantes GPU-Sniping") }
+    public func computeSniperBestHoursHint(_ summary: String) -> String {
+        t(en: "Historical high win-rate hours: \(summary)", zhHans: "历史高胜率参考时段：\(summary)", zhHant: "歷史高勝率參考時段：\(summary)", ja: "過去の高成功率時間帯: \(summary)", de: "Historisch beste Stunden: \(summary)")
+    }
+    public var computeSniperGroupWindowTitle: String { t(en: "Time Window & Repeat", zhHans: "时间窗与重复", zhHant: "時間窗與重複", ja: "時間帯と繰り返し", de: "Zeitfenster & Wiederholung") }
+    public var computeSniperStartTimeLabel: String { t(en: "Start", zhHans: "开始", zhHant: "開始", ja: "開始", de: "Start") }
+    public var computeSniperEndTimeLabel: String { t(en: "End", zhHans: "结束", zhHant: "結束", ja: "終了", de: "Ende") }
+    public var computeSniperRecurrenceLabel: String { t(en: "Repeat", zhHans: "周期", zhHant: "週期", ja: "繰り返し", de: "Wiederholung") }
+    public func computeSniperRecurrenceOption(_ recurrence: SniperRecurrence) -> String {
+        switch recurrence {
+        case .once: return t(en: "Once", zhHans: "仅本次", zhHant: "僅本次", ja: "1 回のみ", de: "Einmalig")
+        case .daily: return t(en: "Daily", zhHans: "每天", zhHant: "每天", ja: "毎日", de: "Täglich")
+        }
+    }
+    public var computeSniperCrossesMidnightNote: String { t(en: "Crosses midnight (ends next day)", zhHans: "跨午夜（次日结束）", zhHant: "跨午夜（隔日結束）", ja: "日付跨ぎ（翌日終了）", de: "Über Mitternacht (endet am Folgetag)") }
+    public func computeSniperWindowDurationCaption(hours: Int, minutes: Int) -> String {
+        if hours > 0 && minutes > 0 {
+            return t(en: "Window \(hours)h \(minutes)m", zhHans: "窗口时长 \(hours) 小时 \(minutes) 分钟", zhHant: "視窗時長 \(hours) 小時 \(minutes) 分鐘", ja: "ウィンドウ \(hours)時間\(minutes)分", de: "Dauer \(hours) Std. \(minutes) Min.")
+        } else if hours > 0 {
+            return t(en: "Window \(hours)h", zhHans: "窗口时长 \(hours) 小时", zhHant: "視窗時長 \(hours) 小時", ja: "ウィンドウ \(hours)時間", de: "Dauer \(hours) Std.")
+        } else {
+            return t(en: "Window \(minutes)m", zhHans: "窗口时长 \(minutes) 分钟", zhHant: "視窗時長 \(minutes) 分鐘", ja: "ウィンドウ \(minutes)分", de: "Dauer \(minutes) Min.")
+        }
+    }
+    public var computeSniperInvalidWindowError: String { t(en: "Time window must span at least 15 minutes.", zhHans: "时间窗跨度至少需要 15 分钟。", zhHant: "時間窗跨度至少需要 15 分鐘。", ja: "時間枠は 15 分以上にしてください。", de: "Das Zeitfenster muss mindestens 15 Minuten dauern.") }
+    public var computeSniperGroupCadenceTitle: String { t(en: "Probe Cadence", zhHans: "探测节奏", zhHant: "探測節奏", ja: "探索リズム", de: "Abfrage-Takt") }
+    public var computeSniperCadenceJitterNote: String { t(en: "Includes ±25% random jitter (>=15s) to avoid rate limits.", zhHans: "自动附加 ±25% 随机抖动（最低 15 秒）以降低 429 限流风险。", zhHant: "自動附加 ±25% 隨機抖動（最低 15 秒）以降低 429 限流風險。", ja: "429 制限回避のため ±25% のランダムジッター（最小 15 秒）を適用します。", de: "Mit ±25 % Zufallsjitter (>=15s) gegen Rate-Limits.") }
+    public var computeSniperGroupFallbackTitle: String { t(en: "Compatible GPU Fallback", zhHans: "兼容显卡降级", zhHant: "相容顯示卡降級", ja: "互換 GPU フォールバック", de: "Kompatibler GPU-Fallback") }
+    public var computeSniperFallbackToggle: String { t(en: "Auto-fallback compatible GPUs on shortage", zhHans: "首选无卡时按显存自动降级", zhHant: "首選無卡時依顯存自動降級", ja: "在庫不足時に互換 GPU へ自動フォールバック", de: "Bei Engpass auf kompatible GPUs ausweichen") }
+    public var computeSniperRelaxHighMemToggle: String { t(en: "Also try standard-RAM variant if High-Mem is full", zhHans: "High-Mem 缺卡时尝试常规内存版本", zhHant: "High-Mem 缺卡時嘗試一般記憶體版本", ja: "High-Mem 不足時は通常メモリ版も試行", de: "Bei High-Mem-Engpass Standard-Variante testen") }
+    public func computeSniperLadderPreview(_ ladder: String) -> String {
+        t(en: "VRAM-safe ladder: \(ladder)", zhHans: "显存安全探测梯队：\(ladder)", zhHant: "顯存安全探測梯隊：\(ladder)", ja: "VRAM 安全順路: \(ladder)", de: "VRAM-sichere Reihenfolge: \(ladder)")
+    }
+    public var computeSniperGroupGuardrailsTitle: String { t(en: "Guardrails & Keep-Awake", zhHans: "护栏与保活", zhHant: "護欄與保活", ja: "ガードとスリープ防止", de: "Schutz & Wachhalte-Modus") }
+    public var computeSniperMaxAttemptsLabel: String { t(en: "Max probes per window", zhHans: "单窗最多探测次数", zhHant: "單窗最多探測次數", ja: "1 枠の最大試行回数", de: "Max. Versuche pro Fenster") }
+    public var computeSniperKeepAwakeToggle: String { t(en: "Keep Mac awake during window", zhHans: "窗口期阻止 Mac 休眠", zhHant: "視窗期阻止 Mac 休眠", ja: "時間枠中は Mac のスリープを防止", de: "Mac im Zeitfenster wach halten") }
+    public var computeSniperKeepAwakeLidNote: String { t(en: "Closing the laptop lid still sleeps macOS.", zhHans: "合上笔记本盖仍会进入系统休眠；不触碰系统后台。", zhHant: "闔上筆電螢幕仍會進入系統休眠；不觸碰系統背景。", ja: "クラムシェル閉蓋時のスリープは macOS 仕様に従います。", de: "Beim Zuklappen des Deckels schläft macOS weiterhin.") }
+    public var computeSniperDeferIdleToggle: String { t(en: "Defer idle & max-run shutdown after grab", zhHans: "抢到后暂缓空闲与时长回收", zhHant: "搶到後暫緩閒置與時長回收", ja: "取得後はアイドル／時間上限停止を延長", de: "Leerlauf-/Zeitstopp nach Zuweisung aufschieben") }
+    public var computeSniperDeferIdleFloorNote: String { t(en: "Balance floor guard always remains enforced.", zhHans: "费用余额底线保护始终强制生效，绝不绕过。", zhHant: "費用餘額底線保護始終強制生效，絕不繞過。", ja: "残高保護ラインは常に強制適用されます。", de: "Die Guthaben-Untergrenze bleibt immer aktiv.") }
+    public var computeSniperSaveOnlyAction: String { t(en: "Save", zhHans: "仅保存", zhHant: "僅儲存", ja: "保存", de: "Speichern") }
+    public var computeSniperArmAction: String { t(en: "Arm Schedule", zhHans: "开始定时抢卡", zhHant: "開始定時搶卡", ja: "スケジュール開始", de: "Zeitplan aktivieren") }
+    public func computeSniperArmedHeading(gpu: String) -> String {
+        t(en: "Scheduled Sniper Armed · \(gpu)", zhHans: "定时抢卡已布防 · \(gpu)", zhHant: "定時搶卡已布防 · \(gpu)", ja: "予約スナイプ待機中 · \(gpu)", de: "Zeitfenster-Sniping aktiv · \(gpu)")
+    }
+    public func computeSniperArmedCountdown(remaining: String, windowText: String) -> String {
+        t(en: "Window \(windowText) starts in \(remaining)", zhHans: "窗口 \(windowText) 将在 \(remaining) 后自动开抢", zhHant: "視窗 \(windowText) 將在 \(remaining) 後自動開搶", ja: "時間枠 \(windowText) の開始まであと \(remaining)", de: "Fenster \(windowText) startet in \(remaining)")
+    }
+    public var computeSniperKeepAwakeActiveBadge: String { t(en: "Mac awake asserted", zhHans: "窗口防休眠已开启", zhHant: "視窗防休眠已開啟", ja: "スリープ防止中", de: "Wachhalte-Modus aktiv") }
+    public var computeSniperEditScheduleAction: String { t(en: "Edit Window", zhHans: "调整时段", zhHant: "調整時段", ja: "時間枠を変更", de: "Zeitfenster ändern") }
+    public var computeSniperAcquiredBadge: String { t(en: "Sniper acquired", zhHans: "定时抢卡已命中", zhHant: "定時搶卡已命中", ja: "スナイプ成功", de: "GPU zugewiesen") }
+    public func computeSniperBackoffReasonLabel(_ backoff: ComputeSniperMachine.BackoffReason) -> String {
+        switch backoff {
+        case .capacity503:
+            return computeAutoRetryNoStockShort
+        case .rateLimit429:
+            return t(en: "Rate-limit cooldown (429)", zhHans: "触发限流退避 (429)", zhHant: "觸發限流退避 (429)", ja: "レート制限クールダウン (429)", de: "Rate-Limit-Abkühlung (429)")
+        case .precondition412:
+            return t(en: "Account concurrency cooldown (412)", zhHans: "账号并发冷却中 (412)", zhHant: "帳號並發冷卻中 (412)", ja: "同時割り当てクールダウン (412)", de: "Kontolimit-Abkühlung (412)")
+        case .acceleratorFallback400:
+            return t(en: "Switching compatible GPU tier", zhHans: "规格被拒，切换兼容显卡", zhHant: "規格被拒，切換相容顯示卡", ja: "互換 GPU へ切替中", de: "Wechsle auf kompatible GPU")
+        case .proxyTransient:
+            return t(en: "Network/balance sync retry", zhHans: "网络或余额同步波动重试", zhHant: "網路或餘額同步波動重試", ja: "ネットワーク／残高同期を再試行中", de: "Netzwerk-/Guthabenabgleich wird wiederholt")
+        }
+    }
+    public var computeSniperWindowExpiredHeading: String { t(en: "Scheduled window ended", zhHans: "定时抢卡窗口已结束", zhHant: "定時搶卡視窗已結束", ja: "予約ウィンドウが終了しました", de: "Zeitfenster beendet") }
+    public func computeSniperWindowExpiredSummary(_ attempts: Int) -> String {
+        t(en: "Window closed after \(attempts) probe(s) without an available GPU. No billing occurred.", zhHans: "时间窗已结束，共探测 \(attempts) 次未抢到空闲显卡，全程零计费。", zhHant: "時間窗已結束，共探測 \(attempts) 次未搶到空閒顯示卡，全程零計費。", ja: "時間枠終了（試行 \(attempts) 回）。課金は発生していません。", de: "Zeitfenster nach \(attempts) Versuch(en) ohne Zuweisung beendet.")
+    }
+    public var computeSniperHardBlockedHeading: String { t(en: "Sniper halted by safety guard", zhHans: "抢算力已触发安全熔断", zhHant: "搶算力已觸發安全熔斷", ja: "安全ガードにより停止しました", de: "Sniping durch Schutzmechanismus gestoppt") }
+    public func computeSniperHardBlockedSummary(_ reason: SniperHardBlockReason) -> String {
+        switch reason {
+        case .oauthAuthorizationRequired:
+            return computeBlockAccountExpired
+        case .quotaExceeded403:
+            return t(en: "Colab account compute quota was rejected (403).", zhHans: "Google Colab 账号算力配额受限（403），已停止抢卡以防异常封控。", zhHant: "Google Colab 帳號算力配額受限（403），已停止搶卡。", ja: "Colab の割り当てクォータ制限（403）により停止しました。", de: "Colab-Kontingent abgelehnt (403).")
+        case .denylisted403:
+            return t(en: "Colab temporarily restricted this account from GPU assignment (DENYLISTED).", zhHans: "云端返回账号暂被限制分配（DENYLISTED），已立即熔断停止。", zhHant: "雲端返回帳號暫被限制分配（DENYLISTED），已立即熔斷停止。", ja: "アカウントが一時制限（DENYLISTED）されたため直ちに停止しました。", de: "Konto vorübergehend gesperrt (DENYLISTED).")
+        case .rateLimit429CircuitBroken:
+            return t(en: "Halted after consecutive 429 rate-limit responses to protect your account.", zhHans: "连续多次触发云端 429 频率限制，为保护账号已自动熔断停止。", zhHant: "連續多次觸發雲端 429 頻率限制，為保護帳號已自動熔斷停止。", ja: "連続した 429 レート制限のためアカウント保護で停止しました。", de: "Nach wiederholtem 429-Rate-Limit zum Kontoschutz gestoppt.")
+        case .precondition412Exhausted:
+            return t(en: "Halted after repeated 412 allocation rejections (check existing active runtimes).", zhHans: "连续触发 412 分配前置拒绝，请检查是否已有占用的云端实例或额度限制。", zhHant: "連續觸發 412 分配前置拒絕，請檢查是否有占用中的執行個體。", ja: "412 割り当て拒否が続いたため停止しました（既存インスタンスを確認してください）。", de: "Nach wiederholter 412-Ablehnung gestoppt.")
+        case .acceleratorQuotaUnavailable:
+            return t(en: "No compatible fallback GPUs remain available for this model.", zhHans: "所选显卡及全部兼容显存梯队均被云端拒绝，请更换模型或量化规格。", zhHant: "所選顯示卡及全部相容顯存梯隊均被雲端拒絕，請更換模型或量化規格。", ja: "モデルに適合する利用可能な GPU 候補が残っていません。", de: "Keine kompatiblen Fallback-GPUs mehr verfügbar.")
+        case .proxyUnavailable:
+            return t(en: "Halted after repeated network/proxy or balance sync failures.", zhHans: "代理网络或余额同步连续多次异常，已安全停止抢卡，请检查代理连通性。", zhHant: "代理網路或餘額同步連續多次異常，已安全停止搶卡。", ja: "ネットワーク／プロキシまたは残高同期エラーが続いたため停止しました。", de: "Nach wiederholten Netzwerk-/Proxy-Fehlern gestoppt.")
+        case .balanceBelowFloor:
+            return t(en: "Balance is at or below the protection floor; top up Compute Units or lower the floor in Cost Guards.", zhHans: "当前算力余额已触及或低于保护底线，请先充值或前往费用护栏下调底线。", zhHant: "目前算力餘額已觸及或低於保護底線，請先儲值或於費用護欄下調底線。", ja: "残高が保護ライン以下です。チャージするか課金ガードの下限を見直してください。", de: "Guthaben liegt auf oder unter der Schutzgrenze; bitte aufladen oder Grenze anpassen.")
+        case .launchGateBlocked:
+            return t(en: "Pre-launch environment check failed; inspect configuration before retrying.", zhHans: "启动前环境校验未通过，请先在配置中心修复对应检查项。", zhHant: "啟動前環境校驗未通過，請先於設定中心修復檢查項。", ja: "起動前チェックに失敗しました。設定を確認してください。", de: "Vorabprüfung fehlgeschlagen; bitte Konfiguration prüfen.")
+        }
+    }
 
     // External Billing Strip
     public func computeExternalSummary(count: Int, rateCU: Double, compact: Bool) -> String {
@@ -5761,6 +5959,7 @@ public struct L10n: Sendable, Equatable {
     public var menuBarComputeSessionLost: String { t(en: "Machine reclaimed", zhHans: "机器已回收", zhHant: "機器已回收", ja: "マシン回収済み", de: "Maschine freigegeben") }
     public var menuBarComputeFailed: String { t(en: "Launch failed", zhHans: "启动失败", zhHant: "啟動失敗", ja: "起動失敗", de: "Start fehlgeschlagen") }
     public var menuBarComputeReconnecting: String { t(en: "Reconnecting…", zhHans: "重连中…", zhHant: "重連中…", ja: "再接続中…", de: "Verbinde neu…") }
+    public var menuBarComputeChannelUnavailable: String { t(en: "GPU alive · channel down", zhHans: "显卡保留 · 通道待恢复", zhHant: "顯示卡保留 · 通道待恢復", ja: "GPU 保持 · 接続回復待ち", de: "GPU aktiv · Kanal getrennt") }
     public var computeAdoptExistingAccount: String { t(en: "Adopt Signed-In CLI Account", zhHans: "纳管本机已登录账号", zhHant: "納管本機已登入帳號", ja: "既存の CLI アカウントを取り込む", de: "Bestehendes CLI-Konto übernehmen") }
 
     public func computeBackendErrorMessage(_ error: ComputeBackendError) -> String {
@@ -5779,14 +5978,30 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Authorization code was rejected; please verify and paste again.", zhHans: "授权码无效或已被拒绝，请重新获取并粘贴。", zhHant: "授權碼無效或已被拒絕，請重新取得並貼上。", ja: "認可コードが無効です。再度取得して貼り付けてください。", de: "Autorisierungscode abgelehnt; bitte erneut prüfen.")
         case .allocationRefused412:
             return t(en: "Colab refused GPU allocation for this account right now.", zhHans: "云端暂时拒绝了当前账号的显卡申请，请检查额度或稍后重试。", zhHant: "雲端暫時拒絕了目前帳號的顯示卡申請，請檢查額度或稍後重試。", ja: "現在このアカウントへの GPU 割り当てが拒否されました。", de: "GPU-Zuweisung wurde für dieses Konto abgelehnt.")
+        case .precondition412(let activeAssignments):
+            if let count = activeAssignments {
+                return t(en: "Colab refused allocation (412) with \(count) active runtime(s) on this account.", zhHans: "云端前置拒绝分配（412），当前账号已有 \(count) 个在途或活跃实例。", zhHant: "雲端前置拒絕分配（412），目前帳號已有 \(count) 個活躍執行個體。", ja: "割り当て拒否 (412)：現在 \(count) 件のアクティブセッションがあります。", de: "Zuweisung abgelehnt (412), \(count) aktive Sitzung(en).")
+            }
+            return t(en: "Colab refused GPU allocation for this account right now (412).", zhHans: "云端暂时拒绝了当前账号的显卡申请（412），请检查在途实例或额度。", zhHant: "雲端暫時拒絕了目前帳號的顯示卡申請（412）。", ja: "現在 GPU 割り当てが拒否されました (412)。", de: "GPU-Zuweisung abgelehnt (412).")
         case .acceleratorRejected400:
             return t(en: "Selected GPU configuration is not supported by Colab.", zhHans: "所选显卡规格参数不被云端接受，请更换规格重试。", zhHant: "所選顯示卡規格參數不被雲端接受，請更換規格重試。", ja: "選択した GPU 構成はサポートされていません。", de: "Ausgewählte GPU-Konfiguration wird nicht unterstützt.")
         case .allocationCapacity503:
             return t(en: "No matching GPU capacity is available right now; try again later or pick another GPU.", zhHans: "云端当前缺少该型号显卡库存，请稍后重试或更换显卡。", zhHant: "雲端目前缺少該型號顯示卡庫存，請稍後重試或更換顯示卡。", ja: "現在この GPU の空きがありません。別の GPU を選ぶか後ほどお試しください。", de: "Derzeit keine passende GPU-Kapazität verfügbar.")
+        case .gatewayTimeout502_504:
+            return t(en: "Colab gateway timed out while checking GPU stock (502/504); retrying safely.", zhHans: "云端网关响应超时（502/504），将安全重试并核对状态。", zhHant: "雲端閘道逾時（502/504），將安全重試。", ja: "Colab ゲートウェイがタイムアウトしました (502/504)。", de: "Colab-Gateway-Zeitüberschreitung (502/504).")
         case .sessionLost404:
             return computeSessionLostTitle
         case .sshConcurrencyLimit429:
             return t(en: "Too many concurrent tunnel connections to this machine; wait a moment and retry.", zhHans: "该机器的通道连接数已达上限，请稍候片刻再重试。", zhHant: "該機器的通道連線數已達上限，請稍候片刻再重試。", ja: "トンネル同時接続数が上限に達しました。しばらくしてから再試行してください。", de: "Zu viele gleichzeitige Tunnelverbindungen; bitte kurz warten.")
+        case .assignRateLimit429(let retryAfter):
+            if let retryAfter, retryAfter > 0 {
+                return t(en: "Colab rate-limited allocation requests (429); cooling down for \(retryAfter)s.", zhHans: "申请频率触发云端限流（429），将按要求冷却 \(retryAfter) 秒。", zhHant: "申請頻率觸發雲端限流（429），將冷卻 \(retryAfter) 秒。", ja: "割り当てレート制限 (429)：\(retryAfter) 秒待機します。", de: "Rate-Limit (429): \(retryAfter)s Abkühlung.")
+            }
+            return t(en: "Colab rate-limited allocation requests (429); backing off to protect your account.", zhHans: "申请频率触发云端限流（429），已自动拉长冷却以保护账号。", zhHant: "申請頻率觸發雲端限流（429），已自動冷卻保護帳號。", ja: "割り当てレート制限 (429) のためバックオフします。", de: "Rate-Limit (429) erreicht; Backoff aktiv.")
+        case .quotaExceeded403:
+            return t(en: "Colab compute quota was exceeded or restricted for this account (403).", zhHans: "当前账号云端算力配额受限（403），请检查账号订阅或 Compute Units 余额。", zhHant: "目前帳號雲端算力配額受限（403），請檢查配額或餘額。", ja: "Colab の算力クォータ上限に達しました (403)。", de: "Colab-Rechenkontingent überschritten (403).")
+        case .denylisted403:
+            return t(en: "Colab temporarily restricted GPU assignment for this account (403 DENYLISTED).", zhHans: "云端暂时限制了当前账号的显卡分配权限（403 DENYLISTED），请暂停申请。", zhHant: "雲端暫時限制了目前帳號的顯示卡分配權限（403 DENYLISTED）。", ja: "このアカウントは現在 GPU 割り当て制限中です (403 DENYLISTED)。", de: "Konto vorübergehend von Zuweisung ausgeschlossen (403 DENYLISTED).")
         case .localPortInUse(let port):
             return t(en: "Local port \(port) is already in use; pick another port.", zhHans: "本机 \(port) 端口已被占用，请更换其他端口。", zhHant: "本機 \(port) 連接埠已被佔用，請更換其他連接埠。", ja: "ローカルポート \(port) は使用中です。別のポートを指定してください。", de: "Lokaler Port \(port) ist bereits belegt.")
         case .proxyGuardBlockedAssign:
@@ -5799,6 +6014,30 @@ public struct L10n: Sendable, Equatable {
             return computeDriveConsentExpiredPrompt
         case .stopUnverified:
             return computeStopUnverifiedSummary
+        case .tunnelStartupTimedOut(let seconds, _):
+            return t(
+                en: "Local SSH tunnel timed out after \(seconds)s; your cloud GPU is still running.",
+                zhHans: "本机 SSH 通道在 \(seconds) 秒内未能连通（云端显卡仍保持运行），可检查代理或使用 Cloudflare 通道。",
+                zhHant: "本機 SSH 通道在 \(seconds) 秒內未能連通（雲端顯示卡仍保持執行），可檢查代理或改用 Cloudflare 通道。",
+                ja: "ローカル SSH トンネルが \(seconds) 秒でタイムアウトしました（クラウド GPU は稼働中）。プロキシを確認するか Cloudflare をご利用ください。",
+                de: "Lokaler SSH-Tunnel hat nach \(seconds)s das Zeitlimit überschritten (Cloud-GPU läuft weiter)."
+            )
+        case .sshTunnelFailed(let exitCode, _):
+            return t(
+                en: "Local SSH tunnel exited unexpectedly (exit \(exitCode)); your cloud GPU is still running.",
+                zhHans: "本机 SSH 通道连接失败（退出码 \(exitCode)），云端显卡未受影响，可直接重连或切换 Cloudflare 通道。",
+                zhHant: "本機 SSH 通道連線失敗（結束碼 \(exitCode)），雲端顯示卡未受影響，可直接重連或切換 Cloudflare 通道。",
+                ja: "ローカル SSH トンネルが異常終了しました（終了コード \(exitCode)）。クラウド GPU は維持されています。",
+                de: "Lokaler SSH-Tunnel unerwartet beendet (Exit \(exitCode)); die Cloud-GPU läuft weiter."
+            )
+        case .cloudflareTunnelFailed:
+            return t(
+                en: "Cloudflare tunnel failed to start; your cloud GPU is still running.",
+                zhHans: "Cloudflare 通道启动失败（云端显卡仍保持运行），可一键重试或继续使用本机 SSH 通道。",
+                zhHant: "Cloudflare 通道啟動失敗（雲端顯示卡仍保持執行），可一鍵重試或繼續使用本機 SSH 通道。",
+                ja: "Cloudflare トンネルの起動に失敗しました（クラウド GPU は稼働中）。再試行またはローカル SSH をご利用ください。",
+                de: "Cloudflare-Tunnel konnte nicht gestartet werden (Cloud-GPU läuft weiter)."
+            )
         case .toolchainMissing:
             return computeBlockCLIMissing
         case .cancelled:
@@ -5871,4 +6110,380 @@ public struct L10n: Sendable, Equatable {
         )
     }
     public var computeAgentsPopoverTitle: String { t(en: "Local Coding Tools", zhHans: "本机编码工具", zhHant: "本機編碼工具", ja: "ローカル開発ツール", de: "Lokale Coding-Tools") }
+
+    // MARK: - In-Place Model Hot-Swap (Preserve GPU & Dual Channels)
+    public var computeHotSwapHelpText: String {
+        t(
+            en: "Hot-swap model in place (preserves current GPU and dual channels)",
+            zhHans: "保卡原地热切换模型（保留当前 GPU 与双通道）",
+            zhHant: "保卡原地熱切換模型（保留目前 GPU 與雙通道）",
+            ja: "GPU とデュアルチャネルを保持したままモデルをホットスワップ",
+            de: "Modell im laufenden Betrieb wechseln (GPU und beide Kanäle bleiben erhalten)"
+        )
+    }
+    public var computeHotSwapMenuAction: String {
+        t(
+            en: "Hot-Swap Model…",
+            zhHans: "热切换模型…",
+            zhHant: "熱切換模型…",
+            ja: "モデルをホットスワップ…",
+            de: "Modell wechseln…"
+        )
+    }
+    public var computeHotSwapTitle: String {
+        t(
+            en: "In-Place Model Hot-Swap",
+            zhHans: "原地热切换模型",
+            zhHant: "原地熱切換模型",
+            ja: "モデルのホットスワップ",
+            de: "Modell im Betrieb wechseln"
+        )
+    }
+    public func computeHotSwapPreservedGPUBadge(gpu: String, vramGB: Int) -> String {
+        t(
+            en: "Keep \(gpu) · \(vramGB) GB",
+            zhHans: "保留 \(gpu) · \(vramGB) GB",
+            zhHant: "保留 \(gpu) · \(vramGB) GB",
+            ja: "\(gpu) · \(vramGB) GB を保持",
+            de: "\(gpu) · \(vramGB) GB behalten"
+        )
+    }
+    public var computeHotSwapSubtitleOnline: String {
+        t(
+            en: "Current model keeps serving during download; SSH and Cloudflare channels stay connected.",
+            zhHans: "下载期间原模型继续在线服务，SSH 与 Cloudflare 通道保持连接。",
+            zhHant: "下載期間原模型繼續在線服務，SSH 與 Cloudflare 通道保持連線。",
+            ja: "ダウンロード中も現在のモデルは稼働を継続し、SSH・Cloudflare チャネルは切断されません。",
+            de: "Das aktuelle Modell läuft während des Downloads weiter; SSH und Cloudflare bleiben verbunden."
+        )
+    }
+    public var computeHotSwapSubtitleChannelUnavailable: String {
+        t(
+            en: "Current GPU stays preserved; retry your channels after hot-swap completes to reconnect.",
+            zhHans: "保留当前 GPU，热切换完成后重试通道即可恢复连接。",
+            zhHant: "保留目前 GPU，熱切換完成後重試通道即可恢復連線。",
+            ja: "現在の GPU を保持します。切替完了後にチャネルを再試行すると再接続できます。",
+            de: "Die aktuelle GPU bleibt erhalten; nach dem Wechsel Kanäle erneut verbinden."
+        )
+    }
+    public var computeHotSwapSubtitleOldStopped: String {
+        t(
+            en: "Current GPU stays preserved; pick a VRAM-compatible model to restart inference.",
+            zhHans: "保留当前 GPU，选择适配显存的模型重新拉起推理服务。",
+            zhHant: "保留目前 GPU，選擇適配顯存的模型重新拉起推論服務。",
+            ja: "現在の GPU を保持しています。VRAM に収まるモデルを選んで推論サービスを再起動してください。",
+            de: "Die aktuelle GPU bleibt erhalten; wählen Sie ein VRAM-kompatibles Modell zum Neustart."
+        )
+    }
+    public var computeHotSwapCurrentTag: String {
+        t(en: "Current", zhHans: "当前", zhHant: "目前", ja: "現在", de: "Aktiv")
+    }
+    public func computeHotSwapBadgeTight(gb: String) -> String {
+        t(
+            en: "\(gb) GB · Tight",
+            zhHans: "\(gb) GB · 紧凑",
+            zhHant: "\(gb) GB · 緊湊",
+            ja: "\(gb) GB · 余裕少",
+            de: "\(gb) GB · Knapp"
+        )
+    }
+    public func computeHotSwapBadgeOverflow(gb: String) -> String {
+        t(
+            en: "\(gb) GB · Over VRAM",
+            zhHans: "\(gb) GB · 超显存",
+            zhHant: "\(gb) GB · 超顯存",
+            ja: "\(gb) GB · VRAM 超過",
+            de: "\(gb) GB · Zu wenig VRAM"
+        )
+    }
+    public var computeHotSwapBadgeNeedsHFToken: String {
+        t(
+            en: "Needs HF Token",
+            zhHans: "需 HF Token",
+            zhHant: "需 HF Token",
+            ja: "HF トークン必要",
+            de: "HF-Token nötig"
+        )
+    }
+    public var computeHotSwapBadgeUnknownVRAM: String {
+        t(
+            en: "Unknown VRAM",
+            zhHans: "未知显存",
+            zhHant: "未知顯存",
+            ja: "VRAM 不明",
+            de: "VRAM unbekannt"
+        )
+    }
+    public var computeHotSwapSelectHint: String {
+        t(
+            en: "Select another model or quantization to hot-swap",
+            zhHans: "选择其他模型或量化档位以热切换",
+            zhHant: "選擇其他模型或量化檔位以熱切換",
+            ja: "切り替える別のモデルまたは量子化を選択してください",
+            de: "Wählen Sie ein anderes Modell oder eine andere Quantisierung"
+        )
+    }
+    public var computeHotSwapActionButton: String {
+        t(
+            en: "Hot-Swap Now",
+            zhHans: "原地热切换",
+            zhHant: "原地熱切換",
+            ja: "ホットスワップ開始",
+            de: "Jetzt wechseln"
+        )
+    }
+    public var computeHotSwapConfirmUnknownToggle: String {
+        t(
+            en: "VRAM size unknown — confirm this GPU can fit it",
+            zhHans: "显存占用未知，确认由当前 GPU 尝试加载",
+            zhHant: "顯存佔用未知，確認由目前 GPU 嘗試載入",
+            ja: "VRAM 使用量が不明ですが、現在の GPU で読み込みを試行する",
+            de: "VRAM unbekannt — Laden auf aktueller GPU bestätigen"
+        )
+    }
+    public var computeHotSwapConfigureTokenLink: String {
+        t(
+            en: "Configure Token",
+            zhHans: "前往配置 Token",
+            zhHant: "前往設定 Token",
+            ja: "トークンを設定",
+            de: "Token einrichten"
+        )
+    }
+    public func computeHotSwapBlockedOverflowReason(requiredGB: String, capacityGB: String) -> String {
+        t(
+            en: "Needs ~\(requiredGB) GB VRAM, exceeding \(capacityGB) GB on this GPU",
+            zhHans: "预计需要 \(requiredGB) GB 显存，超出当前 GPU 的 \(capacityGB) GB 上限",
+            zhHant: "預計需要 \(requiredGB) GB 顯存，超出目前 GPU 的 \(capacityGB) GB 上限",
+            ja: "約 \(requiredGB) GB の VRAM が必要で、この GPU の上限（\(capacityGB) GB）を超えます",
+            de: "Benötigt ca. \(requiredGB) GB VRAM (GPU-Limit: \(capacityGB) GB)"
+        )
+    }
+    public func computeHotSwapBlockedMissingTokenReason(modelName: String) -> String {
+        t(
+            en: "\(modelName) requires a Hugging Face Token",
+            zhHans: "\(modelName) 需要配置 Hugging Face Token 后才可拉取",
+            zhHant: "\(modelName) 需要設定 Hugging Face Token 後才可拉取",
+            ja: "\(modelName) の取得には Hugging Face トークンが必要です",
+            de: "Für \(modelName) ist ein Hugging-Face-Token erforderlich"
+        )
+    }
+    public var computeHotSwapTightHint: String {
+        t(
+            en: "Tight VRAM headroom; GPU stays preserved if loading runs out of memory.",
+            zhHans: "显存余量较紧凑；若加载 OOM，GPU 仍会安全保留。",
+            zhHant: "顯存餘量較緊湊；若載入 OOM，GPU 仍會安全保留。",
+            ja: "VRAM の余裕が少なめです。OOM 時も GPU は安全に保持されます。",
+            de: "Knapper VRAM-Spielraum; bei OOM bleibt die GPU sicher erhalten."
+        )
+    }
+    public var computeHotSwapUseCustomRepoPrefix: String {
+        t(
+            en: "Use custom repo",
+            zhHans: "使用自定义仓库",
+            zhHant: "使用自訂倉庫",
+            ja: "カスタムリポジトリを使用",
+            de: "Eigenes Repo verwenden"
+        )
+    }
+    public func computeHotSwapBannerSwappingTitle(model: String) -> String {
+        t(
+            en: "Hot-swapping to \(model)",
+            zhHans: "正在原地热切换至 \(model)",
+            zhHant: "正在原地熱切換至 \(model)",
+            ja: "\(model) へホットスワップ中",
+            de: "Wechsle im Betrieb zu \(model)"
+        )
+    }
+    public var computeHotSwapCancelAction: String {
+        t(
+            en: "Cancel Swap",
+            zhHans: "取消切换",
+            zhHant: "取消切換",
+            ja: "切替をキャンセル",
+            de: "Wechsel abbrechen"
+        )
+    }
+    public var computeHotSwapCancelingLabel: String {
+        t(
+            en: "Canceling…",
+            zhHans: "正在取消…",
+            zhHant: "正在取消…",
+            ja: "キャンセル中…",
+            de: "Wird abgebrochen…"
+        )
+    }
+    public var computeHotSwapStageDownloading: String {
+        t(en: "Downloading", zhHans: "下载权重", zhHant: "下載權重", ja: "ダウンロード中", de: "Wird geladen")
+    }
+    public var computeHotSwapStageRestarting: String {
+        t(en: "Loading VRAM", zhHans: "加载显存", zhHant: "載入顯存", ja: "VRAM 読み込み", de: "Lade in VRAM")
+    }
+    public var computeHotSwapStageHealthChecking: String {
+        t(en: "Verifying", zhHans: "健康检查", zhHant: "健康檢查", ja: "応答検証中", de: "Prüfung")
+    }
+    public func computeHotSwapBannerDownloadingServing(downloadedGB: String?, totalGB: String?) -> String {
+        if let downloadedGB, let totalGB {
+            return t(
+                en: "Downloading weights \(downloadedGB) / \(totalGB) GB · Current model still serving, dual channels stay connected",
+                zhHans: "下载权重 \(downloadedGB) / \(totalGB) GB · 原模型仍在线服务，双通道保持连接",
+                zhHant: "下載權重 \(downloadedGB) / \(totalGB) GB · 原模型仍在線服務，雙通道保持連線",
+                ja: "重みをダウンロード中 \(downloadedGB) / \(totalGB) GB · 旧モデルは稼働継続・デュアルチャネル維持",
+                de: "Lade Gewichte \(downloadedGB) / \(totalGB) GB · Aktuelles Modell läuft weiter, Kanäle bleiben offen"
+            )
+        }
+        return t(
+            en: "Downloading new weights · Current model still serving, dual channels stay connected",
+            zhHans: "正在下载新模型权重 · 原模型仍在线服务，双通道保持连接",
+            zhHant: "正在下載新模型權重 · 原模型仍在線服務，雙通道保持連線",
+            ja: "新しいモデルをダウンロード中 · 旧モデルは稼働継続・デュアルチャネル維持",
+            de: "Lade neue Gewichte · Aktuelles Modell läuft weiter, Kanäle bleiben offen"
+        )
+    }
+    public var computeHotSwapBannerDownloadingDiskReclaim: String {
+        t(
+            en: "Disk space tight; paused previous model to free space · GPU safely preserved",
+            zhHans: "磁盘空间紧张，已暂停原模型腾出空间 · GPU 安全保留",
+            zhHant: "磁碟空間緊張，已暫停原模型騰出空間 · GPU 安全保留",
+            ja: "ディスク容量確保のため旧モデルを一時停止しました · GPU は安全に保持中",
+            de: "Speicherplatz knapp; vorheriges Modell pausiert · GPU bleibt sicher erhalten"
+        )
+    }
+    public var computeHotSwapBannerRestartingServer: String {
+        t(
+            en: "Loading new model into GPU VRAM · Dual channels stay connected",
+            zhHans: "正在将新模型加载至 GPU 显存 · 双通道保持连接",
+            zhHant: "正在將新模型載入至 GPU 顯存 · 雙通道保持連線",
+            ja: "新しいモデルを GPU VRAM に読み込み中 · デュアルチャネル維持",
+            de: "Lade neues Modell in den GPU-VRAM · Beide Kanäle bleiben verbunden"
+        )
+    }
+    public var computeHotSwapBannerHealthChecking: String {
+        t(
+            en: "Verifying new model response and syncing local coding tools…",
+            zhHans: "正在验证新模型响应并同步本地工具…",
+            zhHant: "正在驗證新模型回應並同步本機工具…",
+            ja: "新モデルの応答を検証し、ローカル開発ツールを同期中…",
+            de: "Prüfe Modellantwort und synchronisiere lokale Coding-Tools…"
+        )
+    }
+    public func computeHotSwapBannerSucceeded(model: String) -> String {
+        t(
+            en: "Hot-swapped to \(model) · Dual channels & connected tools synced",
+            zhHans: "已原地热切换至 \(model) · 双通道与已接入工具已自动同步",
+            zhHant: "已原地熱切換至 \(model) · 雙通道與已接入工具已自動同步",
+            ja: "\(model) へホットスワップ完了 · デュアルチャネルと連携ツールを自動同期しました",
+            de: "Zu \(model) gewechselt · Kanäle & verbundene Tools automatisch synchronisiert"
+        )
+    }
+    public var computeHotSwapGPUPreservedPill: String {
+        t(
+            en: "GPU Safely Preserved",
+            zhHans: "GPU 仍安全保留",
+            zhHant: "GPU 仍安全保留",
+            ja: "GPU は安全に保持中",
+            de: "GPU sicher erhalten"
+        )
+    }
+    public var computeHotSwapFailedOldStillServingBody: String {
+        t(
+            en: "Your previous model is still serving uninterrupted with both channels intact.",
+            zhHans: "原模型仍在运行，服务与双通道未中断。",
+            zhHant: "原模型仍在執行，服務與雙通道未中斷。",
+            ja: "元のモデルは稼働を継続しており、サービスとデュアルチャネルは中断していません。",
+            de: "Das vorherige Modell läuft ohne Unterbrechung weiter; beide Kanäle sind aktiv."
+        )
+    }
+    public var computeHotSwapFailedOldStoppedBody: String {
+        t(
+            en: "The new model failed to start, but your acquired GPU is still safely online.",
+            zhHans: "新模型未能启动，但已抢到的 GPU 仍安全在线。",
+            zhHant: "新模型未能啟動，但已搶到的 GPU 仍安全在線。",
+            ja: "新しいモデルの起動に失敗しましたが、確保済みの GPU は安全にオンラインのままです。",
+            de: "Das neue Modell konnte nicht starten, aber die GPU ist weiterhin sicher online."
+        )
+    }
+    public var computeHotSwapRetryAction: String {
+        t(en: "Retry Swap", zhHans: "重试切换", zhHant: "重試切換", ja: "切替を再試行", de: "Wechsel wiederholen")
+    }
+    public var computeHotSwapChooseOtherAction: String {
+        t(en: "Choose Another", zhHans: "改选模型", zhHant: "改選模型", ja: "別のモデルを選択", de: "Anderes Modell")
+    }
+    public var computeHotSwapRestorePreviousAction: String {
+        t(en: "Restore Previous Model", zhHans: "恢复原模型", zhHant: "恢復原模型", ja: "元のモデルを復元", de: "Vorheriges Modell wiederherstellen")
+    }
+    public var computeHotSwapPickSmallerAction: String {
+        t(en: "Pick Smaller Model", zhHans: "换更小模型", zhHant: "換更小模型", ja: "小さいモデルに変更", de: "Kleineres Modell wählen")
+    }
+    public var computeHotSwapDismissFailureAction: String {
+        t(en: "Dismiss", zhHans: "忽略", zhHant: "忽略", ja: "閉じる", de: "Ausblenden")
+    }
+    public func computeHotSwapFailureSummary(_ reason: ColabModelSwapMachine.FailureReason) -> String {
+        switch reason {
+        case .missingHFToken:
+            return t(
+                en: "Hugging Face Token required or unauthorized for this model",
+                zhHans: "拉取目标模型需要有效的 Hugging Face Token 授权",
+                zhHant: "拉取目標模型需要有效的 Hugging Face Token 授權",
+                ja: "対象モデルの取得には有効な Hugging Face トークンが必要です",
+                de: "Für dieses Modell ist ein gültiges Hugging-Face-Token erforderlich"
+            )
+        case .vramOverflow:
+            return t(
+                en: "Target model exceeds available GPU VRAM",
+                zhHans: "目标模型超出当前 GPU 显存容量",
+                zhHant: "目標模型超出目前 GPU 顯存容量",
+                ja: "対象モデルが現在の GPU VRAM 容量を超えています",
+                de: "Zielmodell überschreitet den verfügbaren GPU-VRAM"
+            )
+        case .downloadFailed:
+            return t(
+                en: "Model weight download interrupted or failed",
+                zhHans: "模型权重下载失败或中断",
+                zhHant: "模型權重下載失敗或中斷",
+                ja: "モデルの重みダウンロードに失敗または中断しました",
+                de: "Download der Modellgewichte fehlgeschlagen oder unterbrochen"
+            )
+        case .serverStartOrOOMFailed:
+            return t(
+                en: "New model failed to load into VRAM (possible OOM)",
+                zhHans: "新模型加载失败（可能显存不足或启动异常）",
+                zhHant: "新模型載入失敗（可能顯存不足或啟動異常）",
+                ja: "新モデルの VRAM 読み込みに失敗しました（メモリ不足の可能性）",
+                de: "Neues Modell konnte nicht geladen werden (möglicher VRAM-Engpass)"
+            )
+        case .healthCheckTimeout:
+            return t(
+                en: "New model server timed out during health verification",
+                zhHans: "新模型启动后健康检查超时",
+                zhHant: "新模型啟動後健康檢查逾時",
+                ja: "新モデル起動後のヘルスチェックがタイムアウトしました",
+                de: "Zeitüberschreitung bei der Funktionsprüfung des neuen Modells"
+            )
+        case .sessionLost404:
+            return t(
+                en: "Remote Colab GPU session was reclaimed (HTTP 404)",
+                zhHans: "远端 Colab GPU 会话已被回收（HTTP 404）",
+                zhHant: "遠端 Colab GPU 會話已被回收（HTTP 404）",
+                ja: "リモート Colab GPU セッションが回収されました（HTTP 404）",
+                de: "Remote-Colab-GPU-Sitzung wurde zurückgefordert (HTTP 404)"
+            )
+        case .canceledAfterOldStopped:
+            return t(
+                en: "Hot-swap canceled after previous model had paused",
+                zhHans: "热切换已在原模型暂停后取消",
+                zhHant: "熱切換已在原模型暫停後取消",
+                ja: "旧モデルの停止後にホットスワップがキャンセルされました",
+                de: "Wechsel abgebrochen, nachdem das vorherige Modell gestoppt wurde"
+            )
+        case .backendError:
+            return t(
+                en: "In-place model hot-swap encountered a backend error",
+                zhHans: "原地热切换过程中云端执行异常",
+                zhHant: "原地熱切換過程中雲端執行異常",
+                ja: "モデルホットスワップ中にバックエンドエラーが発生しました",
+                de: "Backend-Fehler beim Modellwechsel im laufenden Betrieb"
+            )
+        }
+    }
 }

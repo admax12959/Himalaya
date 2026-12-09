@@ -1411,6 +1411,13 @@ public actor ColabSlotCoordinator {
         {
             return .allocationCapacity503
         }
+        if combined.contains("bad gateway")
+            || combined.contains("gateway timeout")
+            || matchesWordToken(combined, code: "502")
+            || matchesWordToken(combined, code: "504")
+        {
+            return .gatewayTimeout502_504
+        }
         if combined.contains("proxyerror")
             || combined.contains("cannot connect to proxy")
             || combined.contains("unable to connect to proxy")
@@ -1428,14 +1435,16 @@ public actor ColabSlotCoordinator {
             || combined.contains("temporary failure in name resolution")
             || combined.contains("network is unreachable")
             || combined.contains("remotedisconnected")
-            || combined.contains("bad gateway")
-            || combined.contains("gateway timeout")
-            || matchesWordToken(combined, code: "502")
-            || matchesWordToken(combined, code: "504")
         {
             return .proxyOffline
         }
         if matchesWordToken(combined, code: "403") || combined.contains("forbidden") {
+            if combined.contains("denylist") {
+                return .denylisted403
+            }
+            if combined.contains("quota") {
+                return .quotaExceeded403
+            }
             return .backendFailure(code: "http_403_forbidden")
         }
         if matchesWordToken(combined, code: "500") || combined.contains("internal server error") {

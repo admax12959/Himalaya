@@ -1518,4 +1518,678 @@ def main():
 if __name__ == "__main__":
     sys.exit(main())
 """#
+
+    /// Persistent line-delimited JSON stdin/stdout worker running inside `colab`'s owning Python venv (`cliPython`).
+    ///
+    /// Design & safety invariants:
+    /// - Reuses in-memory `colab_cli.client.Client` and OAuth `AuthorizedSession` (Keep-Alive TLS/SOCKS5 pool).
+    /// - Never imports `colab_cli.cli` or `colab_cli.auto_update` (zero daily PyPI checks).
+    /// - Forces `COLAB_CLI_ASSIGN_RETRIES=0` single-shot semantics on every `assign` call.
+    /// - Persists session state via `colab_cli.state.StateStore` & `SessionState` (`colab_cli/state.py`)
+    ///   on both successful `assign` and ghost-session claim so `colab exec`/`stop`/`proxy_guard.py` stay synchronized.
+    /// - Emits ONLY allowlisted error codes, numeric `status_code`, `retry_after_seconds`, and `type(exc).__name__` — NEVER raw `str(exc)` or response bodies.
+    public static let colabAssignWorker: String = #"""
+import argparse
+import email.utils
+import json
+import math
+import os
+import sys
+import threading
+import time
+import uuid
+
+ACTIVE_SERVICE = "google-colab-cli"
+ACTIVE_USERNAME = "oauth_token"
+SLOT_SERVICE = "dev.himalaya.colab.slot"
+
+_KNOWN_BODY_CODE_MARKERS = (
+    ("QUOTA_EXCEEDED", ("quota_exceeded", "quota exceeded")),
+    ("DENYLISTED", ("denylisted", "denylist")),
+    ("TooManyAssignments", ("toomanyassignments", "too many assignments", "too_many_assignments")),
+    ("PreconditionFailed", ("preconditionfailed", "failed_precondition", "precondition failed")),
+    ("INVALID_ARGUMENT", ("invalid_argument", "backend rejected accelerator")),
+    ("UNAUTHENTICATED", ("unauthenticated", "invalid_grant", "unauthorized")),
+    ("RATE_LIMIT_EXCEEDED", ("rate_limit_exceeded", "resource_exhausted", "too many requests")),
+)
+
+
+def _emit(payload):
+    sys.stdout.write(json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n")
+    sys.stdout.flush()
+
+
+def _run_with_timeout(timeout_sec, fn, *args, **kwargs):
+    result_box = {"done": False, "value": None, "exc": None}
+
+    def _worker():
+        try:
+            result_box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:
+            result_box["exc"] = exc
+        finally:
+            result_box["done"] = True
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(0.1, float(timeout_sec)))
+    if not result_box["done"]:
+        raise TimeoutError()
+    if result_box["exc"] is not None:
+        raise result_box["exc"]
+    return result_box["value"]
+
+
+def _extract_http_status(exc):
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int):
+        return status
+    code = getattr(exc, "status_code", None)
+    if isinstance(code, int):
+        return code
+    return None
+
+
+def _parse_retry_after(exc):
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if not headers:
+        return None
+    raw = None
+    if hasattr(headers, "get"):
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    try:
+        secs = float(text)
+        if math.isfinite(secs) and secs >= 0:
+            return int(math.ceil(secs))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt is not None:
+            delta = dt.timestamp() - time.time()
+            return max(0, int(math.ceil(delta)))
+    except Exception:
+        pass
+    return None
+
+
+def _extract_body_codes(exc):
+    chunks = []
+    body = getattr(exc, "response_body", None)
+    if isinstance(body, str) and body:
+        chunks.append(body)
+    resp = getattr(exc, "response", None)
+    resp_text = getattr(resp, "text", None) if resp is not None else None
+    if isinstance(resp_text, str) and resp_text:
+        chunks.append(resp_text)
+    if not chunks and type(exc).__name__ == "TooManyAssignmentsError":
+        return ["TooManyAssignments"]
+    combined = "\n".join(chunks).lower()
+    if not combined:
+        return []
+    found = []
+    for canonical, needles in _KNOWN_BODY_CODE_MARKERS:
+        if any(needle in combined for needle in needles):
+            found.append(canonical)
+    return found
+
+
+def _is_proxy_or_network_error(exc):
+    cls_names = {c.__name__ for c in type(exc).__mro__}
+    markers = {
+        "ProxyError",
+        "ConnectionError",
+        "ConnectTimeout",
+        "SSLError",
+        "NewConnectionError",
+        "NameResolutionError",
+        "MaxRetryError",
+        "TransportError",
+        "RequestException",
+    }
+    if "ReadTimeout" in cls_names:
+        return False
+    return bool(cls_names & markers)
+
+
+def _is_read_timeout_error(exc):
+    cls_names = {c.__name__ for c in type(exc).__mro__}
+    return ("ReadTimeout" in cls_names) or isinstance(exc, TimeoutError)
+
+
+def _install_slot_keyring_shim(account_id, timeout_sec):
+    if not account_id:
+        return None
+    import keyring as _keyring_mod
+
+    orig_get = getattr(_keyring_mod, "get_password", None)
+    orig_set = getattr(_keyring_mod, "set_password", None)
+    orig_del = getattr(_keyring_mod, "delete_password", None)
+    if not callable(orig_get):
+        raise RuntimeError("keyring_unavailable")
+
+    slot_secret = _run_with_timeout(timeout_sec, orig_get, SLOT_SERVICE, account_id)
+    if not slot_secret:
+        raise LookupError("slot_not_found")
+
+    def _remap(service, username):
+        if service == ACTIVE_SERVICE and username == ACTIVE_USERNAME:
+            return SLOT_SERVICE, account_id
+        return service, username
+
+    def _patched_get(service, username, *args, **kwargs):
+        ms, mu = _remap(service, username)
+        val = orig_get(ms, mu, *args, **kwargs)
+        if val is None and (service, username) == (ACTIVE_SERVICE, ACTIVE_USERNAME):
+            raise LookupError("slot_not_found")
+        return val
+
+    def _patched_set(service, username, password, *args, **kwargs):
+        if not callable(orig_set):
+            raise RuntimeError("keyring.set_password unavailable")
+        ms, mu = _remap(service, username)
+        return orig_set(ms, mu, password, *args, **kwargs)
+
+    def _patched_del(service, username, *args, **kwargs):
+        if not callable(orig_del):
+            return None
+        ms, mu = _remap(service, username)
+        return orig_del(ms, mu, *args, **kwargs)
+
+    _keyring_mod.get_password = _patched_get
+    if callable(orig_set):
+        _keyring_mod.set_password = _patched_set
+    if callable(orig_del):
+        _keyring_mod.delete_password = _patched_del
+    return orig_set
+
+
+def _build_client_and_creds(account_id, timeout_sec, config_path):
+    from colab_cli.client import Client, Prod
+
+    if account_id:
+        import keyring
+
+        raw_slot = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, account_id)
+        if not raw_slot:
+            raise LookupError("slot_not_found")
+        info = json.loads(raw_slot)
+        if not isinstance(info, dict):
+            raise ValueError("invalid_slot_payload")
+
+        try:
+            from google.oauth2.credentials import Credentials
+            from google.auth.transport.requests import AuthorizedSession, Request
+        except ImportError:
+            from colab_cli.auth import Credentials, Request
+            from colab_cli.auth import requests as google_requests
+            AuthorizedSession = google_requests.AuthorizedSession
+
+        creds = Credentials.from_authorized_user_info(info)
+        if getattr(creds, "expired", False) and getattr(creds, "refresh_token", None):
+            creds.refresh(Request())
+            to_json = getattr(creds, "to_json", None)
+            if callable(to_json):
+                try:
+                    _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, account_id, to_json())
+                except Exception:
+                    pass
+        session = AuthorizedSession(creds)
+        return Client(Prod(), session), creds
+
+    import colab_cli.common as common
+    common.state.config_path = config_path
+    client = common.state.client
+    creds = getattr(getattr(client, "session", None), "credentials", None)
+    return client, creds
+
+
+def _sync_refreshed_creds_if_needed(account_id, creds, last_token_box, timeout_sec):
+    if not account_id or creds is None:
+        return
+    cur_token = getattr(creds, "token", None)
+    if not cur_token or cur_token == last_token_box[0]:
+        return
+    last_token_box[0] = cur_token
+    to_json = getattr(creds, "to_json", None)
+    if not callable(to_json):
+        return
+    try:
+        import keyring
+        _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, account_id, to_json())
+    except Exception:
+        pass
+
+
+def _enum_name_or_value(val, prefer_name=False):
+    if val is None:
+        return None
+    if prefer_name and hasattr(val, "name"):
+        return str(val.name)
+    if hasattr(val, "value"):
+        return str(val.value)
+    return str(val)
+
+
+def _persist_session(store, SessionState, Shape, session_name, endpoint, token, url, expires_at, variant_str, accel_str, machine_shape_str):
+    state_obj = SessionState(
+        name=session_name,
+        token=token or "",
+        url=url or "",
+        endpoint=endpoint,
+        token_expires_at=expires_at,
+        variant=variant_str or "GPU",
+        accelerator=accel_str or "NONE",
+        machine_shape=machine_shape_str or Shape.STANDARD.name,
+    )
+    store.add(state_obj)
+    return state_obj
+
+
+def _error_payload(req_id, cmd, exc):
+    status_code = _extract_http_status(exc)
+    retry_after = _parse_retry_after(exc)
+    body_codes = _extract_body_codes(exc)
+    err_type = type(exc).__name__
+    err_code = None
+
+    if err_type == "TooManyAssignmentsError":
+        status_code = 412
+        if "TooManyAssignments" not in body_codes:
+            body_codes.append("TooManyAssignments")
+    elif err_type == "RefreshError" or status_code == 401 or "UNAUTHENTICATED" in body_codes:
+        err_code = "oauth_authorization_required"
+        if status_code is None:
+            status_code = 401
+    elif err_type in ("LookupError",) or str(exc) == "slot_not_found":
+        err_code = "slot_not_found"
+    elif isinstance(exc, TimeoutError) and str(exc) == "":
+        err_code = "keyring_timeout"
+
+    is_read_timeout = _is_read_timeout_error(exc) and err_code != "keyring_timeout"
+    is_proxy_error = (not is_read_timeout) and (status_code is None) and _is_proxy_or_network_error(exc)
+
+    payload = {
+        "id": req_id,
+        "ok": False,
+        "cmd": cmd,
+        "error_type": err_type,
+        "status_code": status_code,
+        "retry_after_seconds": retry_after,
+        "body_codes": body_codes,
+        "is_read_timeout": is_read_timeout,
+        "is_proxy_error": is_proxy_error,
+    }
+    if err_code is not None:
+        payload["error_code"] = err_code
+    return payload
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--config", required=True)
+    parser.add_argument("--account-id", default=None)
+    parser.add_argument("--timeout", type=float, default=10.0)
+    try:
+        args = parser.parse_args(sys.argv[1:])
+    except SystemExit:
+        _emit({"event": "ready", "ok": False, "error_code": "invalid_arguments", "error_type": "ArgumentError"})
+        return 2
+
+    os.environ["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+    if not os.environ.get("COLAB_CLI_REQUEST_TIMEOUT"):
+        os.environ["COLAB_CLI_REQUEST_TIMEOUT"] = "50"
+
+    try:
+        from colab_cli.client import (
+            Accelerator,
+            PostAssignmentResponse,
+            Shape,
+            Variant,
+            resolve_assign_shape,
+        )
+        from colab_cli.state import SessionState, StateStore
+    except Exception as exc:
+        _emit({
+            "event": "ready",
+            "ok": False,
+            "error_code": "worker_import_error",
+            "error_type": type(exc).__name__,
+        })
+        return 0
+
+    try:
+        if args.account_id:
+            _install_slot_keyring_shim(args.account_id, args.timeout)
+        store = StateStore(args.config)
+        client, creds = _build_client_and_creds(args.account_id, args.timeout, args.config)
+    except TimeoutError:
+        _emit({"event": "ready", "ok": False, "error_code": "keyring_timeout", "error_type": "TimeoutError"})
+        return 1
+    except Exception as exc:
+        err_type = type(exc).__name__
+        err_code = None
+        http_status = _extract_http_status(exc)
+        if isinstance(exc, LookupError) or "slot_not_found" in str(exc):
+            err_code = "slot_not_found"
+        elif err_type == "RefreshError" or http_status == 401:
+            err_code = "oauth_authorization_required"
+        elif "keyring_unavailable" in str(exc):
+            err_code = "keyring_unavailable"
+        payload = {
+            "event": "ready",
+            "ok": False,
+            "error_type": err_type,
+            "status_code": http_status,
+        }
+        if err_code is not None:
+            payload["error_code"] = err_code
+        _emit(payload)
+        return 1
+
+    last_token_box = [getattr(creds, "token", None) if creds is not None else None]
+    supports_nbh_reconcile = callable(getattr(client, "_get_assignment", None))
+    _emit({"event": "ready", "ok": True, "supports_nbh_reconcile": supports_nbh_reconcile})
+
+    while True:
+        raw_line = sys.stdin.readline()
+        if not raw_line:
+            break
+        line = raw_line.strip()
+        if not line:
+            continue
+        req_id = None
+        cmd = None
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("invalid_request")
+            req_id = req.get("id")
+            cmd = req.get("cmd")
+
+            if cmd == "ping":
+                _emit({"id": req_id, "ok": True, "cmd": "ping"})
+                continue
+
+            if cmd == "quit":
+                _emit({"id": req_id, "ok": True, "cmd": "quit"})
+                break
+
+            if cmd == "assign":
+                os.environ["COLAB_CLI_ASSIGN_RETRIES"] = "0"
+                req_timeout = req.get("request_timeout_sec")
+                if isinstance(req_timeout, (int, float)) and req_timeout > 0:
+                    os.environ["COLAB_CLI_REQUEST_TIMEOUT"] = str(float(req_timeout))
+
+                session_name = str(req.get("session_name") or "").strip()
+                if not session_name:
+                    raise ValueError("missing_session_name")
+
+                accel_raw = str(req.get("accelerator") or "T4").upper()
+                variant_raw = str(req.get("variant") or "GPU").upper()
+                high_mem = bool(req.get("high_mem", False))
+                raw_nbh = req.get("notebook_hash")
+                nbh_uuid = uuid.UUID(str(raw_nbh)) if raw_nbh else uuid.uuid4()
+
+                accelerator = Accelerator(accel_raw)
+                variant = Variant(variant_raw)
+                shape = resolve_assign_shape(accelerator, high_mem=high_mem)
+
+                res = client.assign(
+                    nbh_uuid,
+                    variant=variant,
+                    accelerator=accelerator,
+                    shape=shape,
+                )
+                _sync_refreshed_creds_if_needed(args.account_id, creds, last_token_box, args.timeout)
+
+                rpi = getattr(res, "runtime_proxy_info", None)
+                if isinstance(res, PostAssignmentResponse) or rpi is not None:
+                    token = getattr(rpi, "token", "") if rpi is not None else ""
+                    url = getattr(rpi, "url", "") if rpi is not None else ""
+                    expires_at = rpi.expires_at() if (rpi is not None and callable(getattr(rpi, "expires_at", None))) else None
+                    endpoint = res.endpoint
+                    resp_variant = _enum_name_or_value(getattr(res, "variant", None), prefer_name=True) or variant.value
+                    resp_accel = _enum_name_or_value(getattr(res, "accelerator", None)) or accelerator.value
+                else:
+                    token = getattr(res, "runtime_proxy_token", "") or ""
+                    url = ""
+                    expires_at = None
+                    endpoint = res.endpoint
+                    resp_variant = variant.value
+                    resp_accel = accelerator.value
+
+                machine_shape = Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
+                should_persist = bool(req.get("persist", True))
+                if should_persist:
+                    _persist_session(
+                        store,
+                        SessionState,
+                        Shape,
+                        session_name=session_name,
+                        endpoint=endpoint,
+                        token=token,
+                        url=url,
+                        expires_at=expires_at,
+                        variant_str=resp_variant,
+                        accel_str=resp_accel,
+                        machine_shape_str=machine_shape,
+                    )
+                _emit({
+                    "id": req_id,
+                    "ok": True,
+                    "cmd": "assign",
+                    "endpoint": endpoint,
+                    "session_name": session_name,
+                    "accelerator": resp_accel,
+                    "variant": resp_variant,
+                    "machine_shape": machine_shape,
+                    "runtime_proxy_url": url,
+                    "runtime_proxy_token": token,
+                    "token_expires_at_iso": expires_at.isoformat() if expires_at is not None else None,
+                    "state_persisted": should_persist,
+                })
+                continue
+
+            if cmd == "persist_session":
+                session_name = str(req.get("session_name") or "").strip()
+                endpoint = str(req.get("endpoint") or "").strip()
+                if not session_name or not endpoint:
+                    raise ValueError("missing_session_or_endpoint")
+                raw_exp = req.get("token_expires_at_iso")
+                parsed_exp = None
+                if isinstance(raw_exp, str) and raw_exp.strip():
+                    from datetime import datetime
+                    parsed_exp = datetime.fromisoformat(raw_exp.strip())
+                _persist_session(
+                    store,
+                    SessionState,
+                    Shape,
+                    session_name=session_name,
+                    endpoint=endpoint,
+                    token=str(req.get("runtime_proxy_token") or ""),
+                    url=str(req.get("runtime_proxy_url") or ""),
+                    expires_at=parsed_exp,
+                    variant_str=str(req.get("variant") or "GPU"),
+                    accel_str=str(req.get("accelerator") or "NONE"),
+                    machine_shape_str=str(req.get("machine_shape") or Shape.STANDARD.name),
+                )
+                _emit({
+                    "id": req_id,
+                    "ok": True,
+                    "cmd": "persist_session",
+                    "session_name": session_name,
+                    "endpoint": endpoint,
+                    "state_persisted": True,
+                })
+                continue
+
+            if cmd == "reconcile":
+                known_endpoints = set(str(x) for x in (req.get("known_endpoints") or []) if x)
+                claim_session_name = req.get("claim_session_name")
+                if isinstance(claim_session_name, str):
+                    claim_session_name = claim_session_name.strip() or None
+                else:
+                    claim_session_name = None
+                expected_accel = req.get("expected_accelerator")
+                if isinstance(expected_accel, str):
+                    expected_accel = expected_accel.strip().upper() or None
+                else:
+                    expected_accel = None
+                expected_variant = str(req.get("expected_variant") or "GPU").strip().upper()
+                expected_high_mem = bool(req.get("expected_high_mem", False))
+                raw_nbh = req.get("notebook_hash")
+
+                nbh_verified_no_assignment = False
+                nbh_matched_endpoint = None
+                nbh_probe_rpi = None
+                get_assignment_fn = getattr(client, "_get_assignment", None)
+                if raw_nbh and callable(get_assignment_fn):
+                    nbh_uuid = uuid.UUID(str(raw_nbh))
+                    probe_accel = Accelerator(expected_accel) if expected_accel else Accelerator.NONE
+                    probe_variant = Variant(expected_variant)
+                    probe_shape = resolve_assign_shape(probe_accel, high_mem=expected_high_mem)
+                    probe_res = get_assignment_fn(
+                        nbh_uuid,
+                        variant=probe_variant,
+                        accelerator=probe_accel,
+                        shape=probe_shape,
+                    )
+                    probe_ep = getattr(probe_res, "endpoint", None)
+                    if probe_ep:
+                        nbh_matched_endpoint = probe_ep
+                        nbh_probe_rpi = getattr(probe_res, "runtime_proxy_info", None)
+                    else:
+                        nbh_verified_no_assignment = True
+
+                assignments = client.list_assignments() or []
+                _sync_refreshed_creds_if_needed(args.account_id, creds, last_token_box, args.timeout)
+
+                ccu_count = None
+                if req.get("include_ccu", True) and callable(getattr(client, "get_consumption_user_info", None)):
+                    try:
+                        ccu = client.get_consumption_user_info()
+                        cnt = getattr(ccu, "assignments_count", None)
+                        if isinstance(cnt, int):
+                            ccu_count = cnt
+                    except Exception:
+                        ccu_count = None
+
+                assignments_payload = []
+                new_matching = []
+                matched_via_list = False
+                for a in assignments:
+                    ep = getattr(a, "endpoint", None)
+                    if not ep:
+                        continue
+                    a_accel = (_enum_name_or_value(getattr(a, "accelerator", None)) or "NONE").upper()
+                    a_variant = (_enum_name_or_value(getattr(a, "variant", None), prefer_name=True) or "GPU").upper()
+                    a_shape = (_enum_name_or_value(getattr(a, "machine_shape", None), prefer_name=True) or Shape.STANDARD.name)
+                    rpi = getattr(a, "runtime_proxy_info", None)
+                    a_url = getattr(rpi, "url", "") if rpi is not None else ""
+                    assignments_payload.append({
+                        "endpoint": ep,
+                        "accelerator": a_accel,
+                        "variant": a_variant,
+                        "machine_shape": a_shape,
+                        "runtime_proxy_url": a_url,
+                    })
+                    if nbh_matched_endpoint is not None:
+                        if ep == nbh_matched_endpoint:
+                            new_matching.append((ep, a_accel, a_variant, a_shape, rpi or nbh_probe_rpi))
+                            matched_via_list = True
+                    elif not nbh_verified_no_assignment:
+                        if ep not in known_endpoints:
+                            if expected_accel is None or a_accel == expected_accel:
+                                new_matching.append((ep, a_accel, a_variant, a_shape, rpi))
+
+                if nbh_matched_endpoint is not None and not matched_via_list:
+                    fallback_shape = Shape.HIGH_RAM.name if expected_high_mem else Shape.STANDARD.name
+                    new_matching.append((
+                        nbh_matched_endpoint,
+                        expected_accel or "NONE",
+                        expected_variant,
+                        fallback_shape,
+                        nbh_probe_rpi,
+                    ))
+
+                claimed_session = None
+                if claim_session_name and new_matching:
+                    m_ep, a_accel, a_variant, a_shape, rpi = new_matching[0]
+                    token = getattr(rpi, "token", "") if rpi is not None else ""
+                    url = getattr(rpi, "url", "") if rpi is not None else ""
+                    expires_at = rpi.expires_at() if (rpi is not None and callable(getattr(rpi, "expires_at", None))) else None
+                    _persist_session(
+                        store,
+                        SessionState,
+                        Shape,
+                        session_name=claim_session_name,
+                        endpoint=m_ep,
+                        token=token,
+                        url=url,
+                        expires_at=expires_at,
+                        variant_str=a_variant,
+                        accel_str=a_accel,
+                        machine_shape_str=a_shape,
+                    )
+                    claimed_session = {
+                        "session_name": claim_session_name,
+                        "endpoint": m_ep,
+                        "accelerator": a_accel,
+                        "variant": a_variant,
+                        "machine_shape": a_shape,
+                        "runtime_proxy_url": url,
+                        "state_persisted": True,
+                    }
+
+                _emit({
+                    "id": req_id,
+                    "ok": True,
+                    "cmd": "reconcile",
+                    "active_assignments": ccu_count if ccu_count is not None else len(assignments_payload),
+                    "assignments": assignments_payload,
+                    "new_matching_endpoints": [item[0] for item in new_matching],
+                    "claimed_session": claimed_session,
+                })
+                continue
+
+            if cmd == "unassign":
+                ep = str(req.get("endpoint") or "").strip()
+                if not ep:
+                    raise ValueError("missing_endpoint")
+                try:
+                    client.unassign(ep)
+                except Exception as u_exc:
+                    if _extract_http_status(u_exc) != 404:
+                        raise
+                local_sessions = store.list() or {}
+                for s_name, s_obj in list(local_sessions.items()):
+                    if getattr(s_obj, "endpoint", None) == ep:
+                        store.remove(s_name)
+                _emit({"id": req_id, "ok": True, "cmd": "unassign", "endpoint": ep})
+                continue
+
+            _emit({
+                "id": req_id,
+                "ok": False,
+                "cmd": cmd,
+                "error_code": "unknown_command",
+                "error_type": "ValueError",
+            })
+        except Exception as exc:
+            _emit(_error_payload(req_id, cmd, exc))
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+"""#
 }

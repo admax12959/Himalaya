@@ -23,6 +23,8 @@ struct ComputeStageCardView: View {
     @State private var isAgentsPopoverShown = false
     @State private var isAgentsHovered = false
     @State private var isAgentsClickOpened = false
+    @State private var isSniperPopoverPresented = false
+    @State private var isStoppedSniperPopoverPresented = false
 
     private var isHealthPopoverActive: Bool {
         viewModel.stageUXMachine.popoverPhase.activeToken == .connectionHealth
@@ -83,7 +85,7 @@ struct ComputeStageCardView: View {
             HimalayaSegmentedOption(.comfyui, title: l10n.computeRecipeComfyUI),
             HimalayaSegmentedOption(.notebook, title: l10n.computeRecipeNotebook)
         ]
-        let isRecipeLocked = viewModel.pipelineMachine.isBusy || viewModel.autoRetryMachine.state.isActive
+        let isRecipeLocked = viewModel.pipelineMachine.isBusy || viewModel.sniperMachine.state.isActive
         let billingTruth = resolvedBillingTruth(isDark: isDark)
 
         if isCompact {
@@ -137,6 +139,8 @@ struct ComputeStageCardView: View {
         switch viewModel.pipelineMachine.state {
         case .ready:
             return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)")
+        case .channelUnavailable:
+            return (HimalayaColor.statusAmber(isDark), "\(l10n.computeTruthChannelUnavailable) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .recoveringTunnel:
             return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting)
         case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
@@ -153,23 +157,34 @@ struct ComputeStageCardView: View {
     private func stageBody(isDark: Bool) -> some View {
         switch viewModel.pipelineMachine.state {
         case .idle:
-            VStack(alignment: .leading, spacing: 18) {
-                ComputeSentenceComposerView(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    mode: .editable,
-                    isCompact: isCompact
-                )
-                ComputeVRAMSpectrumView(
-                    estimate: viewModel.currentVRAMEstimate,
-                    l10n: l10n
-                )
-                ComputeAutoRetryStandbyRow(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    isCompact: isCompact,
-                    isDark: isDark
-                )
+            if viewModel.sniperMachine.state.isArmed {
+                armedSniperBody(sniperState: viewModel.sniperMachine.state, isDark: isDark)
+            } else if viewModel.sniperMachine.state.isWaiting || viewModel.sniperMachine.state.isProbing {
+                activeSniperBody(reason: nil, sniperState: viewModel.sniperMachine.state, isDark: isDark)
+            } else if case .stopped(let stopReason) = viewModel.sniperMachine.state,
+                      stopReason != .acquired && stopReason != .cancelled
+            {
+                stoppedSniperStandbyBody(stopReason: stopReason, isDark: isDark)
+            } else {
+                VStack(alignment: .leading, spacing: 18) {
+                    ComputeSentenceComposerView(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        mode: .editable,
+                        isCompact: isCompact
+                    )
+                    ComputeVRAMSpectrumView(
+                        estimate: viewModel.currentVRAMEstimate,
+                        l10n: l10n
+                    )
+                    ComputeSniperStandbyRow(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isCompact: isCompact,
+                        isDark: isDark,
+                        isSniperPopoverPresented: $isSniperPopoverPresented
+                    )
+                }
             }
 
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .canceling:
@@ -177,6 +192,9 @@ struct ComputeStageCardView: View {
 
         case .ready, .recoveringTunnel:
             runningBody(isDark: isDark)
+
+        case .channelUnavailable:
+            channelUnavailableBody(isDark: isDark)
 
         case .windingDown(_, _, let saveToDrive):
             windingDownBody(saveToDrive: saveToDrive, isDark: isDark)
@@ -226,14 +244,29 @@ struct ComputeStageCardView: View {
         let isReadyConfirmed = viewModel.pipelineMachine.isReadyConfirmationActive && !isRecovering
         let isCopyConfirmed = viewModel.stageUXMachine.hitstopPhase.isCopyConfirmed
         let accessURL = viewModel.effectiveAccessURLString
+        let isCloudflarePrimary = viewModel.isUsingCloudflareAsPrimaryEndpoint
+        let heroKickerText: String = if isCloudflarePrimary {
+            isReadyConfirmed ? l10n.computeRunningCloudflareReadyKicker : l10n.computeRunningCloudflareActiveKicker
+        } else {
+            isReadyConfirmed ? l10n.computeRunningReadyKicker : l10n.computeRunningLocalKicker
+        }
 
-        VStack(alignment: .leading, spacing: 20) {
+        VStack(alignment: .leading, spacing: 18) {
             ComputeSentenceComposerView(
                 viewModel: viewModel,
                 l10n: l10n,
                 mode: .receipt,
                 isCompact: isCompact
             )
+
+            if viewModel.modelSwapMachine.state != .idle {
+                ComputeModelSwapBannerView(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isCompact: isCompact,
+                    isDark: isDark
+                )
+            }
 
             // Hero Access Address Row
             VStack(alignment: .leading, spacing: 8) {
@@ -243,9 +276,28 @@ struct ComputeStageCardView: View {
                             .foregroundStyle(HimalayaColor.statusGreen(isDark))
                             .accessibilityHidden(true)
                     }
-                    Text(isReadyConfirmed ? l10n.computeRunningReadyKicker : l10n.computeRunningLocalKicker)
-                        .font(.system(size: 12, weight: isReadyConfirmed ? .semibold : .regular))
-                        .foregroundStyle(isReadyConfirmed ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textTertiary(isDark))
+                    Text(heroKickerText)
+                        .font(.system(size: 12, weight: (isReadyConfirmed || isCloudflarePrimary) ? .semibold : .regular))
+                        .foregroundStyle(
+                            isReadyConfirmed
+                                ? HimalayaColor.statusGreen(isDark)
+                                : (isCloudflarePrimary ? theme.accent : HimalayaColor.textTertiary(isDark))
+                        )
+                    if viewModel.wasAcquiredBySniper && isReadyConfirmed {
+                        HStack(spacing: 4) {
+                            LeadingIndicatorSlot(
+                                idleContent: .none,
+                                isLoading: false,
+                                isConfirmed: true,
+                                checkmarkColor: HimalayaColor.statusGreen(isDark),
+                                spinnerTint: theme.accent
+                            )
+                            Text(l10n.computeSniperAcquiredBadge)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                        }
+                        .padding(.leading, 4)
+                    }
                 }
 
                 if isCompact {
@@ -263,7 +315,7 @@ struct ComputeStageCardView: View {
             }
 
             // Local Coding Agents Binding Row (LLM only)
-            if viewModel.draftConfig.recipe == .llm {
+            if viewModel.effectiveExecutionConfig.recipe == .llm {
                 codingAgentsRunningRow(isRecovering: isRecovering, isDark: isDark)
             }
 
@@ -276,58 +328,236 @@ struct ComputeStageCardView: View {
                 isDark: isDark
             )
 
-            // Optional Temporary Public Cloudflare URL Row
-            if let pub = viewModel.activePublicExposure {
-                HimalayaRowDivider()
-                if isCompact {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 8) {
-                            Text(l10n.computePublicLinkLabel)
-                                .font(.system(size: 12))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .fixedSize()
-                            Text(pub.publicURL.absoluteString)
-                                .font(.system(size: 12.5, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
+            // Self-Explanatory Dual-Channel Status Panel (Local SSH + Cloudflare)
+            ComputeDualChannelPanelView(
+                viewModel: viewModel,
+                l10n: l10n,
+                isCompact: isCompact,
+                isDark: isDark
+            )
+        }
+    }
+
+    // MARK: Preserve-GPU-First Channel Unavailable Recovery Card
+
+    @ViewBuilder
+    private func channelUnavailableBody(isDark: Bool) -> some View {
+        let green = HimalayaColor.statusGreen(isDark)
+        let bannerShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let errorDetails = viewModel.resolvedChannelUnavailableErrorDetails(l10n: l10n)
+
+        VStack(alignment: .leading, spacing: 16) {
+            ComputeSentenceComposerView(
+                viewModel: viewModel,
+                l10n: l10n,
+                mode: .receipt,
+                isCompact: isCompact
+            )
+
+            if viewModel.modelSwapMachine.state != .idle {
+                ComputeModelSwapBannerView(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isCompact: isCompact,
+                    isDark: isDark
+                )
+            }
+
+            // Prominent reassuring Preserve-GPU-First banner
+            HStack(alignment: .top, spacing: 10) {
+                HimalayaIcon("checkmark.shield.fill", size: 16)
+                    .foregroundStyle(green)
+                    .padding(.top, 1)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.computeChannelUnavailableBannerTitle)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Text(l10n.computeChannelUnavailableBannerBody)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(green.opacity(isDark ? 0.12 : 0.08), in: bannerShape)
+            .overlay(bannerShape.strokeBorder(green.opacity(0.30), lineWidth: 1))
+
+            // Live Billing Meter stays visible & 100% transparent while GPU is preserved
+            ComputeRunningMeterStripView(
+                viewModel: viewModel,
+                telemetry: viewModel.telemetry,
+                l10n: l10n,
+                isCompact: isCompact,
+                isDark: isDark
+            )
+
+            // Dual-channel status breakdown with per-channel quick retry
+            ComputeDualChannelPanelView(
+                viewModel: viewModel,
+                l10n: l10n,
+                isCompact: isCompact,
+                isDark: isDark
+            )
+
+            if let errorDetails {
+                HimalayaErrorCardView(
+                    summary: viewModel.resolvedChannelUnavailableErrorSummary(l10n: l10n),
+                    details: errorDetails,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func channelUnavailableFooter(isDark: Bool) -> some View {
+        let cfFailed = viewModel.tunnelMachine.state.cloudflarePhase == .failed
+            || viewModel.tunnelMachine.state.cloudflarePhase == .expired
+            || viewModel.effectiveExecutionConfig.enableCloudflareTunnel
+        let diagnosticLabel = viewModel.isDiagnosticBundleCopied
+            ? l10n.computeDiagnosticBundleCopiedShort
+            : l10n.computeCopyDiagnosticBundleAction
+
+        if isCompact {
+            VStack(alignment: .leading, spacing: 10) {
+                SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+                    if cfFailed {
+                        HimalayaPrimaryButton(
+                            l10n.computeChannelRetryCloudflareAction,
+                            systemImage: "cloud"
+                        ) {
+                            viewModel.retryOrEnableCloudflareChannel()
                         }
-                        HStack(spacing: 8) {
-                            ComputePublicExposureCountdownText(
-                                telemetry: viewModel.telemetry,
-                                expiresAt: pub.expiresAt,
-                                isDark: isDark
-                            )
-                            Spacer(minLength: 8)
-                            HimalayaSecondaryButton(l10n.copyAction) {
-                                viewModel.copyPublicExposureURL()
+                        HimalayaSecondaryButton(
+                            l10n.computeChannelRetrySSHAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retrySSHChannel()
+                        }
+                    } else {
+                        HimalayaPrimaryButton(
+                            l10n.computeChannelRetrySSHAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retrySSHChannel()
+                        }
+                        HimalayaSecondaryButton(
+                            l10n.computeChannelEnableCloudflareAction,
+                            systemImage: "cloud"
+                        ) {
+                            viewModel.retryOrEnableCloudflareChannel()
+                        }
+                    }
+                    HimalayaSecondaryButton(
+                        diagnosticLabel,
+                        systemImage: "doc.on.clipboard",
+                        isConfirmed: viewModel.isDiagnosticBundleCopied
+                    ) {
+                        viewModel.copyDiagnosticBundle(l10n: l10n)
+                    }
+                    HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
+                        onOpenProxySettings()
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    HimalayaDestructiveButton(
+                        l10n.computeStopAndReleaseGPUAction,
+                        systemImage: "stop.fill",
+                        prominence: .subtle,
+                        fullWidth: true
+                    ) {
+                        viewModel.presentStopConfirmation()
+                    }
+                    if viewModel.canHotSwapModelInCurrentState {
+                        HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
+                            Button(l10n.computeHotSwapMenuAction) {
+                                viewModel.sendUXEvent(.openPopover(.hotSwapModel))
                             }
-                            HimalayaSecondaryButton(l10n.computeClosePublicLink) {
-                                viewModel.closeActivePublicExposure()
+                            .disabled(viewModel.isModelHotSwapInFlight)
+                            Divider()
+                            Button(l10n.computeCopyDiagnosticBundleAction) {
+                                viewModel.copyDiagnosticBundle(l10n: l10n)
+                            }
+                            Button(l10n.computeViewLogsAction) {
+                                onOpenLogs()
                             }
                         }
                     }
-                } else {
-                    HStack(spacing: 10) {
-                        Text(l10n.computePublicLinkLabel)
-                            .font(.system(size: 12))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        Text(pub.publicURL.absoluteString)
-                            .font(.system(size: 12.5, design: .monospaced))
-                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer(minLength: 8)
-                        ComputePublicExposureCountdownText(
-                            telemetry: viewModel.telemetry,
-                            expiresAt: pub.expiresAt,
-                            isDark: isDark
-                        )
-                        HimalayaSecondaryButton(l10n.copyAction) {
-                            viewModel.copyPublicExposureURL()
+                }
+            }
+        } else {
+            HStack(alignment: .center, spacing: 8) {
+                SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+                    if cfFailed {
+                        HimalayaPrimaryButton(
+                            l10n.computeChannelRetryCloudflareAction,
+                            systemImage: "cloud"
+                        ) {
+                            viewModel.retryOrEnableCloudflareChannel()
                         }
-                        HimalayaSecondaryButton(l10n.computeClosePublicLink) {
-                            viewModel.closeActivePublicExposure()
+                        HimalayaSecondaryButton(
+                            l10n.computeChannelRetrySSHAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retrySSHChannel()
+                        }
+                    } else {
+                        HimalayaPrimaryButton(
+                            l10n.computeChannelRetrySSHAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retrySSHChannel()
+                        }
+                        HimalayaSecondaryButton(
+                            l10n.computeChannelEnableCloudflareAction,
+                            systemImage: "cloud"
+                        ) {
+                            viewModel.retryOrEnableCloudflareChannel()
+                        }
+                    }
+                    HimalayaSecondaryButton(
+                        diagnosticLabel,
+                        systemImage: "doc.on.clipboard",
+                        isConfirmed: viewModel.isDiagnosticBundleCopied
+                    ) {
+                        viewModel.copyDiagnosticBundle(l10n: l10n)
+                    }
+                    HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
+                        onOpenProxySettings()
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                HimalayaDestructiveButton(
+                    l10n.computeStopAndReleaseGPUAction,
+                    systemImage: "stop.fill",
+                    prominence: .subtle
+                ) {
+                    viewModel.presentStopConfirmation()
+                }
+
+                if viewModel.canHotSwapModelInCurrentState {
+                    HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
+                        Button(l10n.computeHotSwapMenuAction) {
+                            viewModel.sendUXEvent(.openPopover(.hotSwapModel))
+                        }
+                        .disabled(viewModel.isModelHotSwapInFlight)
+                        Divider()
+                        Button(l10n.computeCopyDiagnosticBundleAction) {
+                            viewModel.copyDiagnosticBundle(l10n: l10n)
+                        }
+                        Button(l10n.computeViewLogsAction) {
+                            onOpenLogs()
                         }
                     }
                 }
@@ -350,7 +580,7 @@ struct ComputeStageCardView: View {
     @ViewBuilder
     private func heroAddressActions(isCopyConfirmed: Bool, isRecovering: Bool) -> some View {
         HStack(spacing: 8) {
-            if viewModel.draftConfig.recipe == .llm {
+            if viewModel.effectiveExecutionConfig.recipe == .llm {
                 HimalayaPrimaryButton(
                     isCopyConfirmed ? l10n.computeCopiedShort : l10n.computeCopyAddress,
                     systemImage: "doc.on.doc",
@@ -622,6 +852,19 @@ struct ComputeStageCardView: View {
                 hideDetailsLabel: l10n.hideDetails,
                 copyHelpText: l10n.copyError
             )
+
+            HStack {
+                HimalayaSecondaryButton(
+                    viewModel.isDiagnosticBundleCopied
+                        ? l10n.computeDiagnosticBundleCopiedShort
+                        : l10n.computeCopyDiagnosticBundleAction,
+                    systemImage: "doc.on.clipboard",
+                    isConfirmed: viewModel.isDiagnosticBundleCopied
+                ) {
+                    viewModel.copyDiagnosticBundle(l10n: l10n)
+                }
+                Spacer(minLength: 0)
+            }
         }
     }
 
@@ -634,25 +877,132 @@ struct ComputeStageCardView: View {
         }
     }
 
-    private var isActiveAutoRetryFailureState: Bool {
-        guard case .failed(let reason) = viewModel.pipelineMachine.state,
-              reason.supportsAutoRetry,
-              viewModel.autoRetryMachine.state.isActive
-        else {
-            return false
+    private var isActiveSniperState: Bool {
+        viewModel.sniperMachine.state.isActive
+    }
+
+    @ViewBuilder
+    private func armedSniperBody(
+        sniperState: ComputeSniperMachine.State,
+        isDark: Bool
+    ) -> some View {
+        let gpuLabel = sniperState.currentCandidate?.accelerator.cliFlagValue ?? viewModel.draftConfig.accelerator.cliFlagValue
+        let schedule: SniperWindowSchedule = if case .armed(_, let sched, _, _, _, _, _, _, _) = sniperState {
+            sched
+        } else {
+            viewModel.sniperScheduleConfig.schedule
         }
-        return true
+        let keepAwake: Bool = if case .armed(_, _, _, _, _, let awake, _, _, _) = sniperState {
+            awake
+        } else {
+            viewModel.sniperScheduleConfig.keepMacAwakeInWindow
+        }
+        let candidates: [SniperCandidate] = if case .armed(_, _, _, let cands, _, _, _, _, _) = sniperState {
+            cands
+        } else {
+            viewModel.compatibleSniperLadder
+        }
+        let windowText = ComputeSniperSchedulePopover.formatWindowRange(schedule)
+        let recurrenceText = l10n.computeSniperRecurrenceOption(schedule.recurrence)
+        let ladderText = candidates.map(ComputeSniperSchedulePopover.formatCandidate).joined(separator: " → ")
+
+        VStack(alignment: .leading, spacing: 14) {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.computeSniperArmedHeading(gpu: gpuLabel))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    HStack(spacing: 8) {
+                        Text("\(windowText) · \(recurrenceText)")
+                            .font(.system(size: 12.5))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 12) {
+                    Text(l10n.computeSniperArmedHeading(gpu: gpuLabel))
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        Text("\(windowText) · \(recurrenceText) ·")
+                            .font(.system(size: 12.5))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    }
+                }
+            }
+
+            ComputeSniperProgressBlock(
+                telemetry: viewModel.telemetry,
+                mode: .armed(windowText: windowText),
+                totalSeconds: max(1, viewModel.sniperScheduleConfig.cadence.baseSeconds),
+                l10n: l10n,
+                isDark: isDark,
+                accent: theme.accent,
+                reduceMotion: reduceMotion
+            )
+
+            HStack(spacing: 8) {
+                Text(l10n.computeSniperLadderPreview(ladderText))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                if keepAwake {
+                    Text("· \(l10n.computeSniperKeepAwakeActiveBadge)")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                }
+            }
+            .lineLimit(2)
+        }
+    }
+
+    @ViewBuilder
+    private func stoppedSniperStandbyBody(
+        stopReason: ComputeSniperMachine.StopReason,
+        isDark: Bool
+    ) -> some View {
+        let heading = resolvedSniperStoppedHeading(stopReason)
+        let summary = resolvedSniperStoppedSummary(stopReason)
+
+        VStack(alignment: .leading, spacing: 12) {
+            Text(heading)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+            HStack(alignment: .top, spacing: 8) {
+                HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    .padding(.top, 2)
+                    .accessibilityHidden(true)
+                Text(summary)
+                    .font(.system(size: 13))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     @ViewBuilder
     private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
-        let retryState = viewModel.autoRetryMachine.state
-        if reason.supportsAutoRetry && retryState.isActive {
-            activeAutoRetryBody(reason: reason, retryState: retryState, isDark: isDark)
+        let sniperState = viewModel.sniperMachine.state
+        if sniperState.isActive {
+            activeSniperBody(reason: reason, sniperState: sniperState, isDark: isDark)
         } else {
             let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
-            let isExhausted: Bool = if case .exhausted = retryState { true } else { false }
-            let headingText = isExhausted ? l10n.computeAutoRetryExhaustedHeading : l10n.computeFailedTitle
+            let headingText: String = {
+                if case .stopped(let stopReason) = sniperState,
+                   stopReason != .acquired && stopReason != .cancelled
+                {
+                    return resolvedSniperStoppedHeading(stopReason)
+                }
+                return l10n.computeFailedTitle
+            }()
 
             VStack(alignment: .leading, spacing: 14) {
                 Text(headingText)
@@ -667,13 +1017,28 @@ struct ComputeStageCardView: View {
                     copyHelpText: l10n.copyError
                 )
 
-                if case .exhausted(let attempts) = retryState {
+                HStack {
+                    HimalayaSecondaryButton(
+                        viewModel.isDiagnosticBundleCopied
+                            ? l10n.computeDiagnosticBundleCopiedShort
+                            : l10n.computeCopyDiagnosticBundleAction,
+                        systemImage: "doc.on.clipboard",
+                        isConfirmed: viewModel.isDiagnosticBundleCopied
+                    ) {
+                        viewModel.copyDiagnosticBundle(l10n: l10n)
+                    }
+                    Spacer(minLength: 0)
+                }
+
+                if case .stopped(let stopReason) = sniperState,
+                   stopReason != .acquired && stopReason != .cancelled
+                {
                     HStack(alignment: .top, spacing: 8) {
                         HimalayaIcon("exclamationmark.circle.fill", size: 14)
                             .foregroundStyle(HimalayaColor.statusAmber(isDark))
                             .padding(.top, 2)
                             .accessibilityHidden(true)
-                        Text(l10n.computeAutoRetryExhaustedSummary(attempts))
+                        Text(resolvedSniperStoppedSummary(stopReason))
                             .font(.system(size: 12.5))
                             .foregroundStyle(HimalayaColor.statusAmber(isDark))
                             .fixedSize(horizontal: false, vertical: true)
@@ -681,37 +1046,37 @@ struct ComputeStageCardView: View {
                 }
 
                 if reason.supportsAutoRetry {
-                    let intervalLabel = l10n.computeAutoRetryIntervalShort(viewModel.autoRetryInterval)
+                    let cadenceLabel = l10n.computeSniperCadenceShort(viewModel.sniperScheduleConfig.cadence)
                     if isCompact {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
-                                ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
-                                Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                                ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                                Text(l10n.computeAutoRetryMaxLimitCaption(ComputeSniperMachine.defaultImmediateMaxAttempts))
                                     .font(.system(size: 11.5))
                                     .monospacedDigit()
                                     .foregroundStyle(HimalayaColor.textTertiary(isDark))
                             }
                             HimalayaSecondaryButton(
-                                l10n.computeAutoRetryStartButton(intervalLabel),
+                                l10n.computeAutoRetryStartButton(cadenceLabel),
                                 systemImage: "clock.arrow.circlepath",
                                 fullWidth: true
                             ) {
-                                viewModel.startAutoRetry()
+                                viewModel.startImmediateSniper()
                             }
                         }
                     } else {
                         HStack(alignment: .center, spacing: 10) {
-                            ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
-                            Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
+                            ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                            Text(l10n.computeAutoRetryMaxLimitCaption(ComputeSniperMachine.defaultImmediateMaxAttempts))
                                 .font(.system(size: 11.5))
                                 .monospacedDigit()
                                 .foregroundStyle(HimalayaColor.textTertiary(isDark))
                             Spacer(minLength: 8)
                             HimalayaSecondaryButton(
-                                l10n.computeAutoRetryStartButton(intervalLabel),
+                                l10n.computeAutoRetryStartButton(cadenceLabel),
                                 systemImage: "clock.arrow.circlepath"
                             ) {
-                                viewModel.startAutoRetry()
+                                viewModel.startImmediateSniper()
                             }
                         }
                     }
@@ -721,17 +1086,24 @@ struct ComputeStageCardView: View {
     }
 
     @ViewBuilder
-    private func activeAutoRetryBody(
-        reason: ColabPipelineFailureReason,
-        retryState: ComputeAutoRetryMachine.State,
+    private func activeSniperBody(
+        reason: ColabPipelineFailureReason?,
+        sniperState: ComputeSniperMachine.State,
         isDark: Bool
     ) -> some View {
-        let gpuLabel = viewModel.draftConfig.accelerator.cliFlagValue
-        let attempt = retryState.currentAttempt
-        let maxAttempts = retryState.maxAttempts
-        let intervalSeconds = retryState.intervalSeconds ?? viewModel.autoRetryInterval.seconds
-        let isAttempting = retryState.isAttempting
-        let reasonShort = viewModel.resolvedAutoRetryReasonShort(for: reason, l10n: l10n)
+        let gpuLabel = sniperState.currentCandidate?.accelerator.cliFlagValue ?? viewModel.effectiveExecutionConfig.accelerator.cliFlagValue
+        let attempt = sniperState.currentAttempt
+        let maxAttempts = sniperState.maxAttempts
+        let cadence = viewModel.sniperScheduleConfig.cadence
+        let backoff: ComputeSniperMachine.BackoffReason? = if case .waiting(_, _, _, _, _, _, _, _, _, _, _, _, _, _, let reasonBackoff) = sniperState {
+            reasonBackoff
+        } else {
+            nil
+        }
+        let reasonShort = viewModel.resolvedSniperReasonShort(for: reason, backoff: backoff, l10n: l10n)
+        let mode: ComputeSniperProgressBlock.DisplayMode = sniperState.isProbing
+            ? .probing
+            : .waiting(reasonShort: reasonShort)
 
         VStack(alignment: .leading, spacing: 16) {
             if isCompact {
@@ -745,7 +1117,7 @@ struct ComputeStageCardView: View {
                             .font(.system(size: 12.5))
                             .monospacedDigit()
                             .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
                     }
                 }
             } else {
@@ -762,21 +1134,46 @@ struct ComputeStageCardView: View {
                             .font(.system(size: 13))
                             .monospacedDigit()
                             .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        ComputeAutoRetryIntervalMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
                     }
                 }
             }
 
-            ComputeAutoRetryActiveProgressBlock(
+            ComputeSniperProgressBlock(
                 telemetry: viewModel.telemetry,
-                intervalSeconds: intervalSeconds,
-                isAttempting: isAttempting,
-                reasonShort: reasonShort,
+                mode: mode,
+                totalSeconds: cadence.baseSeconds,
                 l10n: l10n,
                 isDark: isDark,
                 accent: theme.accent,
                 reduceMotion: reduceMotion
             )
+        }
+    }
+
+    private func resolvedSniperStoppedHeading(_ reason: ComputeSniperMachine.StopReason) -> String {
+        switch reason {
+        case .windowExpired:
+            return l10n.computeSniperWindowExpiredHeading
+        case .hardBlocked:
+            return l10n.computeSniperHardBlockedHeading
+        case .exhausted, .acquired, .cancelled:
+            return l10n.computeAutoRetryExhaustedHeading
+        }
+    }
+
+    private func resolvedSniperStoppedSummary(_ reason: ComputeSniperMachine.StopReason) -> String {
+        switch reason {
+        case .windowExpired(let attempts):
+            return l10n.computeSniperWindowExpiredSummary(attempts)
+        case .exhausted(let attempts):
+            return l10n.computeAutoRetryExhaustedSummary(attempts)
+        case .hardBlocked(let blockReason):
+            return l10n.computeSniperHardBlockedSummary(blockReason)
+        case .acquired:
+            return l10n.computeSniperAcquiredBadge
+        case .cancelled:
+            return l10n.computeCancelledNoCharge
         }
     }
 
@@ -786,7 +1183,99 @@ struct ComputeStageCardView: View {
     private func stageFooter(isDark: Bool) -> some View {
         switch viewModel.pipelineMachine.state {
         case .idle:
-            if isCompact {
+            if viewModel.sniperMachine.state.isArmed {
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, fullWidth: true) {
+                            viewModel.cancelSniper()
+                        }
+                        .help("Esc")
+                        HimalayaSecondaryButton(
+                            l10n.computeSniperEditScheduleAction,
+                            systemImage: "clock.badge.checkmark",
+                            fullWidth: true
+                        ) {
+                            isSniperPopoverPresented = true
+                        }
+                        .popover(isPresented: $isSniperPopoverPresented, arrowEdge: .bottom) {
+                            ComputeSniperSchedulePopover(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isPresented: $isSniperPopoverPresented
+                            )
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort) {
+                            viewModel.cancelSniper()
+                        }
+                        .help("Esc")
+                        Spacer()
+                        HimalayaSecondaryButton(
+                            l10n.computeSniperEditScheduleAction,
+                            systemImage: "clock.badge.checkmark"
+                        ) {
+                            isSniperPopoverPresented = true
+                        }
+                        .popover(isPresented: $isSniperPopoverPresented, arrowEdge: .bottom) {
+                            ComputeSniperSchedulePopover(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isPresented: $isSniperPopoverPresented
+                            )
+                        }
+                    }
+                }
+            } else if viewModel.sniperMachine.state.isWaiting || viewModel.sniperMachine.state.isProbing {
+                activeSniperFooter(isAttempting: viewModel.sniperMachine.state.isProbing)
+            } else if case .stopped(let stopReason) = viewModel.sniperMachine.state,
+                      stopReason != .acquired && stopReason != .cancelled
+            {
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HimalayaSecondaryButton(l10n.computeReturnToStandby, fullWidth: true) {
+                            viewModel.dismissStoppedSniperToIdle()
+                        }
+                        .help("Esc")
+                        HimalayaSecondaryButton(
+                            l10n.computeSniperEditScheduleAction,
+                            systemImage: "clock.badge.checkmark",
+                            fullWidth: true
+                        ) {
+                            isStoppedSniperPopoverPresented = true
+                        }
+                        .popover(isPresented: $isStoppedSniperPopoverPresented, arrowEdge: .bottom) {
+                            ComputeSniperSchedulePopover(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isPresented: $isStoppedSniperPopoverPresented
+                            )
+                        }
+                    }
+                } else {
+                    HStack(spacing: 10) {
+                        HimalayaSecondaryButton(l10n.computeReturnToStandby) {
+                            viewModel.dismissStoppedSniperToIdle()
+                        }
+                        .help("Esc")
+                        Spacer()
+                        HimalayaSecondaryButton(
+                            l10n.computeSniperEditScheduleAction,
+                            systemImage: "clock.badge.checkmark"
+                        ) {
+                            isStoppedSniperPopoverPresented = true
+                        }
+                        .popover(isPresented: $isStoppedSniperPopoverPresented, arrowEdge: .bottom) {
+                            ComputeSniperSchedulePopover(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isPresented: $isStoppedSniperPopoverPresented
+                            )
+                        }
+                    }
+                }
+            } else if isCompact {
                 VStack(alignment: .leading, spacing: 12) {
                     standbyReasonSlot(isDark: isDark)
                     HimalayaPrimaryButton(
@@ -831,41 +1320,12 @@ struct ComputeStageCardView: View {
         case .ready, .recoveringTunnel:
             runningFooter(isDark: isDark)
 
+        case .channelUnavailable:
+            channelUnavailableFooter(isDark: isDark)
+
         case .sessionLost, .failed:
-            if isActiveAutoRetryFailureState {
-                let isAttempting = viewModel.autoRetryMachine.state.isAttempting
-                if isCompact {
-                    HStack(spacing: 8) {
-                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, fullWidth: true) {
-                            viewModel.resetFromTerminalState()
-                        }
-                        .help("Esc")
-
-                        HimalayaSecondaryButton(
-                            l10n.computeAutoRetryApplyNowButton,
-                            isDisabled: isAttempting,
-                            fullWidth: true
-                        ) {
-                            viewModel.triggerAutoRetryNow()
-                        }
-                    }
-                } else {
-                    HStack(spacing: 10) {
-                        HimalayaSecondaryButton(l10n.computeAutoRetryStopShort) {
-                            viewModel.resetFromTerminalState()
-                        }
-                        .help("Esc")
-
-                        Spacer()
-
-                        HimalayaSecondaryButton(
-                            l10n.computeAutoRetryApplyNowButton,
-                            isDisabled: isAttempting
-                        ) {
-                            viewModel.triggerAutoRetryNow()
-                        }
-                    }
-                }
+            if isActiveSniperState {
+                activeSniperFooter(isAttempting: viewModel.sniperMachine.state.isProbing)
             } else if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
                     HimalayaPrimaryButton(
@@ -889,6 +1349,45 @@ struct ComputeStageCardView: View {
                     HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero) {
                         viewModel.rerunAfterSessionLost()
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func activeSniperFooter(isAttempting: Bool) -> some View {
+        let stopAction: () -> Void = {
+            if case .failed = viewModel.pipelineMachine.state {
+                viewModel.resetFromTerminalState()
+            } else {
+                viewModel.cancelSniper()
+            }
+        }
+        if isCompact {
+            HStack(spacing: 8) {
+                HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, fullWidth: true, action: stopAction)
+                    .help("Esc")
+
+                HimalayaSecondaryButton(
+                    l10n.computeAutoRetryApplyNowButton,
+                    isDisabled: isAttempting || viewModel.pipelineMachine.isBusy,
+                    fullWidth: true
+                ) {
+                    viewModel.triggerSniperNow()
+                }
+            }
+        } else {
+            HStack(spacing: 10) {
+                HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, action: stopAction)
+                    .help("Esc")
+
+                Spacer()
+
+                HimalayaSecondaryButton(
+                    l10n.computeAutoRetryApplyNowButton,
+                    isDisabled: isAttempting || viewModel.pipelineMachine.isBusy
+                ) {
+                    viewModel.triggerSniperNow()
                 }
             }
         }
@@ -1053,13 +1552,25 @@ struct ComputeStageCardView: View {
 
     private func runningFooter(isDark: Bool) -> some View {
         let isRecoveringAttempt: Int? = if case .recoveringTunnel(_, _, let attempt) = viewModel.pipelineMachine.state {
-            attempt
+            viewModel.tunnelMachine.state.reconnectAttempt ?? attempt
         } else {
             nil
         }
-        let healthText = isRecoveringAttempt.map { l10n.computeHealthReconnecting(attempt: $0) } ?? l10n.computeHealthHealthy
+        let sshConnected = viewModel.tunnelMachine.isSSHConnected
+        let cfActive = viewModel.tunnelMachine.isCloudflareActive
+        let healthText: String = if let attempt = isRecoveringAttempt {
+            l10n.computeHealthReconnecting(attempt: attempt)
+        } else if sshConnected && cfActive {
+            l10n.computeChannelDualHealthy
+        } else if cfActive {
+            l10n.computeChannelOnlyCloudflareHealthy
+        } else if sshConnected {
+            l10n.computeChannelOnlySSHHealthy
+        } else {
+            l10n.computeHealthHealthy
+        }
         let healthDot = isRecoveringAttempt != nil ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusGreen(isDark)
-        let stopLabel = (viewModel.draftConfig.effectiveSaveBeforeShutdown && viewModel.driveConsentMachine.state == .mounted)
+        let stopLabel = (viewModel.effectiveExecutionConfig.effectiveSaveBeforeShutdown && viewModel.driveConsentMachine.state == .mounted)
             ? l10n.computeStopAndSave
             : l10n.computeStopDirectButton
 
@@ -1141,6 +1652,13 @@ struct ComputeStageCardView: View {
             }
 
             HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
+                if viewModel.canHotSwapModelInCurrentState {
+                    Button(l10n.computeHotSwapMenuAction) {
+                        viewModel.sendUXEvent(.openPopover(.hotSwapModel))
+                    }
+                    .disabled(viewModel.isModelHotSwapInFlight)
+                    Divider()
+                }
                 Button(l10n.computeRenew2Hours) {
                     viewModel.extendActiveSessionWatchdog()
                 }
@@ -1158,6 +1676,9 @@ struct ComputeStageCardView: View {
                     }
                 }
                 Divider()
+                Button(l10n.computeCopyDiagnosticBundleAction) {
+                    viewModel.copyDiagnosticBundle(l10n: l10n)
+                }
                 Button(l10n.computeViewLogsAction) {
                     onOpenLogs()
                 }
@@ -1257,8 +1778,8 @@ private struct ComputeStartingProgressBlockView: View {
 
     private func resolvedStartingHumanText() -> String {
         let retryPrefix: String
-        if viewModel.autoRetryMachine.state.isAttempting {
-            let state = viewModel.autoRetryMachine.state
+        if viewModel.sniperMachine.state.isProbing {
+            let state = viewModel.sniperMachine.state
             retryPrefix = l10n.computeAutoRetryStartingPrefix(attempt: state.currentAttempt, max: state.maxAttempts)
         } else {
             retryPrefix = ""
@@ -1267,7 +1788,7 @@ private struct ComputeStartingProgressBlockView: View {
         case .preflight:
             return retryPrefix + l10n.computeStagePreflight
         case .allocating(_, let attempt):
-            return retryPrefix + l10n.computeStageAllocating(gpu: viewModel.draftConfig.accelerator.cliFlagValue, attempt: attempt)
+            return retryPrefix + l10n.computeStageAllocating(gpu: viewModel.effectiveExecutionConfig.accelerator.cliFlagValue, attempt: attempt)
         case .mountingDrive:
             return l10n.computeStageMountingDrive
         case .bootstrapping:
@@ -1353,20 +1874,324 @@ private struct ComputeStartingElapsedText: View {
     }
 }
 
-/// Isolated 1Hz leaf view for temporary Cloudflare public exposure countdown.
-/// Observes `telemetry.liveElapsedSeconds` directly so parent `ComputeStageCardView` never redraws at 1Hz.
+/// Self-explanatory dual-channel status panel showing Local SSH and Cloudflare channels independently.
+private struct ComputeDualChannelPanelView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+    let isCompact: Bool
+    let isDark: Bool
+
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
+        let sshPhase = viewModel.tunnelMachine.state.sshPhase
+        let cfPhase = viewModel.tunnelMachine.state.cloudflarePhase
+
+        VStack(alignment: .leading, spacing: 0) {
+            sshChannelRow(phase: sshPhase, cfActive: cfPhase.isActive)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            HimalayaRowDivider()
+                .padding(.horizontal, 12)
+
+            cloudflareChannelRow(phase: cfPhase)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+
+            HimalayaRowDivider()
+                .padding(.horizontal, 12)
+
+            HStack(spacing: 6) {
+                HimalayaIcon("network", size: 11)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
+                Text(viewModel.activeCLIRouteCaption(l10n: l10n))
+                    .font(.system(size: 11))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                HimalayaHelpPopoverTrigger(
+                    accessibilityLabel: l10n.computeChannelPreserveHelpTitle,
+                    helpText: l10n.computeChannelPreserveHelpTitle,
+                    arrowEdge: .bottom
+                ) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(l10n.computeChannelPreserveHelpTitle)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        Text(l10n.computeChannelPreserveHelpBody)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .frame(width: 320, alignment: .leading)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+        }
+        .background(HimalayaColor.inputSurface(isDark), in: shape)
+        .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func sshChannelRow(phase: ColabSSHChannelPhase, cfActive: Bool) -> some View {
+        let dotColor: Color = switch phase {
+        case .connected:
+            HimalayaColor.statusGreen(isDark)
+        case .connecting, .reconnecting:
+            HimalayaColor.statusAmber(isDark)
+        case .failed:
+            HimalayaColor.statusRed(isDark)
+        case .disabled:
+            HimalayaColor.textTertiary(isDark).opacity(0.6)
+        }
+
+        let statusText: String = switch phase {
+        case .connected:
+            l10n.computeChannelConnectedShort
+        case .connecting:
+            l10n.computeChannelConnectingShort
+        case .reconnecting(let attempt):
+            l10n.computeChannelSSHReconnectingShort(attempt)
+        case .failed:
+            cfActive ? l10n.computeChannelSSHOfflineSafeNote : l10n.computeChannelFailedShort
+        case .disabled:
+            l10n.computeChannelOfflineShort
+        }
+
+        let leadingInfo = HStack(spacing: 8) {
+            if phase.isInFlight {
+                LeadingIndicatorSlot(
+                    idleContent: .none,
+                    isLoading: true,
+                    isConfirmed: false,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    spinnerTint: HimalayaColor.statusAmber(isDark)
+                )
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+            }
+
+            Text(l10n.computeChannelSSHLabel)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .fixedSize()
+
+            if phase == .connected {
+                Text(viewModel.localSSHAccessURLString)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            } else {
+                Text(statusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(
+                        phase == .failed && !cfActive
+                            ? HimalayaColor.statusRed(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
+                    .lineLimit(isCompact ? 2 : 1)
+                    .truncationMode(.tail)
+            }
+        }
+
+        let actions = HStack(spacing: 6) {
+            if phase == .connected {
+                HimalayaIconButton(
+                    systemImage: "doc.on.doc",
+                    helpText: l10n.computeCopySSHAddressHelp
+                ) {
+                    viewModel.copySSHAddress()
+                }
+            } else if phase == .failed || phase == .disabled {
+                HimalayaSecondaryButton(
+                    l10n.computeChannelRetrySSHAction,
+                    systemImage: "arrow.triangle.2.circlepath"
+                ) {
+                    viewModel.retrySSHChannel()
+                }
+            }
+        }
+
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                leadingInfo
+                if phase == .connected || phase == .failed || phase == .disabled {
+                    actions
+                }
+            }
+        } else {
+            HStack(spacing: 10) {
+                leadingInfo
+                Spacer(minLength: 8)
+                actions
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cloudflareChannelRow(phase: ColabCloudflareExposurePhase) -> some View {
+        let dotColor: Color = switch phase {
+        case .active:
+            HimalayaColor.statusGreen(isDark)
+        case .starting:
+            HimalayaColor.statusAmber(isDark)
+        case .failed:
+            HimalayaColor.statusRed(isDark)
+        case .disabled, .expired:
+            HimalayaColor.textTertiary(isDark).opacity(0.6)
+        }
+
+        let statusText: String = switch phase {
+        case .active:
+            l10n.computeChannelActiveShort
+        case .starting:
+            l10n.computeChannelStartingShort
+        case .failed:
+            l10n.computeChannelFailedShort
+        case .expired:
+            l10n.computeChannelExpiredShort
+        case .disabled:
+            l10n.computeChannelCloudflareDisabledNote
+        }
+
+        let leadingInfo = HStack(spacing: 8) {
+            if phase.isInFlight {
+                LeadingIndicatorSlot(
+                    idleContent: .none,
+                    isLoading: true,
+                    isConfirmed: false,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    spinnerTint: HimalayaColor.statusAmber(isDark)
+                )
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
+            }
+
+            Text(l10n.computeChannelCloudflareLabel)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .fixedSize()
+
+            if phase == .active, let pub = viewModel.activePublicExposure {
+                Text(pub.publicURL.absoluteString)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            } else {
+                Text(statusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(
+                        phase == .failed
+                            ? HimalayaColor.statusRed(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
+                    .lineLimit(isCompact ? 2 : 1)
+                    .truncationMode(.tail)
+            }
+        }
+
+        if isCompact {
+            VStack(alignment: .leading, spacing: 8) {
+                leadingInfo
+                if phase != .starting {
+                    SentenceFlowLayout(horizontalSpacing: 6, lineSpacing: 6) {
+                        cloudflareActionControls(phase: phase)
+                    }
+                }
+            }
+        } else {
+            HStack(spacing: 10) {
+                leadingInfo
+                Spacer(minLength: 8)
+                HStack(spacing: 6) {
+                    cloudflareActionControls(phase: phase)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func cloudflareActionControls(phase: ColabCloudflareExposurePhase) -> some View {
+        if phase == .active, let pub = viewModel.activePublicExposure {
+            ComputePublicExposureCountdownText(
+                telemetry: viewModel.telemetry,
+                expiresAt: pub.expiresAt,
+                l10n: l10n,
+                isDark: isDark
+            )
+            HimalayaIconButton(
+                systemImage: "doc.on.doc",
+                helpText: l10n.computeCopyCloudflareURLHelp
+            ) {
+                viewModel.copyPublicExposureURL()
+            }
+            HimalayaIconButton(
+                systemImage: "safari",
+                helpText: l10n.computeOpenInBrowserHelp
+            ) {
+                NSWorkspace.shared.open(pub.publicURL)
+            }
+            HimalayaSecondaryButton(l10n.computeChannelRestartAction) {
+                viewModel.retryOrEnableCloudflareChannel()
+            }
+            HimalayaSecondaryButton(l10n.computeClosePublicLink) {
+                viewModel.closeCloudflareChannel()
+            }
+        } else if phase == .failed || phase == .expired {
+            HimalayaSecondaryButton(
+                l10n.computeChannelRetryCloudflareAction,
+                systemImage: "arrow.clockwise"
+            ) {
+                viewModel.retryOrEnableCloudflareChannel()
+            }
+        } else if phase == .disabled {
+            HimalayaSecondaryButton(
+                l10n.computeChannelEnableCloudflareAction,
+                systemImage: "cloud"
+            ) {
+                viewModel.retryOrEnableCloudflareChannel()
+            }
+        }
+    }
+}
+
+/// Isolated 1Hz leaf view for Cloudflare exposure lifetime badge or timed countdown.
+/// When `expiresAt == nil` (session-lifetime mode), renders a static badge without observing 1Hz ticks.
 private struct ComputePublicExposureCountdownText: View {
     let telemetry: ComputeLiveTelemetryModel
-    let expiresAt: Date
+    let expiresAt: Date?
+    let l10n: L10n
     let isDark: Bool
 
     var body: some View {
-        let _ = telemetry.liveElapsedSeconds
-        let remSec = max(0, Int(expiresAt.timeIntervalSinceNow))
-        Text(ComputeViewModel.formatDuration(remSec))
-            .font(.system(size: 12))
-            .monospacedDigit()
-            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+        if let expiresAt {
+            let _ = telemetry.liveElapsedSeconds
+            let remSec = max(0, Int(expiresAt.timeIntervalSinceNow))
+            Text(ComputeViewModel.formatDuration(remSec))
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+        } else {
+            HimalayaBadge(l10n.computeChannelCloudflareSessionBadge, tone: .neutral)
+                .fixedSize()
+                .help(l10n.computeChannelCloudflareSessionBadgeHelp)
+        }
     }
 }
 
@@ -1501,21 +2326,18 @@ private struct ComputeDriveCountdownBadgeView: View {
     }
 }
 
-// MARK: - GPU Allocation Auto-Retry ("抢算力") Standby & Failed Controls
+// MARK: - GPU Sniper ("抢算力" & "定时抢卡") Standby & Progress Controls
 
-private struct ComputeAutoRetryStandbyRow: View {
+private struct ComputeSniperStandbyRow: View {
     @Bindable var viewModel: ComputeViewModel
     let l10n: L10n
     let isCompact: Bool
     let isDark: Bool
+    @Binding var isSniperPopoverPresented: Bool
 
     @State private var localEnabled = false
-    @State private var localInterval: ComputeAutoRetryInterval = .minute1
 
     var body: some View {
-        let intervalOptions: [HimalayaSegmentedOption<ComputeAutoRetryInterval>] = ComputeAutoRetryInterval.allCases.map { interval in
-            HimalayaSegmentedOption(interval, title: l10n.computeAutoRetryIntervalShort(interval))
-        }
         let toggleCluster = HStack(spacing: 8) {
             Toggle(l10n.computeAutoRetryToggleLabel, isOn: $localEnabled)
                 .labelsHidden()
@@ -1525,6 +2347,7 @@ private struct ComputeAutoRetryStandbyRow: View {
             Text(l10n.computeAutoRetryToggleLabel)
                 .font(.system(size: 12.5, weight: .medium))
                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .lineLimit(1)
 
             HimalayaHelpPopoverTrigger(
                 accessibilityLabel: l10n.computeAutoRetryToggleLabel,
@@ -1540,70 +2363,64 @@ private struct ComputeAutoRetryStandbyRow: View {
             }
         }
 
-        let intervalCluster = HStack(spacing: 8) {
-            HimalayaSegmentedControl(
-                options: intervalOptions,
-                selection: $localInterval
+        let scheduleTrigger = HimalayaSecondaryButton(
+            l10n.computeSniperScheduleButton,
+            systemImage: "clock.badge.checkmark",
+            isDisabled: viewModel.pipelineMachine.isBusy
+        ) {
+            isSniperPopoverPresented = true
+        }
+        .help(l10n.computeSniperScheduleButtonHelp)
+        .popover(isPresented: $isSniperPopoverPresented, arrowEdge: .bottom) {
+            ComputeSniperSchedulePopover(
+                viewModel: viewModel,
+                l10n: l10n,
+                isPresented: $isSniperPopoverPresented
             )
-            .disabled(viewModel.pipelineMachine.isBusy)
-
-            Text(l10n.computeAutoRetryMaxLimitCaption(ComputeAutoRetryMachine.defaultMaxAttempts))
-                .font(.system(size: 11.5))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .lineLimit(1)
         }
 
         VStack(alignment: .leading, spacing: 8) {
             if isCompact {
                 toggleCluster
-                if viewModel.autoRetryOnAllocationFailure {
-                    intervalCluster
+                HStack(spacing: 8) {
+                    if viewModel.immediateAutoRetryEnabled {
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                    }
+                    Spacer(minLength: 4)
+                    scheduleTrigger
                 }
             } else {
-                HStack(alignment: .center, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
                     toggleCluster
-                    if viewModel.autoRetryOnAllocationFailure {
-                        Spacer(minLength: 8)
-                        intervalCluster
+                    if viewModel.immediateAutoRetryEnabled {
+                        ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
                     }
+                    Spacer(minLength: 8)
+                    scheduleTrigger
                 }
             }
         }
         .padding(.top, 2)
         .onAppear {
-            localEnabled = viewModel.autoRetryOnAllocationFailure
-            localInterval = viewModel.autoRetryInterval
+            localEnabled = viewModel.immediateAutoRetryEnabled
         }
-        .onChange(of: viewModel.autoRetryOnAllocationFailure) { _, external in
+        .onChange(of: viewModel.immediateAutoRetryEnabled) { _, external in
             if localEnabled != external {
                 localEnabled = external
             }
         }
         .onChange(of: localEnabled) { _, next in
-            guard next != viewModel.autoRetryOnAllocationFailure else { return }
-            viewModel.setAutoRetryOnAllocationFailure(next)
-            if localEnabled != viewModel.autoRetryOnAllocationFailure {
-                localEnabled = viewModel.autoRetryOnAllocationFailure
-            }
-        }
-        .onChange(of: viewModel.autoRetryInterval) { _, external in
-            if localInterval != external {
-                localInterval = external
-            }
-        }
-        .onChange(of: localInterval) { _, next in
-            guard next != viewModel.autoRetryInterval else { return }
-            viewModel.updateAutoRetryInterval(next)
-            if localInterval != viewModel.autoRetryInterval {
-                localInterval = viewModel.autoRetryInterval
+            guard next != viewModel.immediateAutoRetryEnabled else { return }
+            viewModel.setImmediateAutoRetryEnabled(next)
+            if localEnabled != viewModel.immediateAutoRetryEnabled {
+                localEnabled = viewModel.immediateAutoRetryEnabled
             }
         }
     }
 }
 
-/// Inline pull-down menu for selecting the auto-retry interval without exposing a 4-segment control while retrying.
-private struct ComputeAutoRetryIntervalMenu: View {
+/// Inline pull-down menu for selecting the sniper probe cadence.
+private struct ComputeSniperCadenceMenu: View {
     @Bindable var viewModel: ComputeViewModel
     let l10n: L10n
     let isDark: Bool
@@ -1611,14 +2428,14 @@ private struct ComputeAutoRetryIntervalMenu: View {
     @State private var isHovered = false
 
     var body: some View {
-        let labelText = l10n.computeAutoRetryEveryInterval(viewModel.autoRetryInterval)
+        let currentCadence = viewModel.sniperScheduleConfig.cadence
+        let labelText = l10n.computeSniperEveryCadence(currentCadence)
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
         Menu {
-            intervalOptionButton(.seconds30)
-            intervalOptionButton(.minute1)
-            intervalOptionButton(.minutes2)
-            intervalOptionButton(.minutes5)
+            cadenceOptionButton(.balanced, current: currentCadence)
+            cadenceOptionButton(.steady, current: currentCadence)
+            cadenceOptionButton(.conservative, current: currentCadence)
         } label: {
             HStack(spacing: 4) {
                 Text(labelText)
@@ -1645,13 +2462,13 @@ private struct ComputeAutoRetryIntervalMenu: View {
     }
 
     @ViewBuilder
-    private func intervalOptionButton(_ interval: ComputeAutoRetryInterval) -> some View {
-        let title = l10n.computeAutoRetryEveryInterval(interval)
+    private func cadenceOptionButton(_ cadence: SniperCadence, current: SniperCadence) -> some View {
+        let title = l10n.computeSniperEveryCadence(cadence)
         Button {
             HimalayaHaptics.snap()
-            viewModel.updateAutoRetryInterval(interval)
+            viewModel.updateSniperCadence(cadence)
         } label: {
-            if viewModel.autoRetryInterval == interval {
+            if current == cadence {
                 Label(title, systemImage: "checkmark")
             } else {
                 Text(title)
@@ -1660,27 +2477,49 @@ private struct ComputeAutoRetryIntervalMenu: View {
     }
 }
 
-/// Isolated 1Hz leaf view for active auto-retry progress bar and explanation line so 1Hz ticks never redraw `ComputeStageCardView`.
-private struct ComputeAutoRetryActiveProgressBlock: View {
+/// Isolated 1Hz leaf view for active/armed sniper progress bar, 150ms spinner gating, and countdown line
+/// so 1Hz ticks never redraw `ComputeStageCardView`.
+private struct ComputeSniperProgressBlock: View {
+    enum DisplayMode: Equatable {
+        case armed(windowText: String)
+        case waiting(reasonShort: String)
+        case probing
+    }
+
     let telemetry: ComputeLiveTelemetryModel
-    let intervalSeconds: Int
-    let isAttempting: Bool
-    let reasonShort: String
+    let mode: DisplayMode
+    let totalSeconds: Int
     let l10n: L10n
     let isDark: Bool
     let accent: Color
     let reduceMotion: Bool
 
     var body: some View {
-        let remaining = max(0, telemetry.autoRetryRemainingSeconds)
-        let total = max(1, intervalSeconds)
-        let progress = isAttempting ? 1.0 : max(0.03, min(1.0, Double(total - remaining) / Double(total)))
-        let subtitle = isAttempting
-            ? l10n.computeAutoRetryAttemptingSubtitle
-            : l10n.computeAutoRetryWaitingSubtitle(
+        let remaining = max(0, telemetry.sniperRemainingSeconds)
+        let total = max(1, totalSeconds)
+        let progress: Double = switch mode {
+        case .probing:
+            1.0
+        case .armed:
+            0.08
+        case .waiting:
+            max(0.03, min(1.0, Double(total - remaining) / Double(total)))
+        }
+        let isProbing: Bool = (mode == .probing)
+        let subtitle: String = switch mode {
+        case .armed(let windowText):
+            l10n.computeSniperArmedCountdown(
+                remaining: ComputeViewModel.formatDuration(remaining),
+                windowText: windowText
+            )
+        case .waiting(let reasonShort):
+            l10n.computeAutoRetryWaitingSubtitle(
                 reason: reasonShort,
                 remaining: ComputeViewModel.formatDuration(remaining)
             )
+        case .probing:
+            l10n.computeAutoRetryAttemptingSubtitle
+        }
 
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .leading) {
@@ -1694,11 +2533,22 @@ private struct ComputeAutoRetryActiveProgressBlock: View {
                     .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: progress)
             }
 
-            Text(subtitle)
-                .font(.system(size: 13))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                .lineLimit(2)
+            HStack(spacing: 8) {
+                if isProbing {
+                    LeadingIndicatorSlot(
+                        idleContent: .none,
+                        isLoading: true,
+                        isConfirmed: false,
+                        checkmarkColor: HimalayaColor.statusGreen(isDark),
+                        spinnerTint: accent
+                    )
+                }
+                Text(subtitle)
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(2)
+            }
         }
     }
 }
@@ -2043,5 +2893,362 @@ private struct ComputeDiagonalStripesShape: Shape, Sendable {
             x += spacing
         }
         return path
+    }
+}
+
+// MARK: - Inline Model Hot-Swap Feedback & Preserve-GPU Recovery Banner
+
+private struct ComputeModelSwapBannerView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+    let isCompact: Bool
+    let isDark: Bool
+
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        Group {
+            switch viewModel.modelSwapMachine.state {
+            case .idle:
+                EmptyView()
+
+            case .swapping(_, _, let target, let stage, let oldModelStillServing, _):
+                inFlightCard(
+                    target: target,
+                    stage: stage,
+                    oldModelStillServing: oldModelStillServing,
+                    isCanceling: false,
+                    shape: shape
+                )
+
+            case .canceling(_, _, let target, let oldModelStillServing, _):
+                inFlightCard(
+                    target: target,
+                    stage: .downloading,
+                    oldModelStillServing: oldModelStillServing,
+                    isCanceling: true,
+                    shape: shape
+                )
+
+            case .succeeded(_, _, let target):
+                succeededCard(target: target, shape: shape)
+
+            case .failed(_, _, _, let reason, let oldModelStillServing, _):
+                failedRecoveryCard(
+                    reason: reason,
+                    oldModelStillServing: oldModelStillServing,
+                    shape: shape
+                )
+            }
+        }
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.modelSwapMachine.state)
+    }
+
+    @ViewBuilder
+    private func inFlightCard(
+        target: ComputeModelSwapTarget,
+        stage: ColabModelSwapMachine.Stage,
+        oldModelStillServing: Bool,
+        isCanceling: Bool,
+        shape: RoundedRectangle
+    ) -> some View {
+        let accent = theme.accent
+        let progress = viewModel.modelSwapProgress
+        let fraction: Double = {
+            if let f = progress?.fractionCompleted, f.isFinite, f > 0 {
+                return min(1.0, max(0.06, f))
+            }
+            switch stage {
+            case .downloading: return 0.16
+            case .restartingServer: return 0.72
+            case .healthChecking: return 0.92
+            }
+        }()
+        let stageCaption: String = {
+            if let f = progress?.fractionCompleted, f.isFinite, f > 0 {
+                let pct = Int((min(1.0, max(0.0, f)) * 100).rounded())
+                return "\(stageLabel(for: stage)) · \(pct)%"
+            }
+            return stageLabel(for: stage)
+        }()
+        let subtitle: String = {
+            switch stage {
+            case .downloading:
+                if oldModelStillServing {
+                    let dl = progress?.downloadedGB.map { String(format: "%.1f", $0) }
+                    let tot = progress?.totalGB.map { String(format: "%.1f", $0) }
+                    return l10n.computeHotSwapBannerDownloadingServing(downloadedGB: dl, totalGB: tot)
+                }
+                return l10n.computeHotSwapBannerDownloadingDiskReclaim
+            case .restartingServer:
+                return l10n.computeHotSwapBannerRestartingServer
+            case .healthChecking:
+                return l10n.computeHotSwapBannerHealthChecking
+            }
+        }()
+
+        VStack(alignment: .leading, spacing: 10) {
+            if isCompact {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        LeadingIndicatorSlot(
+                            idleContent: .none,
+                            isLoading: true,
+                            isConfirmed: false,
+                            checkmarkColor: HimalayaColor.statusGreen(isDark),
+                            spinnerTint: accent
+                        )
+                        Text(l10n.computeHotSwapBannerSwappingTitle(model: target.displayName))
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 4)
+                    }
+                    HStack(spacing: 8) {
+                        Text(stageCaption)
+                            .font(.system(size: 12, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(accent)
+                        Spacer(minLength: 4)
+                        HimalayaSecondaryButton(
+                            isCanceling ? l10n.computeHotSwapCancelingLabel : l10n.computeHotSwapCancelAction
+                        ) {
+                            viewModel.cancelModelHotSwap()
+                        }
+                        .disabled(isCanceling)
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    LeadingIndicatorSlot(
+                        idleContent: .none,
+                        isLoading: true,
+                        isConfirmed: false,
+                        checkmarkColor: HimalayaColor.statusGreen(isDark),
+                        spinnerTint: accent
+                    )
+                    Text(l10n.computeHotSwapBannerSwappingTitle(model: target.displayName))
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    Spacer(minLength: 8)
+
+                    Text(stageCaption)
+                        .font(.system(size: 12, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(accent)
+                        .fixedSize()
+
+                    HimalayaSecondaryButton(
+                        isCanceling ? l10n.computeHotSwapCancelingLabel : l10n.computeHotSwapCancelAction
+                    ) {
+                        viewModel.cancelModelHotSwap()
+                    }
+                    .disabled(isCanceling)
+                }
+            }
+
+            // 3pt Pure-Shape Determinate Progress Bar (DisplayLink-Safe, Zero GeometryReader)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(HimalayaColor.segmentedTrack(isDark))
+                    .frame(height: 3)
+                Capsule()
+                    .fill(accent)
+                    .frame(height: 3)
+                    .scaleEffect(x: fraction, y: 1.0, anchor: .leading)
+                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
+            }
+
+            Text(subtitle)
+                .font(.system(size: 12))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(accent.opacity(isDark ? 0.10 : 0.06), in: shape)
+        .overlay(shape.strokeBorder(accent.opacity(0.24), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func succeededCard(target: ComputeModelSwapTarget, shape: RoundedRectangle) -> some View {
+        let green = HimalayaColor.statusGreen(isDark)
+        HStack(alignment: .center, spacing: 10) {
+            LeadingIndicatorSlot(
+                idleContent: .none,
+                isLoading: false,
+                isConfirmed: true,
+                checkmarkSize: 13,
+                checkmarkColor: green
+            )
+            Text(l10n.computeHotSwapBannerSucceeded(model: target.displayName))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(green.opacity(isDark ? 0.12 : 0.08), in: shape)
+        .overlay(shape.strokeBorder(green.opacity(0.28), lineWidth: 1))
+    }
+
+    @ViewBuilder
+    private func failedRecoveryCard(
+        reason: ColabModelSwapMachine.FailureReason,
+        oldModelStillServing: Bool,
+        shape: RoundedRectangle
+    ) -> some View {
+        let green = HimalayaColor.statusGreen(isDark)
+        let toneColor = oldModelStillServing ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusRed(isDark)
+        let summary = l10n.computeHotSwapFailureSummary(reason)
+        let diagnosticLabel = viewModel.isDiagnosticBundleCopied
+            ? l10n.computeDiagnosticBundleCopiedShort
+            : l10n.computeCopyDiagnosticBundleAction
+        let pillShape = Capsule()
+
+        let details = viewModel.modelSwapLastErrorDetails?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasDetails = (details?.isEmpty == false)
+        let showPickSmaller = (reason == .serverStartOrOOMFailed || reason == .vramOverflow)
+
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(alignment: .center, spacing: 8) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(green)
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                        Text(l10n.computeHotSwapGPUPreservedPill)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(green)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(green.opacity(isDark ? 0.14 : 0.10), in: pillShape)
+                    .overlay(pillShape.strokeBorder(green.opacity(0.28), lineWidth: 1))
+
+                    Spacer(minLength: 4)
+                }
+
+                // Render `summary` ONCE: either inside `HimalayaErrorCardView` (when details exist) or directly here.
+                if !hasDetails {
+                    Text(summary)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text(
+                    oldModelStillServing
+                        ? l10n.computeHotSwapFailedOldStillServingBody
+                        : l10n.computeHotSwapFailedOldStoppedBody
+                )
+                .font(.system(size: 12))
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if let details, !details.isEmpty {
+                HimalayaErrorCardView(
+                    summary: summary,
+                    details: details,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
+                )
+            }
+
+            SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+                if oldModelStillServing {
+                    if reason == .missingHFToken {
+                        HimalayaPrimaryButton(
+                            l10n.computeHotSwapConfigureTokenLink,
+                            systemImage: "key.fill"
+                        ) {
+                            viewModel.openConfigCenter(pane: .keysAndPublic)
+                        }
+                        HimalayaSecondaryButton(
+                            l10n.computeHotSwapRetryAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retryFailedModelSwap()
+                        }
+                    } else {
+                        HimalayaPrimaryButton(
+                            l10n.computeHotSwapRetryAction,
+                            systemImage: "arrow.triangle.2.circlepath"
+                        ) {
+                            viewModel.retryFailedModelSwap()
+                        }
+                    }
+                    HimalayaSecondaryButton(l10n.computeHotSwapChooseOtherAction) {
+                        viewModel.sendUXEvent(.openPopover(.hotSwapModel))
+                    }
+                    HimalayaSecondaryButton(
+                        diagnosticLabel,
+                        systemImage: "doc.on.clipboard",
+                        isConfirmed: viewModel.isDiagnosticBundleCopied
+                    ) {
+                        viewModel.copyDiagnosticBundle(l10n: l10n)
+                    }
+                    HimalayaSecondaryButton(l10n.computeHotSwapDismissFailureAction) {
+                        viewModel.dismissModelSwapFailure()
+                    }
+                } else {
+                    if viewModel.modelSwapMachine.canRestorePreviousModel {
+                        HimalayaPrimaryButton(
+                            l10n.computeHotSwapRestorePreviousAction,
+                            systemImage: "arrow.uturn.backward"
+                        ) {
+                            viewModel.restorePreviousModelAfterSwapFailure()
+                        }
+                    }
+                    if reason == .missingHFToken {
+                        HimalayaSecondaryButton(
+                            l10n.computeHotSwapConfigureTokenLink,
+                            systemImage: "key.fill"
+                        ) {
+                            viewModel.openConfigCenter(pane: .keysAndPublic)
+                        }
+                    }
+                    HimalayaSecondaryButton(
+                        showPickSmaller ? l10n.computeHotSwapPickSmallerAction : l10n.computeHotSwapChooseOtherAction,
+                        systemImage: "arrow.triangle.2.circlepath"
+                    ) {
+                        viewModel.sendUXEvent(.openPopover(.hotSwapModel))
+                    }
+                    HimalayaSecondaryButton(
+                        diagnosticLabel,
+                        systemImage: "doc.on.clipboard",
+                        isConfirmed: viewModel.isDiagnosticBundleCopied
+                    ) {
+                        viewModel.copyDiagnosticBundle(l10n: l10n)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(toneColor.opacity(isDark ? 0.10 : 0.06), in: shape)
+        .overlay(shape.strokeBorder(toneColor.opacity(0.28), lineWidth: 1))
+    }
+
+    private func stageLabel(for stage: ColabModelSwapMachine.Stage) -> String {
+        switch stage {
+        case .downloading:
+            return l10n.computeHotSwapStageDownloading
+        case .restartingServer:
+            return l10n.computeHotSwapStageRestarting
+        case .healthChecking:
+            return l10n.computeHotSwapStageHealthChecking
+        }
     }
 }

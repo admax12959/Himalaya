@@ -487,7 +487,10 @@ struct ComputeConfigCenterView: View {
             HimalayaSegmentedOption(60, title: "60m")
         ]
         let cfOptions: [HimalayaSegmentedOption<Int>] = [
-            HimalayaSegmentedOption(15, title: "15m"),
+            HimalayaSegmentedOption(
+                ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
+                title: l10n.computeCloudflareDurationSessionLifetimeShort
+            ),
             HimalayaSegmentedOption(30, title: "30m"),
             HimalayaSegmentedOption(60, title: "60m"),
             HimalayaSegmentedOption(120, title: "120m")

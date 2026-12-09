@@ -18,6 +18,8 @@ struct ComputeTokenPopoverRouter: View {
             ComputeDrivePopoverView(viewModel: viewModel, l10n: l10n)
         case .model:
             ComputeModelPopoverView(viewModel: viewModel, l10n: l10n)
+        case .hotSwapModel:
+            ComputeHotSwapModelPopover(viewModel: viewModel, l10n: l10n)
         case .port, .cloudflare:
             ComputePortPopoverView(viewModel: viewModel, l10n: l10n)
         case .idleTimeout:
@@ -714,6 +716,7 @@ private struct ComputeModelPopoverView: View {
         .frame(width: 360)
         .onAppear {
             localQuantization = viewModel.draftConfig.quantization
+            viewModel.prefetchMissingCustomModelMetadata(for: viewModel.draftConfig.recipe)
         }
         .onDisappear {
             viewModel.clearHFModelSearch()
@@ -1170,14 +1173,17 @@ private struct ComputePortPopoverView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var localPortText: String = ""
-    @State private var localCloudflareEnabled: Bool = false
-    @State private var localCloudflareMinutes: Int = 30
+    @State private var localCloudflareEnabled: Bool = true
+    @State private var localCloudflareMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes
 
     var body: some View {
         let isDark = colorScheme == .dark
         let portError = viewModel.portDraftValidationError ?? viewModel.draftConfig.portValidationError
         let durationOptions: [HimalayaSegmentedOption<Int>] = [
-            HimalayaSegmentedOption(15, title: "15m"),
+            HimalayaSegmentedOption(
+                ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
+                title: l10n.computeCloudflareDurationSessionLifetimeShort
+            ),
             HimalayaSegmentedOption(30, title: "30m"),
             HimalayaSegmentedOption(60, title: "60m"),
             HimalayaSegmentedOption(120, title: "120m")
@@ -1266,7 +1272,7 @@ private struct ComputePortPopoverView: View {
             .padding(.horizontal, 4)
 
             if viewModel.draftConfig.enableCloudflareTunnel {
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: 5) {
                     Text(l10n.computePopPublicDuration)
                         .font(.system(size: 11.5))
                         .foregroundStyle(HimalayaColor.textTertiary(isDark))
@@ -1276,6 +1282,15 @@ private struct ComputePortPopoverView: View {
                         selection: $localCloudflareMinutes
                     )
                     .disabled(viewModel.pipelineMachine.isBusy)
+                    Text(
+                        viewModel.draftConfig.isCloudflareSessionLifetime
+                            ? l10n.computeCloudflareDurationSessionLifetimeNote
+                            : l10n.computeCloudflareDurationTimedNote
+                    )
+                    .font(.system(size: 11))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 4)
                 }
             }
         }
@@ -1458,6 +1473,24 @@ private struct ComputeConnectionHealthPopoverView: View {
             return l10n.computeArtifactSyncWaitingShort
         }()
 
+        let sshStatusLabel: String = switch viewModel.tunnelMachine.state.sshPhase {
+        case .connected: l10n.computeChannelConnectedShort
+        case .connecting: l10n.computeChannelConnectingShort
+        case .reconnecting(let attempt): l10n.computeChannelSSHReconnectingShort(attempt)
+        case .failed: l10n.computeChannelFailedShort
+        case .disabled: l10n.computeChannelOfflineShort
+        }
+        let cfStatusLabel: String = switch viewModel.tunnelMachine.state.cloudflarePhase {
+        case .active:
+            (viewModel.activePublicExposure?.isSessionLifetime ?? true)
+                ? l10n.computeChannelCloudflareSessionBadge
+                : l10n.computeChannelActiveShort
+        case .starting: l10n.computeChannelStartingShort
+        case .failed: l10n.computeChannelFailedShort
+        case .expired: l10n.computeChannelExpiredShort
+        case .disabled: l10n.computeChannelDisabledShort
+        }
+
         VStack(alignment: .leading, spacing: 8) {
             Text(l10n.computeHealthHealthy)
                 .font(.system(size: 12.5, weight: .semibold))
@@ -1465,6 +1498,16 @@ private struct ComputeConnectionHealthPopoverView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 healthMetaRow(label: "Endpoint", value: endpoint, isDark: isDark)
+                healthMetaRow(
+                    label: l10n.computeChannelSSHLabel,
+                    value: sshStatusLabel,
+                    isDark: isDark
+                )
+                healthMetaRow(
+                    label: l10n.computeChannelCloudflareLabel,
+                    value: cfStatusLabel,
+                    isDark: isDark
+                )
                 healthMetaRow(
                     label: "Google Drive",
                     value: driveMounted ? l10n.computeCheckPassed : l10n.computeTokenNoDrive,
@@ -1482,11 +1525,6 @@ private struct ComputeConnectionHealthPopoverView: View {
                         isDark: isDark
                     )
                 }
-                healthMetaRow(
-                    label: l10n.computePublicLinkLabel,
-                    value: viewModel.activePublicExposure != nil ? l10n.computeCheckPassed : l10n.computeCheckOptionalUnset,
-                    isDark: isDark
-                )
             }
 
             HimalayaRowDivider()
@@ -1512,8 +1550,19 @@ private struct ComputeConnectionHealthPopoverView: View {
                 }
             }
 
-            HimalayaSecondaryButton(l10n.computeReconnectTunnel, systemImage: "arrow.triangle.2.circlepath", fullWidth: true) {
-                viewModel.triggerManualTunnelReconnect()
+            HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath", fullWidth: true) {
+                viewModel.retrySSHChannel()
+                viewModel.sendUXEvent(.closePopover)
+            }
+
+            HimalayaSecondaryButton(
+                viewModel.tunnelMachine.isCloudflareActive
+                    ? l10n.computeChannelRestartAction + " Cloudflare"
+                    : l10n.computeChannelEnableCloudflareAction,
+                systemImage: "cloud",
+                fullWidth: true
+            ) {
+                viewModel.retryOrEnableCloudflareChannel()
                 viewModel.sendUXEvent(.closePopover)
             }
         }

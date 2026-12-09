@@ -4,7 +4,7 @@ import Network
 import os
 import Testing
 import HimalayaCore
-import HimalayaInfra
+@testable import HimalayaInfra
 
 @Suite("Colab Infra Contract Tests (Phase 2B)", .serialized)
 struct ColabInfraContractTests {
@@ -1859,6 +1859,8 @@ struct ColabInfraContractTests {
         )
         #expect(quickHandle.publicURL.absoluteString == "https://lucky-peak-42.trycloudflare.com")
         #expect(quickHandle.hasQuickAccessKey == true)
+        #expect(quickHandle.expiresAt != nil)
+        #expect(quickHandle.isSessionLifetime == false)
         let scriptText = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
         #expect(scriptText.contains("/tmp/himalaya-cloudflared.log"))
         #expect(scriptText.contains("start_new_session=True"))
@@ -1878,6 +1880,8 @@ struct ColabInfraContractTests {
         )
         #expect(namedHandle.publicURL.absoluteString == "https://llm.example.org")
         #expect(namedHandle.hasQuickAccessKey == false)
+        #expect(namedHandle.expiresAt != nil)
+        #expect(namedHandle.isSessionLifetime == false)
 
         let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "cf-sess")
         let histText = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
@@ -2198,9 +2202,10 @@ struct ColabInfraContractTests {
                     {"type": "file", "path": "Qwen2.5-0.5B-Instruct-Q8_0.gguf", "lfs": {"size": 531068480}},
                 ]
                 urllib.request.urlopen = lambda req, timeout=30: FakeResp(bartowski_tree)
-                files, total = ns["_pick_gguf_files"]("bartowski/Qwen2.5-0.5B-Instruct-GGUF", None, "Q6_K")
+                files, total, size_map = ns["_pick_gguf_files"]("bartowski/Qwen2.5-0.5B-Instruct-GGUF", None, "Q6_K")
                 assert files == ["Qwen2.5-0.5B-Instruct-Q6_K.gguf"], f"unexpected files: {files}"
                 assert total == 505736768
+                assert size_map == {"Qwen2.5-0.5B-Instruct-Q6_K.gguf": 505736768}, f"unexpected size_map: {size_map}"
 
                 # Case 2: sharded GGUF model -> must keep all shards of one stem in sorted order
                 sharded_tree = [
@@ -2209,9 +2214,10 @@ struct ColabInfraContractTests {
                     {"type": "file", "path": "Model-Q4_K_M-extra.gguf", "lfs": {"size": 999}},
                 ]
                 urllib.request.urlopen = lambda req, timeout=30: FakeResp(sharded_tree)
-                s_files, s_total = ns["_pick_gguf_files"]("org/Sharded-GGUF", None, "Q4_K_M")
+                s_files, s_total, s_sizes = ns["_pick_gguf_files"]("org/Sharded-GGUF", None, "Q4_K_M")
                 assert s_files == ["Model-Q4_K_M-00001-of-00002.gguf", "Model-Q4_K_M-00002-of-00002.gguf"], f"unexpected shards: {s_files}"
                 assert s_total == 500
+                assert s_sizes == {"Model-Q4_K_M-00001-of-00002.gguf": 300, "Model-Q4_K_M-00002-of-00002.gguf": 200}, f"unexpected shard sizes: {s_sizes}"
                 print("LLM_GGUF_PICKER_VERIFIED_OK")
                 """,
                 scriptFile.path
@@ -2716,7 +2722,7 @@ struct ColabInfraContractTests {
         #expect(allAccounts.filter { $0.email == "beta@example.com" }.count == 1)
         #expect(allAccounts.first(where: { $0.id == "acct-A" })?.email == "alpha@example.com")
 
-        // 5. openLocalTunnel .graceElapsed fail-closed (no port listener -> terminates process & throws .proxyOffline)
+        // 5. openLocalTunnel .graceElapsed fail-closed (no port listener & non-proxy stderr -> terminates process & throws .tunnelStartupTimedOut)
         let unboundPort = try reserveFreeLoopbackPort()
         do {
             _ = try await runner.openLocalTunnel(
@@ -2728,7 +2734,7 @@ struct ColabInfraContractTests {
             )
             Issue.record("Expected openLocalTunnel to fail closed when port never binds during gracePeriod")
         } catch let err as ComputeBackendError {
-            #expect(err == .proxyOffline)
+            #expect(err == .tunnelStartupTimedOut(seconds: 1, detail: nil))
         }
         #expect(await runner.activeTunnelRecord(for: "m-s-unbound-1") == nil)
 
@@ -3610,5 +3616,2544 @@ struct ColabInfraContractTests {
         } catch let err as ComputeBackendError {
             #expect(err == .sessionLost404)
         }
+    }
+
+    // MARK: - Sniper Infra Contracts: Persistent Worker, Error Mapping, Ghost Reconciliation, VRAM Backfill & System Activity
+
+    private func installMockColabCLIPackage(in siteDir: URL, serverStatePath: URL, workerLogPath: URL) throws {
+        let colabPkg = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        let googleAuth = siteDir.appendingPathComponent("google/oauth2", isDirectory: true)
+        let googleTransport = siteDir.appendingPathComponent("google/auth/transport", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkg, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleAuth, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleTransport, withIntermediateDirectories: true)
+
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/auth/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleAuth.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleTransport.appendingPathComponent("__init__.py"), permissions: 0o600)
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json
+
+            class Credentials:
+                def __init__(self, info):
+                    self.token = info.get("token", "tok")
+                    self.refresh_token = info.get("refresh_token", "rt")
+                    self.client_id = info.get("client_id", "cid")
+                    self.expired = bool(info.get("expired", False))
+                    self._info = dict(info)
+
+                @classmethod
+                def from_authorized_user_info(cls, info, scopes=None):
+                    return cls(info)
+
+                def refresh(self, _req):
+                    self.expired = False
+                    self.token = "refreshed-tok"
+
+                def to_json(self):
+                    d = dict(self._info)
+                    d["token"] = self.token
+                    d["expired"] = self.expired
+                    return json.dumps(d)
+            """.utf8),
+            to: googleAuth.appendingPathComponent("credentials.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Request:
+                pass
+
+            class AuthorizedSession:
+                def __init__(self, creds):
+                    self.credentials = creds
+            """.utf8),
+            to: googleTransport.appendingPathComponent("requests.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            def get_status_code(exc):
+                resp = getattr(exc, "response", None)
+                return getattr(resp, "status_code", None)
+            """.utf8),
+            to: colabPkg.appendingPathComponent("utils.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os
+            from datetime import datetime
+
+            class SessionState:
+                def __init__(
+                    self,
+                    name,
+                    token,
+                    url,
+                    endpoint,
+                    token_expires_at=None,
+                    variant="DEFAULT",
+                    accelerator="NONE",
+                    machine_shape="STANDARD",
+                    kernel_id=None,
+                    session_id=None,
+                ):
+                    self.name = name
+                    self.token = token
+                    self.url = url
+                    self.endpoint = endpoint
+                    self.token_expires_at = token_expires_at
+                    self.variant = variant
+                    self.accelerator = accelerator
+                    self.machine_shape = machine_shape
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
+
+                def to_dict(self):
+                    exp = self.token_expires_at.isoformat() if hasattr(self.token_expires_at, "isoformat") else self.token_expires_at
+                    return {
+                        "name": self.name,
+                        "token": self.token,
+                        "url": self.url,
+                        "endpoint": self.endpoint,
+                        "token_expires_at": exp,
+                        "variant": self.variant,
+                        "accelerator": self.accelerator,
+                        "machine_shape": self.machine_shape,
+                        "kernel_id": self.kernel_id,
+                        "session_id": self.session_id,
+                    }
+
+            class StateStore:
+                def __init__(self, path=None):
+                    self.path = path or os.path.expanduser("~/.config/colab-cli/sessions.json")
+                    os.makedirs(os.path.dirname(self.path), exist_ok=True)
+
+                def _load(self):
+                    if not os.path.exists(self.path):
+                        return {}
+                    with open(self.path, "r", encoding="utf-8") as fh:
+                        txt = fh.read().strip()
+                    if not txt:
+                        return {}
+                    raw = json.loads(txt)
+                    return {k: SessionState(**v) for k, v in raw.items()}
+
+                def _save(self, sessions):
+                    data = {k: v.to_dict() for k, v in sessions.items()}
+                    with open(self.path, "w", encoding="utf-8") as fh:
+                        json.dump(data, fh, indent=2)
+
+                def add(self, state):
+                    sessions = self._load()
+                    sessions[state.name] = state
+                    self._save(sessions)
+
+                def get(self, name):
+                    return self._load().get(name)
+
+                def remove(self, name):
+                    sessions = self._load()
+                    if name in sessions:
+                        del sessions[name]
+                        self._save(sessions)
+
+                def list(self):
+                    return self._load()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("state.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os, time
+            from datetime import datetime, timedelta, timezone
+            from enum import Enum
+
+            class Accelerator(str, Enum):
+                NONE = "NONE"
+                G4 = "G4"
+                T4 = "T4"
+                L4 = "L4"
+                A100 = "A100"
+                H100 = "H100"
+
+            class Variant(str, Enum):
+                DEFAULT = "DEFAULT"
+                GPU = "GPU"
+                TPU = "TPU"
+
+            class AssignmentVariant(int, Enum):
+                DEFAULT = 0
+                GPU = 1
+                TPU = 2
+
+            class Shape(int, Enum):
+                STANDARD = 0
+                HIGH_RAM = 1
+
+            HIGH_MEM_ONLY_ACCELERATORS = frozenset({Accelerator.L4})
+
+            def resolve_assign_shape(accelerator, *, high_mem=False):
+                if not high_mem or accelerator in HIGH_MEM_ONLY_ACCELERATORS:
+                    return None
+                return Shape.HIGH_RAM
+
+            class Prod:
+                domain = "https://colab.research.google.com"
+                api = "https://colab.pa.googleapis.com"
+
+            class RuntimeProxyInfo:
+                def __init__(self, token="rt-tok", url="https://rt.example", ttl=3600):
+                    self.token = token
+                    self.url = url
+                    self.token_expires_in_seconds = ttl
+                def expires_at(self):
+                    return datetime.now(timezone.utc) + timedelta(seconds=self.token_expires_in_seconds)
+
+            class ListedAssignment:
+                def __init__(self, endpoint, accelerator, variant=AssignmentVariant.GPU, machine_shape=Shape.STANDARD):
+                    self.endpoint = endpoint
+                    self.accelerator = Accelerator(accelerator)
+                    self.variant = variant
+                    self.machine_shape = machine_shape
+                    self.runtime_proxy_info = RuntimeProxyInfo()
+
+            class PostAssignmentResponse:
+                def __init__(self, endpoint, accelerator, variant=AssignmentVariant.GPU):
+                    self.endpoint = endpoint
+                    self.accelerator = Accelerator(accelerator)
+                    self.variant = variant
+                    self.runtime_proxy_info = RuntimeProxyInfo()
+
+            class Assignment:
+                def __init__(self, endpoint):
+                    self.endpoint = endpoint
+                    self.runtime_proxy_info = RuntimeProxyInfo()
+
+            class GetAssignmentResponse:
+                def __init__(self, nbh, token="xsrf-tok"):
+                    self.acc = "NONE"
+                    self.nbh = str(nbh)
+                    self.token = token
+                    self.variant = Variant.GPU
+
+            class ConsumptionUserInfo:
+                def __init__(self, count):
+                    self.assignments_count = count
+
+            class _Resp:
+                def __init__(self, status_code, headers=None, text=""):
+                    self.status_code = status_code
+                    self.headers = headers or {}
+                    self.text = text
+
+            class ReadTimeout(Exception):
+                pass
+
+            class ColabRequestError(Exception):
+                def __init__(self, message, request=None, response=None, response_body=None):
+                    super().__init__(message)
+                    self.request = request
+                    self.response = response
+                    self.response_body = response_body
+
+            class TooManyAssignmentsError(Exception):
+                pass
+
+            class Client:
+                def __init__(self, env, session, logger=None):
+                    self.env = env
+                    self.session = session
+                    self.state_path = "\(serverStatePath.path)"
+                    self.log_path = "\(workerLogPath.path)"
+                    self._log({"event": "client_init", "pid": os.getpid()})
+
+                def _log(self, row):
+                    with open(self.log_path, "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(row) + "\\n")
+
+                def _load_state(self):
+                    if not os.path.exists(self.state_path):
+                        return {"queue": [], "assignments": [], "ccu_count": None}
+                    with open(self.state_path, "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+
+                def _save_state(self, st):
+                    with open(self.state_path, "w", encoding="utf-8") as fh:
+                        json.dump(st, fh)
+
+                def get_consumption_user_info(self):
+                    st = self._load_state()
+                    cnt = st.get("ccu_count")
+                    if cnt is None:
+                        cnt = len(st.get("assignments", []))
+                    return ConsumptionUserInfo(cnt)
+
+                def list_assignments(self):
+                    st = self._load_state()
+                    self._log({"event": "list_assignments", "pid": os.getpid()})
+                    out = []
+                    for row in st.get("assignments", []):
+                        shape = Shape.HIGH_RAM if row.get("high_mem") else Shape.STANDARD
+                        out.append(ListedAssignment(row["endpoint"], row.get("accelerator", "A100"), machine_shape=shape))
+                    return out
+
+                def unassign(self, endpoint):
+                    st = self._load_state()
+                    st["assignments"] = [a for a in st.get("assignments", []) if a.get("endpoint") != endpoint]
+                    self._save_state(st)
+                    self._log({"event": "unassign", "pid": os.getpid(), "endpoint": endpoint})
+
+                def _get_assignment(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                    st = self._load_state()
+                    nbh_map = st.get("nbh_map", {})
+                    ep = nbh_map.get(str(notebook_hash))
+                    self._log({"event": "get_assignment", "pid": os.getpid(), "nbh": str(notebook_hash), "matched": ep})
+                    if ep:
+                        return Assignment(ep)
+                    return GetAssignmentResponse(notebook_hash)
+
+                def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                    st = self._load_state()
+                    retries_env = os.environ.get("COLAB_CLI_ASSIGN_RETRIES")
+                    self._log({"event": "assign", "pid": os.getpid(), "retries": retries_env, "accel": accelerator.value if accelerator else "NONE", "high_mem": shape == Shape.HIGH_RAM})
+                    queue = st.get("queue", [])
+                    action = queue.pop(0) if queue else {"type": "ok"}
+                    self._save_state(st)
+                    kind = action.get("type", "ok")
+                    if kind == "ok":
+                        ep = action.get("endpoint") or f"m-s-worker-{len(st.get('assignments', [])) + 1}"
+                        st.setdefault("assignments", []).append({
+                            "endpoint": ep,
+                            "accelerator": accelerator.value if accelerator else "A100",
+                            "high_mem": shape == Shape.HIGH_RAM,
+                        })
+                        st.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                        self._save_state(st)
+                        return PostAssignmentResponse(ep, accelerator.value if accelerator else "A100")
+                    if kind == "ghost_read_timeout":
+                        ep = action["endpoint"]
+                        st.setdefault("assignments", []).append({
+                            "endpoint": ep,
+                            "accelerator": accelerator.value if accelerator else "A100",
+                            "high_mem": shape == Shape.HIGH_RAM,
+                        })
+                        if action.get("extra_external"):
+                            st["assignments"].append(action["extra_external"])
+                        st.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                        self._save_state(st)
+                        raise ReadTimeout("simulated read timeout")
+                    if kind == "ghost_502":
+                        ep = action["endpoint"]
+                        st.setdefault("assignments", []).append({
+                            "endpoint": ep,
+                            "accelerator": accelerator.value if accelerator else "A100",
+                            "high_mem": shape == Shape.HIGH_RAM,
+                        })
+                        st.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                        self._save_state(st)
+                        raise ColabRequestError("502", response=_Resp(502, text="Bad Gateway"), response_body="Bad Gateway")
+                    if kind == "ghost_cancel_sleep":
+                        ep = action["endpoint"]
+                        st.setdefault("assignments", []).append({
+                            "endpoint": ep,
+                            "accelerator": accelerator.value if accelerator else "A100",
+                            "high_mem": shape == Shape.HIGH_RAM,
+                        })
+                        st.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                        self._save_state(st)
+                        time.sleep(float(action.get("sleep", 5.0)))
+                        return PostAssignmentResponse(ep, accelerator.value if accelerator else "A100")
+                    if kind == "no_ghost_cancel_sleep":
+                        marker = action.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write("sleeping")
+                        time.sleep(float(action.get("sleep", 5.0)))
+                        raise ReadTimeout("slept")
+                    if kind == "http":
+                        status = int(action["status"])
+                        headers = action.get("headers") or {}
+                        body = action.get("body") or ""
+                        if status == 412:
+                            raise TooManyAssignmentsError(body or "TooManyAssignments")
+                        raise ColabRequestError(f"http {status}", response=_Resp(status, headers=headers, text=body), response_body=body)
+                    raise RuntimeError("unknown_mock_action")
+            """.utf8),
+            to: colabPkg.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+    }
+
+    @Test("13. Persistent colabAssignWorker reuses Client, maps 502/504/429/412/403/400 accurately, respawns on key change, and shuts down cleanly")
+    func persistentAssignWorkerAndStructuredErrorMapping() async throws {
+        // Direct mapCLIError verification: 502/504 -> .gatewayTimeout502_504 (distinct from .proxyOffline); 403 quota vs denylisted
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "502 Bad Gateway", exitCode: 1) == .gatewayTimeout502_504)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "HTTP 504 Gateway Timeout", exitCode: 1) == .gatewayTimeout502_504)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "ProxyError: cannot connect to proxy", exitCode: 1) == .proxyOffline)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 Forbidden: QUOTA_EXCEEDED", exitCode: 1) == .quotaExceeded403)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 Forbidden: account DENYLISTED", exitCode: 1) == .denylisted403)
+
+        let dir = try makeTempDir("assign-worker")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("mock-server.json")
+        let workerLogPath = dir.appendingPathComponent("worker-events.jsonl")
+        let execLogPath = dir.appendingPathComponent("colab-exec.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-w","refresh_token":"rt-w","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import sys
+            args = sys.argv[1:]
+            if "whoami" in args:
+                print("worker@example.com")
+                sys.exit(0)
+            if "exec" in args:
+                with open("\(execLogPath.path)", "a", encoding="utf-8") as fh:
+                    fh.write("exec\\n")
+                print("HIMALAYA_VRAM_MIB:81920")
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let proxyPortLock = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let proxyConfigProvider: @Sendable () -> ProxyConfig = {
+            let p = proxyPortLock.withLock { $0 }
+            if p == 0 {
+                return ProxyConfig(routingMode: .direct)
+            }
+            return ProxyConfig(routingMode: .externalProxy, portMode: .split, host: "127.0.0.1", httpPort: p, httpsPort: p)
+        }
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: proxyConfigProvider,
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let acct = try #require(try await coordinator.adoptActiveKeyringAccount())
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: proxyConfigProvider,
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // Seed queued actions: ok(L4) -> 502 -> 429(Retry-After:45) -> 412(activeAssignments:2) -> 403 QUOTA_EXCEEDED -> 403 DENYLISTED -> 400 -> ok(A100)
+        let seedState: [String: Any] = [
+            "queue": [
+                ["type": "ok", "endpoint": "m-s-l4-keepalive"],
+                ["type": "http", "status": 502, "body": "Bad Gateway"],
+                ["type": "http", "status": 429, "headers": ["Retry-After": "45"], "body": "RATE_LIMIT_EXCEEDED"],
+                ["type": "http", "status": 412, "body": "TooManyAssignments"],
+                ["type": "http", "status": 403, "body": "QUOTA_EXCEEDED"],
+                ["type": "http", "status": 403, "body": "DENYLISTED"],
+                ["type": "http", "status": 400, "body": "INVALID_ARGUMENT"],
+                ["type": "ok", "endpoint": "m-s-a100-respawn"]
+            ],
+            "assignments": [
+                ["endpoint": "m-s-existing-1", "accelerator": "T4"],
+                ["endpoint": "m-s-existing-l4-browser", "accelerator": "L4"]
+            ],
+            "ccu_count": 2
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: seedState),
+            to: serverStatePath,
+            permissions: 0o600
+        )
+
+        // 1. Non-80GB L4 allocation skips blocking nvidia-smi and persists via colab_cli.state.StateStore
+        let l4Res = try await runner.allocateSession(
+            request: ComputeAllocationRequest(
+                accountID: acct.id,
+                sessionName: "sniper-l4",
+                accelerator: .l4,
+                requestHighMem: false,
+                require80GB: false
+            )
+        )
+        #expect(l4Res.endpoint == "m-s-l4-keepalive")
+        #expect(l4Res.measuredVRAMGB == 24.0)
+        #expect(!FileManager.default.fileExists(atPath: execLogPath.path), "Non-80GB request must skip blocking nvidia-smi")
+
+        let stateURL = try await coordinator.accountStateFileURL(for: acct.id)
+        let stateObj = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        let persistedL4 = try #require(stateObj["sniper-l4"] as? [String: Any])
+        #expect((persistedL4["endpoint"] as? String) == "m-s-l4-keepalive")
+        #expect((persistedL4["accelerator"] as? String) == "L4")
+
+        // 2. Structured errors on the same persistent worker (502, 429 Retry-After, 412 activeAssignments, 403 quota/denylist, 400)
+        await #expect(throws: ComputeBackendError.gatewayTimeout502_504) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-502", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        await #expect(throws: ComputeBackendError.assignRateLimit429(retryAfterSeconds: 45)) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-429", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        await #expect(throws: ComputeBackendError.precondition412(activeAssignments: 2)) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-412", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        // Verify 412 did NOT hijack the same-accelerator external L4 browser session into colab-state.json
+        let stateAfter412 = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        #expect(stateAfter412["s-412"] == nil)
+        let srvAfter412 = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let srv412Endpoints = ((srvAfter412["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(srv412Endpoints.contains("m-s-existing-l4-browser"))
+        await #expect(throws: ComputeBackendError.quotaExceeded403) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-403q", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        await #expect(throws: ComputeBackendError.denylisted403) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-403d", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        await #expect(throws: ComputeBackendError.acceleratorRejected400) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-400", accelerator: .h100, requestHighMem: false, require80GB: false)
+            )
+        }
+
+        // Verify all 7 calls above reused the exact same worker PID and enforced COLAB_CLI_ASSIGN_RETRIES=0
+        let logText1 = String(decoding: try AtomicFileStore.readData(at: workerLogPath), as: UTF8.self)
+        let events1 = logText1.components(separatedBy: .newlines).compactMap { line -> [String: Any]? in
+            guard !line.isEmpty, let d = line.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        }
+        let initPIDs1 = Set(events1.filter { ($0["event"] as? String) == "client_init" }.compactMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(initPIDs1.count == 1)
+        let firstWorkerPID = try #require(initPIDs1.first)
+        let assignRetries = events1.filter { ($0["event"] as? String) == "assign" }.compactMap { $0["retries"] as? String }
+        #expect(assignRetries.count == 7)
+        #expect(assignRetries.allSatisfy { $0 == "0" })
+
+        // 3. Proxy config fingerprint change -> respawns new worker PID; require80GB=true triggers nvidia-smi
+        proxyPortLock.withLock { $0 = 18080 }
+        let a100Res = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-respawn", accelerator: .a100, requestHighMem: true, require80GB: true)
+        )
+        #expect(a100Res.endpoint == "m-s-a100-respawn")
+        #expect(a100Res.measuredVRAMGB == 80.0)
+        #expect(FileManager.default.fileExists(atPath: execLogPath.path))
+
+        let logText2 = String(decoding: try AtomicFileStore.readData(at: workerLogPath), as: UTF8.self)
+        let events2 = logText2.components(separatedBy: .newlines).compactMap { line -> [String: Any]? in
+            guard !line.isEmpty, let d = line.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        }
+        let initPIDs2 = Set(events2.filter { ($0["event"] as? String) == "client_init" }.compactMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(initPIDs2.count == 2)
+        let secondWorkerPID = try #require(initPIDs2.subtracting([firstWorkerPID]).first)
+        #expect(await waitUntilPIDDead(firstWorkerPID))
+
+        // 4. shutdownLocalSubprocessesOnly terminates persistent worker cleanly
+        await runner.shutdownLocalSubprocessesOnly()
+        #expect(await waitUntilPIDDead(secondWorkerPID))
+    }
+
+    @Test("14. Ghost-session reconciliation claims ReadTimeout/502 sessions into StateStore, unassigns on cancel, and skips blocking nvidia-smi for non-80GB")
+    func ghostSessionReconciliationAndSkipBlockingProbe() async throws {
+        let dir = try makeTempDir("ghost-reconcile")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("mock-server.json")
+        let workerLogPath = dir.appendingPathComponent("worker-events.jsonl")
+        let execLogPath = dir.appendingPathComponent("colab-exec.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-g","refresh_token":"rt-g","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let oauthOnProbeFlag = dir.appendingPathComponent("oauth-on-probe.flag")
+        let noGhostSleepMarker = dir.appendingPathComponent("no-ghost-sleep.flag")
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import os, sys
+            args = sys.argv[1:]
+            if "whoami" in args:
+                print("ghost@example.com")
+                sys.exit(0)
+            if "exec" in args:
+                if os.path.exists("\(oauthOnProbeFlag.path)"):
+                    sys.stderr.write("To authorize colab-cli, visit this URL in any browser:\\n")
+                    sys.stderr.flush()
+                    sys.exit(1)
+                with open("\(execLogPath.path)", "a", encoding="utf-8") as fh:
+                    fh.write("exec\\n")
+                print("HIMALAYA_VRAM_MIB:81920")
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let acct = try #require(try await coordinator.adoptActiveKeyringAccount())
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        let seedState: [String: Any] = [
+            "queue": [
+                ["type": "ghost_read_timeout", "endpoint": "m-s-ghost-rt", "extra_external": ["endpoint": "m-s-concurrent-browser-a100", "accelerator": "A100", "high_mem": false]],
+                ["type": "ghost_502", "endpoint": "m-s-ghost-502"],
+                ["type": "ghost_cancel_sleep", "endpoint": "m-s-ghost-cancel", "sleep": 5.0],
+                ["type": "no_ghost_cancel_sleep", "marker_path": noGhostSleepMarker.path, "sleep": 5.0],
+                ["type": "ok", "endpoint": "m-s-a100-oauth-orphan"]
+            ],
+            "assignments": [
+                ["endpoint": "m-s-external-browser-l4", "accelerator": "L4"]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: seedState),
+            to: serverStatePath,
+            permissions: 0o600
+        )
+
+        // 1. ReadTimeout after server assigned m-s-ghost-rt (non-80GB A100) -> claimed via reconcile, skips nvidia-smi, returns 40.0 GiB fallback
+        let rtClaim = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: acct.id, sessionName: "ghost-rt", accelerator: .a100, requestHighMem: false, require80GB: false)
+        )
+        #expect(rtClaim.endpoint == "m-s-ghost-rt")
+        #expect(rtClaim.measuredVRAMGB == 40.0)
+        #expect(!FileManager.default.fileExists(atPath: execLogPath.path))
+
+        // 2. 502 after server assigned m-s-ghost-502 -> claimed via reconcile & persisted to StateStore
+        let claim502 = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: acct.id, sessionName: "ghost-502", accelerator: .l4, requestHighMem: false, require80GB: false)
+        )
+        #expect(claim502.endpoint == "m-s-ghost-502")
+        let stateURL = try await coordinator.accountStateFileURL(for: acct.id)
+        let stateObj = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        #expect((stateObj["ghost-rt"] as? [String: Any])?["endpoint"] as? String == "m-s-ghost-rt")
+        #expect((stateObj["ghost-502"] as? [String: Any])?["endpoint"] as? String == "m-s-ghost-502")
+
+        // 3. Cancellation mid-assign after server created m-s-ghost-cancel -> unassigns ghost endpoint cleanly!
+        let cancelTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "ghost-cancel", accelerator: .t4, requestHighMem: false, require80GB: false)
+            )
+        }
+        let deadline = Date().addingTimeInterval(5.0)
+        var createdGhost = false
+        while Date() < deadline {
+            if let data = try? AtomicFileStore.readData(at: serverStatePath),
+               let srv = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let assignments = srv["assignments"] as? [[String: Any]],
+               assignments.contains(where: { ($0["endpoint"] as? String) == "m-s-ghost-cancel" })
+            {
+                createdGhost = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        #expect(createdGhost, "Server should have created m-s-ghost-cancel before Task cancellation")
+        cancelTask.cancel()
+        do {
+            _ = try await cancelTask.value
+            Issue.record("Expected ComputeBackendError.cancelled")
+        } catch let err as ComputeBackendError {
+            #expect(err == .cancelled)
+        }
+
+        let srvAfterCancel = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let remainingEndpoints = ((srvAfterCancel["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(!remainingEndpoints.contains("m-s-ghost-cancel"), "Cancelled ghost allocation MUST be unassigned on server")
+        #expect(remainingEndpoints.contains("m-s-ghost-rt"))
+        #expect(remainingEndpoints.contains("m-s-ghost-502"))
+        #expect(remainingEndpoints.contains("m-s-concurrent-browser-a100"))
+        #expect(remainingEndpoints.contains("m-s-external-browser-l4"))
+
+        // 4. Cancellation when NO ghost was created for this nbh MUST NOT unassign pre-existing same-accelerator external L4 session
+        let noGhostTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "no-ghost-cancel", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        _ = try await waitForFile(noGhostSleepMarker)
+        noGhostTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await noGhostTask.value
+        }
+        let srvAfterNoGhost = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let endpointsAfterNoGhost = ((srvAfterNoGhost["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(endpointsAfterNoGhost.contains("m-s-external-browser-l4"), "External same-accelerator session must never be unassigned when nbh created nothing")
+
+        // 5. Strict 80GB nvidia-smi probe triggering oauthPromptDetected MUST unassign the freshly allocated endpoint (zero orphan billing)
+        try AtomicFileStore.writeAtomically(Data("1".utf8), to: oauthOnProbeFlag, permissions: 0o600)
+        await #expect(throws: ComputeBackendError.oauthAuthorizationRequired) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "strict-80-oauth", accelerator: .a100, requestHighMem: true, require80GB: true)
+            )
+        }
+        let srvAfterOAuthProbe = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let endpointsAfterOAuth = ((srvAfterOAuthProbe["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(!endpointsAfterOAuth.contains("m-s-a100-oauth-orphan"), "Strict 80GB probe failure must unassign newly allocated instance")
+    }
+
+    @Test("15. bootstrapWorkload maxRunMinutesOverride, HIMALAYA_VRAM_MIB remote tune & progress backfill, inspectToolchain cache TTL, and SystemActivityAssertionManager")
+    @MainActor
+    func bootstrapOverrideVRAMBackfillToolchainCacheAndSystemActivity() async throws {
+        // Part A: SystemActivityAssertionManager mode mapping, deinit cleanup, and zero token leaks
+        final class FakeToken: NSObject, @unchecked Sendable {}
+        let eventsLock = OSAllocatedUnfairLock<[(action: String, options: ProcessInfo.ActivityOptions, reason: String, id: ObjectIdentifier)]>(initialState: [])
+        let activeIDsLock = OSAllocatedUnfairLock<Set<ObjectIdentifier>>(initialState: [])
+
+        do {
+            let mgr = SystemActivityAssertionManager(
+                beginActivity: { options, reason in
+                    let tok = FakeToken()
+                    let oid = ObjectIdentifier(tok)
+                    activeIDsLock.withLock { _ = $0.insert(oid) }
+                    eventsLock.withLock { $0.append(("begin", options, reason, oid)) }
+                    return tok
+                },
+                endActivity: { tok in
+                    let oid = ObjectIdentifier(tok)
+                    activeIDsLock.withLock { _ = $0.remove(oid) }
+                    eventsLock.withLock { $0.append(("end", [], "", oid)) }
+                }
+            )
+            mgr.updateActivity(mode: .preventAppNap, reason: "Armed window")
+            #expect(mgr.currentMode == .preventAppNap)
+            #expect(mgr.hasActiveToken == true)
+            #expect(activeIDsLock.withLock { $0.count } == 1)
+
+            mgr.updateActivity(mode: .preventAppNapAndIdleSleep, reason: "Probing window")
+            #expect(mgr.currentMode == .preventAppNapAndIdleSleep)
+            #expect(activeIDsLock.withLock { $0.count } == 1)
+
+            // Duplicate update is a no-op
+            mgr.updateActivity(mode: .preventAppNapAndIdleSleep, reason: "Probing window")
+            #expect(eventsLock.withLock { $0.count } == 3) // begin, end, begin
+
+            mgr.updateActivity(mode: .none, reason: "Stopped")
+            #expect(mgr.currentMode == .none)
+            #expect(mgr.hasActiveToken == false)
+            #expect(activeIDsLock.withLock { $0.isEmpty })
+
+            // Re-arm then drop out of scope -> deinit releases token
+            mgr.updateActivity(mode: .preventAppNapAndIdleSleep, reason: "Deinit test")
+            #expect(activeIDsLock.withLock { $0.count } == 1)
+        }
+        #expect(activeIDsLock.withLock { $0.isEmpty }, "SystemActivityAssertionManager deinit MUST release active token")
+        let recorded = eventsLock.withLock { $0 }
+        let begins = recorded.filter { $0.action == "begin" }
+        #expect(begins.count == 3)
+        #expect(begins[0].options == .userInitiated)
+        #expect(begins[1].options == [.userInitiated, .idleSystemSleepDisabled])
+
+        // Real ProcessInfo smoke check (starts/ends cleanly without touching host daemons)
+        let realMgr = SystemActivityAssertionManager()
+        realMgr.updateActivity(mode: .preventAppNap, reason: "HimalayaTest")
+        realMgr.updateActivity(mode: .preventAppNapAndIdleSleep, reason: "HimalayaTestIdle")
+        realMgr.updateActivity(mode: .none, reason: "Done")
+        #expect(realMgr.currentMode == .none)
+
+        // Part B: maxRunMinutesOverride + remote HIMALAYA_VRAM_MIB script tuning + progress backfill + inspectToolchain cache TTL
+        let dir = try makeTempDir("bootstrap-cache")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let capturedScriptFile = dir.appendingPathComponent("captured-bootstrap.py")
+        let versionLogFile = dir.appendingPathComponent("version-calls.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("PRIV".utf8), to: sshDir.appendingPathComponent("id_ed25519"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("ssh-ed25519 AAAA".utf8), to: sshDir.appendingPathComponent("id_ed25519.pub"), permissions: 0o600)
+
+        let tokenA = #"{"token":"acc-b","refresh_token":"rt-b","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import sys
+            args = sys.argv[1:]
+            if "version" in args or "--version" in args:
+                with open("\(versionLogFile.path)", "a", encoding="utf-8") as fh:
+                    fh.write("version\\n")
+                print("colab 0.8.0")
+                sys.exit(0)
+            if "whoami" in args:
+                print("boot@example.com")
+                sys.exit(0)
+            if "exec" in args:
+                src = sys.stdin.read()
+                with open("\(capturedScriptFile.path)", "w", encoding="utf-8") as fh:
+                    fh.write(src)
+                print("HIMALAYA_VRAM_MIB:40960")
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"installingWatchdog","fraction":0.2}')
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"healthChecking","fraction":1.0}')
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureComputeDirectories()
+        // Seed persisted maxRunMinutes=120 so we verify maxRunMinutesOverride=1440 wins
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"guardsConfig":{"maxRunMinutes":120,"balanceFloorCU":5.0,"defaultIdleMinutes":30,"defaultCloudflareMinutes":30}}"#.utf8),
+            to: paths.computeHistoryFileURL,
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv },
+            customColabPath: fakeColab.path,
+            toolchainCacheTTL: .seconds(600)
+        )
+        let acct = try #require(try await service.adoptActiveKeyringAccount())
+
+        // 1. inspectToolchain caches healthy result for 10m TTL and honors forceRefresh
+        let r1 = try await service.inspectToolchain(requiresPySocks: false)
+        let r2 = try await service.inspectToolchain(requiresPySocks: false)
+        #expect(r1 == r2)
+        #expect(r1.colabVersion == "colab 0.8.0")
+        let vCountBeforeForce = String(decoding: try AtomicFileStore.readData(at: versionLogFile), as: UTF8.self)
+            .components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        #expect(vCountBeforeForce == 1, "Healthy cached toolchainReport must be reused without re-probing colab --version")
+
+        _ = try await service.inspectToolchain(requiresPySocks: false, forceRefresh: true)
+        let vCountAfterForce = String(decoding: try AtomicFileStore.readData(at: versionLogFile), as: UTF8.self)
+            .components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        #expect(vCountAfterForce == 2, "forceRefresh=true must bypass cached toolchainReport")
+
+        // 2. Short TTL expiration re-probes automatically
+        let shortTTLService = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv },
+            customColabPath: fakeColab.path,
+            toolchainCacheTTL: .milliseconds(50)
+        )
+        _ = try await shortTTLService.inspectToolchain(requiresPySocks: false)
+        try await Task.sleep(for: .milliseconds(80))
+        _ = try await shortTTLService.inspectToolchain(requiresPySocks: false)
+        let vCountAfterExpiry = String(decoding: try AtomicFileStore.readData(at: versionLogFile), as: UTF8.self)
+            .components(separatedBy: .newlines).filter { !$0.isEmpty }.count
+        #expect(vCountAfterExpiry == 4)
+
+        // 3. bootstrapWorkload with maxRunMinutesOverride (clamped <= 1440) + HIMALAYA_VRAM_MIB backfill via onProgress
+        let observedVRAM = OSAllocatedUnfairLock<[Double]>(initialState: [])
+        var draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        draft.accelerator = .a100
+        draft.require80GB = false
+        try await service.bootstrapWorkload(
+            accountID: acct.id,
+            sessionName: "sess-vram-backfill",
+            config: draft,
+            maxRunMinutesOverride: 9_999
+        ) { progress in
+            if let vram = progress.measuredVRAMGB {
+                observedVRAM.withLock { $0.append(vram) }
+            }
+        }
+        #expect(observedVRAM.withLock { $0 } == [40.0])
+        let script = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
+        #expect(script.contains("MAX_RUN_SECONDS = 86400"), "maxRunMinutesOverride must override persisted 120m and clamp at 1440m (86400s)")
+        #expect(script.contains("_probe_remote_vram_and_tune()"))
+        #expect(script.contains("HIMALAYA_VRAM_MIB:"))
+
+        // 4. Execute extracted _probe_remote_vram_and_tune() in Python across 16GB / 24GB / 40GB to verify dynamic context & budget calculation
+        let probeEval = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, io, subprocess, sys
+                src = open(sys.argv[1], "r", encoding="utf-8").read()
+                tree = ast.parse(src)
+                compile(tree, "<remote>", "exec")
+                ns = {"subprocess": subprocess, "sys": sys, "threading": __import__("threading"), "_EMIT_LOCK": __import__("threading").Lock(), "CONTEXT_WINDOW": 65536, "VRAM_BUDGET_GB": 34.92, "SYSTEM_OVERHEAD_GB": 1.2}
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name == "_probe_remote_vram_and_tune":
+                        mod = ast.Module(body=[node], type_ignores=[])
+                        exec(compile(mod, "<fn>", "exec"), ns, ns)
+                        break
+                results = []
+                for mib in ("15360", "24576", "40960"):
+                    subprocess.check_output = lambda *a, _m=mib, **kw: _m + "\\n"
+                    buf = io.StringIO()
+                    old_out = sys.stdout
+                    sys.stdout = buf
+                    try:
+                        ns["_probe_remote_vram_and_tune"]()
+                    finally:
+                        sys.stdout = old_out
+                    results.append((buf.getvalue().strip(), ns["CONTEXT_WINDOW"], round(ns["VRAM_BUDGET_GB"], 2)))
+                assert results == [
+                    ("HIMALAYA_VRAM_MIB:15360", 16384, 11.07),
+                    ("HIMALAYA_VRAM_MIB:24576", 32768, 17.82),
+                    ("HIMALAYA_VRAM_MIB:40960", 65536, 29.52),
+                ], f"Unexpected tune results: {results}"
+                """,
+                capturedScriptFile.path
+            ],
+            environment: nil,
+            timeout: .seconds(5)
+        )
+        #expect(probeEval.exitCode == 0, "Remote VRAM probe evaluation failed: \(probeEval.stderr)")
+    }
+
+    // MARK: - 28. Dual-Channel SSH Tunnel 4KB Diagnostics + Session-Lifetime Cloudflare Contract
+
+    @Test("28. openLocalTunnel timeout/exit 4KB diagnostics, structured startup logs, proxy refusal classification, and session-lifetime Cloudflare mode")
+    func tunnelDiagnosticsAndSessionLifetimeCloudflareContract() async throws {
+        #expect(ColabCLIRunner.defaultTunnelStartupGracePeriod == .seconds(25))
+
+        let dir = try makeTempDir("dual-channel-diagnostics")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let sshModeFile = dir.appendingPathComponent("ssh-mode.txt")
+        let cfModeFile = dir.appendingPathComponent("cf-mode.txt")
+        let capturedCFScript = dir.appendingPathComponent("cf-captured.py")
+        let syntheticUserHome = "/" + "Users" + "/secretuser"
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let padA = String(repeating: "A", count: 160)
+        let padB = String(repeating: "B", count: 160)
+        let padC = String(repeating: "C", count: 180)
+        let padD = String(repeating: "D", count: 180)
+        let padE = String(repeating: "E", count: 260)
+        let padF = String(repeating: "F", count: 240)
+        let fakeSSH = dir.appendingPathComponent("fake-ssh-diag")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            trap 'exit 0' TERM
+            mode=$(cat "\(sshModeFile.path)")
+            if [ "$mode" = "timeout_rich" ]; then
+                printf '\\033[31mdebug1: Executing proxy command: exec /usr/bin/python3 /tmp/proxy_guard.py ssh --proxy-mode -s sess-diag\\033[0m\\n' >&2
+                printf 'debug1: ws_proxy.py resolved RuntimeProxyInfo proxy_url=https://colab.example/tun/m/ws-proxy\\n' >&2
+                printf 'debug1: Identity file \(syntheticUserHome)/.ssh/id_ed25519 type 3 (peer 198.51.100.77 -> 127.0.0.1:8000)\\n' >&2
+                printf 'debug1: auth header Authorization: Bearer ya29.OAuthSecretToken999999999 and HF_TOKEN=hf_SecretToken1234567890\\n' >&2
+                printf 'debug1: padding line \(padA)\\n' >&2
+                printf 'debug1: padding line \(padB)\\n' >&2
+                printf 'ssh_exchange_identification: waiting for remote colab sshd handshake banner on loopback\\n' >&2
+                sleep 30
+                exit 0
+            fi
+            if [ "$mode" = "timeout_direct_conn_refused" ]; then
+                printf 'debug1: remote sshd port forward probe: Connection refused on remote target\\n' >&2
+                printf 'debug1: padding line \(padE)\\n' >&2
+                sleep 30
+                exit 0
+            fi
+            if [ "$mode" = "timeout_proxy_refused" ]; then
+                printf 'urllib3.exceptions.ProxyError: Unable to connect to proxy 127.0.0.1:7890: Connection refused\\n' >&2
+                sleep 30
+                exit 0
+            fi
+            if [ "$mode" = "exit_255_rich" ]; then
+                printf '\\033[1;33mOpenSSH_9.8p1 debug trace from \(syntheticUserHome)/.ssh/config\\033[0m\\n' >&2
+                printf 'Connecting via upstream 203.0.113.88 with --token eyJhIjoiU2VjcmV0VG9rZW5QYXlsb2FkMTIzNDU2In0=\\n' >&2
+                printf 'detail padding \(padC)\\n' >&2
+                printf 'detail padding \(padD)\\n' >&2
+                printf 'Permission denied (publickey). Root cause: remote sshd rejected host key.\\n' >&2
+                exit 255
+            fi
+            if [ "$mode" = "exit_255_false_404_trap" ]; then
+                printf 'debug1: Executing proxy command: proxy_guard.py ssh --proxy-mode -s my-session-4048\\n' >&2
+                printf 'debug1: Local forwarding on 127.0.0.1:18404 (keysize RSA 4048, pid 40412)\\n' >&2
+                printf 'Warning: Identity file \(syntheticUserHome)/.ssh/id_ed25519 not found\\n' >&2
+                printf 'detail padding \(padF)\\n' >&2
+                printf 'Permission denied (publickey). Too many authentication failures.\\n' >&2
+                exit 255
+            fi
+            if [ "$mode" = "exit_real_404" ]; then
+                printf "Error: Session 'sess-diag' not found (HTTP 404)\\n" >&2
+                exit 255
+            fi
+            exit 1
+            """,
+            at: fakeSSH
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import ast, os, sys, tempfile
+            args = sys.argv[1:]
+            if "exec" in args:
+                script = sys.stdin.read()
+                tree = ast.parse(script)
+                compile(tree, "<cf-remote>", "exec")
+                with open("\(capturedCFScript.path)", "w", encoding="utf-8") as fh:
+                    fh.write(script)
+                mode = open("\(cfModeFile.path)", "r", encoding="utf-8").read().strip()
+                if mode == "ok_quick":
+                    print("HIMALAYA_CF_URL:https://steady-peak-88.trycloudflare.com")
+                    sys.exit(0)
+                if mode == "fail_cloudflared":
+                    # Execute the real `_emit_cloudflared_failure` helper from the generated remote script
+                    # against a realistic `/tmp/himalaya-cloudflared.log` containing secrets & >300 chars.
+                    fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_emit_cloudflared_failure")
+                    with tempfile.NamedTemporaryFile("w", delete=False, encoding="utf-8") as lf:
+                        fake_log_path = lf.name
+                        lf.write(
+                            "2026-12-09T01:00:00Z ERR Failed to initialize quick/named tunnel from \(syntheticUserHome)/cf\\n"
+                            "2026-12-09T01:00:01Z ERR edge dial 198.51.100.55 failed CF_TUNNEL_TOKEN=eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9\\n"
+                            "2026-12-09T01:00:02Z ERR cmd arg --token eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9 TUNNEL_TOKEN=raw_secret_cf_999\\n"
+                            + ("2026-12-09T01:00:03Z WRN retry detail " + ("X" * 140) + "\\n") * 2
+                            + "2026-12-09T01:00:04Z ERR cloudflared failed: unable to establish QUIC edge connection\\n"
+                        )
+                    try:
+                        ns = {"os": os, "sys": sys, "LOG_FILE": fake_log_path}
+                        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<cf-err>", "exec"), ns, ns)
+                        ns["_emit_cloudflared_failure"]("cloudflared exited with code 1", "eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9")
+                    finally:
+                        try:
+                            os.remove(fake_log_path)
+                        except OSError:
+                            pass
+                    sys.exit(1)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let secretStore = ComputeSecretStore(paths: paths)
+        let logCenter = AppLogCenter(capacity: 500)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let proxyConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            portMode: .mixed,
+            host: "203.0.113.45",
+            mixedPort: 7890
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { proxyConfig },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: logCenter
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { proxyConfig },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .milliseconds(600),
+            logCenter: logCenter
+        )
+
+        // 1. Timeout with rich multi-line stderr (>240 chars) + benign ProxyCommand mentions -> .tunnelStartupTimedOut (NOT .proxyOffline!)
+        let port1 = try reserveFreeLoopbackPort()
+        try Data("timeout_rich".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-timeout",
+                localPort: port1,
+                remotePort: 8000
+            )
+            Issue.record("Expected .tunnelStartupTimedOut on non-proxy startup timeout")
+        } catch let err as ComputeBackendError {
+            guard case .tunnelStartupTimedOut(let seconds, let detail) = err else {
+                Issue.record("Expected .tunnelStartupTimedOut, got \(err)")
+                return
+            }
+            #expect(seconds == 1)
+            let text = try #require(detail)
+            #expect(text.count > 240, "Expected >240 chars diagnostic tail preserved, got \(text.count)")
+            #expect(text.count <= ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+            #expect(text.contains("\n"), "Multi-line stderr formatting must be preserved")
+            #expect(text.contains("waiting for remote colab sshd handshake banner"))
+            #expect(text.contains("127.0.0.1:8000"), "Loopback address must remain readable for diagnostics")
+            #expect(!text.contains("\u{001B}"), "ANSI escapes must be stripped")
+            #expect(!text.contains("ya29.OAuthSecretToken999999999"))
+            #expect(!text.contains("hf_SecretToken1234567890"))
+            #expect(!text.contains(syntheticUserHome))
+            #expect(!text.contains("198.51.100.77"))
+            #expect(text.contains("[REDACTED_IP]"))
+        }
+
+        // Verify structured startup diagnostics logged to ComputeTunnel with sanitized proxy host
+        let tunnelLogs = logCenter.snapshot().entries.filter { $0.source == "ComputeTunnel" }
+        #expect(tunnelLogs.contains {
+            $0.message.contains("routing=externalProxy")
+                && $0.message.contains("proxy=[REDACTED_IP]:7890")
+                && $0.message.contains("127.0.0.1:\(port1) -> remote:8000")
+                && $0.message.contains("endpoint=m-s-diag-timeout")
+                && $0.message.contains("grace=0.60s")
+        })
+        let combinedTunnelLogs = tunnelLogs.map(\.message).joined(separator: "\n")
+        #expect(!combinedTunnelLogs.contains("203.0.113.45"))
+        #expect(!combinedTunnelLogs.contains("ya29.OAuthSecretToken999999999"))
+        #expect(!combinedTunnelLogs.contains("hf_SecretToken1234567890"))
+        #expect(!combinedTunnelLogs.contains(syntheticUserHome))
+
+        // 2. Timeout with genuine local proxy refusal -> .proxyOffline
+        let port2 = try reserveFreeLoopbackPort()
+        try Data("timeout_proxy_refused".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-proxy",
+                localPort: port2,
+                remotePort: 8000
+            )
+            Issue.record("Expected .proxyOffline on genuine local proxy refusal")
+        } catch let err as ComputeBackendError {
+            #expect(err == .proxyOffline)
+        }
+
+        // 2b. Direct-mode timeout containing "Connection refused" must throw .tunnelStartupTimedOut (NEVER .proxyOffline!)
+        let directRunner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .milliseconds(500),
+            logCenter: logCenter
+        )
+        let port2b = try reserveFreeLoopbackPort()
+        try Data("timeout_direct_conn_refused".utf8).write(to: sshModeFile)
+        do {
+            _ = try await directRunner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-direct-refused",
+                localPort: port2b,
+                remotePort: 8000
+            )
+            Issue.record("Expected .tunnelStartupTimedOut in .direct mode even when stderr contains Connection refused")
+        } catch let err as ComputeBackendError {
+            guard case .tunnelStartupTimedOut(let seconds, let detail) = err else {
+                Issue.record("Expected .tunnelStartupTimedOut in .direct mode, got \(err)")
+                return
+            }
+            #expect(seconds == 1)
+            let text = try #require(detail)
+            #expect(text.count > 240)
+            #expect(text.contains("Connection refused on remote target"))
+        }
+
+        // 3. Non-zero SSH exit (code 255) -> .sshTunnelFailed(exitCode: 255, detail:) with >240 chars & redaction
+        let port3 = try reserveFreeLoopbackPort()
+        try Data("exit_255_rich".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-exit255",
+                localPort: port3,
+                remotePort: 8000
+            )
+            Issue.record("Expected .sshTunnelFailed on exit 255")
+        } catch let err as ComputeBackendError {
+            guard case .sshTunnelFailed(let exitCode, let detail) = err else {
+                Issue.record("Expected .sshTunnelFailed(exitCode: 255, ...), got \(err)")
+                return
+            }
+            #expect(exitCode == 255)
+            let text = try #require(detail)
+            #expect(text.count > 240)
+            #expect(text.count <= ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+            #expect(text.contains("Permission denied (publickey)"))
+            #expect(!text.contains("\u{001B}"))
+            #expect(!text.contains(syntheticUserHome))
+            #expect(!text.contains("203.0.113.88"))
+            #expect(!text.contains("eyJhIjoiU2VjcmV0VG9rZW5QYXlsb2FkMTIzNDU2In0="))
+        }
+
+        // 3b. SSH exit 255 with "Identity file ... not found", port 18404, RSA 4048, and "Too many authentication failures"
+        // MUST map to .sshTunnelFailed(exitCode: 255, detail:) — NEVER .sessionLost404 or .sshConcurrencyLimit429!
+        let port3b = try reserveFreeLoopbackPort()
+        try Data("exit_255_false_404_trap".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-false404",
+                localPort: port3b,
+                remotePort: 8000
+            )
+            Issue.record("Expected .sshTunnelFailed on local identity-not-found / port-18404 exit 255")
+        } catch let err as ComputeBackendError {
+            guard case .sshTunnelFailed(let exitCode, let detail) = err else {
+                Issue.record("Expected .sshTunnelFailed (NEVER .sessionLost404/.sshConcurrencyLimit429), got \(err)")
+                return
+            }
+            #expect(exitCode == 255)
+            let text = try #require(detail)
+            #expect(text.count > 240)
+            #expect(text.contains("127.0.0.1:18404"))
+            #expect(!text.contains(syntheticUserHome))
+        }
+
+        // 3c. Genuine remote HTTP 404 / session not found STILL maps to .sessionLost404
+        let port3c = try reserveFreeLoopbackPort()
+        try Data("exit_real_404".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                endpoint: "m-s-diag-real404",
+                localPort: port3c,
+                remotePort: 8000
+            )
+            Issue.record("Expected .sessionLost404 on genuine HTTP 404")
+        } catch let err as ComputeBackendError {
+            #expect(err == .sessionLost404)
+        }
+
+        // 4. Cloudflare session-lifetime mode (exposureMinutes: 0) works independently with NO local SSH tunnel open
+        try Data("ok_quick".utf8).write(to: cfModeFile)
+        let sessionLifetimeHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "sess-diag",
+            remotePort: 8000,
+            exposureMinutes: 0
+        )
+        #expect(sessionLifetimeHandle.publicURL.absoluteString == "https://steady-peak-88.trycloudflare.com")
+        #expect(sessionLifetimeHandle.expiresAt == nil)
+        #expect(sessionLifetimeHandle.isSessionLifetime == true)
+        let lifetimeScript = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
+        #expect(!lifetimeScript.contains("EXPOSURE_SECONDS"))
+        #expect(!lifetimeScript.contains("timer_code"))
+
+        // 4b. Timed Cloudflare mode (exposureMinutes: 30) still spawns expiry timer and returns non-nil expiresAt
+        let timedHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "sess-diag",
+            remotePort: 8000,
+            exposureMinutes: 30
+        )
+        #expect(timedHandle.expiresAt != nil)
+        #expect(timedHandle.isSessionLifetime == false)
+        let timedScript = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
+        #expect(timedScript.contains("EXPOSURE_SECONDS = 1800"))
+        #expect(timedScript.contains("timer_code"))
+
+        // 4c. Positive upper clamp (exposureMinutes: 2000 -> 1440m = 86400s) and negative -> session lifetime (0)
+        let clampedMaxHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "sess-diag",
+            remotePort: 8000,
+            exposureMinutes: 2_000
+        )
+        #expect(clampedMaxHandle.expiresAt != nil)
+        let clampedMaxScript = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
+        #expect(clampedMaxScript.contains("EXPOSURE_SECONDS = 86400"))
+
+        // 5. Cloudflare failure throws .cloudflareTunnelFailed(detail:) with sanitized log tail & ZERO token leakage
+        let cfSecret = "eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9"
+        try await secretStore.setToken(cfSecret, for: .cloudflareTunnelToken)
+        try Data("fail_cloudflared".utf8).write(to: cfModeFile)
+        do {
+            _ = try await runner.openCloudflareExposure(
+                accountID: "acct-A",
+                sessionName: "sess-diag",
+                remotePort: 8000,
+                exposureMinutes: 0
+            )
+            Issue.record("Expected .cloudflareTunnelFailed on cloudflared failure")
+        } catch let err as ComputeBackendError {
+            guard case .cloudflareTunnelFailed(let detail) = err else {
+                Issue.record("Expected .cloudflareTunnelFailed, got \(err)")
+                return
+            }
+            let text = try #require(detail)
+            #expect(text.count > 240)
+            #expect(text.count <= ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+            #expect(text.contains("unable to establish QUIC edge connection"))
+            #expect(!text.contains(cfSecret))
+            #expect(!text.contains(Data(cfSecret.utf8).base64EncodedString()))
+            #expect(!text.contains("raw_secret_cf_999"))
+            #expect(!text.contains(syntheticUserHome))
+            #expect(!text.contains("198.51.100.55"))
+        }
+
+        let allLogsAfterCF = logCenter.snapshot().entries.map(\.message).joined(separator: "\n")
+        #expect(!allLogsAfterCF.contains(cfSecret))
+        #expect(!allLogsAfterCF.contains("raw_secret_cf_999"))
+        #expect(!allLogsAfterCF.contains(syntheticUserHome))
+    }
+
+    // MARK: - 29. In-Place Model Hot-Swap: Watchdog Preservation, Download Heartbeat, Tiered Disk Reclamation & oldServerStopped
+
+    @Test("29. In-place model hot-swap compiles cleanly, preserves watchdog deadline & ready marker without touching cloudflared, refreshes heartbeat during download, performs tiered disk reclamation, and surfaces monotonic oldServerStopped")
+    func inPlaceModelHotSwapInfraContracts() async throws {
+        let dir = try makeTempDir("model-hot-swap")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+
+        // 1. Verify generated hot-swap scripts (.llm & .comfyui, preserveWatchdogDeadline true/false) pass real `python3 -m py_compile`
+        //    and NEVER reference cloudflared or sshd.
+        var llmConfig = ComputeDraftConfig.defaultConfig(for: .llm)
+        llmConfig.accelerator = .a100
+        llmConfig.require80GB = true
+        llmConfig.modelID = "qwen2.5-32b-instruct"
+        llmConfig.quantization = .q4_K_M
+        llmConfig.mountDrive = false
+        llmConfig.localPort = 8000
+        llmConfig.idleShutdownMinutes = 30
+
+        var comfyConfig = ComputeDraftConfig.defaultConfig(for: .comfyui)
+        comfyConfig.accelerator = .l4
+        comfyConfig.modelID = "flux-schnell"
+        comfyConfig.mountDrive = true
+        comfyConfig.localPort = 8188
+        comfyConfig.idleShutdownMinutes = 30
+
+        let llmSwapScript = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: llmConfig,
+            maxRunMinutes: 120,
+            measuredVRAMGB: 80.0,
+            preserveWatchdogDeadline: true
+        )
+        let comfySwapScript = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: comfyConfig,
+            maxRunMinutes: 120,
+            measuredVRAMGB: 24.0,
+            preserveWatchdogDeadline: true
+        )
+        let llmColdScript = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: llmConfig,
+            maxRunMinutes: 120,
+            measuredVRAMGB: 80.0,
+            preserveWatchdogDeadline: false
+        )
+
+        #expect(llmSwapScript.contains("PRESERVE_WATCHDOG_DEADLINE = True"))
+        #expect(comfySwapScript.contains("PRESERVE_WATCHDOG_DEADLINE = True"))
+        #expect(llmColdScript.contains("PRESERVE_WATCHDOG_DEADLINE = False"))
+        for script in [llmSwapScript, comfySwapScript, llmColdScript] {
+            #expect(!script.contains("himalaya-cloudflared"))
+            #expect(!script.contains("cloudflared"))
+            #expect(!script.contains("sshd"))
+            #expect(script.contains("_reclaim_disk_space_if_needed"))
+            #expect(script.contains("DISK_SAFETY_MARGIN_BYTES = 4 * 1024 * 1024 * 1024"))
+        }
+
+        let llmSwapFile = dir.appendingPathComponent("llm_swap.py")
+        let comfySwapFile = dir.appendingPathComponent("comfy_swap.py")
+        let llmColdFile = dir.appendingPathComponent("llm_cold.py")
+        try AtomicFileStore.writeAtomically(Data(llmSwapScript.utf8), to: llmSwapFile, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data(comfySwapScript.utf8), to: comfySwapFile, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data(llmColdScript.utf8), to: llmColdFile, permissions: 0o600)
+
+        let compileCheck = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-m", "py_compile", llmSwapFile.path, comfySwapFile.path, llmColdFile.path],
+            timeout: .seconds(15)
+        )
+        #expect(compileCheck.exitCode == 0, "py_compile failed: \(compileCheck.stderr)")
+
+        // 2. Direct parser contract for `old_server_stopped`
+        let parsedNotStopped = try #require(
+            ColabCLIRunner.parseWorkloadProgress(
+                from: #"HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.35,"downloaded_gb":4.5,"total_gb":19.0}"#
+            )
+        )
+        #expect(parsedNotStopped.stage == .pullingModel)
+        #expect(parsedNotStopped.oldServerStopped == false)
+
+        let parsedStopped = try #require(
+            ColabCLIRunner.parseWorkloadProgress(
+                from: #"HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.24,"old_server_stopped":true}"#
+            )
+        )
+        #expect(parsedStopped.stage == .pullingModel)
+        #expect(parsedStopped.fractionCompleted == 0.24)
+        #expect(parsedStopped.oldServerStopped == true)
+
+        let parsedExplicitFalse = try #require(
+            ColabCLIRunner.parseWorkloadProgress(
+                from: #"HIMALAYA_WORKLOAD_PROGRESS:{"stage":"installingWatchdog","fraction":0.2,"old_server_stopped":false}"#
+            )
+        )
+        #expect(parsedExplicitFalse.oldServerStopped == false)
+
+        // 3. Real Python sandbox exercising extracted hot-swap functions in isolated temp directory:
+        //    - Watchdog preservation (alive watchdog kept running + dead watchdog restarted with preserved deadline + cold start resets)
+        //    - Tiered disk reclamation (sufficient space -> keep all; Tier 1 -> delete oldest inactive skipping active/symlink/target .part;
+        //      Tier 2 -> emit old_server_stopped=true, remove ready marker, stop real server PID, delete active file, preserve symlink)
+        //    - ComfyUI download loop periodic heartbeat refresh + tiered disk reclamation
+        let sandboxDir = dir.appendingPathComponent("sandbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+
+        let pySandbox = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, http.server, io, json, os, re, shutil, signal, socketserver, subprocess, sys, textwrap, threading, time, urllib, urllib.error, urllib.parse, urllib.request
+
+                llm_swap_path, comfy_swap_path, llm_cold_path, work_dir = sys.argv[1:5]
+
+                def load_ns(script_path, tmp_root, preserve_flag=None):
+                    tree = ast.parse(open(script_path, "r", encoding="utf-8").read())
+                    buf = io.StringIO()
+                    class _FakeStdout:
+                        def write(self, s):
+                            buf.write(s)
+                        def flush(self):
+                            pass
+                    fake_sys = type("FakeSys", (), {
+                        "stdout": _FakeStdout(),
+                        "stderr": sys.stderr,
+                        "executable": sys.executable,
+                        "exit": sys.exit,
+                    })()
+                    ns = {
+                        "concurrent": __import__("concurrent.futures"),
+                        "json": json,
+                        "os": os,
+                        "re": re,
+                        "shutil": shutil,
+                        "signal": signal,
+                        "subprocess": subprocess,
+                        "sys": fake_sys,
+                        "textwrap": textwrap,
+                        "threading": threading,
+                        "time": time,
+                        "urllib": urllib,
+                        "WATCHDOG_PID_FILE": os.path.join(tmp_root, "himalaya-watchdog.pid"),
+                        "WATCHDOG_CFG_FILE": os.path.join(tmp_root, "himalaya-watchdog.json"),
+                        "WATCHDOG_DEADLINE_FILE": os.path.join(tmp_root, "himalaya-watchdog.deadline"),
+                        "WATCHDOG_SCRIPT_FILE": os.path.join(tmp_root, "himalaya-watchdog.py"),
+                        "WATCHDOG_LOG_FILE": os.path.join(tmp_root, "himalaya-watchdog.log"),
+                        "HEARTBEAT_FILE": os.path.join(tmp_root, "himalaya-heartbeat"),
+                        "WORKLOAD_READY_FILE": os.path.join(tmp_root, "himalaya-workload.ready"),
+                        "WORKLOAD_PID_FILE": os.path.join(tmp_root, "himalaya-workload.pid"),
+                        "WORKLOAD_LOG_FILE": os.path.join(tmp_root, "himalaya-workload.log"),
+                        "IDLE_TIMEOUT_S": 1800,
+                        "MAX_RUN_SECONDS": 7200,
+                        "PRESERVE_WATCHDOG_DEADLINE": True if preserve_flag is None else preserve_flag,
+                        "DISK_SAFETY_MARGIN_BYTES": 4 * 1024 * 1024 * 1024,
+                        "DOWNLOAD_PROGRESS_POLL_S": 0.04,
+                        "DOWNLOAD_HEARTBEAT_INTERVAL_S": 0.08,
+                        "_EMIT_LOCK": threading.Lock(),
+                        "_OLD_SERVER_STOPPED": False,
+                    }
+                    wanted = {
+                        "_emit",
+                        "_touch_heartbeat",
+                        "_remove_workload_ready_file",
+                        "_read_pid_file",
+                        "_is_pid_alive",
+                        "_read_existing_watchdog_deadline",
+                        "_stop_pid_file",
+                        "_open_file_paths_for_pid",
+                        "_reclaim_disk_space_if_needed",
+                        "_discover_runtime_addr",
+                        "_install_watchdog",
+                        "_parse_content_range_total",
+                        "_parse_content_range_start",
+                        "_download_file_resumable",
+                        "_pick_comfyui_checkpoint",
+                        "_ensure_comfyui_model",
+                    }
+                    for node in tree.body:
+                        if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                            exec(compile(ast.Module(body=[node], type_ignores=[]), f"<{node.name}>", "exec"), ns)
+                    return ns, buf
+
+                def parse_emitted(buf):
+                    out = []
+                    for line in buf.getvalue().splitlines():
+                        if line.startswith("HIMALAYA_WORKLOAD_PROGRESS:"):
+                            out.append(json.loads(line.split("HIMALAYA_WORKLOAD_PROGRESS:", 1)[1]))
+                    return out
+
+                def spawn_sleeper():
+                    p = subprocess.Popen([
+                        sys.executable,
+                        "-c",
+                        "import signal, time; signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM}); time.sleep(30)",
+                    ])
+                    return p
+
+                # --- Test A: PRESERVE_WATCHDOG_DEADLINE=True with alive watchdog ---
+                wd_alive_dir = os.path.join(work_dir, "wd_alive")
+                os.makedirs(wd_alive_dir, exist_ok=True)
+                ns_a, buf_a = load_ns(llm_swap_path, wd_alive_dir, preserve_flag=True)
+                wd_proc = spawn_sleeper()
+                try:
+                    with open(ns_a["WATCHDOG_PID_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write(f"{wd_proc.pid}\\n")
+                    original_deadline = "1900000123.45"
+                    with open(ns_a["WATCHDOG_DEADLINE_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write(original_deadline + "\\n")
+                    with open(ns_a["WORKLOAD_READY_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write("ready\\n")
+                    with open(ns_a["HEARTBEAT_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write("1000.00\\n")
+
+                    ns_a["_install_watchdog"]()
+                    assert wd_proc.poll() is None, "alive watchdog must NOT be killed during hot-swap"
+                    assert open(ns_a["WATCHDOG_DEADLINE_FILE"], "r", encoding="utf-8").read().strip() == original_deadline
+                    assert os.path.isfile(ns_a["WORKLOAD_READY_FILE"]), "WORKLOAD_READY_FILE must stay intact while old server serves"
+                    hb_val = float(open(ns_a["HEARTBEAT_FILE"], "r", encoding="utf-8").read().strip())
+                    assert hb_val > 1_700_000_000.0, f"expected refreshed heartbeat, got {hb_val}"
+                    events_a = parse_emitted(buf_a)
+                    assert len(events_a) == 2 and all(not e.get("old_server_stopped", False) for e in events_a)
+                finally:
+                    wd_proc.kill()
+                    wd_proc.wait(timeout=5)
+
+                # --- Test B: PRESERVE_WATCHDOG_DEADLINE=True with dead watchdog -> restarts with preserved deadline & keeps ready marker ---
+                wd_dead_dir = os.path.join(work_dir, "wd_dead")
+                os.makedirs(wd_dead_dir, exist_ok=True)
+                ns_b, buf_b = load_ns(llm_swap_path, wd_dead_dir, preserve_flag=True)
+                short_proc = subprocess.Popen(["/usr/bin/true"])
+                short_proc.wait(timeout=5)
+                preserved_dl = 1900000555.0
+                with open(ns_b["WATCHDOG_PID_FILE"], "w", encoding="utf-8") as fh:
+                    fh.write(f"{short_proc.pid}\\n")
+                with open(ns_b["WATCHDOG_DEADLINE_FILE"], "w", encoding="utf-8") as fh:
+                    fh.write(f"{preserved_dl:.2f}\\n")
+                with open(ns_b["WORKLOAD_READY_FILE"], "w", encoding="utf-8") as fh:
+                    fh.write("ready\\n")
+                spawned_wd_pid = None
+                try:
+                    ns_b["_install_watchdog"]()
+                    spawned_wd_pid = int(open(ns_b["WATCHDOG_PID_FILE"], "r", encoding="utf-8").read().strip())
+                    assert spawned_wd_pid != short_proc.pid and ns_b["_is_pid_alive"](spawned_wd_pid)
+                    assert abs(float(open(ns_b["WATCHDOG_DEADLINE_FILE"], "r", encoding="utf-8").read().strip()) - preserved_dl) < 0.01
+                    cfg_b = json.load(open(ns_b["WATCHDOG_CFG_FILE"], "r", encoding="utf-8"))
+                    assert abs(float(cfg_b["deadline_epoch"]) - preserved_dl) < 0.01, f"deadline reset! cfg={cfg_b}"
+                    assert os.path.isfile(ns_b["WORKLOAD_READY_FILE"]), "ready marker must remain intact during watchdog recovery in hot-swap"
+                finally:
+                    if spawned_wd_pid:
+                        try:
+                            os.kill(spawned_wd_pid, signal.SIGKILL)
+                            os.waitpid(spawned_wd_pid, 0)
+                        except OSError:
+                            pass
+
+                # --- Test C: PRESERVE_WATCHDOG_DEADLINE=False (cold start) removes ready marker & sets fresh deadline ---
+                wd_cold_dir = os.path.join(work_dir, "wd_cold")
+                os.makedirs(wd_cold_dir, exist_ok=True)
+                ns_c, _ = load_ns(llm_cold_path, wd_cold_dir, preserve_flag=False)
+                with open(ns_c["WATCHDOG_DEADLINE_FILE"], "w", encoding="utf-8") as fh:
+                    fh.write("1000.00\\n")
+                with open(ns_c["WORKLOAD_READY_FILE"], "w", encoding="utf-8") as fh:
+                    fh.write("ready\\n")
+                cold_wd_pid = None
+                try:
+                    ns_c["_install_watchdog"]()
+                    cold_wd_pid = int(open(ns_c["WATCHDOG_PID_FILE"], "r", encoding="utf-8").read().strip())
+                    assert not os.path.exists(ns_c["WORKLOAD_READY_FILE"]), "cold start must clear stale ready marker"
+                    new_dl = float(open(ns_c["WATCHDOG_DEADLINE_FILE"], "r", encoding="utf-8").read().strip())
+                    assert new_dl > time.time() + 3600.0, f"cold start must write fresh deadline, got {new_dl}"
+                finally:
+                    if cold_wd_pid:
+                        try:
+                            os.kill(cold_wd_pid, signal.SIGKILL)
+                            os.waitpid(cold_wd_pid, 0)
+                        except OSError:
+                            pass
+
+                # --- Test D: Tiered Disk Reclamation (Sufficient, Tier 1 inactive LRU, Tier 2 stop active server + emit old_server_stopped) ---
+                disk_dir = os.path.join(work_dir, "disk_reclaim")
+                models_dir = os.path.join(disk_dir, "models")
+                drive_dir = os.path.join(disk_dir, "drive")
+                os.makedirs(models_dir, exist_ok=True)
+                os.makedirs(drive_dir, exist_ok=True)
+
+                def write_sized(path, size, mtime):
+                    with open(path, "wb") as fh:
+                        fh.write(b"X" * size)
+                    os.utime(path, (mtime, mtime))
+
+                drive_real = os.path.join(drive_dir, "drive-model.gguf")
+                write_sized(drive_real, 500, 100)
+                drive_link = os.path.join(models_dir, "drive-link.gguf")
+                os.symlink(drive_real, drive_link)
+
+                target_part = os.path.join(models_dir, "target.gguf.part")
+                active_gguf = os.path.join(models_dir, "active-serving.gguf")
+                oldest_inactive = os.path.join(models_dir, "oldest-inactive.gguf")
+                older_part = os.path.join(models_dir, "older-inactive.part")
+                newer_inactive = os.path.join(models_dir, "newer-inactive.gguf")
+
+                write_sized(target_part, 50, 150)
+                write_sized(active_gguf, 400, 200)
+                write_sized(oldest_inactive, 100, 300)
+                write_sized(older_part, 100, 400)
+                write_sized(newer_inactive, 100, 500)
+
+                ns_d, buf_d = load_ns(llm_swap_path, disk_dir, preserve_flag=True)
+                srv_proc = spawn_sleeper()
+                srv_reaper = threading.Thread(target=srv_proc.wait, daemon=True)
+                srv_reaper.start()
+                try:
+                    with open(ns_d["WORKLOAD_PID_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write(f"{srv_proc.pid}\\n")
+                    with open(ns_d["WORKLOAD_READY_FILE"], "w", encoding="utf-8") as fh:
+                        fh.write("ready\\n")
+
+                    # Stub `_open_file_paths_for_pid` (macOS has no /proc/<pid>/fd) to report active_gguf as held by srv_proc
+                    ns_d["_open_file_paths_for_pid"] = lambda pid: {os.path.abspath(active_gguf), os.path.realpath(active_gguf)} if pid == srv_proc.pid else set()
+
+                    Usage = type("Usage", (), {})
+                    def make_usage(free_bytes):
+                        u = Usage()
+                        u.total = 10_000
+                        u.used = max(0, 10_000 - free_bytes)
+                        u.free = free_bytes
+                        return u
+
+                    # D1. Space sufficient -> keep all caches, keep server alive, old_server_stopped stays False
+                    orig_disk_usage = shutil.disk_usage
+                    try:
+                        ns_d["shutil"] = type("FakeShutil", (), {"disk_usage": staticmethod(lambda _p: make_usage(5_000))})()
+                        ns_d["_reclaim_disk_space_if_needed"](
+                            models_dir,
+                            ["target.gguf"],
+                            (".gguf", ".part"),
+                            missing_bytes=500,
+                            stage_fraction=0.24,
+                            safety_margin_bytes=1_000,
+                        )
+                        assert os.path.isfile(oldest_inactive) and os.path.isfile(older_part) and os.path.isfile(newer_inactive)
+                        assert os.path.isfile(active_gguf) and os.path.islink(drive_link) and os.path.isfile(drive_real)
+                        assert srv_proc.poll() is None
+                        assert ns_d["_OLD_SERVER_STOPPED"] is False
+
+                        # D2. Space short by 150 bytes -> Tier 1 deletes oldest_inactive (100) + older_part (100),
+                        #     keeps newer_inactive, active_gguf, target_part, drive_link, AND keeps srv_proc alive!
+                        def tier1_free(_p):
+                            freed = 0
+                            for p, sz in [(oldest_inactive, 100), (older_part, 100), (newer_inactive, 100), (active_gguf, 400)]:
+                                if not os.path.exists(p):
+                                    freed += sz
+                            return make_usage(1_350 + freed)  # needs 1_500 -> after 2 deletions = 1_550 >= 1_500
+
+                        ns_d["shutil"] = type("FakeShutil", (), {"disk_usage": staticmethod(tier1_free)})()
+                        ns_d["_reclaim_disk_space_if_needed"](
+                            models_dir,
+                            ["target.gguf"],
+                            (".gguf", ".part"),
+                            missing_bytes=500,
+                            stage_fraction=0.24,
+                            safety_margin_bytes=1_000,
+                        )
+                        assert not os.path.exists(oldest_inactive), "oldest inactive gguf must be deleted first"
+                        assert not os.path.exists(older_part), "second oldest inactive .part must be deleted"
+                        assert os.path.isfile(newer_inactive), "newer inactive cache must be preserved once space is sufficient"
+                        assert os.path.isfile(active_gguf), "active serving model must be preserved in Tier 1"
+                        assert os.path.isfile(target_part), "target .part must never be deleted"
+                        assert os.path.islink(drive_link) and os.path.isfile(drive_real), "Drive symlink must be skipped"
+                        assert srv_proc.poll() is None, "active server must remain running when Tier 1 suffices"
+                        assert os.path.isfile(ns_d["WORKLOAD_READY_FILE"])
+                        assert ns_d["_OLD_SERVER_STOPPED"] is False
+
+                        # D3. Space STILL short even after deleting newer_inactive (100) -> Tier 2 stops srv_proc,
+                        #     emits old_server_stopped=true at 0.24, removes ready marker, deletes active_gguf, preserves symlink & target_part!
+                        def tier2_free(_p):
+                            freed = 0
+                            for p, sz in [(newer_inactive, 100), (active_gguf, 400)]:
+                                if not os.path.exists(p):
+                                    freed += sz
+                            return make_usage(1_100 + freed)  # needs 1_500 -> Tier 1 yields 1_200 < 1_500; Tier 2 yields 1_600 >= 1_500
+
+                        ns_d["shutil"] = type("FakeShutil", (), {"disk_usage": staticmethod(tier2_free)})()
+                        ns_d["_reclaim_disk_space_if_needed"](
+                            models_dir,
+                            ["target.gguf"],
+                            (".gguf", ".part"),
+                            missing_bytes=500,
+                            stage_fraction=0.24,
+                            safety_margin_bytes=1_000,
+                        )
+                        assert not os.path.exists(newer_inactive)
+                        assert not os.path.exists(active_gguf), "Tier 2 must delete active_gguf after stopping server"
+                        assert os.path.isfile(target_part), "target .part must remain intact"
+                        assert os.path.islink(drive_link) and os.path.isfile(drive_real), "Drive symlink & real file must remain intact"
+                        assert srv_proc.poll() is not None, "Tier 2 must stop old server process"
+                        assert not os.path.exists(ns_d["WORKLOAD_PID_FILE"])
+                        assert not os.path.exists(ns_d["WORKLOAD_READY_FILE"])
+                        assert ns_d["_OLD_SERVER_STOPPED"] is True
+
+                        # Emit one more progress line and verify sticky propagation of old_server_stopped=True
+                        ns_d["_emit"]("pullingModel", 0.55)
+                        events_d = parse_emitted(buf_d)
+                        assert len(events_d) == 2, f"expected 2 events in D3, got {events_d}"
+                        assert events_d[0]["stage"] == "pullingModel" and events_d[0]["fraction"] == 0.24 and events_d[0].get("old_server_stopped") is True
+                        assert events_d[1]["stage"] == "pullingModel" and events_d[1]["fraction"] == 0.55 and events_d[1].get("old_server_stopped") is True
+                    finally:
+                        ns_d["shutil"] = shutil
+                        _ = orig_disk_usage
+                finally:
+                    if srv_proc.poll() is None:
+                        srv_proc.kill()
+                    srv_reaper.join(timeout=5)
+
+                # --- Test E: ComfyUI download loop refreshes heartbeat periodically + runs tiered disk cleanup ---
+                comfy_work = os.path.join(work_dir, "comfy_dl")
+                comfy_dir = os.path.join(comfy_work, "ComfyUI")
+                ckpt_dir = os.path.join(comfy_dir, "models", "checkpoints")
+                os.makedirs(ckpt_dir, exist_ok=True)
+                ns_e, buf_e = load_ns(comfy_swap_path, comfy_work, preserve_flag=True)
+
+                ckpt_payload = b"SAFETENSORS_SWAP_" + (b"Q" * 8192)
+                old_ckpt = os.path.join(ckpt_dir, "old-unused.ckpt")
+                write_sized(old_ckpt, 200, 100)
+                drive_ckpt_real = os.path.join(comfy_work, "drive-ckpt.safetensors")
+                write_sized(drive_ckpt_real, 200, 50)
+                drive_ckpt_link = os.path.join(ckpt_dir, "drive-linked.safetensors")
+                os.symlink(drive_ckpt_real, drive_ckpt_link)
+
+                hb_writes = []
+                orig_touch = ns_e["_touch_heartbeat"]
+                def tracked_touch():
+                    orig_touch()
+                    hb_writes.append(time.monotonic())
+                ns_e["_touch_heartbeat"] = tracked_touch
+
+                # Force Tier-1 cleanup on old_ckpt while keeping drive_ckpt_link
+                UsageE = type("UsageE", (), {})
+                def comfy_usage(_p):
+                    u = UsageE()
+                    u.total = 50_000
+                    u.free = 20_000 if not os.path.exists(old_ckpt) else 1_000
+                    u.used = u.total - u.free
+                    return u
+                ns_e["shutil"] = type("FakeShutilE", (), {"disk_usage": staticmethod(comfy_usage)})()
+                ns_e["DISK_SAFETY_MARGIN_BYTES"] = 4_096
+
+                class ComfyHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *args):
+                        pass
+                    def do_GET(self):
+                        if self.path == "/api/models/org/comfy-swap/tree/main?recursive=true":
+                            body = json.dumps([{"type": "file", "path": "next-model.safetensors", "lfs": {"size": len(ckpt_payload)}}]).encode("utf-8")
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(body)))
+                            self.end_headers()
+                            self.wfile.write(body)
+                            return
+                        if self.path == "/org/comfy-swap/resolve/main/next-model.safetensors":
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(ckpt_payload)))
+                            self.end_headers()
+                            mid = len(ckpt_payload) // 2
+                            self.wfile.write(ckpt_payload[:mid])
+                            self.wfile.flush()
+                            time.sleep(0.24)  # long enough for _report_comfy_dl to tick & refresh heartbeat
+                            self.wfile.write(ckpt_payload[mid:])
+                            self.wfile.flush()
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                class ThreadSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                    daemon_threads = True
+
+                srv = ThreadSrv(("127.0.0.1", 0), ComfyHandler)
+                srv_port = srv.server_port
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                real_urlopen = urllib.request.urlopen
+                def patched_urlopen(req, timeout=120):
+                    full_url = req.full_url if hasattr(req, "full_url") else str(req)
+                    rewritten = full_url.replace("https://huggingface.co", f"http://127.0.0.1:{srv_port}")
+                    return real_urlopen(urllib.request.Request(rewritten, headers=dict(req.header_items())), timeout=timeout)
+                urllib.request.urlopen = patched_urlopen
+                try:
+                    dest = ns_e["_ensure_comfyui_model"](comfy_dir, "org/comfy-swap", None)
+                    assert dest == os.path.join(ckpt_dir, "next-model.safetensors")
+                    assert open(dest, "rb").read() == ckpt_payload
+                    assert not os.path.exists(old_ckpt), "ComfyUI Tier-1 cleanup must delete old non-target .ckpt"
+                    assert os.path.islink(drive_ckpt_link) and os.path.isfile(drive_ckpt_real), "ComfyUI Drive symlink must be preserved"
+                    assert len(hb_writes) >= 3, f"expected pre + periodic + post download heartbeat refreshes, got {len(hb_writes)}"
+                    assert os.path.isfile(ns_e["HEARTBEAT_FILE"])
+                finally:
+                    urllib.request.urlopen = real_urlopen
+                    srv.shutdown()
+                    srv.server_close()
+
+                print("HOT_SWAP_SANDBOX_ALL_OK")
+                """,
+                llmSwapFile.path,
+                comfySwapFile.path,
+                llmColdFile.path,
+                sandboxDir.path
+            ],
+            timeout: .seconds(30)
+        )
+        #expect(pySandbox.exitCode == 0, "stderr: \(pySandbox.stderr)\nstdout: \(pySandbox.stdout)")
+        #expect(pySandbox.stdout.contains("HOT_SWAP_SANDBOX_ALL_OK"))
+
+        // 4. End-to-end Swift `LiveComputeBackendService.bootstrapWorkload(..., preserveWatchdogDeadline: true)`
+        //    verifying parameter passthrough, script payload, and monotonic `oldServerStopped` propagation.
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let capturedScriptFile = dir.appendingPathComponent("captured-swap-script.py")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import ast, sys
+            args = sys.argv[1:]
+            if "exec" in args:
+                script = sys.stdin.read()
+                compile(ast.parse(script), "<swap-remote>", "exec")
+                with open("\(capturedScriptFile.path)", "w", encoding="utf-8") as fh:
+                    fh.write(script)
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"installingWatchdog","fraction":0.2}')
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.24,"old_server_stopped":true}')
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.60,"downloaded_gb":10.0,"total_gb":19.0}')
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"startingServer","fraction":0.82,"old_server_stopped":true}')
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"healthChecking","fraction":1.0,"old_server_stopped":true}')
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv }
+        )
+
+        let progressBox = OSAllocatedUnfairLock<[ComputeWorkloadProgress]>(initialState: [])
+        try await service.bootstrapWorkload(
+            accountID: "acct-A",
+            sessionName: "swap-sess",
+            config: llmConfig,
+            maxRunMinutesOverride: 90,
+            preserveWatchdogDeadline: true
+        ) { progress in
+            progressBox.withLock { $0.append(progress) }
+        }
+
+        let captured = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
+        #expect(captured.contains("PRESERVE_WATCHDOG_DEADLINE = True"))
+        #expect(captured.contains("MAX_RUN_SECONDS = 5400"))
+        #expect(!captured.contains("himalaya-cloudflared"))
+
+        let updates = progressBox.withLock { $0 }
+        #expect(updates.count >= 6)
+        // Initial installingWatchdog progress before old server stop has oldServerStopped == false
+        #expect(updates.first?.oldServerStopped == false)
+        let stoppedIdx = try #require(updates.firstIndex(where: { $0.oldServerStopped }))
+        // Monotonic invariant: once oldServerStopped flips true (at 0.24), EVERY subsequent update stays true (including 0.60 & final 1.0)!
+        for idx in stoppedIdx..<updates.count {
+            #expect(updates[idx].oldServerStopped == true, "Expected monotonic oldServerStopped=true at index \(idx): \(updates[idx])")
+        }
+        #expect(updates.last?.stage == .healthChecking)
+        #expect(updates.last?.fractionCompleted == 1.0)
+        #expect(updates.last?.oldServerStopped == true)
+    }
+
+    // MARK: - 30. Red-Team Audit Regressions: Structured Workload Errors (P0-1), Custom Repo Auto Quant + KV Cache Budget (P1-1/P1-5), and Truncated GGUF Size Verification (P1-3)
+
+    @Test("30. Structured HIMALAYA_WORKLOAD_ERR isolation protects live GPU from HF 404/401/Timeout, custom repo Auto quant + KV-deducted VRAM budget avoids OOM, and per-shard file_sizes catches truncated GGUF")
+    func redTeamAuditInfraHardeningContracts() async throws {
+        let dir = try makeTempDir("redteam-infra-hardening")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+
+        // 1. [P1-1] Custom HF repo with stale small built-in modelID ("qwen25-7b") and `.auto` quantization
+        //    MUST emit `QUANT_PREF = "auto"`, `QUANT_IS_AUTO = True`, and KV-Cache-deducted `VRAM_BUDGET_GB < 30.0` on 40GB A100 @ 64K context.
+        var customSwapConfig = ComputeDraftConfig.defaultConfig(for: .llm)
+        customSwapConfig.accelerator = .a100
+        customSwapConfig.require80GB = false
+        customSwapConfig.modelID = "qwen25-7b"
+        customSwapConfig.customModelRepoID = "bartowski/Qwen2.5-32B-Instruct-GGUF"
+        customSwapConfig.quantization = .auto
+        customSwapConfig.localPort = 8000
+
+        let customA100_40Script = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: customSwapConfig,
+            maxRunMinutes: 120,
+            measuredVRAMGB: 39.6,
+            preserveWatchdogDeadline: true
+        )
+        #expect(customA100_40Script.contains(#"MODEL_REPO = "bartowski/Qwen2.5-32B-Instruct-GGUF""#))
+        #expect(customA100_40Script.contains(#"QUANT_PREF = "auto""#))
+        #expect(!customA100_40Script.contains(#"QUANT_PREF = "Q8_0""#))
+        #expect(customA100_40Script.contains("QUANT_IS_AUTO = True"))
+        #expect(customA100_40Script.contains("CONTEXT_WINDOW = 65536"))
+        #expect(customA100_40Script.contains("VRAM_BUDGET_GB = 29.16"))
+
+        let expected40GBBudget = ColabCLIRunner.computeVRAMBudgetGB(capacityGB: 40.0, contextWindow: 65_536)
+        #expect(expected40GBBudget < 30.0 && abs(expected40GBBudget - 29.52) < 0.01)
+
+        // Real `python3 -m py_compile` on generated script
+        let customScriptFile = dir.appendingPathComponent("custom_swap_hardened.py")
+        try AtomicFileStore.writeAtomically(Data(customA100_40Script.utf8), to: customScriptFile, permissions: 0o600)
+        let compileResult = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-m", "py_compile", customScriptFile.path],
+            timeout: .seconds(15)
+        )
+        #expect(compileResult.exitCode == 0, "py_compile failed: \(compileResult.stderr)")
+
+        // 2. [P0-1] Direct unit contract on `parseStructuredWorkloadError` & `classifyBootstrapFailure`:
+        //    HF 404 / 401 / 403 / ReadTimeout MUST map to `.backendFailure(code:)` and NEVER `.sessionLost404` / `.oauthAuthorizationRequired` / `.allocationCapacity503`.
+        let hf404Err = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "urllib.error.HTTPError: HTTP Error 404: Not Found\nHIMALAYA_WORKLOAD_ERR:hf_not_found_404 | HTTP 404 Not Found\n",
+            exitCode: 1
+        )
+        guard case .backendFailure(let hf404Code) = hf404Err else {
+            Issue.record("Expected .backendFailure for hf_not_found_404, got \(hf404Err)")
+            return
+        }
+        #expect(hf404Code.hasPrefix("hf_not_found_404"))
+        #expect(hf404Err != .sessionLost404)
+
+        let secretHF = "hf_SuperSecretToken999999"
+        let hf401Err = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "HTTP Error 401: Unauthorized\nHIMALAYA_WORKLOAD_ERR:hf_auth_401 | HTTP 401 Unauthorized \(secretHF)\n",
+            exitCode: 1,
+            extraSecrets: [secretHF]
+        )
+        guard case .backendFailure(let hf401Code) = hf401Err else {
+            Issue.record("Expected .backendFailure for hf_auth_401, got \(hf401Err)")
+            return
+        }
+        #expect(hf401Code.hasPrefix("hf_auth_401"))
+        #expect(!hf401Code.contains(secretHF))
+        #expect(hf401Err != .oauthAuthorizationRequired)
+
+        let timeoutErr = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "Read timed out\nHIMALAYA_WORKLOAD_ERR:download_timeout | TimeoutError: timed out\n",
+            exitCode: 1
+        )
+        guard case .backendFailure(let timeoutCode) = timeoutErr else {
+            Issue.record("Expected .backendFailure for download_timeout, got \(timeoutErr)")
+            return
+        }
+        #expect(timeoutCode.hasPrefix("download_timeout"))
+        #expect(timeoutErr != .allocationCapacity503)
+
+        // Fallback Priority 2: raw remote Python HF traceback without structured marker still MUST NOT kill live GPU session!
+        let rawTraceback404 = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "Traceback (most recent call last):\n  File \"<stdin>\", line 1\nurllib.error.HTTPError: HTTP Error 404: Not Found for https://huggingface.co/bad/repo\n",
+            exitCode: 1
+        )
+        guard case .backendFailure(let raw404Code) = rawTraceback404 else {
+            Issue.record("Expected .backendFailure for raw HF 404 traceback, got \(rawTraceback404)")
+            return
+        }
+        #expect(raw404Code.hasPrefix("hf_not_found_404"))
+
+        // Genuine colab-cli session loss & OAuth banners STILL classify accurately
+        let realLost = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "Session 'my-sess' appears to be lost (404/401). Cleaning up.",
+            stderr: "",
+            exitCode: 1
+        )
+        #expect(realLost == .sessionLost404)
+
+        let realOAuth = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "To authorize colab-cli, please visit https://accounts.google.com/o/oauth2/auth",
+            exitCode: 1
+        )
+        #expect(realOAuth == .oauthAuthorizationRequired)
+
+        // 3. [P0-1 End-to-End] Real `ColabCLIRunner.bootstrapWorkload` against fake `colab` emitting
+        //    `HIMALAYA_WORKLOAD_ERR:hf_not_found_404` & `HIMALAYA_WORKLOAD_ERR:hf_auth_401` + `HTTP Error 404/401`.
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let errModeFile = dir.appendingPathComponent("err-mode.txt")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import sys
+            mode = open("\(errModeFile.path)", "r", encoding="utf-8").read().strip()
+            _ = sys.stdin.read()
+            if mode == "hf_404":
+                sys.stderr.write("HTTP Error 404: Not Found\\nHIMALAYA_WORKLOAD_ERR:hf_not_found_404 | HTTP 404 Not Found\\n")
+                sys.exit(1)
+            if mode == "hf_401":
+                sys.stderr.write("HTTP Error 401: Unauthorized\\nHIMALAYA_WORKLOAD_ERR:hf_auth_401 | HTTP 401 Unauthorized\\n")
+                sys.exit(1)
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        try AtomicFileStore.writeAtomically(Data("hf_404".utf8), to: errModeFile, permissions: 0o600)
+        do {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "live-gpu-sess",
+                config: customSwapConfig,
+                maxRunMinutesOverride: nil,
+                preserveWatchdogDeadline: true,
+                onProgress: { _ in }
+            )
+            Issue.record("Expected bootstrapWorkload to fail on hf_404")
+        } catch let err as ComputeBackendError {
+            guard case .backendFailure(let code) = err else {
+                Issue.record("HF 404 must throw .backendFailure, got \(err)")
+                return
+            }
+            #expect(code.hasPrefix("hf_not_found_404"))
+        }
+
+        try AtomicFileStore.writeAtomically(Data("hf_401".utf8), to: errModeFile, permissions: 0o600)
+        do {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "live-gpu-sess",
+                config: customSwapConfig,
+                maxRunMinutesOverride: nil,
+                preserveWatchdogDeadline: true,
+                onProgress: { _ in }
+            )
+            Issue.record("Expected bootstrapWorkload to fail on hf_401")
+        } catch let err as ComputeBackendError {
+            guard case .backendFailure(let code) = err else {
+                Issue.record("HF 401 must throw .backendFailure (not .oauthAuthorizationRequired), got \(err)")
+                return
+            }
+            #expect(code.hasPrefix("hf_auth_401"))
+        }
+
+        // 4. [P0-1 + P1-1 + P1-3 + P1-5] Real Python sandbox verifying:
+        //    - `_pick_gguf_files` skips 32.4 GiB Q8_0 on 40GB A100 (budget 29.16 GiB) and picks 26.9 GiB Q6_K;
+        //    - `_pick_gguf_files` with `allow_budget_downgrade=True` downgrades Q8_0 -> Q4_K_M on taken-over T4 15GB;
+        //    - `_compute_gguf_transfer_state` & `_download_gguf_files(..., file_sizes=size_map)` detect truncated 100B `.gguf` (expected 1024B),
+        //      do NOT underestimate `missing_bytes`, and re-download ONLY the truncated shard while skipping valid 512B shard;
+        //    - `_fail_from_exception` & `_reclaim_disk_space_if_needed` emit exact `HIMALAYA_WORKLOAD_ERR:` codes.
+        let sandboxDir = dir.appendingPathComponent("sandbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+
+        let pyAuditSandbox = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, errno, http.server, io, json, os, re, shutil, signal, socket, socketserver, subprocess, sys, threading, time, urllib, urllib.error, urllib.parse, urllib.request
+
+                script_path, work_dir = sys.argv[1:3]
+                tree = ast.parse(open(script_path, "r", encoding="utf-8").read())
+
+                stderr_buf = io.StringIO()
+                stdout_buf = io.StringIO()
+                class _ExitTrap(Exception):
+                    def __init__(self, code):
+                        self.code = code
+                class _FakeSys:
+                    stdout = stdout_buf
+                    stderr = stderr_buf
+                    executable = sys.executable
+                    @staticmethod
+                    def exit(code=0):
+                        raise _ExitTrap(code)
+
+                ns = {
+                    "concurrent": __import__("concurrent.futures"),
+                    "errno": errno,
+                    "json": json,
+                    "os": os,
+                    "re": re,
+                    "shutil": shutil,
+                    "signal": signal,
+                    "socket": socket,
+                    "subprocess": subprocess,
+                    "sys": _FakeSys,
+                    "threading": threading,
+                    "time": time,
+                    "urllib": urllib,
+                    "_himalaya_env": {"HF_TOKEN": "hf_secret_sandbox_123456"},
+                    "_EMIT_LOCK": threading.Lock(),
+                    "_OLD_SERVER_STOPPED": False,
+                    "WORKLOAD_PID_FILE": os.path.join(work_dir, "workload.pid"),
+                    "WORKLOAD_READY_FILE": os.path.join(work_dir, "workload.ready"),
+                    "DISK_SAFETY_MARGIN_BYTES": 1000,
+                }
+                wanted = {
+                    "_emit",
+                    "_sanitize_err_detail",
+                    "_fail",
+                    "_is_oom_failure",
+                    "_fail_from_exception",
+                    "_read_pid_file",
+                    "_is_pid_alive",
+                    "_open_file_paths_for_pid",
+                    "_remove_workload_ready_file",
+                    "_stop_pid_file",
+                    "_reclaim_disk_space_if_needed",
+                    "_gguf_shard_stem",
+                    "_match_quant",
+                    "_pick_gguf_files",
+                    "_parse_content_range_total",
+                    "_parse_content_range_start",
+                    "_download_file_resumable",
+                    "_download_gguf_via_urllib",
+                    "_download_gguf_files",
+                    "_compute_gguf_transfer_state",
+                }
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name in wanted:
+                        exec(compile(ast.Module(body=[node], type_ignores=[]), f"<{node.name}>", "exec"), ns)
+
+                # --- Part A: P1-1 & P1-5 quant selection under KV-deducted VRAM budget ---
+                GIB = 1_073_741_824
+                class FakeResp:
+                    def __init__(self, payload):
+                        self._data = json.dumps(payload).encode("utf-8")
+                    def read(self):
+                        return self._data
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+
+                qwen32b_tree = [
+                    {"type": "file", "path": "Qwen2.5-32B-Instruct-Q8_0.gguf", "lfs": {"size": int(32.4 * GIB)}},
+                    {"type": "file", "path": "Qwen2.5-32B-Instruct-Q6_K.gguf", "lfs": {"size": int(26.9 * GIB)}},
+                    {"type": "file", "path": "Qwen2.5-32B-Instruct-Q4_K_M.gguf", "lfs": {"size": int(19.9 * GIB)}},
+                ]
+                orig_urlopen = urllib.request.urlopen
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(qwen32b_tree)
+                try:
+                    files40, total40, sizes40 = ns["_pick_gguf_files"]("bartowski/Qwen2.5-32B-Instruct-GGUF", None, "auto", 29.16)
+                    assert files40 == ["Qwen2.5-32B-Instruct-Q6_K.gguf"], f"40GB A100 must skip 32.4GiB Q8_0 and pick Q6_K, got {files40}"
+                    assert total40 == int(26.9 * GIB)
+                    assert sizes40 == {"Qwen2.5-32B-Instruct-Q6_K.gguf": int(26.9 * GIB)}
+
+                    # Takeover T4 15GB (budget 11.07 GiB) with auto downgrade from Q8_0 -> Q4_K_M on 14B repo
+                    qwen14b_tree = [
+                        {"type": "file", "path": "Qwen2.5-14B-Instruct-Q8_0.gguf", "lfs": {"size": int(15.7 * GIB)}},
+                        {"type": "file", "path": "Qwen2.5-14B-Instruct-Q4_K_M.gguf", "lfs": {"size": int(9.0 * GIB)}},
+                    ]
+                    urllib.request.urlopen = lambda req, timeout=30: FakeResp(qwen14b_tree)
+                    files_t4, _, _ = ns["_pick_gguf_files"]("org/Qwen2.5-14B-GGUF", None, "Q8_0", 11.07, allow_budget_downgrade=True)
+                    assert files_t4 == ["Qwen2.5-14B-Instruct-Q4_K_M.gguf"], f"Expected downgrade to Q4_K_M on T4, got {files_t4}"
+                finally:
+                    urllib.request.urlopen = orig_urlopen
+
+                # --- Part B: P1-3 Truncated non-zero .gguf detection, missing_bytes accuracy, and real HTTP re-download ---
+                models_dir = os.path.join(work_dir, "models")
+                os.makedirs(models_dir, exist_ok=True)
+                shard1_name = "TestModel-Q4_K_M-00001-of-00002.gguf"
+                shard2_name = "TestModel-Q4_K_M-00002-of-00002.gguf"
+                shard1_payload = b"S1_" + (b"A" * 1021)  # 1024 bytes
+                shard2_payload = b"S2_" + (b"B" * 509)   # 512 bytes
+                assert len(shard1_payload) == 1024 and len(shard2_payload) == 512
+
+                shard1_path = os.path.join(models_dir, shard1_name)
+                shard2_path = os.path.join(models_dir, shard2_name)
+                # Write truncated 100B shard1 and valid 512B shard2
+                with open(shard1_path, "wb") as fh:
+                    fh.write(b"X" * 100)
+                with open(shard2_path, "wb") as fh:
+                    fh.write(shard2_payload)
+
+                size_map = {shard1_name: 1024, shard2_name: 512}
+                tracked, missing, has_missing = ns["_compute_gguf_transfer_state"]([shard1_name, shard2_name], models_dir, size_map)
+                assert tracked == 512, f"Truncated shard1 must NOT count toward tracked bytes, got {tracked}"
+                assert missing == 1024, f"Missing bytes must equal full 1024 for truncated shard1 (not 924), got {missing}"
+                assert has_missing is True
+
+                # With valid 200B .part for shard1 -> tracked=712, missing=824
+                shard1_part = shard1_path + ".part"
+                with open(shard1_part, "wb") as fh:
+                    fh.write(shard1_payload[:200])
+                tracked2, missing2, has_missing2 = ns["_compute_gguf_transfer_state"]([shard1_name, shard2_name], models_dir, size_map)
+                assert tracked2 == 712 and missing2 == 824 and has_missing2 is True, f"got {(tracked2, missing2, has_missing2)}"
+
+                # With oversized corrupt 2000B .part -> conservative missing=1024
+                with open(shard1_part, "wb") as fh:
+                    fh.write(b"Z" * 2000)
+                tracked3, missing3, has_missing3 = ns["_compute_gguf_transfer_state"]([shard1_name, shard2_name], models_dir, size_map)
+                assert tracked3 == 512 and missing3 == 1024 and has_missing3 is True, f"got {(tracked3, missing3, has_missing3)}"
+                os.remove(shard1_part)
+
+                req_counts = {shard1_name: 0, shard2_name: 0}
+                class ShardHandler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, fmt, *args):
+                        pass
+                    def do_GET(self):
+                        if self.path == f"/org/Test-GGUF/resolve/main/{shard1_name}":
+                            req_counts[shard1_name] += 1
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(shard1_payload)))
+                            self.end_headers()
+                            self.wfile.write(shard1_payload)
+                            return
+                        if self.path == f"/org/Test-GGUF/resolve/main/{shard2_name}":
+                            req_counts[shard2_name] += 1
+                            self.send_response(200)
+                            self.send_header("Content-Length", str(len(shard2_payload)))
+                            self.end_headers()
+                            self.wfile.write(shard2_payload)
+                            return
+                        self.send_response(404)
+                        self.end_headers()
+
+                class ThreadSrv(socketserver.ThreadingMixIn, http.server.HTTPServer):
+                    daemon_threads = True
+
+                srv = ThreadSrv(("127.0.0.1", 0), ShardHandler)
+                srv_port = srv.server_port
+                threading.Thread(target=srv.serve_forever, daemon=True).start()
+                def patched_urlopen(req, timeout=120):
+                    full_url = req.full_url if hasattr(req, "full_url") else str(req)
+                    rewritten = full_url.replace("https://huggingface.co", f"http://127.0.0.1:{srv_port}")
+                    return orig_urlopen(urllib.request.Request(rewritten, headers=dict(req.header_items())), timeout=timeout)
+                urllib.request.urlopen = patched_urlopen
+                try:
+                    ns["_download_gguf_files"]("org/Test-GGUF", [shard1_name, shard2_name], models_dir, None, file_sizes=size_map)
+                    assert open(shard1_path, "rb").read() == shard1_payload, "Truncated shard1 must be re-downloaded completely"
+                    assert open(shard2_path, "rb").read() == shard2_payload
+                    assert req_counts[shard1_name] == 1, f"Expected 1 fetch for truncated shard1, got {req_counts}"
+                    assert req_counts[shard2_name] == 0, f"Expected 0 fetches for valid shard2, got {req_counts}"
+                finally:
+                    urllib.request.urlopen = orig_urlopen
+                    srv.shutdown()
+                    srv.server_close()
+
+                # --- Part C: P0-1 `_fail_from_exception` & `_reclaim_disk_space_if_needed` disk_insufficient ---
+                def capture_fail(exc):
+                    stderr_buf.seek(0)
+                    stderr_buf.truncate(0)
+                    try:
+                        ns["_fail_from_exception"](exc)
+                        raise AssertionError("expected _ExitTrap")
+                    except _ExitTrap as trap:
+                        assert trap.code == 1
+                        return stderr_buf.getvalue().strip()
+
+                err_401 = capture_fail(urllib.error.HTTPError("https://huggingface.co/x", 401, "Unauthorized hf_secret_sandbox_123456", {}, None))
+                assert err_401.startswith("HIMALAYA_WORKLOAD_ERR:hf_auth_401"), err_401
+                assert "hf_secret_sandbox_123456" not in err_401
+
+                err_403 = capture_fail(urllib.error.HTTPError("https://huggingface.co/x", 403, "Forbidden", {}, None))
+                assert err_403.startswith("HIMALAYA_WORKLOAD_ERR:hf_auth_403"), err_403
+
+                err_404 = capture_fail(urllib.error.HTTPError("https://huggingface.co/x", 404, "Not Found", {}, None))
+                assert err_404.startswith("HIMALAYA_WORKLOAD_ERR:hf_not_found_404"), err_404
+
+                err_502 = capture_fail(urllib.error.HTTPError("https://huggingface.co/x", 502, "Bad Gateway", {}, None))
+                assert err_502.startswith("HIMALAYA_WORKLOAD_ERR:download_failed"), err_502
+
+                err_to = capture_fail(urllib.error.URLError("timed out"))
+                assert err_to.startswith("HIMALAYA_WORKLOAD_ERR:download_timeout"), err_to
+
+                err_enospc = capture_fail(OSError(errno.ENOSPC, "No space left on device"))
+                assert err_enospc.startswith("HIMALAYA_WORKLOAD_ERR:disk_insufficient"), err_enospc
+
+                err_nogguf = capture_fail(RuntimeError("no_gguf_files_in_repo"))
+                assert err_nogguf.startswith("HIMALAYA_WORKLOAD_ERR:hf_not_found_404"), err_nogguf
+
+                assert ns["_is_oom_failure"](-9, "") is True
+                assert ns["_is_oom_failure"](137, "") is True
+                assert ns["_is_oom_failure"](1, "cudaMalloc failed: out of memory") is True
+                assert ns["_is_oom_failure"](1, "normal syntax error") is False
+
+                # Disk reclamation still insufficient after Tier 2 -> emits HIMALAYA_WORKLOAD_ERR:disk_insufficient
+                UsageLow = type("UsageLow", (), {"total": 1000, "used": 900, "free": 100})
+                ns["shutil"] = type("FakeShutilLow", (), {"disk_usage": staticmethod(lambda _p: UsageLow())})()
+                stderr_buf.seek(0)
+                stderr_buf.truncate(0)
+                try:
+                    ns["_reclaim_disk_space_if_needed"](models_dir, [shard1_name, shard2_name], (".gguf", ".part"), missing_bytes=5000, stage_fraction=0.24, safety_margin_bytes=1000)
+                    raise AssertionError("expected disk_insufficient exit")
+                except _ExitTrap as trap:
+                    assert trap.code == 1
+                    disk_err = stderr_buf.getvalue().strip()
+                    assert disk_err.startswith("HIMALAYA_WORKLOAD_ERR:disk_insufficient"), disk_err
+                finally:
+                    ns["shutil"] = shutil
+
+                print("REDTEAM_INFRA_HARDENING_ALL_OK")
+                """,
+                customScriptFile.path,
+                sandboxDir.path
+            ],
+            timeout: .seconds(30)
+        )
+        #expect(pyAuditSandbox.exitCode == 0, "stderr: \(pyAuditSandbox.stderr)\nstdout: \(pyAuditSandbox.stdout)")
+        #expect(pyAuditSandbox.stdout.contains("REDTEAM_INFRA_HARDENING_ALL_OK"))
     }
 }

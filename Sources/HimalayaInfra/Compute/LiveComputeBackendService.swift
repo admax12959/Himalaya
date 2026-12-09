@@ -18,6 +18,13 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         var hasScrubbedResidualHistoryOnStartup: Bool = false
     }
 
+    private struct CachedToolchainReportState: Sendable {
+        var report: ComputeToolchainReport?
+        var cachedAt: ContinuousClock.Instant?
+        var requiresPySocks: Bool = false
+        var routingSignature: String = ""
+    }
+
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "LiveComputeBackendService")
 
     public let appSupportPaths: AppSupportPaths
@@ -34,9 +41,11 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let customColabPath: String?
     private let customCloudflaredPath: String?
     private let checkTimeout: Duration
+    private let toolchainCacheTTL: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
     private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: StartupHistoryScrubState())
+    private let toolchainCacheLock = OSAllocatedUnfairLock(initialState: CachedToolchainReportState())
 
     public init(
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
@@ -58,7 +67,8 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         checkTimeout: Duration = .seconds(10),
         stopVerificationTimeout: Duration = .seconds(12),
         stopVerificationPollInterval: Duration = .milliseconds(250),
-        tunnelStartupGracePeriod: Duration = .seconds(8)
+        tunnelStartupGracePeriod: Duration = ColabCLIRunner.defaultTunnelStartupGracePeriod,
+        toolchainCacheTTL: Duration = .seconds(600)
     ) {
         self.proxyConfigProvider = proxyConfigProvider
         self.logCenter = logCenter
@@ -71,6 +81,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.customColabPath = customColabPath
         self.customCloudflaredPath = customCloudflaredPath
         self.checkTimeout = checkTimeout
+        self.toolchainCacheTTL = max(.zero, toolchainCacheTTL)
         self.proxyProber = proxyProber ?? { config in
             await ProxyHealthProbe.probe(config: config, timeoutMs: 2_500)
         }
@@ -156,11 +167,21 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     // MARK: - Usage & Remote Sessions
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
-        try await cliRunner.fetchUsage(accountID: accountID)
+        do {
+            return try await cliRunner.fetchUsage(accountID: accountID)
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
-        try await cliRunner.listServerSessions(accountID: accountID)
+        do {
+            return try await cliRunner.listServerSessions(accountID: accountID)
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     // MARK: - Runtime Allocation, External Adoption & Verified Teardown
@@ -168,7 +189,12 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func allocateSession(
         request: ComputeAllocationRequest
     ) async throws -> ComputeAllocationResult {
-        try await cliRunner.allocateSession(request: request)
+        do {
+            return try await cliRunner.allocateSession(request: request)
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     public func adoptExternalSession(
@@ -227,12 +253,54 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         config: ComputeDraftConfig,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
-        try await cliRunner.bootstrapWorkload(
+        try await bootstrapWorkload(
             accountID: accountID,
             sessionName: sessionName,
             config: config,
+            maxRunMinutesOverride: nil,
+            preserveWatchdogDeadline: false,
             onProgress: onProgress
         )
+    }
+
+    public func bootstrapWorkload(
+        accountID: String,
+        sessionName: String,
+        config: ComputeDraftConfig,
+        maxRunMinutesOverride: Int?,
+        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
+    ) async throws {
+        try await bootstrapWorkload(
+            accountID: accountID,
+            sessionName: sessionName,
+            config: config,
+            maxRunMinutesOverride: maxRunMinutesOverride,
+            preserveWatchdogDeadline: false,
+            onProgress: onProgress
+        )
+    }
+
+    public func bootstrapWorkload(
+        accountID: String,
+        sessionName: String,
+        config: ComputeDraftConfig,
+        maxRunMinutesOverride: Int?,
+        preserveWatchdogDeadline: Bool,
+        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
+    ) async throws {
+        do {
+            try await cliRunner.bootstrapWorkload(
+                accountID: accountID,
+                sessionName: sessionName,
+                config: config,
+                maxRunMinutesOverride: maxRunMinutesOverride,
+                preserveWatchdogDeadline: preserveWatchdogDeadline,
+                onProgress: onProgress
+            )
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     public func extendWatchdogDeadline(
@@ -274,13 +342,18 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         localPort: Int,
         remotePort: Int
     ) async throws -> ComputeTunnelHandle {
-        try await cliRunner.openLocalTunnel(
-            accountID: accountID,
-            sessionName: sessionName,
-            endpoint: endpoint,
-            localPort: localPort,
-            remotePort: remotePort
-        )
+        do {
+            return try await cliRunner.openLocalTunnel(
+                accountID: accountID,
+                sessionName: sessionName,
+                endpoint: endpoint,
+                localPort: localPort,
+                remotePort: remotePort
+            )
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     public func closeLocalTunnel(endpoint: String) async {
@@ -297,12 +370,17 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         remotePort: Int,
         exposureMinutes: Int
     ) async throws -> ComputePublicExposureHandle {
-        try await cliRunner.openCloudflareExposure(
-            accountID: accountID,
-            sessionName: sessionName,
-            remotePort: remotePort,
-            exposureMinutes: exposureMinutes
-        )
+        do {
+            return try await cliRunner.openCloudflareExposure(
+                accountID: accountID,
+                sessionName: sessionName,
+                remotePort: remotePort,
+                exposureMinutes: exposureMinutes
+            )
+        } catch let error as ComputeBackendError {
+            invalidateToolchainCacheIfNeeded(for: error)
+            throw error
+        }
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async {
@@ -430,7 +508,38 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+        try await inspectToolchain(requiresPySocks: requiresPySocks, forceRefresh: false)
+    }
+
+    public func inspectToolchain(
+        requiresPySocks: Bool,
+        forceRefresh: Bool
+    ) async throws -> ComputeToolchainReport {
         triggerStartupHistoryScrubIfNeeded()
+        let proxyConfig = proxyConfigProvider()
+        let effectiveRequiresPySocks = requiresPySocks
+            || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy)
+        let routingSignature = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(customColabPath ?? "")|\(customCloudflaredPath ?? "")"
+
+        if !forceRefresh, toolchainCacheTTL > .zero {
+            let now = ContinuousClock.now
+            let cachedReport: ComputeToolchainReport? = toolchainCacheLock.withLock { state in
+                guard let report = state.report,
+                      let cachedAt = state.cachedAt,
+                      now - cachedAt < toolchainCacheTTL,
+                      state.routingSignature == routingSignature,
+                      (!effectiveRequiresPySocks || state.requiresPySocks || report.hasPySocks),
+                      Self.isHealthyForCacheReuse(report, requiresPySocks: effectiveRequiresPySocks)
+                else {
+                    return nil
+                }
+                return report
+            }
+            if let cachedReport {
+                return cachedReport
+            }
+        }
+
         await toolchainResolver.invalidateCache()
         async let sshStatusProbe = cliRunner.inspectSSHKeyStatus()
         let snapshot = await resolveToolchainSnapshot()
@@ -445,14 +554,11 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
 
         let (sshStatus, version, keyringAvailable) = await (sshStatusProbe, versionProbe, keyringProbe)
 
-        let proxyConfig = proxyConfigProvider()
-        if (requiresPySocks || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy))
-            && !snapshot.pySocksAvailable
-        {
+        if effectiveRequiresPySocks && !snapshot.pySocksAvailable {
             logWarning("PySocks unavailable while SOCKS5-only routing is active")
         }
 
-        return ComputeToolchainReport(
+        let report = ComputeToolchainReport(
             colabExecutablePath: snapshot.colabExecutableURL?.path,
             cliPythonPath: snapshot.cliPythonURL?.path,
             colabVersion: version,
@@ -461,6 +567,50 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             sshKeyStatus: sshStatus,
             isKeyringAvailable: keyringAvailable
         )
+        toolchainCacheLock.withLock { state in
+            if toolchainCacheTTL > .zero,
+               Self.isHealthyForCacheReuse(report, requiresPySocks: effectiveRequiresPySocks)
+            {
+                state.report = report
+                state.cachedAt = ContinuousClock.now
+                state.requiresPySocks = effectiveRequiresPySocks
+                state.routingSignature = routingSignature
+            } else {
+                state = CachedToolchainReportState()
+            }
+        }
+        return report
+    }
+
+    public func invalidateToolchainCache() async {
+        toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
+        await toolchainResolver.invalidateCache()
+    }
+
+    private func invalidateToolchainCacheIfNeeded(for error: ComputeBackendError) {
+        switch error {
+        case .toolchainMissing, .socks5MissingPySocks, .keyringUnavailable:
+            toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
+        default:
+            break
+        }
+    }
+
+    private static func isHealthyForCacheReuse(
+        _ report: ComputeToolchainReport,
+        requiresPySocks: Bool
+    ) -> Bool {
+        guard let colabPath = report.colabExecutablePath,
+              let pyPath = report.cliPythonPath,
+              report.isKeyringAvailable,
+              report.sshKeyStatus == .ed25519Ready || report.sshKeyStatus == .ecdsaReady,
+              !requiresPySocks || report.hasPySocks,
+              FileManager.default.isExecutableFile(atPath: colabPath),
+              FileManager.default.isExecutableFile(atPath: pyPath)
+        else {
+            return false
+        }
+        return true
     }
 
     public func runCheckItem(

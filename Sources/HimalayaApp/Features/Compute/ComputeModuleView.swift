@@ -36,7 +36,7 @@ public struct ComputeModuleView: View {
         let isConfigRoute = (viewModel.activeRoute == .configCenter)
         let isCompact = viewModel.stageUXMachine.isCompactLayout
         let showRecentRuns = viewModel.pipelineMachine.state == .idle
-            && !viewModel.autoRetryMachine.state.isActive
+            && viewModel.sniperMachine.state == .idle
             && !viewModel.recentRuns.isEmpty
 
         HimalayaPageScaffold(
@@ -114,6 +114,9 @@ public struct ComputeModuleView: View {
                     }
 
                     HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
+                        Button(l10n.computeCopyDiagnosticBundleAction) {
+                            viewModel.copyDiagnosticBundle(l10n: l10n)
+                        }
                         Button(l10n.computeViewLogsAction) {
                             onOpenLogs()
                         }

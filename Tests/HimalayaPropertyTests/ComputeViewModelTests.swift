@@ -16,10 +16,24 @@ import HimalayaInfra
 struct ComputeViewModelTests {
 
     @MainActor
+    private final class MockSystemActivityAsserter: SystemActivityAsserting {
+        private(set) var transitions: [(mode: SystemActivityAssertionMode, reason: String)] = []
+
+        var currentMode: SystemActivityAssertionMode {
+            transitions.last?.mode ?? .none
+        }
+
+        func updateActivity(mode: SystemActivityAssertionMode, reason: String) {
+            transitions.append((mode, reason))
+        }
+    }
+
+    @MainActor
     private func makeFixture(
         backend: PreviewComputeBackendService = PreviewComputeBackendService(simulatedDelayMs: 5),
         enableIO: Bool = false,
-        paths customPaths: AppSupportPaths? = nil
+        paths customPaths: AppSupportPaths? = nil,
+        activityController: (any SystemActivityAsserting)? = nil
     ) -> (ComputeViewModel, PreviewComputeBackendService) {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("himalaya-compute-vm-\(UUID().uuidString)", isDirectory: true)
@@ -42,7 +56,8 @@ struct ComputeViewModelTests {
             paths: paths,
             logCenter: AppLogCenter(capacity: 32),
             enableIO: enableIO,
-            l10nProvider: { L10n(.zhHans) }
+            l10nProvider: { L10n(.zhHans) },
+            activityController: activityController ?? MockSystemActivityAsserter()
         )
         return (vm, backend)
     }
@@ -71,9 +86,9 @@ struct ComputeViewModelTests {
         vm.setMountDrive(false)
         vm.requestStartRun()
 
-        // Wait up to 2s for Ready state
+        // Wait up to 2s for Ready state + SSH connected
         for _ in 0..<100 {
-            if vm.pipelineMachine.isRunning { break }
+            if vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected { break }
             try await Task.sleep(for: .milliseconds(20))
         }
 
@@ -457,16 +472,24 @@ struct ComputeViewModelTests {
             .oauthTimedOut,
             .oauthRejected,
             .allocationRefused412,
+            .precondition412(activeAssignments: 2),
             .acceleratorRejected400,
             .allocationCapacity503,
+            .gatewayTimeout502_504,
             .sessionLost404,
             .sshConcurrencyLimit429,
+            .assignRateLimit429(retryAfterSeconds: 120),
+            .quotaExceeded403,
+            .denylisted403,
             .localPortInUse(8000),
             .proxyGuardBlockedAssign,
             .socks5MissingPySocks,
             .proxyOffline,
             .driveMountUnverified,
             .stopUnverified(endpoint: "m-s-1"),
+            .tunnelStartupTimedOut(seconds: 45, detail: "kex_exchange_identification: read timeout"),
+            .sshTunnelFailed(exitCode: 255, detail: "Permission denied (publickey)"),
+            .cloudflareTunnelFailed(detail: "ERR failed to create quick tunnel 502"),
             .toolchainMissing,
             .cancelled,
             .backendFailure(code: "E_TEST")
@@ -475,8 +498,17 @@ struct ComputeViewModelTests {
             let msg = zh.computeBackendErrorMessage(err)
             #expect(!msg.isEmpty)
             #expect(!msg.contains("allocationRefused412"))
+            #expect(!msg.contains("precondition412"))
+            #expect(!msg.contains("assignRateLimit429"))
+            #expect(!msg.contains("gatewayTimeout502_504"))
+            #expect(!msg.contains("quotaExceeded403"))
+            #expect(!msg.contains("denylisted403"))
             #expect(!msg.contains("proxyGuardBlockedAssign"))
             #expect(!msg.contains("keyringUnavailable"))
+            #expect(!msg.contains("tunnelStartupTimedOut"))
+            #expect(!msg.contains("sshTunnelFailed"))
+            #expect(!msg.contains("cloudflareTunnelFailed"))
+            #expect(!msg.contains("kex_exchange_identification"))
             #expect(!msg.contains("E_TEST"))
         }
     }
@@ -535,8 +567,13 @@ struct ComputeViewModelTests {
         vm.setMountDrive(false)
         vm.requestStartRun()
 
-        for _ in 0..<80 {
-            if case .ready = vm.pipelineMachine.state { break }
+        for _ in 0..<100 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.activePublicExposure != nil
+            {
+                break
+            }
             try await Task.sleep(for: .milliseconds(15))
         }
         guard case .ready = vm.pipelineMachine.state else {
@@ -621,7 +658,7 @@ struct ComputeViewModelTests {
         vm.requestStartRun()
 
         for _ in 0..<100 {
-            if vm.pipelineMachine.isRunning && vm.activePublicExposure != nil { break }
+            if vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected && vm.activePublicExposure != nil { break }
             try await Task.sleep(for: .milliseconds(15))
         }
         #expect(vm.pipelineMachine.isRunning)
@@ -1019,7 +1056,7 @@ struct ComputeViewModelTests {
 
             vm.confirmDriveConsentAuthorized()
             for _ in 0..<120 {
-                if vm.pipelineMachine.isRunning { break }
+                if vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected { break }
                 try await Task.sleep(for: .milliseconds(15))
             }
             #expect(vm.pipelineMachine.isRunning)
@@ -1049,7 +1086,7 @@ struct ComputeViewModelTests {
             #expect(order == ["allocate", "bootstrap", "requestDriveMount"])
             vm.skipDriveConsentAndContinue()
             for _ in 0..<120 {
-                if vm.pipelineMachine.isRunning { break }
+                if vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected { break }
                 try await Task.sleep(for: .milliseconds(15))
             }
             #expect(vm.pipelineMachine.isRunning)
@@ -1085,7 +1122,7 @@ struct ComputeViewModelTests {
 
             vm.confirmDriveConsentAuthorized()
             for _ in 0..<120 {
-                if vm.pipelineMachine.isRunning { break }
+                if vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected { break }
                 try await Task.sleep(for: .milliseconds(15))
             }
             #expect(vm.pipelineMachine.isRunning)
@@ -1177,89 +1214,105 @@ struct ComputeViewModelTests {
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 
-    @Test("ComputeAutoRetryMachine enforces bounded liveness, stale-generation immunity, interval update, triggerNow, and cancel")
-    func autoRetryMachineContracts() {
-        var machine = ComputeAutoRetryMachine()
+    @Test("ComputeSniperMachine enforces bounded liveness, stale-generation immunity, cadence update, triggerNow, and cancel")
+    func sniperMachineContracts() {
+        var machine = ComputeSniperMachine()
         #expect(machine.state == .idle)
 
-        // Start with 10s interval and max 2 attempts
-        let startEffects = machine.transition(.start(intervalSeconds: 10, maxAttempts: 2))
-        guard case .waiting(let gen1, let attempt1, let max1, let interval1, let rem1) = machine.state else {
-            Issue.record("Expected .waiting after start, got \(machine.state)")
+        let baseNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let candidates = [SniperCandidate(accelerator: .a100), SniperCandidate(accelerator: .l4)]
+
+        // Start immediate sniper with balanced cadence (30s) and max 2 attempts
+        let startEffects = machine.transition(
+            .startImmediate(
+                cadence: .balanced,
+                candidates: candidates,
+                maxAttempts: 2,
+                keepMacAwake: true,
+                now: baseNow,
+                jitterUnit: 0.5
+            )
+        )
+        guard case .waiting(let gen1, .immediate, .balanced, _, 0, let attempt1, let max1, 0, 0, 0, true, let nextProbe1, nil, let rem1, .capacity503) = machine.state else {
+            Issue.record("Expected .waiting after startImmediate, got \(machine.state)")
             return
         }
-        #expect(attempt1 == 1 && max1 == 2 && interval1 == 10 && rem1 == 10)
-        #expect(startEffects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen1)])
+        #expect(attempt1 == 1 && max1 == 2 && rem1 == 30)
+        #expect(startEffects == [.cancelTickTimer, .updateActivityMode(.preventAppNapAndIdleSleep), .startTickTimer(generation: gen1)])
 
-        // Stale generation tick MUST be ignored
-        #expect(machine.transition(.tick(generation: gen1 + 99)) == [])
-        #expect(machine.state.remainingSeconds == 10)
+        // Stale generation clock tick MUST be ignored
+        #expect(machine.transition(.reconcileClock(generation: gen1 + 99, now: nextProbe1.addingTimeInterval(5))) == [])
+        #expect(machine.state.remainingSeconds == 30)
 
-        // Interval update clamps remaining time and bumps generation
-        let updateEffects = machine.transition(.updateInterval(intervalSeconds: 5))
-        guard case .waiting(let gen2, 1, 2, 5, 5) = machine.state else {
-            Issue.record("Expected .waiting with updated 5s interval, got \(machine.state)")
+        // Cadence update bumps generation and lengthens cooldown when slowing to .steady
+        let updateEffects = machine.transition(.updateCadence(.steady, now: baseNow, jitterUnit: 0.5))
+        guard case .waiting(let gen2, .immediate, .steady, _, 0, 1, 2, _, _, _, _, let nextProbe2, nil, _, _) = machine.state else {
+            Issue.record("Expected .waiting with updated .steady cadence, got \(machine.state)")
             return
         }
         #expect(gen2 != gen1)
-        #expect(updateEffects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen2)])
+        #expect(nextProbe2 > nextProbe1)
+        #expect(updateEffects == [.cancelTickTimer, .startTickTimer(generation: gen2)])
 
-        // Tick down 4 times -> remaining == 1, 5th tick triggers launch attempt 1
-        for expectedRemaining in [4, 3, 2, 1] {
-            #expect(machine.transition(.tick(generation: gen2)) == [])
-            #expect(machine.state.remainingSeconds == expectedRemaining)
-        }
-        let launchEffects = machine.transition(.tick(generation: gen2))
-        guard case .attempting(let launchGen1, 1, 2, 5) = machine.state else {
-            Issue.record("Expected .attempting(attempt: 1), got \(machine.state)")
+        // Advancing clock past nextProbe2 launches probe attempt 1
+        let launchEffects = machine.transition(.reconcileClock(generation: gen2, now: nextProbe2))
+        guard case .probing(let launchGen1, .immediate, .steady, _, 0, 1, 2, 0, 0, 0, true, nil, false) = machine.state else {
+            Issue.record("Expected .probing(attempt: 1), got \(machine.state)")
             return
         }
-        #expect(launchEffects == [.cancelCountdownTimer, .triggerRetryLaunch(generation: launchGen1, attempt: 1)])
+        #expect(launchEffects == [.cancelTickTimer, .launchProbe(generation: launchGen1, candidate: candidates[0], attempt: 1)])
 
-        // Retryable failure on attempt 1 schedules attempt 2
-        let retry2Effects = machine.transition(.retryableFailureOccurred)
-        guard case .waiting(let gen3, 2, 2, 5, 5) = machine.state else {
-            Issue.record("Expected .waiting(attempt: 2), got \(machine.state)")
+        // 503 failure rotates to candidateIndex 1 and schedules attempt 2
+        let retry2Effects = machine.transition(
+            .probeOutcome(generation: launchGen1, outcome: .capacityMiss503, now: nextProbe2, jitterUnit: 0.5)
+        )
+        guard case .waiting(let gen3, .immediate, .steady, _, 1, 2, 2, 0, 0, 0, true, _, nil, _, .capacity503) = machine.state else {
+            Issue.record("Expected .waiting(attempt: 2, candidateIndex: 1), got \(machine.state)")
             return
         }
-        #expect(retry2Effects == [.cancelCountdownTimer, .startCountdownTimer(generation: gen3)])
+        #expect(retry2Effects == [.cancelTickTimer, .startTickTimer(generation: gen3)])
 
-        // triggerNow immediately fires attempt 2
-        let nowEffects = machine.transition(.triggerNow)
-        guard case .attempting(let launchGen2, 2, 2, 5) = machine.state else {
-            Issue.record("Expected .attempting(attempt: 2), got \(machine.state)")
+        // triggerNow immediately fires attempt 2 with fallback candidate
+        let nowEffects = machine.transition(.triggerNow(now: nextProbe2, pipelineBusy: false))
+        guard case .probing(let launchGen2, .immediate, .steady, _, 1, 2, 2, 0, 0, 0, true, nil, false) = machine.state else {
+            Issue.record("Expected .probing(attempt: 2), got \(machine.state)")
             return
         }
-        #expect(nowEffects == [.cancelCountdownTimer, .triggerRetryLaunch(generation: launchGen2, attempt: 2)])
+        #expect(nowEffects == [.cancelTickTimer, .launchProbe(generation: launchGen2, candidate: candidates[1], attempt: 2)])
 
-        // Failure on attempt 2 (maxAttempts == 2) terminates cleanly in .exhausted(attempts: 2)
-        let exhaustedEffects = machine.transition(.retryableFailureOccurred)
-        #expect(machine.state == .exhausted(attempts: 2))
-        #expect(exhaustedEffects == [.cancelCountdownTimer])
+        // Failure on attempt 2 (maxAttempts == 2) terminates cleanly in .stopped(.exhausted(attempts: 2))
+        let exhaustedEffects = machine.transition(
+            .probeOutcome(generation: launchGen2, outcome: .capacityMiss503, now: nextProbe2.addingTimeInterval(1))
+        )
+        #expect(machine.state == .stopped(reason: .exhausted(attempts: 2)))
+        #expect(exhaustedEffects == [.cancelTickTimer, .updateActivityMode(.none)])
 
-        // Cancel from .exhausted returns cleanly to .idle
-        #expect(machine.transition(.cancel) == [.cancelCountdownTimer])
+        // Cancel from .stopped returns cleanly to .idle
+        #expect(machine.transition(.cancel) == [.cancelTickTimer, .updateActivityMode(.none)])
         #expect(machine.state == .idle)
     }
 
-    @Test("ComputeViewModel auto-retry ('抢算力') recovers automatically from 503 GPU shortage and surfaces human-readable error without duplicate title")
+    @Test("ComputeViewModel immediate sniper ('抢算力') recovers automatically from 503 GPU shortage and surfaces human-readable error without duplicate title")
     @MainActor
-    func autoRetryRecoversFrom503ShortageAndShowsReadableError() async throws {
+    func immediateSniperRecoversFrom503ShortageAndShowsReadableError() async throws {
         let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
         await backend.setAllocateErrorQueue([.allocationCapacity503, nil])
         let (vm, _) = makeFixture(backend: backend)
-        vm.autoRetryTickDuration = .milliseconds(5)
+        let testNowLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+        vm.clockProvider = { testNowLock.withLock { $0 } }
+        vm.jitterUnitProvider = { 0.5 }
+        vm.sniperTickDuration = .milliseconds(5)
         await vm.bootstrapIfNeeded()
 
         vm.setMountDrive(false)
-        vm.setAutoRetryOnAllocationFailure(true)
-        vm.updateAutoRetryInterval(.seconds30)
+        vm.setImmediateAutoRetryEnabled(true)
+        vm.updateSniperCadence(.balanced)
         vm.requestStartRun()
 
-        // Wait for 1st attempt to fail with 503 -> auto-retry enters .waiting
+        // Wait for 1st attempt to fail with 503 -> sniper enters .waiting
         for _ in 0..<120 {
-            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
-               vm.autoRetryMachine.state.isWaiting
+            if case .failed(.allocationCapacity503) = vm.pipelineMachine.state,
+               vm.sniperMachine.state.isWaiting
             {
                 break
             }
@@ -1268,21 +1321,23 @@ struct ComputeViewModelTests {
 
         // Verify failure presentation shows the localized capacity reason directly (not duplicated heading)
         let l10n = L10n(.zhHans)
-        let presentation = vm.resolvedFailureErrorPresentation(for: .allocationRefused, l10n: l10n)
+        let presentation = vm.resolvedFailureErrorPresentation(for: .allocationCapacity503, l10n: l10n)
         #expect(presentation.summary == l10n.computeBackendErrorMessage(.allocationCapacity503))
         #expect(presentation.summary != l10n.computeFailedTitle)
         #expect(presentation.details == nil)
-        #expect(vm.sidebarBadgeTone == .amber, "Active auto-retry must surface amber status instead of red failure")
+        #expect(vm.sidebarBadgeTone == .amber, "Active sniper must surface amber status instead of red failure")
 
-        // Let the accelerated countdown trigger the 2nd attempt -> succeeds and clears auto-retry to .idle
+        // Advance wall clock past the 30s balanced delay -> tick reconciles & 2nd attempt acquires GPU
+        testNowLock.withLock { $0 = $0.addingTimeInterval(35) }
         for _ in 0..<300 {
-            if vm.pipelineMachine.isRunning && vm.autoRetryMachine.state == .idle {
+            if vm.pipelineMachine.isRunning && !vm.sniperMachine.state.isActive {
                 break
             }
             try await Task.sleep(for: .milliseconds(15))
         }
-        #expect(vm.pipelineMachine.isRunning, "2nd auto-retry attempt should allocate GPU and reach .ready")
-        #expect(vm.autoRetryMachine.state == .idle, "Successful allocation must clear auto-retry state to .idle")
+        #expect(vm.pipelineMachine.isRunning, "2nd sniper attempt should allocate GPU and reach .ready")
+        #expect(vm.sniperMachine.state == .stopped(reason: .acquired))
+        #expect(vm.wasAcquiredBySniper == true)
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
@@ -1330,9 +1385,9 @@ struct ComputeViewModelTests {
         vm1.toggleFavoriteBuiltInModel("qwen3-32b")
         #expect(vm1.isFavoriteBuiltInModel("qwen3-32b"))
 
-        // Auto-retry preferences also persist
-        vm1.setAutoRetryOnAllocationFailure(true)
-        vm1.updateAutoRetryInterval(.minutes2)
+        // Sniper schedule & immediate auto-retry preferences also persist
+        vm1.setImmediateAutoRetryEnabled(true)
+        vm1.updateSniperCadence(.conservative)
 
         await vm1.flushPersistenceForTesting()
 
@@ -1345,8 +1400,8 @@ struct ComputeViewModelTests {
         #expect(vm2.savedCustomModels(for: .llm).first?.displayName == "Qwen3 30B MoE")
         #expect(vm2.isFavoriteCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm))
         #expect(vm2.isFavoriteBuiltInModel("qwen3-32b"))
-        #expect(vm2.autoRetryOnAllocationFailure == true)
-        #expect(vm2.autoRetryInterval == .minutes2)
+        #expect(vm2.immediateAutoRetryEnabled == true)
+        #expect(vm2.sniperScheduleConfig.cadence == .conservative)
 
         // Removing active custom model clears favorite and falls back cleanly to built-in modelID
         vm2.removeCustomModel(repoID: "Qwen/Qwen3-30B-A3B-GGUF", recipe: .llm)
@@ -1683,66 +1738,1900 @@ struct ComputeViewModelTests {
         let checkedAtSecond = try #require(vm.lastConfigCheckedAt)
         #expect(checkedAtSecond >= checkedAtFirst)
 
-        // 5. Auto-retry waiting reason truthfully distinguishes 503 no-stock vs 412 refusal, and Esc returns directly to .idle standby
+        // 5. Sniper waiting reason truthfully distinguishes 503 no-stock vs 412 refusal, and Esc returns directly to .idle standby
         let zh = L10n(.zhHans)
         await backend.setAllocateErrorQueue([.allocationCapacity503])
         vm.returnToStageFromConfigCenter()
         vm.selectAccelerator(.a100)
         vm.setMountDrive(false)
-        vm.setAutoRetryOnAllocationFailure(true)
-        vm.updateAutoRetryInterval(.seconds30)
+        vm.setImmediateAutoRetryEnabled(true)
+        vm.updateSniperCadence(.balanced)
         vm.requestStartRun()
 
         for _ in 0..<120 {
-            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
-               vm.autoRetryMachine.state.isWaiting
+            if case .failed(.allocationCapacity503) = vm.pipelineMachine.state,
+               vm.sniperMachine.state.isWaiting
             {
                 break
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(vm.autoRetryMachine.state.isWaiting)
+        #expect(vm.sniperMachine.state.isWaiting)
         #expect(vm.lastAllocationError == .allocationCapacity503)
-        #expect(vm.resolvedAutoRetryReasonShort(for: .allocationRefused, l10n: zh) == zh.computeAutoRetryNoStockShort)
+        #expect(vm.resolvedSniperReasonShort(for: .allocationCapacity503, backoff: .capacity503, l10n: zh) == zh.computeAutoRetryNoStockShort)
 
         #expect(vm.handleEscape())
         #expect(vm.pipelineMachine.state == .idle)
-        #expect(vm.autoRetryMachine.state == .idle)
+        #expect(vm.sniperMachine.state == .idle)
         #expect(vm.draftConfig.accelerator == .a100)
-        #expect(vm.autoRetryInterval == .seconds30)
+        #expect(vm.sniperScheduleConfig.cadence == .balanced)
 
         // 412 refusal must NOT be masked as "No stock available"
-        await backend.setAllocateErrorQueue([.allocationRefused412])
+        await backend.setAllocateErrorQueue([.precondition412(activeAssignments: 1)])
         vm.requestStartRun()
         for _ in 0..<120 {
-            if case .failed(.allocationRefused) = vm.pipelineMachine.state,
-               vm.autoRetryMachine.state.isWaiting
+            if case .failed(.allocationPrecondition412) = vm.pipelineMachine.state,
+               vm.sniperMachine.state.isWaiting
             {
                 break
             }
             try await Task.sleep(for: .milliseconds(10))
         }
-        #expect(vm.autoRetryMachine.state.isWaiting)
-        #expect(vm.lastAllocationError == .allocationRefused412)
-        let reason412 = vm.resolvedAutoRetryReasonShort(for: .allocationRefused, l10n: zh)
+        #expect(vm.sniperMachine.state.isWaiting)
+        #expect(vm.lastAllocationError == .precondition412(activeAssignments: 1))
+        let reason412 = vm.resolvedSniperReasonShort(
+            for: .allocationPrecondition412(activeAssignments: 1),
+            backoff: .precondition412,
+            l10n: zh
+        )
         #expect(reason412 != zh.computeAutoRetryNoStockShort, "412 refusal must surface real error instead of masking as no stock")
-        #expect(zh.computeBackendErrorMessage(.allocationRefused412).contains(reason412))
         #expect(vm.handleEscape())
         #expect(vm.pipelineMachine.state == .idle)
 
-        // 6. All 5 languages localize new Config Center & Auto-Retry strings cleanly
+        // 6. All 5 languages localize new Config Center & Sniper strings cleanly
         for lang in [AppLanguage.en, .zhHans, .zhHant, .ja, .de] {
             let l10n = L10n(lang)
             #expect(!l10n.computeConfigRecheckHelp.isEmpty)
             #expect(l10n.computeConfigCheckedAt("11:02").contains("11:02"))
             #expect(l10n.computeAutoRetryHeading(gpu: "A100").contains("A100"))
-            #expect(!l10n.computeAutoRetryEveryInterval(.seconds30).isEmpty)
+            #expect(!l10n.computeSniperEveryCadence(.balanced).isEmpty)
             #expect(!l10n.computeAutoRetryNoStockShort.isEmpty)
             let waitSub = l10n.computeAutoRetryWaitingSubtitle(reason: l10n.computeAutoRetryNoStockShort, remaining: "00:30")
             #expect(waitSub.contains("00:30"))
             #expect(waitSub.contains(l10n.computeAutoRetryNoStockShort))
             #expect(!l10n.computeAutoRetryStopShort.isEmpty)
             #expect(!l10n.computeAutoRetryApplyNowButton.isEmpty)
+            #expect(!l10n.computeSniperScheduleButton.isEmpty)
+            #expect(!l10n.computeSniperPopoverTitle.isEmpty)
+            #expect(!l10n.computeSniperArmAction.isEmpty)
         }
+    }
+
+    // MARK: - Scheduled Window Sniper & Win-Rate Optimization Tests
+
+    @Test("Scheduled sniper arms before window, asserts SystemActivityAsserting, reconciles on wake, isolates activeExecutionConfig, and preserves draftConfig")
+    @MainActor
+    func scheduledSniperArmedWakeReconciliationAndConfigIsolation() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let activityMock = MockSystemActivityAsserter()
+        let (vm, _) = makeFixture(backend: backend, activityController: activityMock)
+
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        vm.calendar = utcCal
+
+        // Window 02:00 - 05:00 UTC; current wall-clock is 01:30 UTC
+        let nowLock = OSAllocatedUnfairLock(
+            initialState: utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 1, minute: 30, second: 0))!
+        )
+        vm.clockProvider = { nowLock.withLock { $0 } }
+        vm.jitterUnitProvider = { 0.5 }
+        vm.sniperTickDuration = .seconds(30)
+
+        await vm.bootstrapIfNeeded()
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(false)
+        vm.setRequestHighMem(true)
+        vm.selectBuiltInModel(ComputeModelCatalog.model(id: "qwen25-14b")!)
+        vm.setMountDrive(false)
+        vm.setIdleShutdownMinutes(30)
+
+        let schedule = try #require(SniperWindowSchedule(startMinute: 120, endMinute: 300, recurrence: .once))
+        vm.updateSniperScheduleConfig(
+            SniperScheduleConfig(
+                enabled: true,
+                schedule: schedule,
+                cadence: .balanced,
+                allowFallbackTiers: true,
+                allowRelaxHighMem: true,
+                keepMacAwakeInWindow: true,
+                extendIdleGuardOnGrab: true,
+                maxWindowAttempts: 180
+            )
+        )
+
+        // Fallback ladder: A100(HM) -> A100 -> G4 -> L4 (400 rejects A100, 503 rotates G4 -> L4)
+        await backend.setAllocateErrorQueue([.acceleratorRejected400, .allocationCapacity503, nil])
+
+        vm.startWindowedSniper()
+        #expect(vm.sniperMachine.state.isArmed)
+        #expect(activityMock.currentMode == .preventAppNapAndIdleSleep)
+        #expect(vm.sidebarBadgeTone == .amber)
+
+        // Simulate system sleep past 02:00 -> wake notification at 02:05 triggers reconcileClock -> probing
+        let tWake = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 2, minute: 5, second: 0))!
+        nowLock.withLock { $0 = tWake }
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: nil)
+
+        // Wait for attempt 1 (A100 HM -> 400) to settle into .waiting with G4
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperMachine.state.currentCandidate?.accelerator == .g4)
+
+        // Advance clock past balanced cooldown -> reconcile triggers attempt 2 (G4 -> 503) and rotates to L4
+        nowLock.withLock { $0 = $0.addingTimeInterval(40) }
+        vm.reconcileSniperClock()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 3 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperMachine.state.currentCandidate?.accelerator == .l4)
+
+        // Advance clock past balanced cooldown -> reconcile triggers attempt 3 (L4 -> success) and reaches .ready
+        nowLock.withLock { $0 = $0.addingTimeInterval(40) }
+        vm.reconcileSniperClock()
+        for _ in 0..<200 {
+            if vm.pipelineMachine.isRunning && vm.sniperMachine.state == .stopped(reason: .acquired) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.sniperMachine.state == .stopped(reason: .acquired))
+        #expect(vm.wasAcquiredBySniper == true)
+        #expect(activityMock.currentMode == .none, "Acquiring GPU must release system sleep assertion")
+
+        // Verify user's draftConfig was NEVER mutated while activeExecutionConfig reflects L4 + overnight defer
+        #expect(vm.draftConfig.accelerator == .a100)
+        #expect(vm.draftConfig.requestHighMem == true)
+        #expect(vm.draftConfig.idleShutdownMinutes == 30)
+        #expect(vm.activeExecutionConfig?.accelerator == .l4)
+        #expect(vm.activeExecutionConfig?.requestHighMem == false)
+        #expect(vm.activeExecutionConfig?.idleShutdownMinutes == ComputeGuardsConfig.maxIdleMinutes)
+        #expect(await backend.recordedLastBootstrapMaxRunMinutesOverride() == ComputeGuardsConfig.maxRunMinutesLimit)
+
+        let requests = await backend.recordedAllocateRequests()
+        #expect(requests.map(\.accelerator) == [.a100, .g4, .l4])
+        #expect(vm.sniperTelemetry.records.map(\.outcome) == [.rejected400, .capacityMiss, .acquired])
+        #expect(vm.sniperTelemetry.records.allSatisfy { $0.hourOfDay == 2 })
+
+        // Immediate heartbeat was triggered on .ready
+        for _ in 0..<50 {
+            if await backend.recordedKernelHeartbeatCallCount() >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await backend.recordedKernelHeartbeatCallCount() >= 1)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Scheduled sniper persists armed window across restart and reconciles fail-closed after window expiry without launching")
+    @MainActor
+    func persistedArmedWindowReconcilesFailClosedOnRestore() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-sniper-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+
+        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm1, _) = makeFixture(backend: backend1, enableIO: true, paths: paths)
+        vm1.calendar = utcCal
+        let tBefore = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 0, minute: 30))!
+        vm1.clockProvider = { tBefore }
+        await vm1.bootstrapIfNeeded()
+
+        let onceSchedule = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 180, recurrence: .once))
+        vm1.updateSniperScheduleConfig(SniperScheduleConfig(enabled: true, schedule: onceSchedule))
+        vm1.startWindowedSniper()
+        #expect(vm1.sniperMachine.state.isArmed)
+        await vm1.flushPersistenceForTesting()
+        await vm1.shutdownLocalSubprocessesOnAppTerminate()
+
+        // Reopen at 04:00 UTC (after 03:00 window end) -> must fail-closed to .windowExpired with 0 allocate calls
+        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm2, _) = makeFixture(backend: backend2, enableIO: true, paths: paths)
+        vm2.calendar = utcCal
+        let tAfter = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 4, minute: 0))!
+        vm2.clockProvider = { tAfter }
+        await vm2.bootstrapIfNeeded()
+
+        #expect(vm2.sniperMachine.state == .stopped(reason: .windowExpired(attempts: 0)))
+        #expect(await backend2.recordedAllocateRequests().isEmpty, "Expired armed window MUST NEVER launch outside window")
+        await vm2.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Sniper circuit-breaks immediately on 403 and after 3x 429, while tolerating transient balanceUnknown with usage refresh")
+    @MainActor
+    func sniperCircuitBreakersAndTransientBalanceTolerance() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let activityMock = MockSystemActivityAsserter()
+        let (vm, _) = makeFixture(backend: backend, activityController: activityMock)
+        let nowLock = OSAllocatedUnfairLock(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+        vm.clockProvider = { nowLock.withLock { $0 } }
+        vm.jitterUnitProvider = { 0.5 }
+        vm.sniperTickDuration = .milliseconds(5)
+
+        // 1. 403 Denylisted hard-stops immediately
+        await backend.setAllocateErrorQueue([.denylisted403])
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.startImmediateSniper()
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if case .stopped(.hardBlocked(.denylisted403)) = vm.sniperMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperMachine.state == .stopped(reason: .hardBlocked(.denylisted403)))
+        #expect(activityMock.currentMode == .none)
+
+        // 2. 3x 429 circuit-breaks cleanly
+        vm.resetFromTerminalState()
+        await backend.setAllocateErrorQueue([
+            .assignRateLimit429(retryAfterSeconds: 60),
+            .assignRateLimit429(retryAfterSeconds: 60),
+            .assignRateLimit429(retryAfterSeconds: 60)
+        ])
+        vm.startImmediateSniper()
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if case .stopped(.hardBlocked(.rateLimit429CircuitBroken)) = vm.sniperMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperMachine.state == .stopped(reason: .hardBlocked(.rateLimit429CircuitBroken)))
+
+        // 3. Transient .balanceUnknown attempts refreshUsage() and enters bounded proxyTransient wait instead of hard-killing
+        vm.resetFromTerminalState()
+        let acctNoBalance = ComputeAccountSummary(
+            id: "preview-acct-1",
+            email: "researcher@example.com",
+            isActive: true,
+            isExpired: false,
+            lastKnownBalanceCU: nil,
+            lastSyncedAt: nil
+        )
+        let transientBackend = PreviewComputeBackendService(accounts: [acctNoBalance], simulatedDelayMs: 5)
+        await transientBackend.setFetchUsageError(.proxyOffline)
+        let (vmTransient, _) = makeFixture(backend: transientBackend, activityController: activityMock)
+        vmTransient.clockProvider = { nowLock.withLock { $0 } }
+        vmTransient.sniperTickDuration = .milliseconds(5)
+        await vmTransient.bootstrapIfNeeded()
+        vmTransient.setMountDrive(false)
+
+        let usageBefore = await transientBackend.recordedUsageFetchCount()
+        vmTransient.startImmediateSniper()
+        vmTransient.triggerSniperNow()
+
+        for _ in 0..<120 {
+            if vmTransient.sniperMachine.state.isWaiting && vmTransient.sniperMachine.state.currentAttempt == 2 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vmTransient.sniperMachine.state.isWaiting, "Transient balanceUnknown must NOT hard-kill sniper")
+        #expect(await transientBackend.recordedUsageFetchCount() > usageBefore, "Must attempt refreshUsage() before failing preflight")
+
+        // Unblock usage fetch -> next probe succeeds and reaches .ready
+        await transientBackend.setFetchUsageError(nil)
+        nowLock.withLock { $0 = $0.addingTimeInterval(65) }
+        for _ in 0..<200 {
+            if vmTransient.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vmTransient.pipelineMachine.isRunning)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+        await vmTransient.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Overnight deferIdleRecovery extends idle/maxRun override to 1440m while NEVER bypassing balanceFloorCU, and remote bootstrap backfills VRAM")
+    @MainActor
+    func deferIdleGuardStillEnforcesBalanceFloorAndBootstrapBackfillsVRAM() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        await backend.setSimulatedAllocationVRAMGB(40.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+
+        let (vm, _) = makeFixture(backend: backend)
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        vm.calendar = utcCal
+        let now = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 2, minute: 0))!
+        vm.clockProvider = { now }
+        vm.sniperTickDuration = .milliseconds(5)
+
+        await vm.bootstrapIfNeeded()
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(false)
+        vm.setMountDrive(false)
+        vm.setIdleShutdownMinutes(30)
+        vm.guardsConfig.maxRunMinutes = 120
+        vm.guardsConfig.balanceFloorCU = 20.0
+
+        let activeSchedule = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 240, recurrence: .once))
+        vm.updateSniperScheduleConfig(
+            SniperScheduleConfig(
+                enabled: true,
+                schedule: activeSchedule,
+                cadence: .balanced,
+                extendIdleGuardOnGrab: true
+            )
+        )
+        vm.startWindowedSniper()
+
+        for _ in 0..<200 {
+            if vm.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.activeExecutionConfig?.idleShutdownMinutes == ComputeGuardsConfig.maxIdleMinutes)
+        #expect(vm.activeRunMaxRunMinutesOverride == ComputeGuardsConfig.maxRunMinutesLimit)
+        #expect(await backend.recordedLastBootstrapMaxRunMinutesOverride() == ComputeGuardsConfig.maxRunMinutesLimit)
+        #expect(vm.draftConfig.idleShutdownMinutes == 30)
+
+        // Remote bootstrap VRAM backfill updated 40GB conservative estimate -> 80GB actual measured VRAM
+        #expect(vm.activeMeasuredVRAMGB == 80.0)
+        vm.backfillMeasuredVRAM(fromProgressLine: "HIMALAYA_VRAM_MIB:40960")
+        #expect(vm.activeMeasuredVRAMGB == 40.0)
+
+        // At 200m (> guardsConfig.maxRunMinutes 120m, < override 1440m), guard MUST NOT wind down yet
+        vm.setMeterTelemetryForTesting(
+            elapsedSeconds: 200 * 60,
+            billedCostCU: 5.0,
+            deadline: now.addingTimeInterval(TimeInterval(1200 * 60))
+        )
+        #expect(vm.evaluateRunningCostGuards(now: now) == false)
+
+        // When billed cost pushes remaining balance (92.4 - 73.0 = 19.4) <= balanceFloorCU (20.0), guard MUST trigger wind-down!
+        vm.setMeterTelemetryForTesting(elapsedSeconds: 200 * 60, billedCostCU: 73.0)
+        #expect(vm.evaluateRunningCostGuards(now: now) == true, "balanceFloorCU MUST NEVER be bypassed even with deferIdleRecovery")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Legacy integer autoRetryInterval (30/60/120) migrates to SniperScheduleConfig without dropping draftConfig or custom models, and .daily rollover persists tomorrow's armed window")
+    @MainActor
+    func legacyIntAutoRetryIntervalAndDailyRolloverPersistence() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-sniper-legacy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        try paths.ensureComputeDirectories()
+
+        // 1. Write legacy compute/history.json containing integer `"autoRetryInterval": 30`
+        var legacyDraft = ComputeDraftConfig.defaultConfig(for: .llm)
+        legacyDraft.accelerator = .l4
+        legacyDraft.modelID = "qwen25-14b"
+        let legacyGuards = ComputeGuardsConfig(maxRunMinutes: 240, balanceFloorCU: 12.0)
+        let customModel = try #require(
+            ComputeCustomModelEntry(recipe: .llm, repoID: "Qwen/Qwen3-30B-A3B-GGUF", displayName: "Qwen3 30B")
+        )
+
+        let encoder = JSONEncoder()
+        let draftObj = try JSONSerialization.jsonObject(with: encoder.encode(legacyDraft))
+        let guardsObj = try JSONSerialization.jsonObject(with: encoder.encode(legacyGuards))
+        let customObj = try JSONSerialization.jsonObject(with: encoder.encode([customModel]))
+
+        let legacyPayload: [String: Any] = [
+            "draftConfig": draftObj,
+            "guardsConfig": guardsObj,
+            "savedCustomModels": customObj,
+            "autoRetryOnAllocationFailure": true,
+            "autoRetryInterval": 30
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyPayload, options: [.sortedKeys])
+        try AtomicFileStore.writeAtomically(legacyData, to: paths.computeHistoryFileURL, permissions: 0o600)
+
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let nowLock = OSAllocatedUnfairLock(
+            initialState: utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 0, minute: 30))!
+        )
+
+        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm1, _) = makeFixture(backend: backend1, enableIO: true, paths: paths)
+        vm1.calendar = utcCal
+        vm1.clockProvider = { nowLock.withLock { $0 } }
+        await vm1.bootstrapIfNeeded()
+
+        #expect(vm1.draftConfig.accelerator == .l4)
+        #expect(vm1.draftConfig.modelID == "qwen25-14b")
+        #expect(vm1.guardsConfig.maxRunMinutes == 240)
+        #expect(vm1.savedCustomModels(for: .llm).count == 1)
+        #expect(vm1.immediateAutoRetryEnabled == true)
+        #expect(vm1.sniperScheduleConfig.cadence == .balanced)
+
+        // 2. Arm .daily window [01:00, 03:00), roll past 03:00 -> tomorrow's .armed window persists across reload
+        let dailySchedule = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 180, recurrence: .daily))
+        vm1.updateSniperScheduleConfig(
+            SniperScheduleConfig(enabled: true, schedule: dailySchedule, cadence: .steady)
+        )
+        vm1.startWindowedSniper()
+        guard case .armed(_, _, _, _, _, _, let day1Start, _, _) = vm1.sniperMachine.state else {
+            Issue.record("Expected .armed for day 1, got \(vm1.sniperMachine.state)")
+            return
+        }
+
+        let tRollover = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 4, minute: 0))!
+        nowLock.withLock { $0 = tRollover }
+        vm1.reconcileSniperClock(now: tRollover)
+        guard case .armed(_, _, _, _, _, _, let day2Start, _, _) = vm1.sniperMachine.state else {
+            Issue.record("Expected .armed rolled over to day 2, got \(vm1.sniperMachine.state)")
+            return
+        }
+        #expect(day2Start > day1Start)
+        await vm1.flushPersistenceForTesting()
+        await vm1.shutdownLocalSubprocessesOnAppTerminate()
+
+        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm2, _) = makeFixture(backend: backend2, enableIO: true, paths: paths)
+        vm2.calendar = utcCal
+        let tReload = utcCal.date(from: DateComponents(year: 2026, month: 6, day: 15, hour: 4, minute: 5))!
+        vm2.clockProvider = { tReload }
+        await vm2.bootstrapIfNeeded()
+
+        guard case .armed(_, _, _, _, _, _, let restoredStart, _, _) = vm2.sniperMachine.state else {
+            Issue.record("Expected persisted day-2 .armed window after reload, got \(vm2.sniperMachine.state)")
+            return
+        }
+        #expect(restoredStart == day2Start)
+        await vm2.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    // MARK: - Dual-Channel Coexistence, Preserve-GPU-First, Session-Lifetime Cloudflare, Diagnostics & Logs Copy UX
+
+    @Test("Dual-channel fault isolation: SSH fails + Cloudflare succeeds reaches .ready without stopping GPU, exposes Cloudflare URL, and allows independent SSH recovery")
+    @MainActor
+    func dualChannelSSHFailsCloudflareSucceedsReachesReadyAndRecoversSSH() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailTunnelOpen(true)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        #expect(vm.draftConfig.enableCloudflareTunnel == true)
+        #expect(vm.draftConfig.cloudflareExposureMinutes == 0)
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        // Wait until pipeline reaches .ready via Cloudflare AND SSH exhausts retries to .failed
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isCloudflareActive,
+               vm.tunnelMachine.state.sshPhase == .failed
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        if case .ready = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected .ready via Cloudflare even when SSH failed, got \(vm.pipelineMachine.state)")
+        }
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(!vm.tunnelMachine.isSSHConnected)
+        #expect(vm.tunnelMachine.state.sshPhase == .failed)
+        #expect(vm.isUsingCloudflareAsPrimaryEndpoint)
+        #expect(vm.effectiveAccessURLString == "https://preview-tunnel.trycloudflare.com/v1")
+        #expect(vm.activePublicExposure?.expiresAt == nil)
+        #expect(vm.activePublicExposure?.isSessionLifetime == true)
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty, "SSH failure must NEVER stop the GPU")
+
+        // Recover SSH independently without dropping Cloudflare
+        await backend.setShouldFailTunnelOpen(false)
+        vm.retrySSHChannel()
+        for _ in 0..<120 {
+            if vm.tunnelMachine.isSSHConnected { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.tunnelMachine.isCloudflareActive, "Recovering SSH must NOT drop Cloudflare")
+        #expect(!vm.isUsingCloudflareAsPrimaryEndpoint)
+        #expect(vm.effectiveAccessURLString == "http://127.0.0.1:8000/v1")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Dual-channel fault isolation: Cloudflare fails + SSH succeeds reaches .ready and 1-click Cloudflare retry recovers without dropping SSH")
+    @MainActor
+    func dualChannelCloudflareFailsSSHSucceedsAndOneClickRetryRecoversCloudflare() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailCloudflareExposure(true)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.state.cloudflarePhase == .failed
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        if case .ready = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected .ready via SSH even when Cloudflare failed, got \(vm.pipelineMachine.state)")
+        }
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.tunnelMachine.state.cloudflarePhase == .failed)
+        #expect(vm.lastCloudflareErrorDetails != nil)
+        #expect(vm.effectiveAccessURLString == "http://127.0.0.1:8000/v1")
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty)
+
+        // 1-click retry Cloudflare recovers Cloudflare without dropping SSH
+        await backend.setShouldFailCloudflareExposure(false)
+        vm.retryOrEnableCloudflareChannel()
+        for _ in 0..<120 {
+            if vm.tunnelMachine.isCloudflareActive && vm.activePublicExposure != nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(vm.tunnelMachine.isSSHConnected, "Retrying Cloudflare must NOT drop SSH")
+        #expect(vm.activePublicExposure?.expiresAt == nil)
+        #expect(vm.lastCloudflareErrorDetails == nil)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Preserve-GPU-First: both SSH and Cloudflare failing enters .channelUnavailable without stopping GPU, keeps heartbeat alive, recovers to .ready, and explicit stop verifies teardown")
+    @MainActor
+    func preserveGPUFirstChannelUnavailableKeepsHeartbeatRecoversAndStopsCleanly() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailTunnelOpen(true)
+        await backend.setShouldFailCloudflareExposure(true)
+        let (vm, _) = makeFixture(backend: backend)
+        vm.kernelHeartbeatInterval = .milliseconds(30)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<240 {
+            if case .channelUnavailable = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        guard case .channelUnavailable(_, let preservedEndpoint) = vm.pipelineMachine.state else {
+            Issue.record("Expected .channelUnavailable when both channels fail, got \(vm.pipelineMachine.state)")
+            return
+        }
+        #expect(vm.pipelineMachine.isChannelUnavailable)
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.pipelineMachine.isBilling)
+        #expect(vm.sidebarBadgeTone == .amber)
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty, "Preserve-GPU-First MUST NEVER call stopAndVerifySession when channels fail")
+        #expect(await backend.recordedAllocateRequests().count == 1)
+
+        // Heartbeat MUST keep running in `.channelUnavailable` so Colab does not idle-reclaim the GPU
+        for _ in 0..<100 {
+            if await backend.recordedKernelHeartbeatCallCount() >= 1 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedKernelHeartbeatCallCount() >= 1, "8-min kernel heartbeat must stay alive during .channelUnavailable")
+
+        // Recover directly via Cloudflare without re-allocating a new GPU
+        await backend.setShouldFailCloudflareExposure(false)
+        vm.retryOrEnableCloudflareChannel()
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .ready(_, let recoveredEndpoint, _) = vm.pipelineMachine.state {
+            #expect(recoveredEndpoint == preservedEndpoint)
+        } else {
+            Issue.record("Expected recovery to .ready from .channelUnavailable, got \(vm.pipelineMachine.state)")
+        }
+        #expect(await backend.recordedAllocateRequests().count == 1, "Recovery MUST reuse the preserved GPU without re-allocating")
+
+        // Explicit user stop cleanly verifies remote teardown
+        vm.confirmWindDownStop(reason: .manualStop)
+        for _ in 0..<150 {
+            if case .receipt = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((await backend.recordedStoppedEndpoints()).contains(preservedEndpoint))
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Session-lifetime Cloudflare (expiresAt == nil) never auto-expires; explicit closeCloudflareChannel closes ONLY Cloudflare while keeping SSH + GPU ready")
+    @MainActor
+    func sessionLifetimeCloudflareNeverAutoExpiresAndClosePreservesSSH() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               vm.activePublicExposure != nil
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(await backend.recordedLastCloudflareExposureMinutes() == 0)
+        #expect(vm.activePublicExposure?.expiresAt == nil)
+        #expect(vm.activePublicExposure?.isSessionLifetime == true)
+
+        // Closing Cloudflare explicitly closes ONLY Cloudflare and preserves SSH + GPU
+        vm.closeCloudflareChannel()
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(vm.activePublicExposure == nil)
+        #expect(vm.tunnelMachine.state.cloudflarePhase == .disabled)
+        #expect(vm.tunnelMachine.isSSHConnected, "Closing Cloudflare must keep Local SSH alive")
+        if case .ready = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected pipeline to remain .ready after closing only Cloudflare, got \(vm.pipelineMachine.state)")
+        }
+        #expect(await backend.recordedClosedCloudflareCount() >= 1)
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("buildDiagnosticBundle includes timeline, proxy mode/port, dual-channel status, >240-char sanitized stderr tail, recent Compute+Proxy logs, and redacts secrets")
+    @MainActor
+    func diagnosticBundleCapturesTimelineProxyDualChannelAndRedactsSecrets() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-diag-bundle-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let logCenter = AppLogCenter(paths: paths, capacity: 256, enableDiskPersistence: false)
+        logCenter.info(category: .compute, source: "Compute", "Attempting tunnel with token=hf_secretToken1234567890")
+        logCenter.warning(category: .proxy, source: "Proxy", "SOCKS5 handshake via Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig12345678")
+
+        let longStderrDetail = String(repeating: "debug1: proxy_connect_line_padding_0123456789\n", count: 10)
+            + "\u{001B}[31mFATAL_SSH_TAIL_MARKER: kex_exchange_identification failed with ya29.secret_oauth_token_abcdef123456\u{001B}[0m"
+        #expect(longStderrDetail.count > 400)
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSSHTunnelErrorQueue(
+            Array(repeating: ComputeBackendError.sshTunnelFailed(exitCode: 255, detail: longStderrDetail), count: 6)
+        )
+        await backend.setShouldFailCloudflareExposure(true)
+
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: logCenter,
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<240 {
+            if case .channelUnavailable = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isChannelUnavailable)
+
+        let bundle = vm.buildDiagnosticBundle(l10n: L10n(.zhHans))
+        #expect(bundle.contains("# Himalaya Compute Diagnostic Report"))
+        #expect(bundle.contains("channelUnavailable"))
+        #expect(bundle.contains("Local SSH Tunnel:"))
+        #expect(bundle.contains("Cloudflare Tunnel:"))
+        #expect(bundle.contains("Proxy Routing:"))
+        #expect(bundle.contains("## Stage Timeline"))
+        #expect(bundle.contains("start_run"))
+        #expect(bundle.contains("FATAL_SSH_TAIL_MARKER"))
+        #expect(bundle.contains("## Recent Compute Logs"))
+        #expect(bundle.contains("## Recent Proxy Logs"))
+        // Verify >240-char sanitized stderr tail is preserved
+        #expect(bundle.contains("proxy_connect_line_padding_0123456789"))
+        // Verify ANSI stripped & secrets redacted
+        #expect(!bundle.contains("\u{001B}["))
+        #expect(!bundle.contains("hf_secretToken1234567890"))
+        #expect(!bundle.contains("ya29.secret_oauth_token_abcdef123456"))
+        #expect(!bundle.contains("eyJhbGciOiJIUzI1NiJ9"))
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("LogsViewModel.copyVisibleLogs always copies ALL visible filtered entries even when a single row is selected")
+    @MainActor
+    func logsCopyVisibleNeverHijackedBySingleRowSelection() {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-logs-copy-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let now = Date()
+        let entries: [AppLogEntry] = [
+            AppLogEntry(id: 1, timestamp: now, level: .info, category: .compute, source: "Compute", message: "alpha-entry-1"),
+            AppLogEntry(id: 2, timestamp: now.addingTimeInterval(1), level: .warning, category: .proxy, source: "Proxy", message: "beta-entry-2"),
+            AppLogEntry(id: 3, timestamp: now.addingTimeInterval(2), level: .error, category: .compute, source: "Compute", message: "gamma-entry-3"),
+            AppLogEntry(id: 4, timestamp: now.addingTimeInterval(3), level: .info, category: .app, source: "App", message: "delta-entry-4")
+        ]
+        let snap = AppLogSnapshot(
+            entries: entries,
+            capacity: 64,
+            totalWritten: 4,
+            evictedCount: 0,
+            minimumLevel: .debug,
+            revision: 1,
+            logFileURL: paths.appLogURL
+        )
+        let logsVM = LogsViewModel(
+            preferencesController: prefs,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            overrideSnapshot: snap
+        )
+
+        // Select a single row (previously this hijacked the header Copy button!)
+        logsVM.selectedEntryID = 2
+        #expect(logsVM.selectedEntry?.id == 2)
+
+        logsVM.copyVisibleLogs(l10n: L10n(.zhHans))
+        #expect(logsVM.lastCopiedEntryCount == 4)
+        let copiedAll = logsVM.lastCopiedPlainText ?? ""
+        #expect(copiedAll.contains("alpha-entry-1"))
+        #expect(copiedAll.contains("beta-entry-2"))
+        #expect(copiedAll.contains("gamma-entry-3"))
+        #expect(copiedAll.contains("delta-entry-4"))
+        #expect(logsVM.isCopyConfirmed)
+
+        // Explicit single-entry copy still copies strictly that 1 row
+        if let selected = logsVM.selectedEntry {
+            logsVM.copySingleEntry(selected, l10n: L10n(.zhHans))
+            #expect(logsVM.lastCopiedEntryCount == 1)
+            let copiedOne = logsVM.lastCopiedPlainText ?? ""
+            #expect(copiedOne.contains("beta-entry-2"))
+            #expect(!copiedOne.contains("alpha-entry-1"))
+        } else {
+            Issue.record("Expected selectedEntry to remain non-nil")
+        }
+    }
+
+    @Test("Cloudflare restart via retryOrEnableCloudflareChannel suppresses racing closeCloudflareExposure RPC and swaps cleanly to new URL")
+    @MainActor
+    func cloudflareRestartSuppressesRacingCloseExposureRPC() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setCloudflarePublicURLQueue([
+            URL(string: "https://first-quick-tunnel.trycloudflare.com")!,
+            URL(string: "https://second-quick-tunnel.trycloudflare.com")!
+        ])
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               vm.activePublicExposure?.publicURL.absoluteString == "https://first-quick-tunnel.trycloudflare.com"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.activePublicExposure?.publicURL.absoluteString == "https://first-quick-tunnel.trycloudflare.com")
+        #expect(await backend.recordedClosedCloudflareCount() == 0)
+
+        // Restart Cloudflare while active: must combine close + enable effects so hasPendingCFStart suppresses closeCloudflareExposure RPC!
+        vm.retryOrEnableCloudflareChannel()
+        for _ in 0..<150 {
+            if vm.tunnelMachine.isCloudflareActive,
+               vm.activePublicExposure?.publicURL.absoluteString == "https://second-quick-tunnel.trycloudflare.com"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.activePublicExposure?.publicURL.absoluteString == "https://second-quick-tunnel.trycloudflare.com")
+        #expect(vm.activePublicExposure?.expiresAt == nil)
+        #expect(await backend.recordedCloudflareOpenAttempts() == 2)
+        #expect(await backend.recordedClosedCloudflareCount() == 0, "Restarting Cloudflare must NEVER spawn a racing closeCloudflareExposure RPC")
+        #expect(vm.tunnelMachine.isSSHConnected)
+        if case .ready = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected pipeline to remain .ready during Cloudflare restart, got \(vm.pipelineMachine.state)")
+        }
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("retryAllChannels failing back to .channelUnavailable keeps both live billing meter and kernel heartbeat alive with zero zombie tasks")
+    @MainActor
+    func retryAllChannelsFailingBackToChannelUnavailableKeepsMeterAndHeartbeatAlive() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailTunnelOpen(true)
+        await backend.setShouldFailCloudflareExposure(true)
+        await backend.setSSHTunnelDelayMs(15)
+        await backend.setCloudflareDelayMs(45)
+
+        let (vm, _) = makeFixture(backend: backend)
+        let baseDate = Date(timeIntervalSince1970: 1_750_000_000)
+        final class TickCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                value += 1
+                return value
+            }
+        }
+        let counter = TickCounter()
+        vm.clockProvider = {
+            baseDate.addingTimeInterval(Double(counter.next()) * 5.0)
+        }
+        vm.meterTickInterval = .milliseconds(20)
+        vm.kernelHeartbeatInterval = .milliseconds(25)
+
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        // Wait for initial .channelUnavailable
+        for _ in 0..<240 {
+            if case .channelUnavailable = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isChannelUnavailable)
+
+        // Wait for meter + heartbeat to tick at least once before retrying
+        for _ in 0..<80 {
+            if vm.liveElapsedSeconds > 0, await backend.recordedKernelHeartbeatCallCount() >= 2 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let elapsedBeforeRetry = vm.liveElapsedSeconds
+        let heartbeatsBeforeRetry = await backend.recordedKernelHeartbeatCallCount()
+        #expect(elapsedBeforeRetry > 0)
+        #expect(heartbeatsBeforeRetry >= 2)
+
+        // Delay the retry channels so BOTH meter (20ms) and heartbeat (25ms) tick WHILE pipeline is `.exposing`!
+        await backend.setSSHTunnelDelayMs(30)
+        await backend.setCloudflareDelayMs(90)
+        vm.retryAllChannels()
+        if case .exposing = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected retryAllChannels to enter .exposing, got \(vm.pipelineMachine.state)")
+        }
+
+        // Wait for `.exposing` to fail back into `.channelUnavailable`
+        for _ in 0..<240 {
+            if case .channelUnavailable = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isChannelUnavailable)
+
+        let elapsedOnReentry = vm.liveElapsedSeconds
+        let heartbeatsOnReentry = await backend.recordedKernelHeartbeatCallCount()
+
+        // Verify BOTH meter AND heartbeat keep ticking after failing back into `.channelUnavailable` (zero zombie tasks!)
+        for _ in 0..<80 {
+            if vm.liveElapsedSeconds > elapsedOnReentry,
+               await backend.recordedKernelHeartbeatCallCount() > heartbeatsOnReentry
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.liveElapsedSeconds > elapsedOnReentry, "Live billing meter must keep ticking after retryAllChannels fails back to .channelUnavailable")
+        #expect(await backend.recordedKernelHeartbeatCallCount() > heartbeatsOnReentry, "Kernel heartbeat must keep ticking after retryAllChannels fails back to .channelUnavailable")
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty, "GPU must remain preserved across channelUnavailable retries")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Coding Agent bindings automatically update across Cloudflare Quick-Tunnel restart, SSH recovery, and SSH failover to Cloudflare")
+    @MainActor
+    func codingAgentBindingsUpdateOnDualChannelFailoverRestartAndRecovery() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-dual-agent-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setShouldFailTunnelOpen(true)
+        await backend.setCloudflarePublicURLQueue([
+            URL(string: "https://cf-initial-bind.trycloudflare.com")!,
+            URL(string: "https://cf-restarted-bind.trycloudflare.com")!
+        ])
+
+        let agentManager = PreviewCodingAgentBindingManager()
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: agentManager,
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            l10nProvider: { L10n(.en) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        // 1. SSH fails + Cloudflare #1 active -> Coding Agents bind to Cloudflare URL #1
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isCloudflareActive,
+               let bound = (await agentManager.activeBindingSnapshot())[.codex],
+               bound.openAIBaseURL == "https://cf-initial-bind.trycloudflare.com/v1"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.openAIBaseURL == "https://cf-initial-bind.trycloudflare.com/v1")
+
+        // 2. Restart Cloudflare Quick Tunnel while SSH is still failed -> Coding Agents re-bind to Cloudflare URL #2 (and zero closeCloudflare RPC race!)
+        vm.retryOrEnableCloudflareChannel()
+        for _ in 0..<200 {
+            if vm.tunnelMachine.isCloudflareActive,
+               let bound = (await agentManager.activeBindingSnapshot())[.codex],
+               bound.openAIBaseURL == "https://cf-restarted-bind.trycloudflare.com/v1"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.openAIBaseURL == "https://cf-restarted-bind.trycloudflare.com/v1")
+        #expect(await backend.recordedClosedCloudflareCount() == 0)
+
+        // 3. Recover Local SSH while Cloudflare stays active -> Coding Agents switch to preferred Local SSH `127.0.0.1:8000/v1`
+        await backend.setShouldFailTunnelOpen(false)
+        vm.retrySSHChannel()
+        for _ in 0..<200 {
+            if vm.tunnelMachine.isSSHConnected,
+               let bound = (await agentManager.activeBindingSnapshot())[.codex],
+               bound.openAIBaseURL == "http://127.0.0.1:8000/v1"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.openAIBaseURL == "http://127.0.0.1:8000/v1")
+
+        // 4. SSH drops while Cloudflare #2 is still active -> Coding Agents automatically fail over back to Cloudflare URL #2!
+        await backend.setShouldFailTunnelOpen(true)
+        vm.simulateTunnelDropForActiveRun(manual: false)
+        for _ in 0..<200 {
+            if !vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               let bound = (await agentManager.activeBindingSnapshot())[.codex],
+               bound.openAIBaseURL == "https://cf-restarted-bind.trycloudflare.com/v1"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.openAIBaseURL == "https://cf-restarted-bind.trycloudflare.com/v1")
+        if case .ready = vm.pipelineMachine.state {
+            // expected — Cloudflare kept the session .ready throughout SSH drop!
+        } else {
+            Issue.record("Expected pipeline to remain .ready via Cloudflare during SSH drop, got \(vm.pipelineMachine.state)")
+        }
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    // MARK: - In-Place Model Hot-Swap (Preserve GPU & Dual Channels)
+
+    @Test("In-place model hot-swap succeeds: preserves GPU + SSH/CF dual channels, updates active/draft config, and rebinds Coding Agents to new modelAlias")
+    @MainActor
+    func modelHotSwapSuccessPreservesGPUAndRebindsCodingAgents() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-hotswap-ok-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let agentManager = PreviewCodingAgentBindingManager()
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: agentManager,
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(true)
+        vm.setMountDrive(false)
+        vm.draftConfig.enableCloudflareTunnel = true
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        // Wait until Ready with both SSH & Cloudflare active and Coding Agent bound to qwen3-32b
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               (await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen3-32b"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.canHotSwapModelInCurrentState)
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen3-32b")
+
+        let tunnelOpensBefore = await backend.recordedTunnelOpenAttempts()
+        let cfOpensBefore = await backend.recordedCloudflareOpenAttempts()
+        let importCallsBefore = await agentManager.recordedImportCallCount()
+
+        // Hot-swap to Qwen2.5-14B Q8_0 on the same A100 80GB
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            customModelRepoID: nil,
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        #expect(vm.evaluateModelSwap(target).isAllowed)
+
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<200 {
+            if case .succeeded = vm.modelSwapMachine.state,
+               (await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen25-14b"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Verify hot-swap contract
+        let calls = await backend.recordedBootstrapCalls()
+        let swapCall = try #require(calls.last)
+        #expect(swapCall.preserveWatchdogDeadline == true)
+        #expect(swapCall.config.modelID == "qwen25-14b")
+        #expect(swapCall.config.quantization == .q8_0)
+        #expect(swapCall.config.accelerator == .a100)
+        #expect(swapCall.config.enableCloudflareTunnel == true)
+
+        // Zero GPU teardown & zero tunnel reopen!
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+        #expect(await backend.recordedTunnelOpenAttempts() == tunnelOpensBefore)
+        #expect(await backend.recordedCloudflareOpenAttempts() == cfOpensBefore)
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.tunnelMachine.isCloudflareActive)
+
+        // Active & draft configs updated atomically without drift
+        #expect(vm.activeExecutionConfig?.modelID == "qwen25-14b")
+        #expect(vm.activeExecutionConfig?.quantization == .q8_0)
+        #expect(vm.draftConfig.modelID == "qwen25-14b")
+        #expect(vm.draftConfig.quantization == .q8_0)
+
+        // Coding Agents REALLY rebound to the new modelAlias on the SAME endpoint URL!
+        let reboundCodex = try #require((await agentManager.activeBindingSnapshot())[.codex])
+        #expect(reboundCodex.modelAlias == "himalaya-qwen25-14b")
+        #expect(reboundCodex.openAIBaseURL == "http://127.0.0.1:8000/v1")
+        #expect(await agentManager.recordedImportCallCount() > importCallsBefore)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("In-place model hot-swap hard-blocks VRAM overflow (A100 40GB blocks Qwen3-32B Q8_0 without calling bootstrapWorkload)")
+    @MainActor
+    func modelHotSwapBlocksVRAMOverflow() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(40.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(40.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(false)
+        vm.setMountDrive(false)
+        if let qwen14b = ComputeModelCatalog.model(id: "qwen25-14b") {
+            vm.selectBuiltInModel(qwen14b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state, vm.activeMeasuredVRAMGB == 40.0 {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.activeMeasuredVRAMGB == 40.0)
+
+        let bootstrapCountBefore = await backend.recordedBootstrapCalls().count
+        // Qwen3-32B at Q8_0 requires ~45.8 GB > 40 GB measured A100 VRAM -> hard-blocked!
+        let overflowTarget = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            customModelRepoID: nil,
+            quantization: .q8_0,
+            displayName: "Qwen3-32B"
+        )
+
+        let verdict = vm.evaluateModelSwap(overflowTarget)
+        if case .vramOverflow = verdict {
+            // expected
+        } else {
+            Issue.record("Expected .vramOverflow on A100 40GB for Qwen3-32B Q8_0, got \(verdict)")
+        }
+
+        vm.startModelHotSwap(target: overflowTarget)
+        try await Task.sleep(for: .milliseconds(40))
+
+        #expect(vm.modelSwapMachine.state == .idle)
+        #expect(await backend.recordedBootstrapCalls().count == bootstrapCountBefore)
+        #expect(vm.activeExecutionConfig?.modelID == "qwen25-14b")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Download-stage hot-swap failure preserves GPU, old serving model, and dual channels (zero stopSession)")
+    @MainActor
+    func modelHotSwapDownloadFailurePreservesGPUAndOldModel() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [
+                    ComputeWorkloadProgress(
+                        stage: .pullingModel,
+                        fractionCompleted: 0.32,
+                        downloadedGB: 6.4,
+                        totalGB: 20.0,
+                        oldServerStopped: false
+                    )
+                ],
+                error: .backendFailure(code: "hf_hub_download_interrupted"),
+                stepDelayMs: 5
+            )
+        ])
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<200 {
+            if case .failed = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        guard case .failed(_, _, let failedTarget, let reason, let oldStillServing, _) = vm.modelSwapMachine.state else {
+            Issue.record("Expected .failed state after download error, got \(vm.modelSwapMachine.state)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+            return
+        }
+        #expect(failedTarget == target)
+        #expect(reason == .downloadFailed)
+        #expect(oldStillServing == true)
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+        #expect(vm.activeExecutionConfig?.modelID == "qwen3-32b")
+
+        let diag = vm.buildDiagnosticBundle(l10n: L10n(.zhHans))
+        #expect(diag.contains("ModelHotSwap"))
+        #expect(diag.contains("hf_hub_download_interrupted"))
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Server-start OOM failure preserves GPU with oldModelStillServing == false and one-click restore recovers previous model")
+    @MainActor
+    func modelHotSwapOOMFailurePreservesGPUAndOneClickRestoresPrevious() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [
+                    ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.50, oldServerStopped: false),
+                    ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.80, oldServerStopped: true)
+                ],
+                error: .backendFailure(code: "cuda_out_of_memory_oom"),
+                stepDelayMs: 5
+            ),
+            .succeed(
+                steps: [
+                    ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.70, oldServerStopped: true),
+                    ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: true)
+                ],
+                stepDelayMs: 5
+            )
+        ])
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<200 {
+            if case .failed = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        guard case .failed(_, _, _, let reason, let oldStillServing, _) = vm.modelSwapMachine.state else {
+            Issue.record("Expected .failed state after OOM, got \(vm.modelSwapMachine.state)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+            return
+        }
+        #expect(reason == .serverStartOrOOMFailed)
+        #expect(oldStillServing == false)
+        #expect(vm.modelSwapMachine.canRestorePreviousModel == true)
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+
+        // One-click restore brings back qwen3-32b on the SAME preserved GPU
+        vm.restorePreviousModelAfterSwapFailure()
+
+        for _ in 0..<200 {
+            if case .succeeded = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        let restoreCall = try #require((await backend.recordedBootstrapCalls()).last)
+        #expect(restoreCall.preserveWatchdogDeadline == true)
+        #expect(restoreCall.config.modelID == "qwen3-32b")
+        #expect(vm.activeExecutionConfig?.modelID == "qwen3-32b")
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Canceling hot-swap during download returns cleanly to idle while keeping previous model and GPU alive")
+    @MainActor
+    func modelHotSwapCancelDuringDownloadPreservesOldModelAndGPU() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        await backend.setBootstrapPlanQueue([
+            .hangUntilCancelled(stepsBeforeHang: [
+                ComputeWorkloadProgress(
+                    stage: .pullingModel,
+                    fractionCompleted: 0.28,
+                    downloadedGB: 5.1,
+                    totalGB: 18.0,
+                    oldServerStopped: false
+                )
+            ])
+        ])
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<200 {
+            if vm.modelSwapMachine.isSwapping && vm.modelSwapProgress != nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.modelSwapMachine.isSwapping)
+        #expect(vm.modelSwapMachine.oldModelStillServing == true)
+
+        vm.cancelModelHotSwap()
+
+        for _ in 0..<200 {
+            if vm.modelSwapMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.modelSwapMachine.state == .idle)
+        #expect(vm.activeExecutionConfig?.modelID == "qwen3-32b")
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Stopping GPU while hot-swap is in flight automatically aborts swap with zero zombie state")
+    @MainActor
+    func stoppingGPUAbortsInFlightModelHotSwapCleanly() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let endpoint = try #require(vm.pipelineMachine.activeEndpoint)
+
+        await backend.setBootstrapPlanQueue([
+            .hangUntilCancelled(stepsBeforeHang: [
+                ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.40, oldServerStopped: false)
+            ])
+        ])
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        vm.startModelHotSwap(target: target)
+
+        for _ in 0..<200 {
+            if vm.modelSwapMachine.isSwapping { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.modelSwapMachine.isSwapping)
+
+        // User stops GPU during hot-swap
+        vm.confirmWindDownStop(reason: .manualStop)
+
+        // Swap must immediately abort to idle with no zombie progress
+        #expect(vm.modelSwapMachine.state == .idle)
+        #expect(vm.modelSwapProgress == nil)
+
+        for _ in 0..<200 {
+            if case .receipt = vm.pipelineMachine.state { break }
+            if vm.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        let stopped = await backend.recordedStoppedEndpoints()
+        #expect(stopped.contains(endpoint))
+        #expect(vm.modelSwapMachine.state == .idle)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Audit P1-2 & P1-4: Cancel racing with normal remote completion late-commits without split-brain and leaves modelSwapProgress nil")
+    @MainActor
+    func modelHotSwapCancelRaceLateCommitsAndClearsProgress() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-hotswap-latecommit-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let agentManager = PreviewCodingAgentBindingManager()
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: agentManager,
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state,
+               (await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen3-32b"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Simulate remote server already completing /health == 200 right as user clicks Cancel
+        await backend.setBootstrapPlanQueue([
+            .succeedAfterDelayIgnoringCancel(
+                steps: [
+                    ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.85, oldServerStopped: true),
+                    ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: true)
+                ],
+                finalDelayMs: 60
+            )
+        ])
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+        vm.startModelHotSwap(target: target)
+        #expect(vm.modelSwapMachine.isSwapping)
+
+        // User hits Cancel right before remote returns exit 0
+        vm.cancelModelHotSwap()
+        #expect(vm.modelSwapMachine.isCanceling)
+
+        // Wait for late-commit to complete and rebind Coding Agents
+        for _ in 0..<200 {
+            if case .succeeded = vm.modelSwapMachine.state,
+               (await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen25-14b"
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Let any queued MainActor progress tasks drain (P1-4 verification)
+        try await Task.sleep(for: .milliseconds(50))
+
+        guard case .succeeded(_, _, let committedTarget) = vm.modelSwapMachine.state else {
+            Issue.record("Expected late-commit .succeeded from .canceling, got \(vm.modelSwapMachine.state)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+            return
+        }
+        #expect(committedTarget == target)
+        #expect(vm.activeExecutionConfig?.modelID == "qwen25-14b")
+        #expect(vm.draftConfig.modelID == "qwen25-14b")
+        #expect((await agentManager.activeBindingSnapshot())[.codex]?.modelAlias == "himalaya-qwen25-14b")
+        #expect(vm.modelSwapProgress == nil, "Late progress callback MUST NOT pollute modelSwapProgress after .succeeded")
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Audit P1-5: External takeover of T4 (15 GB) overrides A100 80GB draft and blocks 32B hot-swap")
+    @MainActor
+    func externalTakeoverT4Blocks32BHotSwapEvenWhenDraftIsA100() async throws {
+        let externalT4 = ColabServerSession(
+            endpoint: "m-s-ext-t4-1",
+            sessionName: nil,
+            accelerator: .t4,
+            hardwareLabel: "T4",
+            isHighMem: false,
+            origin: .externalBrowser,
+            estimatedCUPerHour: 1.9,
+            ageMinutes: 5,
+            accountID: "preview-acct-1"
+        )
+        let backend = PreviewComputeBackendService(sessions: [externalT4], simulatedDelayMs: 2)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // Draft is A100 80GB, but user takes over external T4 (15 GB)
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setRequire80GB(true)
+        if let qwen7b = ComputeModelCatalog.model(id: "qwen25-7b") {
+            vm.selectBuiltInModel(qwen7b)
+        }
+
+        vm.requestTakeoverExternalSession(endpoint: externalT4.endpoint)
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.activeAllocationAccelerator == .t4)
+        #expect(vm.activeExecutionConfig?.accelerator == .t4)
+        #expect(vm.activeExecutionConfig?.require80GB == false)
+
+        let callsBefore = await backend.recordedBootstrapCalls().count
+        let target32B = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            quantization: .q4_K_M,
+            displayName: "Qwen3-32B"
+        )
+        let verdict = vm.evaluateModelSwap(target32B)
+        if case .vramOverflow = verdict {
+            // expected — T4 15GB MUST block 32B!
+        } else {
+            Issue.record("Expected .vramOverflow for 32B on taken-over T4, got \(verdict)")
+        }
+
+        vm.startModelHotSwap(target: target32B)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(vm.modelSwapMachine.state == .idle)
+        #expect(await backend.recordedBootstrapCalls().count == callsBefore)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Audit P0-1 & P2-1: Structured hf_not_found_404, hf_auth_401, and Tier-2 post-stop disk_insufficient preserve GPU with exact failure taxonomy")
+    @MainActor
+    func modelHotSwapStructuredErrorCodesAndTier2DownloadFailureTaxonomy() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSimulatedAllocationVRAMGB(80.0, for: .a100)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(80.0)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.a100)
+        vm.setMountDrive(false)
+        if let qwen32b = ComputeModelCatalog.model(id: "qwen3-32b") {
+            vm.selectBuiltInModel(qwen32b)
+        }
+        vm.requestStartRun()
+        for _ in 0..<200 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        let target = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen25-14b",
+            quantization: .q8_0,
+            displayName: "Qwen2.5-14B"
+        )
+
+        // 1. Structured hf_not_found_404 -> .downloadFailed (NEVER .sessionLost404!), GPU & old model preserved
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [
+                    ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.1, oldServerStopped: false)
+                ],
+                error: .backendFailure(code: "hf_not_found_404: repo missing"),
+                stepDelayMs: 2
+            )
+        ])
+        vm.startModelHotSwap(target: target)
+        for _ in 0..<200 {
+            if case .failed = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .failed(_, _, _, let reason1, let still1, _) = vm.modelSwapMachine.state {
+            #expect(reason1 == .downloadFailed)
+            #expect(still1 == true)
+        } else {
+            Issue.record("Expected .failed(.downloadFailed) for hf_not_found_404, got \(vm.modelSwapMachine.state)")
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+        #expect(vm.modelSwapProgress == nil)
+
+        // 2. Structured hf_auth_401 -> .missingHFToken (NEVER .sessionLost404!), GPU preserved
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [
+                    ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.1, oldServerStopped: false)
+                ],
+                error: .backendFailure(code: "hf_auth_401: gated model"),
+                stepDelayMs: 2
+            )
+        ])
+        vm.startModelHotSwap(target: target)
+        for _ in 0..<200 {
+            if case .failed(_, _, _, .missingHFToken, _, _) = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .failed(_, _, _, let reason2, let still2, _) = vm.modelSwapMachine.state {
+            #expect(reason2 == .missingHFToken)
+            #expect(still2 == true)
+        } else {
+            Issue.record("Expected .failed(.missingHFToken) for hf_auth_401, got \(vm.modelSwapMachine.state)")
+        }
+        #expect(vm.pipelineMachine.isRunning)
+
+        // 3. Tier-2 disk reclaim failure AFTER oldServerStopped == true during downloading -> .downloadFailed (NOT OOM!)
+        await backend.setBootstrapPlanQueue([
+            .fail(
+                stepsBeforeFailure: [
+                    ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.25, oldServerStopped: true)
+                ],
+                error: .backendFailure(code: "cli_exit_1"),
+                stepDelayMs: 2
+            )
+        ])
+        vm.startModelHotSwap(target: target)
+        for _ in 0..<200 {
+            if case .failed(_, _, _, _, false, _) = vm.modelSwapMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .failed(_, _, _, let reason3, let still3, _) = vm.modelSwapMachine.state {
+            #expect(reason3 == .downloadFailed, "Tier-2 downloading failure after oldServerStopped MUST classify as .downloadFailed, not OOM")
+            #expect(still3 == false)
+            #expect(vm.modelSwapMachine.canRestorePreviousModel == true)
+        } else {
+            Issue.record("Expected .failed(.downloadFailed, oldModelStillServing: false) for Tier-2 failure, got \(vm.modelSwapMachine.state)")
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Custom favorite model persists VRAM metadata across app restart and survives offline reload without unknown-VRAM error")
+    @MainActor
+    func customFavoriteModelPersistsMetadataAcrossRestartAndSurvivesOfflineReload() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-custom-fav-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let repoID = "bartowski/Qwen3-30B-A3B-GGUF"
+
+        // Session 1: Add & favorite custom model while online; metadata is fetched & persisted to disk.
+        let backend1 = PreviewComputeBackendService(simulatedDelayMs: 2)
+        await backend1.setSimulatedHFMetadata(
+            ComputeHFModelMetadata(
+                repoID: repoID,
+                isGated: false,
+                weightsGBByQuant: [.q4_K_M: 18.6, .q6_K: 25.1, .q8_0: 32.5],
+                kvCacheGB: 3.2
+            ),
+            for: repoID
+        )
+        let proxyHub1 = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm1 = ComputeViewModel(
+            proxyHub: proxyHub1,
+            backend: backend1,
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm1.bootstrapIfNeeded()
+        vm1.selectRecipe(.llm)
+        vm1.selectAccelerator(.a100)
+        vm1.setRequire80GB(true)
+        _ = vm1.addCustomModel(repoID: repoID, displayName: "Qwen3 30B Custom", recipe: .llm, selectImmediately: true, markFavorite: true)
+
+        for _ in 0..<100 {
+            if vm1.customModelsByID[repoID]?.weightsGBByQuant != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm1.customModelsByID[repoID]?.weightsGBByQuant?[.q4_K_M] == 18.6)
+        #expect(vm1.currentVRAMEstimate.breakdown != nil)
+        #expect(vm1.isFavoriteCustomModel(repoID: repoID, recipe: .llm))
+
+        // Simulate app quit (flushes compute/history.json)
+        await vm1.shutdownLocalSubprocessesOnAppTerminate()
+
+        // Session 2: Cold restart with degraded/offline HF backend returning nil metadata.
+        // Persisted metadata MUST restore immediately and MUST NOT be clobbered by empty fallback.
+        let backend2 = PreviewComputeBackendService(simulatedDelayMs: 2)
+        // backend2 has no simulated metadata -> returns unknownMetadata(weights: nil, kv: nil)
+        let proxyHub2 = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm2 = ComputeViewModel(
+            proxyHub: proxyHub2,
+            backend: backend2,
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm2.bootstrapIfNeeded()
+
+        #expect(vm2.draftConfig.customModelRepoID == repoID)
+        #expect(vm2.isFavoriteCustomModel(repoID: repoID, recipe: .llm))
+        #expect(vm2.savedCustomModels(for: .llm).contains(where: { $0.repoID == repoID }))
+        #expect(vm2.customModelsByID[repoID]?.weightsGBByQuant?[.q4_K_M] == 18.6)
+        #expect(vm2.customModelsByID[repoID]?.kvCacheGB == 3.2)
+        #expect(vm2.currentVRAMEstimate.breakdown != nil, "Restored favorite custom model must retain VRAM metadata across restart")
+
+        await vm2.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Transient metadata failure does not negative-cache and parallel favorites prefetch without cancelling siblings")
+    @MainActor
+    func customModelMetadataRecoversAfterTransientFailureAndPrefetchesFavoritesInParallel() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-custom-fav-recover-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let repoA = "org-a/Alpha-14B-GGUF"
+        let repoB = "org-b/Beta-32B-GGUF"
+
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+
+        // 1. Add custom model while HF returns empty degraded metadata (proxy not ready yet).
+        _ = vm.addCustomModel(repoID: repoA, recipe: .llm, selectImmediately: true, markFavorite: true)
+        for _ in 0..<80 {
+            if await backend.recordedHFMetadataFetchCount(for: repoA) >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        // Anti-negative-cache: empty degraded result MUST NOT be cached in customModelsByID.
+        #expect(vm.customModelsByID[repoA] == nil)
+
+        // 2. Favorite a second custom model & make HF metadata available for both.
+        await backend.setSimulatedHFMetadata(
+            ComputeHFModelMetadata(repoID: repoA, isGated: false, weightsGBByQuant: [.q4_K_M: 9.2], kvCacheGB: 1.8),
+            for: repoA
+        )
+        await backend.setSimulatedHFMetadata(
+            ComputeHFModelMetadata(repoID: repoB, isGated: false, weightsGBByQuant: [.q4_K_M: 19.4], kvCacheGB: 3.0),
+            for: repoB
+        )
+        vm.toggleFavoriteCustomModel(repoID: repoB, recipe: .llm)
+        vm.prefetchMissingCustomModelMetadata(for: .llm)
+
+        for _ in 0..<120 {
+            if vm.customModelsByID[repoA]?.weightsGBByQuant != nil,
+               vm.customModelsByID[repoB]?.weightsGBByQuant != nil
+            {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        // Both favorite models MUST complete in parallel without cancelling each other!
+        #expect(vm.customModelsByID[repoA]?.weightsGBByQuant?[.q4_K_M] == 9.2)
+        #expect(vm.customModelsByID[repoB]?.weightsGBByQuant?[.q4_K_M] == 19.4)
+        #expect(vm.currentVRAMEstimate.breakdown != nil)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 }

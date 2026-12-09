@@ -64,6 +64,13 @@ public struct LogsModuleView: View {
                 systemImage: "ellipsis",
                 helpText: l10n.moreActions
             ) {
+                if let selected = viewModel.selectedEntry {
+                    Button(l10n.logsCopySelected) {
+                        viewModel.copySingleEntry(selected, l10n: l10n)
+                    }
+                    Divider()
+                }
+
                 Button(l10n.logsExport) {
                     viewModel.exportVisibleLogs()
                 }
@@ -76,13 +83,14 @@ public struct LogsModuleView: View {
         }
         .headerSecondary {
             HimalayaSecondaryButton(
-                viewModel.selectedEntry != nil ? l10n.logsCopySelected : l10n.logsCopy,
+                l10n.logsCopyAll,
                 systemImage: "doc.on.doc",
                 isConfirmed: viewModel.isCopyConfirmed,
                 isDisabled: entries.isEmpty
             ) {
-                viewModel.copySelectedOrVisibleLogs(l10n: l10n)
+                viewModel.copyVisibleLogs(l10n: l10n)
             }
+            .help(l10n.logsCopyAllHelp(entries.count))
         }
         .headerPrimary {
             LogsClearConfirmButton(
@@ -95,10 +103,18 @@ public struct LogsModuleView: View {
             }
         }
         .headerOverflowMenu(helpText: l10n.moreActions) {
-            Button(viewModel.selectedEntry != nil ? l10n.logsCopySelected : l10n.logsCopy) {
-                viewModel.copySelectedOrVisibleLogs(l10n: l10n)
+            Button(l10n.logsCopyAll) {
+                viewModel.copyVisibleLogs(l10n: l10n)
             }
             .disabled(entries.isEmpty)
+
+            if let selected = viewModel.selectedEntry {
+                Button(l10n.logsCopySelected) {
+                    viewModel.copySingleEntry(selected, l10n: l10n)
+                }
+            }
+
+            Divider()
 
             Button(l10n.logsExport) {
                 viewModel.exportVisibleLogs()

@@ -75,6 +75,9 @@ public final class LogsViewModel {
     public private(set) var scrollToTopToken: UInt64 = 0
     /// Lifted selected entry ID preserved across tab switches.
     public var selectedEntryID: UInt64? = nil
+    /// Most recently copied log text and entry count (deterministic test & toast telemetry).
+    public private(set) var lastCopiedPlainText: String? = nil
+    public private(set) var lastCopiedEntryCount: Int = 0
 
     public static let searchDebounceMs: Int = 120
 
@@ -703,31 +706,36 @@ public final class LogsViewModel {
     }
 
     public func copySelectedOrVisibleLogs(l10n: L10n? = nil) {
-        if let selected = selectedEntry {
-            copySingleEntry(selected, l10n: l10n)
-            flashActionFeedback(.copied)
-            return
-        }
         copyVisibleLogs(l10n: l10n)
     }
 
+    /// Always copies ALL currently visible filtered log entries, regardless of whether a single row is selected.
     public func copyVisibleLogs(l10n: L10n? = nil) {
         let visible = filteredEntries
         guard !visible.isEmpty else { return }
         let plainText = logCenter.exportPlainText(entries: visible)
+        lastCopiedPlainText = plainText
+        lastCopiedEntryCount = visible.count
         if enableIO {
             writeToPasteboard(plainText)
-            let text = (l10n ?? preferencesController.l10n).logsCopiedToast
+            let text = (l10n ?? preferencesController.l10n).logsCopiedCountToast(visible.count)
             HimalayaToastCenter.shared.show(text, tone: .success, deduplicationKey: "logs.copy")
         }
         flashActionFeedback(.copied)
     }
 
+    public func copySelectedEntry(l10n: L10n? = nil) {
+        guard let selected = selectedEntry else { return }
+        copySingleEntry(selected, l10n: l10n)
+    }
+
     public func copySingleEntry(_ entry: AppLogEntry, l10n: L10n? = nil) {
         let plainText = logCenter.exportPlainText(entries: [entry])
+        lastCopiedPlainText = plainText
+        lastCopiedEntryCount = 1
         if enableIO {
             writeToPasteboard(plainText)
-            let text = (l10n ?? preferencesController.l10n).logsCopiedToast
+            let text = (l10n ?? preferencesController.l10n).logsCopiedCountToast(1)
             HimalayaToastCenter.shared.show(text, tone: .success, deduplicationKey: "logs.copy")
         }
         flashEntryCopyFeedback(entry.id)

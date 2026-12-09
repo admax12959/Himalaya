@@ -12,6 +12,7 @@ EXTENDS Naturals, Sequences, FiniteSets
     7. NetworkDiagnosticsMachine (5-probe pure network diagnostics FSM)
     8. AntigravityTargetLifecycleMachine (dual-target App/CLI independent lifecycle FSM)
     9. CombinedColabSpec (ColabPipelineMachine + ColabTunnelMachine + ColabDriveConsentMachine + OrphanInstancesBannerMachine)
+    10. ModelSwapSpec (Orthogonal ColabModelSwapMachine coupled with CombinedColabSpec)
 
   Plus the Combined joint specification coupling LaunchGateMachine and
   NetworkDiagnosticsMachine to prove launch-readiness verdict consistency,
@@ -2422,8 +2423,8 @@ TargetSafetyInvariant ==
 (***************************************************************************)
 (* 9. CombinedColabSpec                                                    *)
 (*    Joint specification of:                                              *)
-(*      - ColabPipelineMachine (14-state stage FSM with monotonic runID)   *)
-(*      - ColabTunnelMachine (SSH + CF tunnel, 5 reconnect cap, 404, lock) *)
+(*      - ColabPipelineMachine (15-state stage FSM + channelUnavailable)   *)
+(*      - ColabTunnelMachine (Independent Dual-Channel SSH x CF + lock)    *)
 (*      - ColabDriveConsentMachine (120s countdown + /proc/mounts verify)  *)
 (*      - OrphanInstancesBannerMachine (attach/stop mutex + fail-closed)   *)
 (***************************************************************************)
@@ -2434,6 +2435,7 @@ ColabPipelineStates == {
     "mountingDrive",
     "bootstrapping",
     "exposing",
+    "channelUnavailable",
     "ready",
     "recoveringTunnel",
     "reattaching",
@@ -2449,12 +2451,12 @@ ColabRunIDs == {1, 2}
 
 ColabTunnelStates == {
     "disconnected",
-    "connecting",
-    "connected",
-    "reconnecting",
+    "active",
     "lockedClosed",
     "sessionLost"
 }
+ColabTunnelSSHPhases == {"disabled", "connecting", "connected", "reconnecting", "failed"}
+ColabTunnelCFPhases == {"disabled", "starting", "active", "failed", "expired"}
 
 ColabDriveStates == {
     "idle",
@@ -2473,11 +2475,17 @@ OrphanRowPhases == {"absent", "idle", "confirmingStop", "verifyingStop", "stoppe
 OrphanBulkPhases == {"idle", "confirming"}
 
 ColabIsBilling(pState, cKind) ==
-    \/ pState \in {"mountingDrive", "bootstrapping", "exposing", "ready", "recoveringTunnel", "reattaching", "windingDown"}
+    \/ pState \in {"mountingDrive", "bootstrapping", "exposing", "channelUnavailable", "ready", "recoveringTunnel", "reattaching", "windingDown"}
     \/ (pState = "canceling" /\ cKind = "newRunBilled")
 
 ColabPipelineBusy(pState) ==
     pState \notin {"idle", "sessionLost", "failed"}
+
+ColabTunnelAnyUsable(tState, sshPhase, cfPhase) ==
+    tState = "active" /\ (sshPhase = "connected" \/ cfPhase = "active")
+
+ColabTunnelAnyInFlight(tState, sshPhase, cfPhase) ==
+    tState = "active" /\ (sshPhase \in {"connecting", "reconnecting"} \/ cfPhase = "starting")
 
 VARIABLES
     colabState,
@@ -2495,7 +2503,8 @@ VARIABLES
     colabLastEvent,
     colabTunnelState,
     colabTunnelAttempt,
-    colabTunnelCFActive,
+    colabTunnelSSHPhase,
+    colabTunnelCFPhase,
     colabDriveState,
     colabDriveRemaining,
     colabDriveFuseVerified,
@@ -2522,7 +2531,8 @@ CombinedColabVars == <<
     colabLastEvent,
     colabTunnelState,
     colabTunnelAttempt,
-    colabTunnelCFActive,
+    colabTunnelSSHPhase,
+    colabTunnelCFPhase,
     colabDriveState,
     colabDriveRemaining,
     colabDriveFuseVerified,
@@ -2552,7 +2562,8 @@ CombinedColabInit ==
     /\ colabLastEvent = "init"
     /\ colabTunnelState = "disconnected"
     /\ colabTunnelAttempt = 0
-    /\ colabTunnelCFActive = FALSE
+    /\ colabTunnelSSHPhase = "disabled"
+    /\ colabTunnelCFPhase = "disabled"
     /\ colabDriveState = "idle"
     /\ colabDriveRemaining = 0
     /\ colabDriveFuseVerified = FALSE
@@ -2565,7 +2576,7 @@ CombinedColabInit ==
 
 ColabKeepTunnelDriveOrphan ==
     /\ UNCHANGED <<
-        colabTunnelState, colabTunnelAttempt, colabTunnelCFActive,
+        colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase,
         colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified,
         orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop
        >>
@@ -2587,7 +2598,8 @@ ColabStartNewRun ==
     /\ colabLastEvent' = "startNewRun"
     /\ colabTunnelState' = "disconnected"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabDriveState' = "idle"
     /\ colabDriveRemaining' = 0
     /\ colabDriveFuseVerified' = FALSE
@@ -2640,7 +2652,8 @@ ColabAllocationExhaustedVRAM(rid) ==
     /\ colabCancelKind' = "newRunBilled"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabLastEffect' = "lockTunnelAndStopBilled"
     /\ colabLastEvent' = "allocationExhaustedVRAM"
     /\ UNCHANGED <<colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin>>
@@ -2673,7 +2686,7 @@ ColabAllocationSucceeded(rid, wantsDrive, deferDrive) ==
     /\ colabDriveFuseVerified' = FALSE
     /\ colabDriveMyDriveVerified' = FALSE
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabDriveReceiveLink ==
     /\ colabState = "mountingDrive"
@@ -2683,7 +2696,7 @@ ColabDriveReceiveLink ==
     /\ colabLastEvent' = "driveAuthLinkReceived"
     /\ colabLastEffect' = "none"
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabDriveUserConfirm ==
     /\ colabState = "mountingDrive"
@@ -2693,7 +2706,7 @@ ColabDriveUserConfirm ==
     /\ colabLastEvent' = "driveUserConfirmed"
     /\ colabLastEffect' = "verifyProcMountsFuseDrive"
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabDriveVerifyResult(hasFuse, hasMyDrive) ==
     /\ colabState = "mountingDrive"
@@ -2707,8 +2720,10 @@ ColabDriveVerifyResult(hasFuse, hasMyDrive) ==
            /\ colabDriveRemaining' = 0
            /\ colabDriveFuseVerified' = TRUE
            /\ colabDriveMyDriveVerified' = TRUE
-           /\ colabTunnelState' = IF colabDriveAfterBootstrap THEN "connecting" ELSE colabTunnelState
+           /\ colabTunnelState' = IF colabDriveAfterBootstrap THEN "active" ELSE colabTunnelState
            /\ colabTunnelAttempt' = IF colabDriveAfterBootstrap THEN 0 ELSE colabTunnelAttempt
+           /\ colabTunnelSSHPhase' = IF colabDriveAfterBootstrap THEN "connecting" ELSE colabTunnelSSHPhase
+           /\ colabTunnelCFPhase' = IF colabDriveAfterBootstrap THEN "starting" ELSE colabTunnelCFPhase
            /\ colabLastEffect' = IF colabDriveAfterBootstrap THEN "openTunnel" ELSE "startBootstrapWorkload"
            /\ colabLastEvent' = "driveMountVerified"
        ELSE
@@ -2721,10 +2736,12 @@ ColabDriveVerifyResult(hasFuse, hasMyDrive) ==
            /\ colabDriveMyDriveVerified' = FALSE
            /\ colabTunnelState' = colabTunnelState
            /\ colabTunnelAttempt' = colabTunnelAttempt
+           /\ colabTunnelSSHPhase' = colabTunnelSSHPhase
+           /\ colabTunnelCFPhase' = colabTunnelCFPhase
            /\ colabLastEffect' = "none"
            /\ colabLastEvent' = "driveMountUnverified"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabDriveSkipped ==
     /\ colabState = "mountingDrive"
@@ -2737,12 +2754,14 @@ ColabDriveSkipped ==
     /\ colabDriveRemaining' = 0
     /\ colabDriveFuseVerified' = FALSE
     /\ colabDriveMyDriveVerified' = FALSE
-    /\ colabTunnelState' = IF colabDriveAfterBootstrap THEN "connecting" ELSE colabTunnelState
+    /\ colabTunnelState' = IF colabDriveAfterBootstrap THEN "active" ELSE colabTunnelState
     /\ colabTunnelAttempt' = IF colabDriveAfterBootstrap THEN 0 ELSE colabTunnelAttempt
+    /\ colabTunnelSSHPhase' = IF colabDriveAfterBootstrap THEN "connecting" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF colabDriveAfterBootstrap THEN "starting" ELSE colabTunnelCFPhase
     /\ colabLastEffect' = IF colabDriveAfterBootstrap THEN "openTunnel" ELSE "startBootstrapWorkload"
     /\ colabLastEvent' = "driveMountSkipped"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabDriveTimeout ==
     /\ colabState = "mountingDrive"
@@ -2756,7 +2775,8 @@ ColabDriveTimeout ==
     /\ colabCancelKind' = "newRunBilled"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabDriveState' = "timedOut"
     /\ colabDriveRemaining' = 0
     /\ colabDriveFuseVerified' = FALSE
@@ -2779,6 +2799,8 @@ ColabBootstrapSucceeded(rid) ==
            /\ colabDriveMyDriveVerified' = FALSE
            /\ colabTunnelState' = colabTunnelState
            /\ colabTunnelAttempt' = colabTunnelAttempt
+           /\ colabTunnelSSHPhase' = colabTunnelSSHPhase
+           /\ colabTunnelCFPhase' = colabTunnelCFPhase
            /\ colabLastEffect' = "startDriveMount"
            /\ colabLastEvent' = "bootstrapSucceededDeferredDrive"
        ELSE
@@ -2789,12 +2811,14 @@ ColabBootstrapSucceeded(rid) ==
            /\ colabDriveRemaining' = colabDriveRemaining
            /\ colabDriveFuseVerified' = colabDriveFuseVerified
            /\ colabDriveMyDriveVerified' = colabDriveMyDriveVerified
-           /\ colabTunnelState' = "connecting"
+           /\ colabTunnelState' = "active"
            /\ colabTunnelAttempt' = 0
+           /\ colabTunnelSSHPhase' = "connecting"
+           /\ colabTunnelCFPhase' = "starting"
            /\ colabLastEffect' = "openTunnel"
            /\ colabLastEvent' = "bootstrapSucceeded"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabBootstrapFailed(rid) ==
     /\ colabState = "bootstrapping"
@@ -2808,39 +2832,42 @@ ColabBootstrapFailed(rid) ==
     /\ colabCancelKind' = "newRunBilled"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabLastEffect' = "lockTunnelAndStopBilled"
     /\ colabLastEvent' = "bootstrapFailed"
     /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
-ColabExposeSucceeded(rid) ==
+(* Dual-channel readiness: EITHER SSH connected OR Cloudflare active transitions exposing -> ready! *)
+ColabExposeSucceeded(rid, sshWon) ==
     /\ colabState = "exposing"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
     /\ colabState' = "ready"
     /\ colabReadyConfirmActive' = TRUE
-    /\ colabTunnelState' = "connected"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = IF sshWon THEN "connected" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF ~sshWon THEN "active" ELSE colabTunnelCFPhase
     /\ colabLastEffect' = "scheduleReadyConfirmation"
     /\ colabLastEvent' = "exposeSucceeded"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Preserve-GPU-First: exposeFailed NEVER cancels or stops the GPU; enters channelUnavailable keeping billing alive! *)
 ColabExposeFailed(rid) ==
     /\ colabState = "exposing"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
-    /\ colabState' = "canceling"
-    /\ colabActiveRunID' = colabNextRunID
-    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
-    /\ colabCancelKind' = "newRunBilled"
-    /\ colabTunnelState' = "lockedClosed"
+    /\ colabState' = "channelUnavailable"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
-    /\ colabLastEffect' = "lockTunnelAndStopBilled"
+    /\ colabTunnelSSHPhase' = "failed"
+    /\ colabTunnelCFPhase' = "failed"
+    /\ colabLastEffect' = "none"
     /\ colabLastEvent' = "exposeFailed"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin>>
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabExposeProxyGuardBlocked(rid) ==
@@ -2852,7 +2879,8 @@ ColabExposeProxyGuardBlocked(rid) ==
     /\ colabNextRunID' = NextColabRunID(colabNextRunID)
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ orphanRowRestart' = "idle"
     /\ orphanBannerPhase' = IF orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
     /\ orphanBulkStop' = IF orphanRowRestart = "absent" THEN "idle" ELSE orphanBulkStop
@@ -2865,19 +2893,104 @@ ColabExposeTunnelReconnectFailed(rid, is404) ==
     /\ colabState = "exposing"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
+    /\ IF is404 THEN
+           /\ colabState' = "sessionLost"
+           /\ colabActiveRunID' = 0
+           /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+           /\ colabTunnelState' = "lockedClosed"
+           /\ colabTunnelAttempt' = 0
+           /\ colabTunnelSSHPhase' = "disabled"
+           /\ colabTunnelCFPhase' = "disabled"
+           /\ colabLastEffect' = "lockTunnelAndRecordSessionLost"
+           /\ colabLastEvent' = "exposeTunnel404"
+       ELSE
+           /\ colabState' = "channelUnavailable"
+           /\ colabActiveRunID' = colabActiveRunID
+           /\ colabNextRunID' = colabNextRunID
+           /\ colabTunnelState' = "active"
+           /\ colabTunnelAttempt' = 0
+           /\ colabTunnelSSHPhase' = "failed"
+           /\ colabTunnelCFPhase' = "failed"
+           /\ colabLastEffect' = "none"
+           /\ colabLastEvent' = "exposeFailed"
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Channel Unavailable recovery paths: retryExpose, direct recovery via SSH/CF, or remote 404 *)
+ColabRetryExpose(rid) ==
+    /\ colabState = "channelUnavailable"
+    /\ rid = colabActiveRunID
+    /\ colabPrevState' = colabState
+    /\ colabState' = "exposing"
+    /\ colabTunnelState' = "active"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connecting"
+    /\ colabTunnelCFPhase' = "starting"
+    /\ colabLastEffect' = "openTunnel"
+    /\ colabLastEvent' = "retryExpose"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabChannelUnavailableRecovered(rid, sshWon) ==
+    /\ colabState = "channelUnavailable"
+    /\ rid = colabActiveRunID
+    /\ colabPrevState' = colabState
+    /\ colabState' = "ready"
+    /\ colabReadyConfirmActive' = TRUE
+    /\ colabTunnelState' = "active"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = IF sshWon THEN "connected" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF ~sshWon THEN "active" ELSE colabTunnelCFPhase
+    /\ colabLastEffect' = "scheduleReadyConfirmation"
+    /\ colabLastEvent' = "exposeSucceeded"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabChannelUnavailable404(rid) ==
+    /\ colabState = "channelUnavailable"
+    /\ rid = colabActiveRunID
+    /\ colabPrevState' = colabState
     /\ colabState' = "sessionLost"
     /\ colabActiveRunID' = 0
     /\ colabNextRunID' = NextColabRunID(colabNextRunID)
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
-    /\ orphanRowRestart' = IF is404 THEN orphanRowRestart ELSE "idle"
-    /\ orphanBannerPhase' = IF ~is404 /\ orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
-    /\ orphanBulkStop' = IF ~is404 /\ orphanRowRestart = "absent" THEN "idle" ELSE orphanBulkStop
-    /\ colabLastEffect' = IF is404 THEN "lockTunnelAndRecordSessionLost" ELSE "lockTunnelRestoreAndRecordSessionLost"
-    /\ colabLastEvent' = IF is404 THEN "exposeTunnel404" ELSE "exposeTunnelReconnectExhausted"
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ colabLastEffect' = "lockTunnelAndRecordSessionLost"
+    /\ colabLastEvent' = "channelUnavailable404"
     /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow1, orphanRow2>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Dual-channel isolation while ready: losing one channel while the other is usable keeps pipeline in ready! *)
+ColabDualChannelIsolateFault(dropSSH) ==
+    /\ colabState = "ready"
+    /\ colabTunnelState = "active"
+    /\ IF dropSSH THEN colabTunnelCFPhase = "active" ELSE colabTunnelSSHPhase = "connected"
+    /\ colabPrevState' = colabState
+    /\ colabTunnelSSHPhase' = IF dropSSH THEN "failed" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF ~dropSSH THEN "failed" ELSE colabTunnelCFPhase
+    /\ colabLastEffect' = "none"
+    /\ colabLastEvent' = "dualChannelIsolatedFault"
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Ready -> channelUnavailable when the sole remaining usable channel fails/expires/closes with no in-flight recovery *)
+ColabReadySoleChannelUnavailable(rid) ==
+    /\ colabState = "ready"
+    /\ rid = colabActiveRunID
+    /\ colabTunnelState = "active"
+    /\ (   (colabTunnelSSHPhase = "connected" /\ colabTunnelCFPhase \in {"disabled", "failed", "expired"})
+        \/ (colabTunnelCFPhase = "active" /\ colabTunnelSSHPhase \in {"disabled", "failed"}))
+    /\ colabPrevState' = colabState
+    /\ colabState' = "channelUnavailable"
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabTunnelSSHPhase' = IF colabTunnelSSHPhase = "connected" THEN "failed" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF colabTunnelCFPhase = "active" THEN "failed" ELSE colabTunnelCFPhase
+    /\ colabLastEffect' = IF colabReadyConfirmActive THEN "clearReadyConfirmation" ELSE "none"
+    /\ colabLastEvent' = "exposeFailed"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabReadyConfirmElapsed(rid) ==
     /\ colabState = "ready"
@@ -2893,16 +3006,18 @@ ColabReadyConfirmElapsed(rid) ==
 ColabTunnelDropped(rid) ==
     /\ colabState = "ready"
     /\ rid = colabActiveRunID
+    /\ colabTunnelCFPhase /= "active"
     /\ colabPrevState' = colabState
     /\ colabState' = "recoveringTunnel"
     /\ colabReconnectAttempt' = 1
     /\ colabReadyConfirmActive' = FALSE
-    /\ colabTunnelState' = "reconnecting"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 1
+    /\ colabTunnelSSHPhase' = "reconnecting"
     /\ colabLastEffect' = "clearReadyConfirmAndReconnect"
     /\ colabLastEvent' = "tunnelDropped"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabTunnelRecovered(rid) ==
     /\ colabState = "recoveringTunnel"
@@ -2911,48 +3026,57 @@ ColabTunnelRecovered(rid) ==
     /\ colabState' = "ready"
     /\ colabReconnectAttempt' = 0
     /\ colabReadyConfirmActive' = FALSE
-    /\ colabTunnelState' = "connected"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connected"
     /\ colabLastEffect' = "none"
     /\ colabLastEvent' = "tunnelRecovered"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabTunnelReconnectFailed(rid, is404) ==
     /\ colabState = "recoveringTunnel"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
-    /\ IF is404 \/ colabReconnectAttempt >= 5 THEN
+    /\ IF is404 THEN
            /\ colabState' = "sessionLost"
            /\ colabActiveRunID' = 0
            /\ colabNextRunID' = NextColabRunID(colabNextRunID)
            /\ colabReconnectAttempt' = 0
            /\ colabTunnelState' = "sessionLost"
            /\ colabTunnelAttempt' = 0
-           /\ colabTunnelCFActive' = FALSE
-           /\ orphanRowRestart' = IF is404 THEN orphanRowRestart ELSE "idle"
-           /\ orphanBannerPhase' = IF ~is404 /\ orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
-           /\ orphanBulkStop' = IF ~is404 /\ orphanRowRestart = "absent" THEN "idle" ELSE orphanBulkStop
-           /\ colabLastEffect' = IF is404 THEN "lockTunnelAndRecordSessionLost" ELSE "lockTunnelRestoreAndRecordSessionLost"
-           /\ colabLastEvent' = IF is404 THEN "tunnel404" ELSE "tunnelReconnectExhausted"
+           /\ colabTunnelSSHPhase' = "disabled"
+           /\ colabTunnelCFPhase' = "disabled"
+           /\ colabLastEffect' = "lockTunnelAndRecordSessionLost"
+           /\ colabLastEvent' = "tunnel404"
+       ELSE IF colabReconnectAttempt >= 5 THEN
+           (* Preserve-GPU-First: 5th non-404 reconnect failure enters channelUnavailable, NEVER kills GPU! *)
+           /\ colabState' = "channelUnavailable"
+           /\ colabActiveRunID' = colabActiveRunID
+           /\ colabNextRunID' = colabNextRunID
+           /\ colabReconnectAttempt' = 0
+           /\ colabTunnelState' = "active"
+           /\ colabTunnelAttempt' = 0
+           /\ colabTunnelSSHPhase' = "failed"
+           /\ colabTunnelCFPhase' = IF colabTunnelCFPhase = "starting" THEN "failed" ELSE colabTunnelCFPhase
+           /\ colabLastEffect' = "none"
+           /\ colabLastEvent' = "exposeFailed"
        ELSE
            /\ colabState' = "recoveringTunnel"
            /\ colabActiveRunID' = colabActiveRunID
            /\ colabNextRunID' = colabNextRunID
            /\ colabReconnectAttempt' = colabReconnectAttempt + 1
-           /\ colabTunnelState' = "reconnecting"
+           /\ colabTunnelState' = "active"
            /\ colabTunnelAttempt' = colabReconnectAttempt + 1
-           /\ colabTunnelCFActive' = colabTunnelCFActive
-           /\ orphanRowRestart' = orphanRowRestart
-           /\ orphanBannerPhase' = orphanBannerPhase
-           /\ orphanBulkStop' = orphanBulkStop
+           /\ colabTunnelSSHPhase' = "reconnecting"
+           /\ colabTunnelCFPhase' = colabTunnelCFPhase
            /\ colabLastEffect' = "reconnectTunnel"
            /\ colabLastEvent' = "tunnelReconnectFailed"
     /\ UNCHANGED <<colabAllocAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
-    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow1, orphanRow2>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabRequestWindDown ==
-    /\ colabState \in {"ready", "recoveringTunnel"}
+    /\ colabState \in {"exposing", "ready", "recoveringTunnel", "channelUnavailable"}
     /\ colabPrevState' = colabState
     /\ colabState' = "windingDown"
     /\ colabActiveRunID' = colabNextRunID
@@ -2961,7 +3085,8 @@ ColabRequestWindDown ==
     /\ colabReadyConfirmActive' = FALSE
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabLastEffect' = "lockTunnelAndStopAndVerify"
     /\ colabLastEvent' = "requestWindDown"
     /\ UNCHANGED <<colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
@@ -3019,15 +3144,17 @@ ColabRequestAttachRow1 ==
     /\ colabDriveAfterBootstrap' = FALSE
     /\ colabReattachOrigin' = "externalTakeover"
     /\ colabCancelKind' = "none"
-    /\ colabTunnelState' = "connecting"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connecting"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ orphanRow1' = "attaching"
     /\ orphanRow2' = IF orphanRow2 = "confirmingStop" THEN "idle" ELSE orphanRow2
     /\ orphanRowRestart' = IF orphanRowRestart = "confirmingStop" THEN "idle" ELSE orphanRowRestart
     /\ orphanBulkStop' = "idle"
     /\ colabLastEffect' = "reattachTunnel"
     /\ colabLastEvent' = "startExternalTakeover"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase>>
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase>>
 
 ColabStartAppRestartRecovery ==
     /\ colabState \in {"idle", "sessionLost", "failed"}
@@ -3040,11 +3167,13 @@ ColabStartAppRestartRecovery ==
     /\ colabDriveAfterBootstrap' = FALSE
     /\ colabReattachOrigin' = "appRestartRecovery"
     /\ colabCancelKind' = "none"
-    /\ colabTunnelState' = "connecting"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connecting"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ colabLastEffect' = "reattachTunnel"
     /\ colabLastEvent' = "startAppRestartRecovery"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabReattachSucceeded(rid) ==
     /\ colabState = "reattaching"
@@ -3053,12 +3182,13 @@ ColabReattachSucceeded(rid) ==
     /\ colabState' = "ready"
     /\ colabReadyConfirmActive' = TRUE
     /\ colabReattachOrigin' = "none"
-    /\ colabTunnelState' = "connected"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connected"
     /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "absent" ELSE orphanRow1
     /\ colabLastEffect' = "markExternalTakenOver"
     /\ colabLastEvent' = "reattachSucceeded"
-    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabReattachFailed404(rid) ==
     /\ colabState = "reattaching"
@@ -3070,7 +3200,8 @@ ColabReattachFailed404(rid) ==
     /\ colabReattachOrigin' = "none"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "absent" ELSE orphanRow1
     /\ colabLastEffect' = IF colabReattachOrigin = "externalTakeover" THEN "lockTunnelRemoveExternalAndRecordLost" ELSE "lockTunnelAndRecordSessionLost"
     /\ colabLastEvent' = "reattachFailed404"
@@ -3086,7 +3217,8 @@ ColabReattachFailedTransient(rid) ==
     /\ colabReattachOrigin' = "none"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "idle" ELSE orphanRow1
     /\ orphanRowRestart' = IF colabReattachOrigin = "appRestartRecovery" THEN "idle" ELSE orphanRowRestart
     /\ orphanBannerPhase' = IF orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
@@ -3105,7 +3237,8 @@ ColabReattachProxyGuardBlocked(rid) ==
     /\ colabReattachOrigin' = "none"
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
     /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "idle" ELSE orphanRow1
     /\ orphanRowRestart' = IF colabReattachOrigin = "appRestartRecovery" THEN "idle" ELSE orphanRowRestart
     /\ orphanBannerPhase' = IF orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
@@ -3115,7 +3248,7 @@ ColabReattachProxyGuardBlocked(rid) ==
     /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2>>
 
 ColabCancelActive ==
-    /\ colabState \in {"preflight", "allocating", "mountingDrive", "bootstrapping", "exposing", "reattaching"}
+    /\ colabState \in {"preflight", "allocating", "mountingDrive", "bootstrapping", "exposing", "channelUnavailable", "reattaching"}
     /\ colabPrevState' = colabState
     /\ colabState' = "canceling"
     /\ colabActiveRunID' = colabNextRunID
@@ -3130,7 +3263,8 @@ ColabCancelActive ==
         ELSE "newRunBilled"
     /\ colabTunnelState' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelState ELSE "lockedClosed"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelCFActive' = FALSE
+    /\ colabTunnelSSHPhase' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelSSHPhase ELSE "disabled"
+    /\ colabTunnelCFPhase' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelCFPhase ELSE "disabled"
     /\ colabDriveState' = IF colabState = "mountingDrive" THEN "cancelled" ELSE colabDriveState
     /\ colabDriveRemaining' = IF colabState = "mountingDrive" THEN 0 ELSE colabDriveRemaining
     /\ colabLastEffect' =
@@ -3156,7 +3290,7 @@ ColabCancelVerified(rid) ==
     /\ orphanBannerPhase' = IF colabCancelKind = "reattachDetachment" /\ orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
     /\ colabLastEffect' = IF colabCancelKind = "reattachDetachment" THEN "restoreExternalAfterDetachZeroCost" ELSE "none"
     /\ colabLastEvent' = "cancelVerified"
-    /\ UNCHANGED <<colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanBulkStop>>
+    /\ UNCHANGED <<colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanBulkStop>>
 
 ColabCancelUnverified(rid) ==
     /\ colabState = "canceling"
@@ -3173,7 +3307,7 @@ ColabCancelUnverified(rid) ==
     /\ orphanBannerPhase' = IF colabCancelKind = "reattachDetachment" /\ orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
     /\ colabLastEffect' = IF colabCancelKind = "reattachDetachment" THEN "restoreExternalAfterDetachZeroCost" ELSE "none"
     /\ colabLastEvent' = "cancelUnverified"
-    /\ UNCHANGED <<colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanBulkStop>>
+    /\ UNCHANGED <<colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanBulkStop>>
 
 ColabResetFromTerminal ==
     /\ colabState \in {"sessionLost", "failed"}
@@ -3192,7 +3326,7 @@ OrphanArmStopRow2 ==
     /\ orphanRow2' = "confirmingStop"
     /\ colabLastEvent' = "orphanArmStopRow2"
     /\ colabLastEffect' = "none"
-    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRowRestart, orphanBulkStop>>
 
 OrphanArmBulkStop ==
     /\ orphanRow1 \in {"idle", "confirmingStop"}
@@ -3202,7 +3336,7 @@ OrphanArmBulkStop ==
     /\ orphanBulkStop' = "confirming"
     /\ colabLastEvent' = "orphanArmBulkStop"
     /\ colabLastEffect' = "none"
-    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart>>
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart>>
 
 OrphanScanFailed ==
     /\ colabPrevState' = colabState
@@ -3210,7 +3344,7 @@ OrphanScanFailed ==
     /\ orphanBulkStop' = "idle"
     /\ colabLastEvent' = "orphanScanFailed"
     /\ colabLastEffect' = "none"
-    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelCFActive, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow1, orphanRow2, orphanRowRestart>>
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow1, orphanRow2, orphanRowRestart>>
 
 CombinedColabNext ==
     \/ ColabStartNewRun
@@ -3228,10 +3362,15 @@ CombinedColabNext ==
     \/ ColabDriveTimeout
     \/ \E rid \in ColabRunIDs : ColabBootstrapSucceeded(rid)
     \/ \E rid \in ColabRunIDs : ColabBootstrapFailed(rid)
-    \/ \E rid \in ColabRunIDs : ColabExposeSucceeded(rid)
+    \/ \E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabExposeSucceeded(rid, sshWon)
     \/ \E rid \in ColabRunIDs : ColabExposeFailed(rid)
     \/ \E rid \in ColabRunIDs : ColabExposeProxyGuardBlocked(rid)
     \/ \E rid \in ColabRunIDs, is404 \in BOOLEAN : ColabExposeTunnelReconnectFailed(rid, is404)
+    \/ \E rid \in ColabRunIDs : ColabRetryExpose(rid)
+    \/ \E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabChannelUnavailableRecovered(rid, sshWon)
+    \/ \E rid \in ColabRunIDs : ColabChannelUnavailable404(rid)
+    \/ \E dropSSH \in BOOLEAN : ColabDualChannelIsolateFault(dropSSH)
+    \/ \E rid \in ColabRunIDs : ColabReadySoleChannelUnavailable(rid)
     \/ \E rid \in ColabRunIDs : ColabReadyConfirmElapsed(rid)
     \/ \E rid \in ColabRunIDs : ColabTunnelDropped(rid)
     \/ \E rid \in ColabRunIDs : ColabTunnelRecovered(rid)
@@ -3260,6 +3399,8 @@ CombinedColabSafetyInvariant ==
     (* 1. Type & structural domain invariants *)
     /\ colabState \in ColabPipelineStates
     /\ colabTunnelState \in ColabTunnelStates
+    /\ colabTunnelSSHPhase \in ColabTunnelSSHPhases
+    /\ colabTunnelCFPhase \in ColabTunnelCFPhases
     /\ colabDriveState \in ColabDriveStates
     /\ orphanBannerPhase \in OrphanBannerPhases
     /\ orphanRow1 \in OrphanRowPhases
@@ -3295,9 +3436,9 @@ CombinedColabSafetyInvariant ==
     (* 4. Pre-stop tunnel lock: windingDown and billed cancel ALWAYS hold tunnel lockedClosed *)
     /\ (colabState = "windingDown" => colabTunnelState = "lockedClosed")
     /\ ((colabState = "canceling" /\ colabCancelKind = "newRunBilled") => colabTunnelState = "lockedClosed")
-    (* 5. Ready hitstop preemption: readyConfirmationActive is FALSE outside ready (including recoveringTunnel) *)
+    (* 5. Ready hitstop preemption: readyConfirmationActive is FALSE outside ready (including recoveringTunnel & channelUnavailable) *)
     /\ (colabReadyConfirmActive => colabState = "ready")
-    /\ (colabState = "recoveringTunnel" => ~colabReadyConfirmActive)
+    /\ (colabState \in {"recoveringTunnel", "channelUnavailable"} => ~colabReadyConfirmActive)
     (* 6. Attach / Stop mutual exclusion & Deadlock A/B impossibility *)
     /\ ((orphanRow1 = "attaching" \/ orphanRow2 = "attaching" \/ orphanRowRestart = "attaching")
         => (orphanBulkStop = "idle" /\ orphanRow1 /= "confirmingStop" /\ orphanRow2 /= "confirmingStop" /\ orphanRowRestart /= "confirmingStop"))
@@ -3311,6 +3452,686 @@ CombinedColabSafetyInvariant ==
     /\ ((colabState = "failed" /\ colabPrevState /= "failed") => colabPrevState \in {"preflight", "allocating", "windingDown", "canceling"})
     (* 9. Bounded tunnel reconnect attempts *)
     /\ (colabState = "recoveringTunnel" => colabReconnectAttempt \in 1..5)
+    (* 10. Preserve-GPU-First: exposeFailed NEVER cancels or stops a live billed GPU *)
+    /\ (colabLastEvent = "exposeFailed"
+        => (colabState = "channelUnavailable" /\ colabLastEffect /= "lockTunnelAndStopBilled" /\ colabLastEffect /= "lockTunnelAndStopAndVerify"))
+    (* 11. Dual-Channel Independence: ready always holds >= 1 usable channel; channelUnavailable remains billed & busy *)
+    /\ (colabState = "ready" => ColabTunnelAnyUsable(colabTunnelState, colabTunnelSSHPhase, colabTunnelCFPhase))
+    /\ (colabState = "channelUnavailable" => (ColabIsBilling(colabState, colabCancelKind) /\ ColabPipelineBusy(colabState)))
+
+(***************************************************************************)
+(* Coupled ComputeSniperMachine x ColabPipelineMachine Joint Specification *)
+(***************************************************************************)
+SniperStates == {"idle", "armed", "waiting", "probing", "stopped"}
+SniperModes == {"immediate", "windowed"}
+SniperStopReasons == {"none", "acquired", "windowExpired", "exhausted", "hardBlocked", "cancelled"}
+SniperEffects == {"none", "startTick", "cancelTick", "sniperLaunch"}
+SniperGenIDs == {1, 2}
+
+VARIABLES
+    sniperState,
+    sniperMode,
+    sniperGen,
+    sniperNextGen,
+    sniperAttempt,
+    sniperConsecutive429,
+    sniperConsecutive412,
+    sniperConsecutiveProxyErr,
+    sniperCandidatesLeft,
+    sniperWindowOpen,
+    sniperWindowExpiredFlag,
+    sniperHardBlocked,
+    sniperStopReason,
+    sniperLastEffect
+
+SniperVars == <<
+    sniperState,
+    sniperMode,
+    sniperGen,
+    sniperNextGen,
+    sniperAttempt,
+    sniperConsecutive429,
+    sniperConsecutive412,
+    sniperConsecutiveProxyErr,
+    sniperCandidatesLeft,
+    sniperWindowOpen,
+    sniperWindowExpiredFlag,
+    sniperHardBlocked,
+    sniperStopReason,
+    sniperLastEffect
+>>
+
+CombinedSniperColabVars == <<CombinedColabVars, SniperVars>>
+
+SniperInit ==
+    /\ sniperState = "idle"
+    /\ sniperMode = "immediate"
+    /\ sniperGen = 0
+    /\ sniperNextGen = 1
+    /\ sniperAttempt = 0
+    /\ sniperConsecutive429 = 0
+    /\ sniperConsecutive412 = 0
+    /\ sniperConsecutiveProxyErr = 0
+    /\ sniperCandidatesLeft = 2
+    /\ sniperWindowOpen = FALSE
+    /\ sniperWindowExpiredFlag = FALSE
+    /\ sniperHardBlocked = FALSE
+    /\ sniperStopReason = "none"
+    /\ sniperLastEffect = "none"
+
+CombinedSniperColabInit ==
+    /\ CombinedColabInit
+    /\ SniperInit
+
+SniperStartImmediate ==
+    /\ sniperState \in {"idle", "stopped"}
+    /\ ~ColabPipelineBusy(colabState)
+    /\ sniperCandidatesLeft >= 1
+    /\ sniperState' = "waiting"
+    /\ sniperMode' = "immediate"
+    /\ sniperGen' = sniperNextGen
+    /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+    /\ sniperAttempt' = 1
+    /\ sniperConsecutive429' = 0
+    /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperWindowExpiredFlag' = FALSE
+    /\ sniperHardBlocked' = FALSE
+    /\ sniperStopReason' = "none"
+    /\ sniperLastEffect' = "startTick"
+    /\ UNCHANGED <<sniperCandidatesLeft, sniperWindowOpen, CombinedColabVars>>
+
+SniperStartWindowedArmed ==
+    /\ sniperState \in {"idle", "stopped"}
+    /\ ~ColabPipelineBusy(colabState)
+    /\ sniperCandidatesLeft >= 1
+    /\ ~sniperWindowOpen
+    /\ sniperState' = "armed"
+    /\ sniperMode' = "windowed"
+    /\ sniperGen' = sniperNextGen
+    /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+    /\ sniperAttempt' = 0
+    /\ sniperConsecutive429' = 0
+    /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperWindowExpiredFlag' = FALSE
+    /\ sniperHardBlocked' = FALSE
+    /\ sniperStopReason' = "none"
+    /\ sniperLastEffect' = "startTick"
+    /\ UNCHANGED <<sniperCandidatesLeft, sniperWindowOpen, CombinedColabVars>>
+
+SniperClockWindowOpened ==
+    /\ sniperMode = "windowed"
+    /\ ~sniperWindowOpen
+    /\ sniperWindowOpen' = TRUE
+    /\ sniperWindowExpiredFlag' = FALSE
+    /\ UNCHANGED <<
+        sniperState, sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperHardBlocked, sniperStopReason,
+        sniperLastEffect, CombinedColabVars
+       >>
+
+SniperClockWindowClosed ==
+    /\ sniperMode = "windowed"
+    /\ sniperWindowOpen
+    /\ sniperWindowOpen' = FALSE
+    /\ IF sniperState = "probing"
+       THEN /\ sniperWindowExpiredFlag' = TRUE
+            /\ UNCHANGED <<sniperState, sniperStopReason, sniperLastEffect>>
+       ELSE IF sniperState \in {"armed", "waiting"}
+            THEN /\ sniperState' = "stopped"
+                 /\ sniperStopReason' = "windowExpired"
+                 /\ sniperLastEffect' = "cancelTick"
+                 /\ UNCHANGED sniperWindowExpiredFlag
+            ELSE UNCHANGED <<sniperState, sniperWindowExpiredFlag, sniperStopReason, sniperLastEffect>>
+    /\ UNCHANGED <<
+        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperHardBlocked, CombinedColabVars
+       >>
+
+SniperLaunchProbe ==
+    /\ (sniperState = "waiting" \/ (sniperState = "armed" /\ sniperMode = "windowed" /\ sniperWindowOpen))
+    /\ (sniperMode = "immediate" \/ sniperWindowOpen)
+    /\ ~ColabPipelineBusy(colabState)
+    /\ ColabStartNewRun
+    /\ sniperState' = "probing"
+    /\ sniperGen' = sniperNextGen
+    /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+    /\ sniperAttempt' = IF sniperAttempt = 0 THEN 1 ELSE sniperAttempt
+    /\ sniperWindowExpiredFlag' = FALSE
+    /\ sniperLastEffect' = "sniperLaunch"
+    /\ UNCHANGED <<
+        sniperMode, sniperConsecutive429, sniperConsecutive412,
+        sniperConsecutiveProxyErr, sniperCandidatesLeft,
+        sniperWindowOpen, sniperHardBlocked, sniperStopReason
+       >>
+
+SniperProbeSucceeded ==
+    /\ sniperState = "probing"
+    /\ colabState \in {"ready", "channelUnavailable"}
+    /\ sniperState' = "stopped"
+    /\ sniperStopReason' = "acquired"
+    /\ sniperLastEffect' = "cancelTick"
+    /\ UNCHANGED <<
+        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
+        sniperHardBlocked, CombinedColabVars
+       >>
+
+SniperProbeFailedSettled(outcome) ==
+    /\ sniperState = "probing"
+    /\ colabState \in {"failed", "idle", "sessionLost"}
+    /\ outcome \in {"hard401_403", "capacity503", "reject400", "limit429", "limit412", "proxyErr"}
+    /\ IF outcome = "hard401_403" THEN
+           /\ sniperState' = "stopped"
+           /\ sniperHardBlocked' = TRUE
+           /\ sniperStopReason' = "hardBlocked"
+           /\ sniperLastEffect' = "cancelTick"
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperGen, sniperNextGen, sniperAttempt>>
+       ELSE IF (sniperMode = "windowed" /\ (sniperWindowExpiredFlag \/ ~sniperWindowOpen)) THEN
+           /\ sniperState' = "stopped"
+           /\ sniperStopReason' = "windowExpired"
+           /\ sniperLastEffect' = "cancelTick"
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+       ELSE IF outcome = "limit429" THEN
+           /\ IF sniperConsecutive429 + 1 >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperConsecutive429' = 3
+                  /\ sniperHardBlocked' = TRUE
+                  /\ sniperStopReason' = "hardBlocked"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE IF sniperAttempt >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperStopReason' = "exhausted"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperConsecutive429, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE
+                  /\ sniperState' = "waiting"
+                  /\ sniperConsecutive429' = sniperConsecutive429 + 1
+                  /\ sniperAttempt' = sniperAttempt + 1
+                  /\ sniperGen' = sniperNextGen
+                  /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                  /\ sniperLastEffect' = "startTick"
+                  /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
+           /\ UNCHANGED <<sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft>>
+       ELSE IF outcome = "proxyErr" THEN
+           /\ IF sniperConsecutiveProxyErr + 1 >= 5 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperConsecutiveProxyErr' = 5
+                  /\ sniperHardBlocked' = TRUE
+                  /\ sniperStopReason' = "hardBlocked"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE IF sniperAttempt >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperStopReason' = "exhausted"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE
+                  /\ sniperState' = "waiting"
+                  /\ sniperConsecutiveProxyErr' = sniperConsecutiveProxyErr + 1
+                  /\ sniperAttempt' = sniperAttempt + 1
+                  /\ sniperGen' = sniperNextGen
+                  /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                  /\ sniperLastEffect' = "startTick"
+                  /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperCandidatesLeft>>
+       ELSE IF outcome = "reject400" THEN
+           /\ IF sniperCandidatesLeft <= 1 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperCandidatesLeft' = 0
+                  /\ sniperHardBlocked' = TRUE
+                  /\ sniperStopReason' = "hardBlocked"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE IF sniperAttempt >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperStopReason' = "exhausted"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE
+                  /\ sniperState' = "waiting"
+                  /\ sniperCandidatesLeft' = sniperCandidatesLeft - 1
+                  /\ sniperAttempt' = sniperAttempt + 1
+                  /\ sniperGen' = sniperNextGen
+                  /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                  /\ sniperLastEffect' = "startTick"
+                  /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr>>
+       ELSE IF outcome = "limit412" THEN
+           /\ IF sniperConsecutive412 + 1 >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperConsecutive412' = 3
+                  /\ sniperHardBlocked' = TRUE
+                  /\ sniperStopReason' = "hardBlocked"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE IF sniperAttempt >= 3 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperStopReason' = "exhausted"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperConsecutive412, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+              ELSE
+                  /\ sniperState' = "waiting"
+                  /\ sniperConsecutive412' = sniperConsecutive412 + 1
+                  /\ sniperAttempt' = sniperAttempt + 1
+                  /\ sniperGen' = sniperNextGen
+                  /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                  /\ sniperLastEffect' = "startTick"
+                  /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutiveProxyErr, sniperCandidatesLeft>>
+       ELSE IF sniperAttempt >= 3 THEN
+           /\ sniperState' = "stopped"
+           /\ sniperStopReason' = "exhausted"
+           /\ sniperLastEffect' = "cancelTick"
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+       ELSE
+           /\ sniperState' = "waiting"
+           /\ sniperConsecutive429' = 0
+           /\ sniperConsecutive412' = 0
+           /\ sniperConsecutiveProxyErr' = 0
+           /\ sniperAttempt' = sniperAttempt + 1
+           /\ sniperGen' = sniperNextGen
+           /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+           /\ sniperLastEffect' = "startTick"
+           /\ UNCHANGED <<sniperCandidatesLeft, sniperHardBlocked, sniperStopReason>>
+    /\ UNCHANGED <<sniperMode, sniperWindowOpen, sniperWindowExpiredFlag, CombinedColabVars>>
+
+SniperCancel ==
+    /\ sniperState \in {"armed", "waiting", "probing"}
+    /\ sniperState' = "stopped"
+    /\ sniperStopReason' = "cancelled"
+    /\ sniperLastEffect' = "cancelTick"
+    /\ UNCHANGED <<
+        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
+        sniperHardBlocked, CombinedColabVars
+       >>
+
+SniperDismissToIdle ==
+    /\ sniperState = "stopped"
+    /\ sniperState' = "idle"
+    /\ sniperAttempt' = 0
+    /\ sniperConsecutive429' = 0
+    /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperCandidatesLeft' = 2
+    /\ sniperWindowExpiredFlag' = FALSE
+    /\ sniperHardBlocked' = FALSE
+    /\ sniperStopReason' = "none"
+    /\ sniperLastEffect' = "cancelTick"
+    /\ UNCHANGED <<sniperMode, sniperGen, sniperNextGen, sniperWindowOpen, CombinedColabVars>>
+
+CombinedSniperColabNext ==
+    \/ (sniperState \in {"idle", "stopped", "probing"} /\ CombinedColabNext /\ UNCHANGED SniperVars)
+    \/ SniperStartImmediate
+    \/ SniperStartWindowedArmed
+    \/ SniperClockWindowOpened
+    \/ SniperClockWindowClosed
+    \/ SniperLaunchProbe
+    \/ SniperProbeSucceeded
+    \/ \E o \in {"hard401_403", "capacity503", "reject400", "limit429", "limit412", "proxyErr"} : SniperProbeFailedSettled(o)
+    \/ SniperCancel
+    \/ SniperDismissToIdle
+
+CombinedSniperColabSpec ==
+    CombinedSniperColabInit /\ [][CombinedSniperColabNext]_CombinedSniperColabVars
+
+SniperPipelineMutex ==
+    /\ (sniperState \in {"armed", "waiting"} => ~ColabPipelineBusy(colabState))
+    /\ (sniperLastEffect = "sniperLaunch" => (sniperState = "probing" /\ colabState = "preflight"))
+
+SniperWindowGuard ==
+    (sniperMode = "windowed" /\ ~sniperWindowOpen) =>
+        (sniperState /= "waiting" /\ sniperLastEffect /= "sniperLaunch" /\ (sniperState = "probing" => sniperWindowExpiredFlag))
+
+SniperCircuitBreaker ==
+    (sniperConsecutive429 >= 3 \/ sniperConsecutive412 >= 3 \/ sniperConsecutiveProxyErr >= 5 \/ sniperHardBlocked) =>
+        sniperState = "stopped"
+
+SniperLiveness ==
+    (sniperState \in {"armed", "waiting", "probing"}) ~> (sniperState \in {"idle", "stopped"})
+
+SniperSafetyInvariant ==
+    /\ sniperState \in SniperStates
+    /\ sniperMode \in SniperModes
+    /\ sniperStopReason \in SniperStopReasons
+    /\ sniperLastEffect \in SniperEffects
+    /\ sniperAttempt \in 0..3
+    /\ sniperConsecutive429 \in 0..3
+    /\ sniperConsecutive412 \in 0..3
+    /\ sniperConsecutiveProxyErr \in 0..5
+    /\ sniperCandidatesLeft \in 0..2
+    /\ SniperPipelineMutex
+    /\ SniperWindowGuard
+    /\ SniperCircuitBreaker
+
+(***************************************************************************)
+(* 10. Orthogonal ColabModelSwapMachine x ColabPipelineMachine Spec        *)
+(***************************************************************************)
+SwapStates == {"idle", "swapping", "canceling", "succeeded", "failed"}
+SwapStages == {"none", "downloading", "restartingServer", "healthChecking"}
+SwapStageOrder(st) ==
+    CASE st = "downloading"      -> 0
+      [] st = "restartingServer" -> 1
+      [] st = "healthChecking"   -> 2
+      [] OTHER                   -> 0
+
+SwapFailureReasons == {
+    "none",
+    "missingHFToken",
+    "vramOverflow",
+    "downloadFailed",
+    "serverStartOrOOMFailed",
+    "healthCheckTimeout",
+    "sessionLost404",
+    "canceledAfterOldStopped",
+    "backendError"
+}
+
+SwapReasonImpliesOldStopped(r) ==
+    r \in {"serverStartOrOOMFailed", "healthCheckTimeout", "sessionLost404", "canceledAfterOldStopped"}
+
+(* Hard Invariant by construction: SwapEffects contains ZERO GPU stop / unassign / tunnel close effects *)
+SwapEffects == {
+    "none",
+    "executeModelSwap",
+    "cancelSwapTask",
+    "commitRebindAndScheduleHitstop"
+}
+
+SwapIDs == {1, 2}
+NextSwapID(id) == IF id = 1 THEN 2 ELSE 1
+ColabPipelineRunning(s) == s \in {"ready", "recoveringTunnel", "channelUnavailable"}
+
+VARIABLES
+    swapState,
+    swapRunID,
+    swapID,
+    swapNextID,
+    swapStage,
+    swapOldModelStillServing,
+    swapPrevState,
+    swapPrevSwapID,
+    swapPrevOldModelStillServing,
+    swapFailureReason,
+    swapLastEffect,
+    swapLastEvent
+
+ModelSwapVars == <<
+    swapState,
+    swapRunID,
+    swapID,
+    swapNextID,
+    swapStage,
+    swapOldModelStillServing,
+    swapPrevState,
+    swapPrevSwapID,
+    swapPrevOldModelStillServing,
+    swapFailureReason,
+    swapLastEffect,
+    swapLastEvent
+>>
+
+CombinedModelSwapVars == <<CombinedColabVars, ModelSwapVars>>
+
+ModelSwapInit ==
+    /\ swapState = "idle"
+    /\ swapRunID = 0
+    /\ swapID = 0
+    /\ swapNextID = 1
+    /\ swapStage = "none"
+    /\ swapOldModelStillServing = FALSE
+    /\ swapPrevState = "idle"
+    /\ swapPrevSwapID = 0
+    /\ swapPrevOldModelStillServing = FALSE
+    /\ swapFailureReason = "none"
+    /\ swapLastEffect = "none"
+    /\ swapLastEvent = "init"
+
+CombinedModelSwapInit ==
+    /\ CombinedColabInit
+    /\ ModelSwapInit
+
+RecordSwapPrev ==
+    /\ swapPrevState' = swapState
+    /\ swapPrevSwapID' = swapID
+    /\ swapPrevOldModelStillServing' = swapOldModelStillServing
+
+SwapStart(rid) ==
+    /\ ColabPipelineRunning(colabState)
+    /\ rid = colabActiveRunID
+    /\ rid \in ColabRunIDs
+    /\ swapState \in {"idle", "succeeded", "failed"}
+    /\ RecordSwapPrev
+    /\ swapState' = "swapping"
+    /\ swapRunID' = rid
+    /\ swapID' = swapNextID
+    /\ swapNextID' = NextSwapID(swapNextID)
+    /\ swapStage' = "downloading"
+    /\ swapOldModelStillServing' =
+        IF swapState = "failed" /\ swapRunID = rid THEN swapOldModelStillServing ELSE TRUE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "executeModelSwap"
+    /\ swapLastEvent' = "startSwap"
+    /\ UNCHANGED CombinedColabVars
+
+SwapProgressUpdated(rid, sid, st, oldStopped) ==
+    /\ st \in {"downloading", "restartingServer", "healthChecking"}
+    /\ oldStopped \in BOOLEAN
+    /\ swapState = "swapping"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ LET nextStage == IF SwapStageOrder(st) >= SwapStageOrder(swapStage) THEN st ELSE swapStage
+           nextStill == swapOldModelStillServing /\ ~oldStopped /\ (nextStage = "downloading")
+       IN
+        /\ RecordSwapPrev
+        /\ swapState' = "swapping"
+        /\ swapStage' = nextStage
+        /\ swapOldModelStillServing' = nextStill
+        /\ swapLastEffect' = "none"
+        /\ swapLastEvent' = "progressUpdated"
+        /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapFailureReason, CombinedColabVars>>
+
+SwapProgressUpdatedCanceling(rid, sid, st, oldStopped) ==
+    /\ st \in {"downloading", "restartingServer", "healthChecking"}
+    /\ oldStopped \in BOOLEAN
+    /\ swapState = "canceling"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ RecordSwapPrev
+    /\ swapState' = "canceling"
+    /\ swapOldModelStillServing' = (swapOldModelStillServing /\ ~oldStopped /\ (st = "downloading"))
+    /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "progressUpdatedCanceling"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapStage, swapFailureReason, CombinedColabVars>>
+
+SwapSucceeded(rid, sid) ==
+    /\ swapState \in {"swapping", "canceling"}
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ RecordSwapPrev
+    /\ swapState' = "succeeded"
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "commitRebindAndScheduleHitstop"
+    /\ swapLastEvent' = "swapSucceeded"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
+
+SwapFailed(rid, sid, reason, oldStopped) ==
+    /\ reason \in (SwapFailureReasons \ {"none"})
+    /\ oldStopped \in BOOLEAN
+    /\ swapState = "swapping"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ RecordSwapPrev
+    /\ swapState' = "failed"
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = (swapOldModelStillServing /\ ~oldStopped /\ ~SwapReasonImpliesOldStopped(reason))
+    /\ swapFailureReason' = reason
+    /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "swapFailed"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
+
+SwapRequestCancel ==
+    /\ swapState = "swapping"
+    /\ RecordSwapPrev
+    /\ swapState' = "canceling"
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = swapOldModelStillServing
+    /\ swapLastEffect' = "cancelSwapTask"
+    /\ swapLastEvent' = "requestCancel"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapFailureReason, CombinedColabVars>>
+
+SwapCancelCompleted(rid, sid, reportedStillServing) ==
+    /\ reportedStillServing \in BOOLEAN
+    /\ swapState = "canceling"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ LET effectiveStill == swapOldModelStillServing /\ reportedStillServing IN
+        /\ RecordSwapPrev
+        /\ IF effectiveStill THEN
+               /\ swapState' = "idle"
+               /\ swapRunID' = 0
+               /\ swapID' = 0
+               /\ swapStage' = "none"
+               /\ swapOldModelStillServing' = FALSE
+               /\ swapFailureReason' = "none"
+           ELSE
+               /\ swapState' = "failed"
+               /\ swapRunID' = swapRunID
+               /\ swapID' = swapID
+               /\ swapStage' = "none"
+               /\ swapOldModelStillServing' = FALSE
+               /\ swapFailureReason' = "canceledAfterOldStopped"
+        /\ swapLastEffect' = "none"
+        /\ swapLastEvent' = "cancelCompleted"
+        /\ UNCHANGED <<swapNextID, CombinedColabVars>>
+
+SwapRestorePreviousModel(rid) ==
+    /\ ColabPipelineRunning(colabState)
+    /\ swapState = "failed"
+    /\ ~swapOldModelStillServing
+    /\ swapFailureReason /= "sessionLost404"
+    /\ rid = swapRunID
+    /\ rid = colabActiveRunID
+    /\ rid \in ColabRunIDs
+    /\ RecordSwapPrev
+    /\ swapState' = "swapping"
+    /\ swapRunID' = rid
+    /\ swapID' = swapNextID
+    /\ swapNextID' = NextSwapID(swapNextID)
+    /\ swapStage' = "downloading"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "executeModelSwap"
+    /\ swapLastEvent' = "restorePreviousModel"
+    /\ UNCHANGED CombinedColabVars
+
+SwapSuccessHitstopElapsed(rid, sid) ==
+    /\ swapState = "succeeded"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ RecordSwapPrev
+    /\ swapState' = "idle"
+    /\ swapRunID' = 0
+    /\ swapID' = 0
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "successHitstopElapsed"
+    /\ UNCHANGED <<swapNextID, CombinedColabVars>>
+
+SwapDismissFailure ==
+    /\ swapState = "failed"
+    /\ RecordSwapPrev
+    /\ swapState' = "idle"
+    /\ swapRunID' = 0
+    /\ swapID' = 0
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "dismissFailure"
+    /\ UNCHANGED <<swapNextID, CombinedColabVars>>
+
+SwapPipelineStep ==
+    /\ CombinedColabNext
+    /\ IF ~ColabPipelineRunning(colabState') /\ swapState /= "idle" THEN
+           /\ RecordSwapPrev
+           /\ swapState' = "idle"
+           /\ swapRunID' = 0
+           /\ swapID' = 0
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = FALSE
+           /\ swapFailureReason' = "none"
+           /\ swapLastEffect' = IF swapState \in {"swapping", "canceling"} THEN "cancelSwapTask" ELSE "none"
+           /\ swapLastEvent' = "abortForPipelineExit"
+           /\ UNCHANGED swapNextID
+       ELSE
+           UNCHANGED ModelSwapVars
+
+ModelSwapNext ==
+    \/ SwapPipelineStep
+    \/ \E rid \in ColabRunIDs : SwapStart(rid)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, st \in {"downloading", "restartingServer", "healthChecking"}, stopped \in BOOLEAN :
+           SwapProgressUpdated(rid, sid, st, stopped)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, st \in {"downloading", "restartingServer", "healthChecking"}, stopped \in BOOLEAN :
+           SwapProgressUpdatedCanceling(rid, sid, st, stopped)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs : SwapSucceeded(rid, sid)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, r \in (SwapFailureReasons \ {"none"}), stopped \in BOOLEAN :
+           SwapFailed(rid, sid, r, stopped)
+    \/ SwapRequestCancel
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, still \in BOOLEAN : SwapCancelCompleted(rid, sid, still)
+    \/ \E rid \in ColabRunIDs : SwapRestorePreviousModel(rid)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs : SwapSuccessHitstopElapsed(rid, sid)
+    \/ SwapDismissFailure
+
+ModelSwapSpec ==
+    CombinedModelSwapInit /\ [][ModelSwapNext]_CombinedModelSwapVars
+
+(* 1. Preserve-GPU-First: Model swap transitions NEVER release GPU or close tunnels *)
+SwapNeverStopsGPU ==
+    /\ swapLastEffect \in SwapEffects
+    /\ (swapLastEvent \in {"startSwap", "progressUpdated", "progressUpdatedCanceling", "swapSucceeded", "swapFailed", "requestCancel", "cancelCompleted", "restorePreviousModel", "successHitstopElapsed", "dismissFailure"}
+        => swapLastEffect \in SwapEffects)
+
+(* 2. Monotonicity: once old model stops within a swap, oldModelStillServing NEVER flips back to TRUE *)
+OldModelServingMonotonic ==
+    /\ ((swapID /= 0 /\ swapID = swapPrevSwapID
+         /\ swapState \in {"swapping", "canceling", "failed"}
+         /\ swapPrevState \in {"swapping", "canceling", "failed"}
+         /\ ~swapPrevOldModelStillServing)
+        => ~swapOldModelStillServing)
+    /\ (swapStage \in {"restartingServer", "healthChecking"} => ~swapOldModelStillServing)
+
+(* 3. Orthogonality: active swaps exist ONLY while ColabPipelineMachine is in a running state *)
+SwapOnlyWhenPipelineRunning ==
+    /\ (swapState \in {"swapping", "canceling"} => (ColabPipelineRunning(colabState) /\ swapRunID = colabActiveRunID))
+    /\ (swapLastEvent \in {"startSwap", "restorePreviousModel"} => ColabPipelineRunning(colabState))
+
+(* 4. Bounded liveness: canceling ALWAYS has an escape path to idle, succeeded (late-commit), or failed *)
+NoStuckCanceling ==
+    (swapState = "canceling") ~> (swapState \in {"idle", "succeeded", "failed"})
+
+ModelSwapSafetyInvariant ==
+    /\ swapState \in SwapStates
+    /\ swapStage \in SwapStages
+    /\ swapFailureReason \in SwapFailureReasons
+    /\ swapOldModelStillServing \in BOOLEAN
+    /\ ((swapState = "swapping") <=> (swapStage \in {"downloading", "restartingServer", "healthChecking"}))
+    /\ ((swapState = "failed") <=> (swapFailureReason \in (SwapFailureReasons \ {"none"})))
+    /\ ((swapState = "canceling") => (swapRunID \in ColabRunIDs /\ swapID \in SwapIDs))
+    /\ SwapNeverStopsGPU
+    /\ OldModelServingMonotonic
+    /\ SwapOnlyWhenPipelineRunning
 
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
@@ -3323,5 +4144,7 @@ AllMachinesSafetyInvariant ==
     /\ CombinedCouplingInvariant
     /\ TargetSafetyInvariant
     /\ CombinedColabSafetyInvariant
+    /\ SniperSafetyInvariant
+    /\ ModelSwapSafetyInvariant
 
 =============================================================================

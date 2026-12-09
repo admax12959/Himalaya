@@ -91,17 +91,17 @@ struct ColabCorePropertyTests {
         #expect(incompleteEst.isUnknown)
     }
 
-    // MARK: - 2. Accelerator --high-mem Contract (G4 / H100 Strictly Forbidden)
+    // MARK: - 2. Accelerator --high-mem Contract (L4 / G4 / H100 Strictly Forbidden)
 
-    @Test("G4 and H100 strictly forbid --high-mem across ColabAccelerator, ComputeDraftConfig, and ComputeAllocationRequest")
+    @Test("L4, G4, and H100 strictly forbid --high-mem across ColabAccelerator, ComputeDraftConfig, and ComputeAllocationRequest")
     func verifyG4AndH100ForbidHighMem() {
         #expect(ColabAccelerator.t4.supportsHighMem)
-        #expect(ColabAccelerator.l4.supportsHighMem)
+        #expect(!ColabAccelerator.l4.supportsHighMem)
         #expect(ColabAccelerator.a100.supportsHighMem)
         #expect(!ColabAccelerator.h100.supportsHighMem)
         #expect(!ColabAccelerator.g4.supportsHighMem)
 
-        for gpu in [ColabAccelerator.h100, ColabAccelerator.g4] {
+        for gpu in [ColabAccelerator.l4, ColabAccelerator.h100, ColabAccelerator.g4] {
             #expect(!gpu.effectiveHighMemFlag(requested: true))
             #expect(!gpu.effectiveHighMemFlag(requested: false))
 
@@ -121,10 +121,11 @@ struct ColabCorePropertyTests {
             )
             #expect(!req.requestHighMem)
             #expect(!req.require80GB)
+            #expect(!req.requiresBlockingVRAMProbe)
         }
 
-        // T4/L4/A100 preserve high-mem when requested
-        for gpu in [ColabAccelerator.t4, ColabAccelerator.l4, ColabAccelerator.a100] {
+        // T4/A100 preserve high-mem when requested; blocking VRAM probe applies ONLY to strict 80GB A100
+        for gpu in [ColabAccelerator.t4, ColabAccelerator.a100] {
             let req = ComputeAllocationRequest(
                 accountID: "acct-1",
                 sessionName: "himalaya-run-2",
@@ -134,7 +135,16 @@ struct ColabCorePropertyTests {
             )
             #expect(req.requestHighMem)
             #expect(req.require80GB == (gpu == .a100))
+            #expect(req.requiresBlockingVRAMProbe == (gpu == .a100))
         }
+        let nonStrictA100 = ComputeAllocationRequest(
+            accountID: "acct-1",
+            sessionName: "himalaya-run-3",
+            accelerator: .a100,
+            requestHighMem: false,
+            require80GB: false
+        )
+        #expect(!nonStrictA100.requiresBlockingVRAMProbe)
     }
 
     // MARK: - 3. Monotonic runID Storm Isolation
@@ -445,6 +455,28 @@ struct ColabCorePropertyTests {
         #expect(tla.contains("ColabReattachProxyGuardBlocked("))
         #expect(tla.contains("ColabCancelUnverified("))
         #expect(tla.contains("ColabDriveSkipped =="))
+        #expect(tla.contains("CombinedSniperColabSpec =="))
+        #expect(tla.contains("SniperPipelineMutex =="))
+        #expect(tla.contains("SniperWindowGuard =="))
+        #expect(tla.contains("SniperCircuitBreaker =="))
+        #expect(tla.contains("SniperLiveness =="))
+        #expect(tla.contains("SniperSafetyInvariant =="))
+        #expect(tla.contains("\"channelUnavailable\""))
+        #expect(tla.contains("ColabTunnelSSHPhases =="))
+        #expect(tla.contains("ColabTunnelCFPhases =="))
+        #expect(tla.contains("ColabRetryExpose("))
+        #expect(tla.contains("ColabChannelUnavailableRecovered("))
+        #expect(tla.contains("ColabChannelUnavailable404("))
+        #expect(tla.contains("ColabDualChannelIsolateFault("))
+        #expect(tla.contains("ColabReadySoleChannelUnavailable("))
+        #expect(tla.contains("ModelSwapInit =="))
+        #expect(tla.contains("ModelSwapNext =="))
+        #expect(tla.contains("ModelSwapSpec =="))
+        #expect(tla.contains("SwapNeverStopsGPU =="))
+        #expect(tla.contains("OldModelServingMonotonic =="))
+        #expect(tla.contains("SwapOnlyWhenPipelineRunning =="))
+        #expect(tla.contains("NoStuckCanceling =="))
+        #expect(tla.contains("ModelSwapSafetyInvariant =="))
     }
 
     // MARK: - 6. ColabPipelineMachine P0/P1/P2 Hardening Regressions
@@ -453,7 +485,7 @@ struct ColabCorePropertyTests {
     func verifyPipelineDeadlockAAndBFixes() {
         // Deadlock A: startReattach from .failed and .sessionLost (matches !isBusy)
         for terminalState in [
-            ColabPipelineMachine.State.failed(reason: .allocationRefused),
+            ColabPipelineMachine.State.failed(reason: .allocationCapacity503),
             ColabPipelineMachine.State.sessionLost(endpoint: "m-s-old", reason: .remoteNotFound404, costCU: 1.2)
         ] {
             var machine = ColabPipelineMachine(state: terminalState)
@@ -516,9 +548,11 @@ struct ColabCorePropertyTests {
         do {
             var m = ColabPipelineMachine(state: .exposing(runID: 11, endpoint: "m-s-exp-2"))
             let effs = m.transition(.tunnelReconnectFailed(runID: 11, isNotFound404: false, costCU: 1.75))
-            #expect(m.state == .sessionLost(endpoint: "m-s-exp-2", reason: .tunnelReconnectExhausted, costCU: 1.75))
-            #expect(effs.contains(.restoreExternalSessionAfterDetach(endpoint: "m-s-exp-2", origin: .appRestartRecovery, costCU: 0.0)))
-            #expect(effs.contains(.recordSessionLost(endpoint: "m-s-exp-2", reason: .tunnelReconnectExhausted, costCU: 1.75)))
+            // Preserve-GPU-First: non-404 tunnel failure moves to .channelUnavailable without killing GPU!
+            #expect(m.state == .channelUnavailable(runID: 11, endpoint: "m-s-exp-2"))
+            #expect(effs.isEmpty)
+            #expect(m.isBilling && m.isRemoteBilled && m.isBusy && m.isRunning && m.isChannelUnavailable)
+            #expect(m.activeEndpoint == "m-s-exp-2")
         }
 
         // 2. .canceling is NOT isStarting, IS isCanceling, and exits on .cancelUnverified across all 4 kinds
@@ -566,16 +600,13 @@ struct ColabCorePropertyTests {
             #expect(sameEpEffs.isEmpty)
         }
 
-        // 5. 5th SSH reconnect exhaustion retains real costCU (sanitizing NaN/negative) and surfaces live VM to external banner
+        // 5. 5th non-404 SSH reconnect exhaustion preserves GPU in .channelUnavailable; 404 enters .sessionLost sanitizing NaN
         do {
             var m = ColabPipelineMachine(state: .recoveringTunnel(runID: 50, endpoint: "m-s-live-gpu", attempt: 5))
             let effs = m.transition(.tunnelReconnectFailed(runID: 50, isNotFound404: false, costCU: 7.4))
-            #expect(m.state == .sessionLost(endpoint: "m-s-live-gpu", reason: .tunnelReconnectExhausted, costCU: 7.4))
-            #expect(effs == [
-                .lockTunnelClosed(endpoint: "m-s-live-gpu"),
-                .restoreExternalSessionAfterDetach(endpoint: "m-s-live-gpu", origin: .appRestartRecovery, costCU: 0.0),
-                .recordSessionLost(endpoint: "m-s-live-gpu", reason: .tunnelReconnectExhausted, costCU: 7.4)
-            ])
+            #expect(m.state == .channelUnavailable(runID: 50, endpoint: "m-s-live-gpu"))
+            #expect(effs.isEmpty)
+            #expect(m.isRemoteBilled && m.isBusy && m.activeEndpoint == "m-s-live-gpu")
 
             var nanMachine = ColabPipelineMachine(state: .recoveringTunnel(runID: 51, endpoint: "m-s-nan", attempt: 5))
             let nanEffs = nanMachine.transition(.tunnelReconnectFailed(runID: 51, isNotFound404: true, costCU: .nan))
@@ -588,7 +619,7 @@ struct ColabCorePropertyTests {
             var m = ColabPipelineMachine(state: .allocating(runID: 60, attempt: 1))
             let effs = m.transition(.allocationSucceeded(runID: 60, endpoint: "   ", requiresDriveMount: false))
             #expect(effs.isEmpty)
-            #expect(m.state == .failed(reason: .allocationRefused))
+            #expect(m.state == .failed(reason: .allocationCapacity503))
         }
 
         // 7. .driveMountTimedOut uses .errorCleanup + .driveMountTimedOut (NOT .manualStop)
@@ -604,68 +635,113 @@ struct ColabCorePropertyTests {
         }
     }
 
-    // MARK: - 7. ColabTunnelMachine Cloudflare Triple Fix Regressions
+    // MARK: - 7. ColabTunnelMachine Dual-Channel Independence & Isolation Regressions
 
-    @Test("ColabTunnelMachine isolates cfGeneration across SSH reconnects, preserves pendingCloudflareEnable on initial retry, and handles .cloudflareFailed in .active and .reconnecting")
-    func verifyTunnelCloudflareTripleFixes() {
-        // Fix A: Independent cfGeneration — SSH reconnect does NOT freeze Cloudflare in `.starting`
+    @Test("ColabTunnelMachine starts SSH and Cloudflare in parallel, notifies ready on first usable channel, isolates single-channel faults, and allows independent retry from channelUnavailable")
+    func verifyTunnelDualChannelIndependenceAndIsolation() {
+        // Case A: Parallel open -> Cloudflare succeeds FIRST even while SSH fails -> immediately ready!
         do {
             var tunnel = ColabTunnelMachine()
-            _ = tunnel.transition(.open(endpoint: "m-s-cf-1", enableCloudflare: true))
+            let openEffs = tunnel.transition(.open(endpoint: "m-s-dual-1", enableSSH: true, enableCloudflare: true))
             let sshGen1 = tunnel.activeGeneration
-            let estEffs = tunnel.transition(.connectionEstablished(generation: sshGen1))
             let cfGen1 = tunnel.activeCloudflareGeneration
-            #expect(cfGen1 >= 1)
-            #expect(estEffs.contains(.startCloudflareTunnel(generation: cfGen1, endpoint: "m-s-cf-1")))
-            #expect(tunnel.state.cloudflarePhase == .starting)
+            #expect(sshGen1 >= 1 && cfGen1 >= 1)
+            #expect(openEffs == [
+                .spawnLocalSSHForward(generation: sshGen1, endpoint: "m-s-dual-1", attempt: 0),
+                .startCloudflareTunnel(generation: cfGen1, endpoint: "m-s-dual-1")
+            ])
+            #expect(tunnel.state == .active(endpoint: "m-s-dual-1", ssh: .connecting, cloudflare: .starting))
 
-            // SSH drops -> activeGeneration increments, cfGeneration stays intact!
-            _ = tunnel.transition(.connectionDropped(generation: sshGen1))
-            let sshGen2 = tunnel.activeGeneration
-            #expect(sshGen2 != sshGen1)
-            #expect(tunnel.activeCloudflareGeneration == cfGen1)
-            #expect(tunnel.state.cloudflarePhase == .starting)
+            // SSH startup times out/fails immediately while CF is still starting -> CF is untouched, NOT unavailable yet
+            let sshFailEffs = tunnel.transition(.sshFailed(generation: sshGen1))
+            #expect(sshFailEffs == [.terminateLocalSSHForward])
+            #expect(tunnel.state == .active(endpoint: "m-s-dual-1", ssh: .failed, cloudflare: .starting))
+            #expect(!tunnel.areAllChannelsUnavailable)
 
-            // Cloudflare finishes starting WHILE SSH is reconnecting -> transitions cleanly to `.active`
+            // Cloudflare finishes -> immediately notifies ready!
             let cfReadyEffs = tunnel.transition(.cloudflareReady(generation: cfGen1))
-            #expect(cfReadyEffs.isEmpty)
-            #expect(tunnel.state.cloudflarePhase == .active)
+            #expect(cfReadyEffs == [.notifyTunnelReady(endpoint: "m-s-dual-1")])
+            #expect(tunnel.isCloudflareActive && tunnel.isAnyChannelUsable && !tunnel.isSSHConnected)
 
-            // Stale cfGeneration failure is ignored; matching cfGeneration failure in `.reconnecting(.active)` closes CF
+            // User retries Local SSH independently while Cloudflare stays active!
+            let retrySSHEffs = tunnel.transition(.requestManualReconnect)
+            let sshGen2 = tunnel.activeGeneration
+            #expect(sshGen2 > sshGen1)
+            #expect(retrySSHEffs == [.spawnLocalSSHForward(generation: sshGen2, endpoint: "m-s-dual-1", attempt: 0)])
+            #expect(tunnel.isCloudflareActive)
+
+            // SSH connects -> BOTH channels now live; no duplicate notifyTunnelReady
+            let sshUpEffs = tunnel.transition(.connectionEstablished(generation: sshGen2))
+            #expect(sshUpEffs.isEmpty)
+            #expect(tunnel.isSSHConnected && tunnel.isCloudflareActive)
+
+            // Dropping SSH while CF is active auto-reconnects SSH WITHOUT disrupting CF or notifying all-channels-recovering
+            let dropSSHEffs = tunnel.transition(.connectionDropped(generation: sshGen2))
+            let sshGen3 = tunnel.activeGeneration
+            #expect(dropSSHEffs == [
+                .terminateLocalSSHForward,
+                .spawnLocalSSHForward(generation: sshGen3, endpoint: "m-s-dual-1", attempt: 1)
+            ])
+            #expect(tunnel.isCloudflareActive && tunnel.isAnyChannelUsable)
+
+            // Stale cfGeneration failure is dropped; matching CF failure while SSH is reconnecting notifies recovering (not unavailable)
             #expect(tunnel.transition(.cloudflareFailed(generation: cfGen1 + 99)).isEmpty)
-            #expect(tunnel.state.cloudflarePhase == .active)
-            let cfFailReconnEffs = tunnel.transition(.cloudflareFailed(generation: cfGen1))
-            #expect(cfFailReconnEffs == [.closeCloudflareTunnel])
-            #expect(tunnel.state.cloudflarePhase == .disabled)
-            #expect(tunnel.isReconnecting)
+            let cfDropEffs = tunnel.transition(.cloudflareFailed(generation: cfGen1))
+            #expect(cfDropEffs == [.closeCloudflareTunnel, .notifyAllChannelsRecovering(endpoint: "m-s-dual-1")])
+            #expect(tunnel.state == .active(endpoint: "m-s-dual-1", ssh: .reconnecting(attempt: 1), cloudflare: .failed))
         }
 
-        // Fix B: Initial `.connecting(..., enableCloudflare: true)` retry preserves `pendingCloudflareEnable`
+        // Case B: Both channels fail -> stays `.active` (`areAllChannelsUnavailable == true`, NEVER `.sessionLost`), then recovers via CF or SSH!
         do {
             var tunnel = ColabTunnelMachine()
-            _ = tunnel.transition(.open(endpoint: "m-s-cf-2", enableCloudflare: true))
-            let gen1 = tunnel.activeGeneration
-            _ = tunnel.transition(.reconnectAttemptFailed(generation: gen1, isHTTP404: false))
-            #expect(tunnel.isReconnecting)
-            #expect(tunnel.pendingCloudflareEnable)
-            let gen2 = tunnel.activeGeneration
-            let estEffs = tunnel.transition(.connectionEstablished(generation: gen2))
+            _ = tunnel.transition(.open(endpoint: "m-s-dual-2", enableSSH: true, enableCloudflare: true))
+            let sshGen = tunnel.activeGeneration
             let cfGen = tunnel.activeCloudflareGeneration
-            #expect(cfGen != 0)
-            #expect(!tunnel.pendingCloudflareEnable)
-            #expect(tunnel.state.cloudflarePhase == .starting)
-            #expect(estEffs == [
-                .notifyTunnelReady(endpoint: "m-s-cf-2"),
-                .startCloudflareTunnel(generation: cfGen, endpoint: "m-s-cf-2")
-            ])
 
-            // Fix C: `.cloudflareFailed` while `.connected(.active)` cleanly tears down public exposure
-            _ = tunnel.transition(.cloudflareReady(generation: cfGen))
+            _ = tunnel.transition(.cloudflareFailed(generation: cfGen))
+            #expect(!tunnel.areAllChannelsUnavailable) // SSH still connecting
+
+            let bothDownEffs = tunnel.transition(.sshFailed(generation: sshGen))
+            #expect(bothDownEffs == [.terminateLocalSSHForward, .notifyAllChannelsUnavailable(endpoint: "m-s-dual-2")])
+            #expect(tunnel.areAllChannelsUnavailable)
+            #expect(!tunnel.isSessionLost)
+
+            // Retry Cloudflare from unavailable -> succeeds -> immediately emits `.notifyTunnelReady`!
+            let cfRetryEffs = tunnel.transition(.requestCloudflareEnable)
+            let cfGen2 = tunnel.activeCloudflareGeneration
+            #expect(cfRetryEffs == [.startCloudflareTunnel(generation: cfGen2, endpoint: "m-s-dual-2")])
+            let recoverEffs = tunnel.transition(.cloudflareReady(generation: cfGen2))
+            #expect(recoverEffs == [.notifyTunnelReady(endpoint: "m-s-dual-2")])
+            #expect(tunnel.isCloudflareActive && tunnel.isAnyChannelUsable)
+
+            // Closing Cloudflare when SSH is `.failed` emits `.notifyAllChannelsUnavailable`
+            let closeCFEffs = tunnel.transition(.closeCloudflare)
+            #expect(closeCFEffs == [.closeCloudflareTunnel, .notifyAllChannelsUnavailable(endpoint: "m-s-dual-2")])
+            #expect(tunnel.areAllChannelsUnavailable)
+
+            // Re-opening directly from `.active` (`areAllChannelsUnavailable`) without `.resetForNewSession` succeeds cleanly!
+            let reopenEffs = tunnel.transition(.open(endpoint: "m-s-dual-2", enableSSH: true, enableCloudflare: true))
+            let sshGen3 = tunnel.activeGeneration
+            let cfGen3 = tunnel.activeCloudflareGeneration
+            #expect(reopenEffs == [
+                .spawnLocalSSHForward(generation: sshGen3, endpoint: "m-s-dual-2", attempt: 0),
+                .startCloudflareTunnel(generation: cfGen3, endpoint: "m-s-dual-2")
+            ])
+            #expect(tunnel.state == .active(endpoint: "m-s-dual-2", ssh: .connecting, cloudflare: .starting))
+
+            // Stale or `.starting`-phase `.cloudflareExpired(generation:)` MUST be dropped!
+            #expect(tunnel.transition(.cloudflareExpired(generation: cfGen3)).isEmpty)
+            #expect(tunnel.transition(.cloudflareExpired(generation: nil)).isEmpty)
+            #expect(tunnel.state.cloudflarePhase == .starting)
+
+            _ = tunnel.transition(.cloudflareReady(generation: cfGen3))
             #expect(tunnel.state.cloudflarePhase == .active)
-            let activeFailEffs = tunnel.transition(.cloudflareFailed(generation: cfGen))
-            #expect(activeFailEffs == [.closeCloudflareTunnel])
-            #expect(tunnel.isConnected)
-            #expect(tunnel.state.cloudflarePhase == .disabled)
+            #expect(tunnel.transition(.cloudflareExpired(generation: cfGen3 + 99)).isEmpty)
+            #expect(tunnel.state.cloudflarePhase == .active)
+            let expireEffs = tunnel.transition(.cloudflareExpired(generation: cfGen3))
+            // SSH is still `.connecting` (in-flight), so expiring the sole usable channel emits `.notifyAllChannelsRecovering`.
+            #expect(expireEffs == [.closeCloudflareTunnel, .notifyAllChannelsRecovering(endpoint: "m-s-dual-2")])
+            #expect(tunnel.state.cloudflarePhase == .expired)
         }
     }
 
@@ -968,25 +1044,33 @@ struct ColabCorePropertyTests {
     func verifyHardenedCodableInvariantsAndHFSearchItem() throws {
         let decoder = JSONDecoder()
 
-        // 1. ComputeGuardsConfig clamps negative/overflowing minutes and negative balanceFloorCU
+        // 1. ComputeGuardsConfig clamps negative/overflowing minutes, allows 0 for session-lifetime CF, and clamps negative balanceFloorCU
         let guardsJSON = Data(#"{"maxRunMinutes":999999999999,"balanceFloorCU":-42.5,"defaultIdleMinutes":-5,"defaultCloudflareMinutes":0}"#.utf8)
         let guards = try decoder.decode(ComputeGuardsConfig.self, from: guardsJSON)
         #expect(guards.maxRunMinutes == ComputeGuardsConfig.maxRunMinutesLimit)
         #expect(guards.balanceFloorCU == 0.0)
         #expect(guards.defaultIdleMinutes == ComputeGuardsConfig.minIdleMinutes)
-        #expect(guards.defaultCloudflareMinutes == ComputeGuardsConfig.minCloudflareMinutes)
-        // Property mutation via didSet also enforces invariants
+        #expect(guards.defaultCloudflareMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes)
+        // Property mutation via didSet also enforces invariants (0 -> session-lifetime, 2 -> 5, 30 -> 30, 99999 -> 1440)
         var mutableGuards = guards
         mutableGuards.maxRunMinutes = -10
         mutableGuards.balanceFloorCU = .nan
+        mutableGuards.defaultCloudflareMinutes = 2
         #expect(mutableGuards.maxRunMinutes == ComputeGuardsConfig.minRunMinutes)
         #expect(mutableGuards.balanceFloorCU == 0.0)
+        #expect(mutableGuards.defaultCloudflareMinutes == ComputeGuardsConfig.minCloudflareMinutes)
+        mutableGuards.defaultCloudflareMinutes = 99999
+        #expect(mutableGuards.defaultCloudflareMinutes == ComputeGuardsConfig.maxCloudflareMinutes)
+        mutableGuards.defaultCloudflareMinutes = 0
+        #expect(mutableGuards.defaultCloudflareMinutes == 0)
 
-        // 2. ComputeDraftConfig normalizes whitespace customModelRepoID to nil and clamps minutes
+        // 2. ComputeDraftConfig normalizes whitespace customModelRepoID to nil, normalizes <=0 CF minutes to 0 (session-lifetime), and clamps positive timed CF minutes
         let draftJSON = Data(#"{"recipe":"llm","accelerator":"a100","require80GB":true,"requestHighMem":false,"modelID":"qwen3-32b","customModelRepoID":"   \n\t ","quantization":"auto","mountDrive":true,"localPort":8000,"enableCloudflareTunnel":false,"cloudflareExposureMinutes":-1,"idleShutdownMinutes":99999,"saveBeforeShutdown":true}"#.utf8)
         let draft = try decoder.decode(ComputeDraftConfig.self, from: draftJSON)
         #expect(draft.customModelRepoID == nil)
-        #expect(draft.cloudflareExposureMinutes == ComputeGuardsConfig.minCloudflareMinutes)
+        #expect(!draft.enableCloudflareTunnel) // explicit false in persisted JSON is respected!
+        #expect(draft.cloudflareExposureMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes)
+        #expect(draft.isCloudflareSessionLifetime)
         #expect(draft.idleShutdownMinutes == ComputeGuardsConfig.maxIdleMinutes)
 
         // 3. ComputeRunHistoryEntry clamps negative duration & cost and normalizes blank externalEndpoint
@@ -1129,6 +1213,859 @@ struct ColabCorePropertyTests {
 
             _ = m.transition(.exposeSucceeded(runID: rid))
             #expect(m.state == .ready(runID: rid, endpoint: "m-s-llm", readyConfirmationActive: true))
+        }
+    }
+
+    // MARK: - 10. Scheduled Sniper Window Math, Fallback Ladder, FSM & Telemetry Properties
+
+    @Test("SniperWindowSchedule rejects <15m / invalid ranges and SniperWindowMath handles midnight wrap & DST transitions")
+    func verifySniperWindowScheduleAndDSTMath() throws {
+        // Invalid schedules rejected fail-closed
+        #expect(SniperWindowSchedule(startMinute: 60, endMinute: 60) == nil)
+        #expect(SniperWindowSchedule(startMinute: 60, endMinute: 74) == nil)
+        #expect(SniperWindowSchedule(startMinute: -1, endMinute: 120) == nil)
+        #expect(SniperWindowSchedule(startMinute: 0, endMinute: 1440) == nil)
+        #expect(SniperWindowSchedule(startMinute: 1435, endMinute: 5) == nil) // 10m wrap < 15m
+
+        // Valid cross-midnight window: 23:00 (1380) -> 06:00 (360), 7h = 420m
+        let overnight = try #require(SniperWindowSchedule(startMinute: 23 * 60, endMinute: 6 * 60, recurrence: .daily))
+        #expect(overnight.crossesMidnight)
+        #expect(overnight.durationMinutes == 420)
+
+        var cal = Calendar(identifier: .gregorian)
+        let laTZ = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        cal.timeZone = laTZ
+
+        func makeLocal(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int) throws -> Date {
+            var comps = DateComponents()
+            comps.year = y
+            comps.month = m
+            comps.day = d
+            comps.hour = h
+            comps.minute = min
+            comps.second = 0
+            return try #require(cal.date(from: comps))
+        }
+
+        // Before 23:00 -> next window starts today 23:00
+        let at2230 = try makeLocal(2026, 3, 7, 22, 30)
+        let resPre = SniperWindowMath.resolveWindow(for: overnight, at: at2230, calendar: cal)
+        #expect(resPre.active == nil)
+        #expect(resPre.next?.start == (try makeLocal(2026, 3, 7, 23, 0)))
+        #expect(resPre.next?.end == (try makeLocal(2026, 3, 8, 6, 0)))
+
+        // At 01:30 on 2026-03-08 (DST spring-forward night!) -> active window anchored on 2026-03-07 23:00 .. 2026-03-08 06:00
+        let at0130 = try makeLocal(2026, 3, 8, 1, 30)
+        let resMid = SniperWindowMath.resolveWindow(for: overnight, at: at0130, calendar: cal)
+        #expect(resMid.active?.start == (try makeLocal(2026, 3, 7, 23, 0)))
+        #expect(resMid.active?.end == (try makeLocal(2026, 3, 8, 6, 0)))
+
+        // At exact end 06:00 -> half-open [start, end) excludes 06:00, next is tonight 23:00
+        let at0600 = try makeLocal(2026, 3, 8, 6, 0)
+        let resEnd = SniperWindowMath.resolveWindow(for: overnight, at: at0600, calendar: cal)
+        #expect(resEnd.active == nil)
+        #expect(resEnd.next?.start == (try makeLocal(2026, 3, 8, 23, 0)))
+
+        // Fall-back DST night 2026-11-01 remains valid and strictly ordered
+        let atFallBack = try makeLocal(2026, 11, 1, 0, 45)
+        let resFall = SniperWindowMath.resolveWindow(for: overnight, at: atFallBack, calendar: cal)
+        let activeFall = try #require(resFall.active)
+        #expect(activeFall.end > activeFall.start)
+
+        // Fall-back DST repeated hour: 01:20–01:50 on 2026-11-01 when armed during 2nd 01:10 PST (09:10 UTC)
+        let repeatedWindow = try #require(SniperWindowSchedule(startMinute: 80, endMinute: 110, recurrence: .once))
+        let second0110PST = Date(timeIntervalSince1970: 1793524200) // 2026-11-01T09:10:00Z = 01:10 PST
+        let expected0120PST = Date(timeIntervalSince1970: 1793524800) // 2026-11-01T09:20:00Z = 01:20 PST
+        let expected0150PST = Date(timeIntervalSince1970: 1793526600) // 2026-11-01T09:50:00Z = 01:50 PST
+        let resRepeated = SniperWindowMath.resolveWindow(for: repeatedWindow, at: second0110PST, calendar: cal)
+        #expect(resRepeated.active == nil)
+        #expect(resRepeated.next == SniperWindowInterval(start: expected0120PST, end: expected0150PST))
+        let second0130PST = Date(timeIntervalSince1970: 1793525400) // 2026-11-01T09:30:00Z = 01:30 PST
+        let resRepeatedActive = SniperWindowMath.resolveWindow(for: repeatedWindow, at: second0130PST, calendar: cal)
+        #expect(resRepeatedActive.active == SniperWindowInterval(start: expected0120PST, end: expected0150PST))
+    }
+
+    @Test("SniperCadence enforces ±25% jitter & >=15s floor, and SniperCandidate ladder enforces VRAM safety")
+    func verifySniperCadenceAndVRAMSafeLadder() throws {
+        for cadence in SniperCadence.allCases {
+            for r in [0.0, 0.25, 0.5, 0.75, 1.0, .nan, -5.0, 9.0] {
+                let d = cadence.jitteredDelaySeconds(unitRandom: r)
+                #expect(d >= SniperCadence.minimumJitteredSeconds)
+                #expect(d >= Int((Double(cadence.baseSeconds) * 0.75).rounded()))
+                #expect(d <= Int((Double(cadence.baseSeconds) * 1.25).rounded()))
+            }
+        }
+
+        // Qwen3-32B Q8_0 requires 45.2 GB -> H100 fallback includes A100(require80GB: true) and G4 (96GB), excludes L4(24GB), T4(16GB)
+        let qwen = try #require(ComputeModelCatalog.model(id: "qwen3-32b"))
+        var h100Draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        h100Draft.accelerator = .h100
+        h100Draft.quantization = .q8_0
+        let q8Ladder = SniperCandidate.buildCompatibleLadder(
+            from: h100Draft,
+            model: qwen,
+            allowFallbackTiers: true,
+            allowRelaxHighMem: true
+        )
+        #expect(q8Ladder.map(\.accelerator) == [.h100, .a100, .g4])
+        #expect(q8Ladder[1].require80GB)
+
+        // Qwen3-32B Q4_K_M requires 30.2 GB -> A100(40GB) and G4(96GB) fit; L4(24GB) & T4(16GB) stay excluded
+        h100Draft.quantization = .q4_K_M
+        let q4Ladder = SniperCandidate.buildCompatibleLadder(
+            from: h100Draft,
+            model: qwen,
+            allowFallbackTiers: true,
+            allowRelaxHighMem: true
+        )
+        #expect(q4Ladder.map(\.accelerator) == [.h100, .a100, .g4])
+
+        // Unknown VRAM metadata NEVER silently down-tiers to smaller capacity
+        let customModel = ComputeModelSpec(
+            id: "unknown-llm",
+            recipe: .llm,
+            displayName: "Unknown",
+            weightsGBByQuant: nil,
+            kvCacheGB: nil
+        )
+        let unknownLadder = SniperCandidate.buildCompatibleLadder(
+            from: h100Draft,
+            model: customModel,
+            allowFallbackTiers: true,
+            allowRelaxHighMem: true
+        )
+        #expect(unknownLadder.allSatisfy { $0.accelerator.conservativeWorstCaseVRAMGB >= ColabAccelerator.h100.nominalVRAMGB })
+    }
+
+    @Test("ComputeSniperMachine enforces 400 pruning, 429/proxy circuit breakers, window-end in-flight settlement, and single-grab no-reentry")
+    func verifyComputeSniperMachineContracts() throws {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = try #require(TimeZone(secondsFromGMT: 0))
+        let base = Date(timeIntervalSince1970: 1_700_006_400) // midnight-aligned epoch
+        let day = cal.startOfDay(for: base)
+        let schedDaily = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 120, recurrence: .daily))
+        let schedOnce = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 120, recurrence: .once))
+
+        let cands = [
+            SniperCandidate(accelerator: .h100),
+            SniperCandidate(accelerator: .a100, require80GB: false)
+        ]
+
+        // 1. 400 prunes rejected GPU, continues with remaining, then hard-blocks when empty
+        do {
+            var m = ComputeSniperMachine()
+            _ = m.transition(.startImmediate(cadence: .balanced, candidates: cands, now: day))
+            let gen1 = try #require(m.state.activeGeneration)
+            #expect(m.transition(.reconcileClock(generation: gen1 + 99, now: day.addingTimeInterval(60))).isEmpty) // stale dropped
+
+            let launch1 = m.transition(.triggerNow(now: day.addingTimeInterval(1)))
+            guard case .launchProbe(let pGen1, let cand1, _) = launch1.last else {
+                Issue.record("Expected launchProbe")
+                return
+            }
+            #expect(cand1.accelerator == .h100)
+
+            _ = m.transition(.probeOutcome(generation: pGen1, outcome: .acceleratorRejected400, now: day.addingTimeInterval(5)))
+            #expect(m.state.isWaiting)
+            #expect(m.state.currentCandidate?.accelerator == .a100)
+
+            let launch2 = m.transition(.triggerNow(now: day.addingTimeInterval(40)))
+            guard case .launchProbe(let pGen2, let cand2, _) = launch2.last else {
+                Issue.record("Expected second launchProbe")
+                return
+            }
+            #expect(cand2.accelerator == .a100)
+            _ = m.transition(.probeOutcome(generation: pGen2, outcome: .acceleratorRejected400, now: day.addingTimeInterval(45)))
+            #expect(m.state == .stopped(reason: .hardBlocked(.acceleratorQuotaUnavailable)))
+        }
+
+        // 2. 429 3x circuit breaker & Retry-After honored (even when hitting maxAttempts == 3)
+        do {
+            var m = ComputeSniperMachine()
+            _ = m.transition(.startImmediate(cadence: .balanced, candidates: cands, maxAttempts: 3, now: day))
+            for i in 1...3 {
+                let effs = m.transition(.triggerNow(now: day.addingTimeInterval(TimeInterval(i * 1000))))
+                guard case .launchProbe(let pGen, _, _) = effs.last else {
+                    Issue.record("Expected probe at \(i)")
+                    return
+                }
+                _ = m.transition(
+                    .probeOutcome(
+                        generation: pGen,
+                        outcome: .rateLimited429(retryAfterSeconds: i == 1 ? 240 : nil),
+                        now: day.addingTimeInterval(TimeInterval(i * 1000 + 2))
+                    )
+                )
+                if i == 1 {
+                    #expect(m.state.remainingSeconds == 240)
+                } else if i == 3 {
+                    #expect(m.state == .stopped(reason: .hardBlocked(.rateLimit429CircuitBroken)))
+                }
+            }
+        }
+
+        // 3. Proxy transient error persists across probing <-> waiting and trips at 5 consecutive failures
+        do {
+            var m = ComputeSniperMachine()
+            _ = m.transition(.startImmediate(cadence: .balanced, candidates: cands, now: day))
+            for i in 1...5 {
+                let effs = m.transition(.triggerNow(now: day.addingTimeInterval(TimeInterval(i * 100))))
+                guard case .launchProbe(let pGen, _, _) = effs.last else {
+                    Issue.record("Expected probe at \(i)")
+                    return
+                }
+                _ = m.transition(
+                    .probeOutcome(
+                        generation: pGen,
+                        outcome: .proxyOrBalanceTransient,
+                        now: day.addingTimeInterval(TimeInterval(i * 100 + 1))
+                    )
+                )
+                if i < 5 {
+                    #expect(m.state.isWaiting)
+                } else {
+                    #expect(m.state == .stopped(reason: .hardBlocked(.proxyUnavailable)))
+                }
+            }
+        }
+
+        // 4. Windowed in-flight probe crossing windowEndAt:
+        //    (4a) Once window fails after end -> .stopped(.windowExpired)
+        do {
+            var m = ComputeSniperMachine()
+            let tIn = day.addingTimeInterval(119 * 60) // 01:59
+            _ = m.transition(.startWindowed(schedule: schedOnce, cadence: .balanced, candidates: cands, now: tIn, calendar: cal))
+            guard case .probing(let pGen, _, _, _, _, _, _, _, _, _, _, _, _) = m.state else {
+                Issue.record("Expected immediate probing inside active window")
+                return
+            }
+            let tPast = day.addingTimeInterval(121 * 60) // 02:01 (past 02:00)
+            _ = m.transition(.reconcileClock(generation: nil, now: tPast, calendar: cal))
+            #expect(m.state.isProbing)
+            _ = m.transition(.probeOutcome(generation: pGen, outcome: .capacityMiss503, now: tPast, calendar: cal))
+            #expect(m.state == .stopped(reason: .windowExpired(attempts: 1)))
+        }
+
+        //    (4b) Daily window fails after end -> rolls forward to next day's .armed
+        do {
+            var m = ComputeSniperMachine()
+            let tIn = day.addingTimeInterval(119 * 60)
+            _ = m.transition(.startWindowed(schedule: schedDaily, cadence: .balanced, candidates: cands, now: tIn, calendar: cal))
+            let pGen = try #require(m.state.activeGeneration)
+            let tPast = day.addingTimeInterval(121 * 60)
+            _ = m.transition(.probeOutcome(generation: pGen, outcome: .capacityMiss503, now: tPast, calendar: cal))
+            guard case .armed(_, _, _, _, _, _, let nextStart, let nextEnd, _) = m.state else {
+                Issue.record("Expected daily rollover to .armed")
+                return
+            }
+            #expect(nextStart > tPast)
+            #expect(nextEnd > nextStart)
+        }
+
+        //    (4c) Even if windowEndAt passed during probe, probeSucceeded keeps GPU (.acquired) and never re-arms
+        do {
+            var m = ComputeSniperMachine()
+            let tIn = day.addingTimeInterval(119 * 60)
+            _ = m.transition(.startWindowed(schedule: schedDaily, cadence: .balanced, candidates: cands, now: tIn, calendar: cal))
+            let pGen = try #require(m.state.activeGeneration)
+            _ = m.transition(.reconcileClock(generation: nil, now: day.addingTimeInterval(121 * 60), calendar: cal))
+            let effs = m.transition(.probeSucceeded(generation: pGen))
+            #expect(m.state == .stopped(reason: .acquired))
+            #expect(effs.contains(.updateActivityMode(.none)))
+        }
+
+        // 5. SniperTelemetryRingBuffer caps at 500 records and computes bestHours accurately
+        do {
+            var buf = SniperTelemetryRingBuffer()
+            for i in 0..<550 {
+                let hour = i < 50 ? 1 : (i % 2 == 0 ? 3 : 14)
+                let outcome: SniperTelemetryOutcome = (hour == 3 && i % 4 == 0) ? .acquired : .capacityMiss
+                buf.record(SniperTelemetryRecord(timestamp: day, hourOfDay: hour, accelerator: .a100, outcome: outcome))
+            }
+            #expect(buf.records.count == SniperTelemetryRingBuffer.maxRecords)
+            let best = buf.bestHours(for: .a100, minSamples: 5, limit: 2)
+            #expect(best.first?.hourOfDay == 3)
+            #expect((best.first?.winRate ?? 0.0) > 0.4)
+        }
+
+        // 6. Slowing cadence (.balanced -> .conservative) lengthens waiting countdown; busy pipeline rejects start
+        do {
+            var m = ComputeSniperMachine()
+            #expect(m.transition(.startImmediate(cadence: .balanced, candidates: cands, now: day, pipelineBusy: true)).isEmpty)
+            #expect(m.state == .idle)
+            #expect(m.transition(.startWindowed(schedule: schedOnce, cadence: .balanced, candidates: cands, pipelineBusy: true, now: day, calendar: cal)).isEmpty)
+            #expect(m.state == .idle)
+
+            _ = m.transition(.startImmediate(cadence: .balanced, candidates: cands, now: day, jitterUnit: 0.5))
+            #expect(m.state.remainingSeconds == 30)
+            _ = m.transition(.updateCadence(.conservative, now: day, jitterUnit: 0.5))
+            #expect(m.state.remainingSeconds == 120)
+            _ = m.transition(.updateCadence(.balanced, now: day, jitterUnit: 0.5))
+            #expect(m.state.remainingSeconds == 30)
+        }
+
+        // 7. Fail-closed ColabPipelineFailureReason.fromAllocationError never retries .stopUnverified/.cancelled/unknown codes
+        do {
+            #expect(ColabPipelineFailureReason.fromAllocationError(.stopUnverified(endpoint: "m-s-x")) == .stopUnverified(endpoint: "m-s-x"))
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.stopUnverified(endpoint: "m-s-x")).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.cancelled).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.localPortInUse(8000)).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.proxyGuardBlockedAssign).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.driveMountUnverified).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.sessionLost404).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.backendFailure(code: "allocate_endpoint_unparsed")).supportsAutoRetry)
+            #expect(!ColabPipelineFailureReason.fromAllocationError(.backendFailure(code: "cli_exit_2")).supportsAutoRetry)
+            #expect(ColabPipelineFailureReason.fromAllocationError(.backendFailure(code: "http_503_unavailable")) == .allocationCapacity503)
+            #expect(ColabPipelineFailureReason.fromAllocationError(.backendFailure(code: "http_502_bad_gateway")) == .allocationCapacity503)
+            #expect(ColabPipelineFailureReason.fromAllocationError(.tunnelStartupTimedOut(seconds: 60, detail: "ssh timeout")) == .exposeFailed)
+            #expect(ColabPipelineFailureReason.fromAllocationError(.sshTunnelFailed(exitCode: 255, detail: "kex failed")) == .exposeFailed)
+            #expect(ColabPipelineFailureReason.fromAllocationError(.cloudflareTunnelFailed(detail: "cloudflared 502")) == .exposeFailed)
+            #expect(!ColabPipelineFailureReason.exposeFailed.supportsAutoRetry)
+        }
+    }
+
+    // MARK: - 11. Preserve-GPU-First (.channelUnavailable), Session-Lifetime Cloudflare & Diagnostic Bundle Formatter
+
+    @Test("Preserve-GPU-First: .channelUnavailable keeps GPU billed/busy, recovers via .exposeSucceeded or .retryExpose, and only stops on explicit user stop")
+    func verifyPreserveGPUChannelUnavailableLifecycle() {
+        var machine = ColabPipelineMachine()
+        _ = machine.transition(.startNewRun)
+        let rid = machine.activeRunID
+        _ = machine.transition(.preflightPassed(runID: rid))
+        _ = machine.transition(.allocationSucceeded(runID: rid, endpoint: "m-s-gpu-gold", requiresDriveMount: false))
+        _ = machine.transition(.bootstrapSucceeded(runID: rid))
+        #expect(machine.state == .exposing(runID: rid, endpoint: "m-s-gpu-gold"))
+
+        // 1. All channels fail during .exposing -> NEVER emits .stopAndVerifySession; enters .channelUnavailable!
+        let failEffs = machine.transition(.exposeFailed(runID: rid))
+        #expect(failEffs.isEmpty)
+        #expect(machine.state == .channelUnavailable(runID: rid, endpoint: "m-s-gpu-gold"))
+        #expect(machine.activeEndpoint == "m-s-gpu-gold")
+        #expect(machine.isBilling && machine.isRemoteBilled && machine.isBusy && machine.isRunning && machine.isChannelUnavailable)
+
+        // Anti-double-open / SniperPipelineMutex preserved while .channelUnavailable
+        #expect(machine.transition(.startNewRun).isEmpty)
+        #expect(machine.transition(.startReattach(endpoint: "m-s-other", origin: .externalTakeover)).isEmpty)
+
+        // 2. retryExpose re-enters .exposing WITHOUT re-allocating or reloading model
+        let retryEffs = machine.transition(.retryExpose(runID: rid))
+        #expect(machine.state == .exposing(runID: rid, endpoint: "m-s-gpu-gold"))
+        #expect(retryEffs == [.openTunnel(runID: rid, endpoint: "m-s-gpu-gold")])
+
+        // 3. Direct recovery from .channelUnavailable -> .ready via .exposeSucceeded
+        _ = machine.transition(.exposeFailed(runID: rid))
+        let recoverEffs = machine.transition(.exposeSucceeded(runID: rid))
+        #expect(machine.state == .ready(runID: rid, endpoint: "m-s-gpu-gold", readyConfirmationActive: true))
+        #expect(recoverEffs == [.scheduleReadyConfirmationHitstop(runID: rid)])
+
+        // 4. Losing last usable channel during ready hitstop clears hitstop and enters .channelUnavailable
+        let dropLastEffs = machine.transition(.exposeFailed(runID: rid))
+        #expect(machine.state == .channelUnavailable(runID: rid, endpoint: "m-s-gpu-gold"))
+        #expect(dropLastEffs == [.clearReadyConfirmation])
+
+        // 5. Explicit user stop from .channelUnavailable locks tunnel & verifies stop -> receipt -> idle
+        let stopEffs = machine.transition(.requestWindDown(reason: .manualStop, saveToDrive: true))
+        let stopRunID = machine.activeRunID
+        #expect(machine.state == .windingDown(runID: stopRunID, endpoint: "m-s-gpu-gold", saveToDrive: true))
+        #expect(stopEffs == [
+            .lockTunnelClosed(endpoint: "m-s-gpu-gold"),
+            .stopAndVerifySession(runID: stopRunID, endpoint: "m-s-gpu-gold", saveToDrive: true, reason: .manualStop)
+        ])
+        _ = machine.transition(.windDownVerified(runID: stopRunID, durationSeconds: 180, costCU: 0.6))
+        #expect(machine.state == .receipt(endpoint: "m-s-gpu-gold", durationSeconds: 180, costCU: 0.6, savedToDrive: true))
+        _ = machine.transition(.receiptDismissed)
+        #expect(machine.state == .idle)
+
+        // 6. `.recoveringTunnel` accepts `.exposeSucceeded` (e.g. Cloudflare comes online while SSH is reconnecting)
+        var rec = ColabPipelineMachine(state: .recoveringTunnel(runID: 88, endpoint: "m-s-rec", attempt: 2))
+        let recEffs = rec.transition(.exposeSucceeded(runID: 88))
+        #expect(recEffs.isEmpty)
+        #expect(rec.state == .ready(runID: 88, endpoint: "m-s-rec", readyConfirmationActive: false))
+
+        // 7. `.exposing` accepts `.requestWindDown` (e.g. balance floor / confirmed Stop right after retryExpose)
+        var expStop = ColabPipelineMachine(state: .exposing(runID: 99, endpoint: "m-s-exp-stop"))
+        let expStopEffs = expStop.transition(.requestWindDown(reason: .balanceFloorReached, saveToDrive: false))
+        let expStopRunID = expStop.activeRunID
+        #expect(expStop.state == .windingDown(runID: expStopRunID, endpoint: "m-s-exp-stop", saveToDrive: false))
+        #expect(expStopEffs == [
+            .lockTunnelClosed(endpoint: "m-s-exp-stop"),
+            .stopAndVerifySession(runID: expStopRunID, endpoint: "m-s-exp-stop", saveToDrive: false, reason: .balanceFloorReached)
+        ])
+    }
+
+    @Test("Cloudflare defaults to enabled + session-lifetime (0 min / nil expiresAt) while preserving persisted timed configs")
+    func verifyCloudflareSessionLifetimeDefaultsAndCodable() throws {
+        let guards = ComputeGuardsConfig()
+        #expect(guards.defaultCloudflareMinutes == 0)
+
+        let draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        #expect(draft.enableCloudflareTunnel)
+        #expect(draft.cloudflareExposureMinutes == 0)
+        #expect(draft.isCloudflareSessionLifetime)
+
+        // Timed value (45 min) is preserved cleanly; small positive (2 min) clamps to 5; overflow clamps to 1440
+        var timedDraft = draft
+        timedDraft.cloudflareExposureMinutes = 45
+        #expect(timedDraft.cloudflareExposureMinutes == 45)
+        #expect(!timedDraft.isCloudflareSessionLifetime)
+        timedDraft.cloudflareExposureMinutes = 2
+        #expect(timedDraft.cloudflareExposureMinutes == 5)
+        timedDraft.cloudflareExposureMinutes = 0
+        #expect(timedDraft.cloudflareExposureMinutes == 0 && timedDraft.isCloudflareSessionLifetime)
+
+        // Persisted JSON with explicit timed 30 min & disabled CF still decodes accurately; missing keys default to true & 0
+        let decoder = JSONDecoder()
+        let legacyPersisted = try decoder.decode(
+            ComputeDraftConfig.self,
+            from: Data(#"{"recipe":"llm","accelerator":"a100","enableCloudflareTunnel":false,"cloudflareExposureMinutes":30}"#.utf8)
+        )
+        #expect(!legacyPersisted.enableCloudflareTunnel)
+        #expect(legacyPersisted.cloudflareExposureMinutes == 30)
+
+        let minimalNew = try decoder.decode(
+            ComputeDraftConfig.self,
+            from: Data(#"{"recipe":"comfyui","accelerator":"l4"}"#.utf8)
+        )
+        #expect(minimalNew.enableCloudflareTunnel)
+        #expect(minimalNew.cloudflareExposureMinutes == 0)
+
+        // ComputePublicExposureHandle supports nil expiresAt (session-lifetime) and concrete expiresAt (timed)
+        let url = try #require(URL(string: "https://demo-gpu.trycloudflare.com"))
+        let sessionHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: nil, hasQuickAccessKey: true)
+        #expect(sessionHandle.isSessionLifetime)
+        let encoded = try JSONEncoder().encode(sessionHandle)
+        let decoded = try decoder.decode(ComputePublicExposureHandle.self, from: encoded)
+        #expect(decoded == sessionHandle && decoded.expiresAt == nil && decoded.isSessionLifetime)
+
+        let expiry = Date(timeIntervalSince1970: 1_800_000_000)
+        let timedHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: expiry, hasQuickAccessKey: false)
+        #expect(!timedHandle.isSessionLifetime && timedHandle.expiresAt == expiry)
+    }
+
+    @Test("ComputeDiagnosticBundleFormatter redacts secrets, OAuth/API keys, Cloudflare tokens, cookies & public IPs, strips ANSI CSI+OSC, caps stderr tail at 4096 chars, and formats deterministic Markdown report")
+    func verifyDiagnosticBundleFormatter() throws {
+        let longPrefix = String(repeating: "A", count: 5_000)
+        let cfSingleSegmentToken = "eyJhIjoiYWJjZGVmMTIzNDU2Nzg5MCIsInQiOiJ0dW5uZWwtaWQiLCJzIjoic2VjcmV0In0="
+        let rawDetail = """
+        \u{001B}[31mERROR\u{001B}[0m \u{001B}]0;hidden-osc-title\u{0007}\u{001B}]8;;https://example.com\u{001B}\\ \(longPrefix)
+        cloudflared tunnel run --token \(cfSingleSegmentToken) --token="quoted_cli_secret_99"
+        CF_TUNNEL_TOKEN="quoted_cf_env_secret"
+        {"HF_TOKEN": "hf_JsonSecret12345678", "Authorization": "Basic dXNlcjpwYXNzMTIzNA==", "refresh_token": "1//0gJSON_REFRESH_SECRET", "client_secret": "GOCSPX-myClientSecret"}
+        standalone_hf=hf_AbCdEfGhIjKlMnOpQrSt standalone_rt=1//0gREFRESH_SECRET_TOKEN_ABC
+        oauth_code=4/0AfJohXlAuthCodeSecret99 api=AIzaSyD1234567890ABCDEFGHIJKL sk-proj-superSecretApiKey123456
+        x-himalaya-key: himalaya_quick_secret_42
+        Set-Cookie: sessionid=abc123def456; HttpOnly; Secure
+        https://colab.example.com/auth?access_token=tok_query_123&code=code_query_456&key=key_query_789
+        Authorization: Bearer secret_token_123456789
+        http://alice:supersecret@127.0.0.1:7890 listen=0.0.0.0:8000 peer=34.125.88.14
+        FINAL_ROOT_CAUSE_LINE
+        """
+        let sanitized = try #require(ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(rawDetail))
+        #expect(sanitized.count <= ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+        #expect(sanitized.hasSuffix("FINAL_ROOT_CAUSE_LINE"))
+        // Verify ZERO leaked secrets / tokens / public IPs / ANSI escapes
+        for forbidden in [
+            cfSingleSegmentToken,
+            "quoted_cli_secret_99",
+            "quoted_cf_env_secret",
+            "hf_JsonSecret12345678",
+            "0gJSON_REFRESH_SECRET",
+            "hf_AbCdEfGhIjKlMnOpQrSt",
+            "dXNlcjpwYXNzMTIzNA==",
+            "0gREFRESH_SECRET_TOKEN_ABC",
+            "GOCSPX-myClientSecret",
+            "0AfJohXlAuthCodeSecret99",
+            "AIzaSyD1234567890ABCDEFGHIJKL",
+            "sk-proj-superSecretApiKey123456",
+            "himalaya_quick_secret_42",
+            "sessionid=abc123def456",
+            "tok_query_123",
+            "code_query_456",
+            "key_query_789",
+            "secret_token_123456789",
+            "alice:supersecret",
+            "34.125.88.14",
+            "\u{001B}",
+            "hidden-osc-title"
+        ] {
+            #expect(!sanitized.contains(forbidden), "Redaction leaked forbidden token: \(forbidden)")
+        }
+        // Verify loopback 127.0.0.1 & wildcard 0.0.0.0 stay intact while public IPv4 is redacted
+        #expect(sanitized.contains("http://[REDACTED]@127.0.0.1:7890"))
+        #expect(sanitized.contains("listen=0.0.0.0:8000"))
+        #expect(sanitized.contains("peer=[REDACTED_IP]"))
+        #expect(sanitized.contains("Bearer [REDACTED]"))
+        #expect(sanitized.contains("hf_[REDACTED]"))
+        #expect(sanitized.contains("1//[REDACTED]"))
+        #expect(sanitized.contains("4/[REDACTED]"))
+        #expect(sanitized.contains("AIza[REDACTED]"))
+        #expect(sanitized.contains("sk-[REDACTED]"))
+
+        // Standalone OSC strip verification (short input not truncated by 4096-char cap)
+        let oscShort = try #require(
+            ComputeDiagnosticBundleFormatter.sanitizeAndTruncate("\u{001B}]0;title\u{0007}ok\u{001B}]8;;url\u{001B}\\done")
+        )
+        #expect(oscShort == "okdone")
+
+        let ts = Date(timeIntervalSince1970: 1_750_000_000)
+        let entry = ComputeDiagnosticTimelineEntry(
+            timestamp: ts,
+            stage: "exposing",
+            durationSeconds: 42.5,
+            detail: "SSH timed out; Cloudflare active"
+        )
+        let input = ComputeDiagnosticBundleInput(
+            generatedAt: ts,
+            appVersion: "1.2.3 (45)",
+            proxyMode: "HTTP",
+            proxyPort: 7890,
+            pipelineStage: "channelUnavailable",
+            endpoint: "m-s-diag-1",
+            gpuSummary: "A100 80GB",
+            modelSummary: "qwen3-32b (Q6_K)",
+            vramSummary: "37.2 / 80.0 GB",
+            localSSHStatus: "failed (exit 255)",
+            cloudflareStatus: "active (session-lifetime)",
+            timeline: [entry],
+            errorSummary: "Local SSH timed out after 60s",
+            errorDetailTail: rawDetail,
+            recentComputeLogs: ["[INFO] Connected with ya29.a0AfH6SMB_SECRET_TOKEN_XYZ"],
+            recentProxyLogs: ["[WARN] Upstream reset on http://bob:pass123@127.0.0.1:7890"]
+        )
+        let report = ComputeDiagnosticBundleFormatter.format(input)
+        #expect(report.contains("# Himalaya Compute Diagnostic Report"))
+        #expect(report.contains("- App Version: 1.2.3 (45)"))
+        #expect(report.contains("- Proxy Routing: HTTP (port 7890)"))
+        #expect(report.contains("- Pipeline Stage: channelUnavailable"))
+        #expect(report.contains("- Active Endpoint: m-s-diag-1"))
+        #expect(report.contains("- Local SSH Tunnel: failed (exit 255)"))
+        #expect(report.contains("- Cloudflare Tunnel: active (session-lifetime)"))
+        #expect(report.contains("exposing (42.50s) — SSH timed out; Cloudflare active"))
+        #expect(report.contains("FINAL_ROOT_CAUSE_LINE"))
+        #expect(!report.contains("ya29.a0AfH6SMB_SECRET_TOKEN_XYZ"))
+        #expect(!report.contains("bob:pass123"))
+        #expect(report.contains("ya29.[REDACTED]"))
+    }
+
+    // MARK: - 12. In-Place Model Hot-Swap Planner, Target Isolation & Backward-Compatible Workload Progress
+
+    @Test("ComputeModelSwapPlanner enforces VRAM hard-block (A100 40GB blocks 70B, A100 80GB allows), unknown VRAM confirmation, HF token gating, same-model no-op guard, cross-recipe & Notebook rejection, and target field isolation")
+    func verifyModelSwapPlannerAndTargetIsolation() throws {
+        var activeA100 = ComputeDraftConfig.defaultConfig(for: .llm)
+        activeA100.accelerator = .a100
+        activeA100.require80GB = false
+        activeA100.requestHighMem = true
+        activeA100.modelID = "qwen3-32b"
+        activeA100.quantization = .q4_K_M
+        activeA100.localPort = 8012
+        activeA100.mountDrive = true
+        activeA100.enableCloudflareTunnel = true
+        activeA100.cloudflareExposureMinutes = 45
+        activeA100.idleShutdownMinutes = 60
+        activeA100.saveBeforeShutdown = true
+
+        // 70B custom LLM spec (Q4_K_M requires 42 + 12 + 1.2 = 55.2 GB; Q6_K requires 58 + 12 + 1.2 = 71.2 GB)
+        let model70BSpec = ComputeModelSpec(
+            id: "meta-llama/Llama-3.3-70B-Instruct-GGUF",
+            recipe: .llm,
+            displayName: "Llama-3.3-70B",
+            hfRepoID: "meta-llama/Llama-3.3-70B-Instruct-GGUF",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 74.0, .q6_K: 58.0, .q4_K_M: 42.0],
+            kvCacheGB: 12.0
+        )
+        let target70BQ4 = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            customModelRepoID: "meta-llama/Llama-3.3-70B-Instruct-GGUF",
+            quantization: .q4_K_M,
+            displayName: "Llama-3.3-70B"
+        )
+
+        // 1. A100 40GB hard-blocks 70B Q4_K_M (55.2 GB > 40.0 GB)
+        let blockedOn40 = ComputeModelSwapPlanner.evaluate(
+            target: target70BQ4,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 40.0,
+            hasHFToken: true,
+            confirmedUnknownVRAM: false,
+            targetModelSpec: model70BSpec
+        )
+        guard case .vramOverflow(let overflowEst) = blockedOn40 else {
+            Issue.record("Expected .vramOverflow on A100 40GB for 70B, got \(blockedOn40)")
+            return
+        }
+        #expect(blockedOn40.isHardBlocked && !blockedOn40.isAllowed)
+        #expect(overflowEst.phase == .measuredNvidiaSMI)
+        #expect(overflowEst.capacityGB == 40.0)
+        #expect((overflowEst.breakdown?.requiredGB ?? 0) == 55.2)
+
+        // 2. A100 80GB allows 70B Q4_K_M cleanly (55.2 / 80.0 = 69.0%)
+        let allowedOn80 = ComputeModelSwapPlanner.evaluate(
+            target: target70BQ4,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true,
+            confirmedUnknownVRAM: false,
+            targetModelSpec: model70BSpec
+        )
+        guard case .allowed(let okEst) = allowedOn80 else {
+            Issue.record("Expected .allowed on A100 80GB for 70B Q4_K_M, got \(allowedOn80)")
+            return
+        }
+        #expect(allowedOn80.isAllowed && !allowedOn80.isHardBlocked && !allowedOn80.isTightWarning)
+        #expect(okEst.capacityGB == 80.0)
+
+        // 2b. A100 80GB with 70B Q6_K (71.2 / 80.0 = 89.0% >= 88%) -> .allowedWithTightWarning
+        let target70BQ6 = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            customModelRepoID: "meta-llama/Llama-3.3-70B-Instruct-GGUF",
+            quantization: .q6_K,
+            displayName: "Llama-3.3-70B"
+        )
+        let tightOn80 = ComputeModelSwapPlanner.evaluate(
+            target: target70BQ6,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true,
+            confirmedUnknownVRAM: false,
+            targetModelSpec: model70BSpec
+        )
+        guard case .allowedWithTightWarning(let tightEst) = tightOn80 else {
+            Issue.record("Expected .allowedWithTightWarning on A100 80GB for 70B Q6_K, got \(tightOn80)")
+            return
+        }
+        #expect(tightOn80.isAllowed && tightOn80.isTightWarning && !tightOn80.isHardBlocked)
+        #expect((tightEst.breakdown?.requiredGB ?? 0) == 71.2)
+
+        // 3. Unknown custom repo requires confirmation until confirmedUnknownVRAM == true
+        let unknownCustom = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            customModelRepoID: "community/Mystery-Model-GGUF",
+            quantization: .auto,
+            displayName: "Mystery-Model-GGUF"
+        )
+        let needsConfirm = ComputeModelSwapPlanner.evaluate(
+            target: unknownCustom,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true,
+            confirmedUnknownVRAM: false
+        )
+        #expect(needsConfirm.requiresConfirmation && !needsConfirm.isAllowed && !needsConfirm.isHardBlocked)
+        #expect(needsConfirm.estimate?.isUnknown == true)
+
+        let confirmedUnknown = ComputeModelSwapPlanner.evaluate(
+            target: unknownCustom,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true,
+            confirmedUnknownVRAM: true
+        )
+        #expect(confirmedUnknown.isAllowed && !confirmedUnknown.requiresConfirmation)
+        #expect(confirmedUnknown.estimate?.isUnknown == true)
+
+        // 4. Built-in gated model (Llama 3.1 8B) without HF token -> .missingHFToken
+        let gatedTarget = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "llama31-8b",
+            customModelRepoID: nil,
+            quantization: .q8_0,
+            displayName: "Llama 3.1 8B"
+        )
+        let missingTokenVerdict = ComputeModelSwapPlanner.evaluate(
+            target: gatedTarget,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: false
+        )
+        #expect(missingTokenVerdict == .missingHFToken(modelName: "Llama 3.1 8B"))
+        #expect(missingTokenVerdict.isHardBlocked)
+
+        let withTokenVerdict = ComputeModelSwapPlanner.evaluate(
+            target: gatedTarget,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true
+        )
+        #expect(withTokenVerdict.isAllowed)
+
+        // 5. Same model + same quantization -> .sameAsCurrent; same model + different quant -> allowed!
+        let sameTarget = ComputeModelSwapTarget.fromConfig(activeA100)
+        #expect(sameTarget.matches(activeA100))
+        let sameVerdict = ComputeModelSwapPlanner.evaluate(
+            target: sameTarget,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true
+        )
+        #expect(sameVerdict == .sameAsCurrent)
+        #expect(sameVerdict.isHardBlocked)
+
+        let quantUpgradeTarget = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            customModelRepoID: nil,
+            quantization: .q8_0,
+            displayName: "Qwen3-32B"
+        )
+        #expect(!quantUpgradeTarget.matches(activeA100))
+        let quantUpgradeVerdict = ComputeModelSwapPlanner.evaluate(
+            target: quantUpgradeTarget,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true
+        )
+        #expect(quantUpgradeVerdict.isAllowed)
+
+        // 6. Cross-recipe swap forbidden (LLM -> ComfyUI)
+        let crossRecipeTarget = ComputeModelSwapTarget(
+            recipe: .comfyui,
+            modelID: "sdxl",
+            customModelRepoID: nil,
+            quantization: .auto,
+            displayName: "SDXL 1.0"
+        )
+        let crossVerdict = ComputeModelSwapPlanner.evaluate(
+            target: crossRecipeTarget,
+            activeConfig: activeA100,
+            activeMeasuredVRAMGB: 80.0,
+            hasHFToken: true
+        )
+        #expect(crossVerdict == .recipeMismatch(active: .llm, target: .comfyui))
+        #expect(crossVerdict.isHardBlocked)
+
+        // 7. Notebook recipe strictly forbids hot-swap
+        let notebookConfig = ComputeDraftConfig.defaultConfig(for: .notebook)
+        let notebookTarget = ComputeModelSwapTarget(
+            recipe: .notebook,
+            modelID: "nb-torch",
+            customModelRepoID: nil,
+            quantization: .auto,
+            displayName: "PyTorch 2.6"
+        )
+        let notebookVerdict = ComputeModelSwapPlanner.evaluate(
+            target: notebookTarget,
+            activeConfig: notebookConfig,
+            activeMeasuredVRAMGB: 16.0,
+            hasHFToken: true
+        )
+        #expect(notebookVerdict == .unsupportedRecipe(.notebook))
+        #expect(notebookVerdict.isHardBlocked)
+
+        // 8. ComfyUI supports hot-swap between models (e.g. flux-dev -> sdxl) and blocks same model
+        let activeComfy = ComputeDraftConfig.defaultConfig(for: .comfyui)
+        let comfySame = ComputeModelSwapTarget.fromConfig(activeComfy)
+        #expect(
+            ComputeModelSwapPlanner.evaluate(
+                target: comfySame,
+                activeConfig: activeComfy,
+                activeMeasuredVRAMGB: 24.0,
+                hasHFToken: true
+            ) == .sameAsCurrent
+        )
+        let comfyToSDXL = ComputeModelSwapPlanner.evaluate(
+            target: crossRecipeTarget,
+            activeConfig: activeComfy,
+            activeMeasuredVRAMGB: 24.0,
+            hasHFToken: true
+        )
+        #expect(comfyToSDXL.isAllowed)
+
+        // 9. ComputeModelSwapTarget.applying(to:) ONLY mutates model/customRepo/quantization and preserves ALL GPU/tunnel/port/guard fields
+        let applied = target70BQ4.applying(to: activeA100)
+        #expect(target70BQ4.matches(applied))
+        #expect(applied.customModelRepoID == "meta-llama/Llama-3.3-70B-Instruct-GGUF")
+        #expect(applied.quantization == .q4_K_M)
+        #expect(applied.recipe == activeA100.recipe)
+        #expect(applied.accelerator == activeA100.accelerator)
+        #expect(applied.require80GB == activeA100.require80GB)
+        #expect(applied.requestHighMem == activeA100.requestHighMem)
+        #expect(applied.mountDrive == activeA100.mountDrive)
+        #expect(applied.localPort == activeA100.localPort)
+        #expect(applied.enableCloudflareTunnel == activeA100.enableCloudflareTunnel)
+        #expect(applied.cloudflareExposureMinutes == activeA100.cloudflareExposureMinutes)
+        #expect(applied.idleShutdownMinutes == activeA100.idleShutdownMinutes)
+        #expect(applied.saveBeforeShutdown == activeA100.saveBeforeShutdown)
+
+        // Swapping back from custom repo to built-in clears customModelRepoID cleanly
+        let backToBuiltIn = quantUpgradeTarget.applying(to: applied)
+        #expect(backToBuiltIn.customModelRepoID == nil)
+        #expect(backToBuiltIn.modelID == "qwen3-32b")
+        #expect(backToBuiltIn.quantization == .q8_0)
+        #expect(quantUpgradeTarget.matches(backToBuiltIn))
+    }
+
+    @Test("ComputeWorkloadProgress decodes legacy JSON without oldServerStopped as false and round-trips explicit true")
+    func verifyWorkloadProgressBackwardCompatibleCodable() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        // Legacy payload missing `oldServerStopped` key -> decodes cleanly with `oldServerStopped == false`
+        let legacyJSON = Data(
+            #"{"stage":"pullingModel","fractionCompleted":0.42,"downloadedGB":8.4,"totalGB":20.0,"measuredVRAMGB":80.0}"#.utf8
+        )
+        let decodedLegacy = try decoder.decode(ComputeWorkloadProgress.self, from: legacyJSON)
+        #expect(decodedLegacy.stage == .pullingModel)
+        #expect(decodedLegacy.fractionCompleted == 0.42)
+        #expect(decodedLegacy.downloadedGB == 8.4)
+        #expect(decodedLegacy.totalGB == 20.0)
+        #expect(decodedLegacy.measuredVRAMGB == 80.0)
+        #expect(decodedLegacy.oldServerStopped == false)
+
+        // Default init also sets `oldServerStopped == false`
+        let defaultInit = ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.75)
+        #expect(defaultInit.oldServerStopped == false)
+
+        // Explicit `oldServerStopped: true` encodes and decodes faithfully
+        let stoppedProgress = ComputeWorkloadProgress(
+            stage: .startingServer,
+            fractionCompleted: 0.85,
+            downloadedGB: 20.0,
+            totalGB: 20.0,
+            measuredVRAMGB: 80.0,
+            oldServerStopped: true
+        )
+        let encoded = try encoder.encode(stoppedProgress)
+        let decodedNew = try decoder.decode(ComputeWorkloadProgress.self, from: encoded)
+        #expect(decodedNew == stoppedProgress)
+        #expect(decodedNew.oldServerStopped == true)
+    }
+
+    @Test("ComputeDiagnosticBundleFormatter redacts local macOS home paths and ComputeModelSwapPlanner respects explicit activeAccelerator override")
+    func verifyHomePathRedactionAndActiveAcceleratorOverride() throws {
+        let syntheticHome = "/" + "Users" + "/alice.dev"
+        let rawDetail = "Permission denied opening \(syntheticHome)/.ssh/id_ed25519 with hf_SecretToken1234567890"
+        let sanitized = try #require(ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(rawDetail))
+        #expect(!sanitized.contains(syntheticHome))
+        #expect(sanitized.contains("~/.ssh/id_ed25519"))
+        #expect(sanitized.contains("hf_[REDACTED]"))
+
+        // Draft config says A100 80GB, but live taken-over GPU is T4 (15 GB) -> 32B Q4_K_M MUST be hard-blocked
+        var a100Draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        a100Draft.accelerator = .a100
+        a100Draft.require80GB = true
+        a100Draft.modelID = "qwen25-7b"
+
+        let target32B = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            quantization: .q4_K_M,
+            displayName: "Qwen3-32B"
+        )
+        let verdict = ComputeModelSwapPlanner.evaluate(
+            target: target32B,
+            activeConfig: a100Draft,
+            activeMeasuredVRAMGB: nil,
+            hasHFToken: true,
+            activeAccelerator: .t4
+        )
+        if case .vramOverflow(let est) = verdict {
+            #expect(est.capacityGB <= 16.0)
+        } else {
+            Issue.record("Expected .vramOverflow when activeAccelerator == .t4, got \(verdict)")
         }
     }
 }

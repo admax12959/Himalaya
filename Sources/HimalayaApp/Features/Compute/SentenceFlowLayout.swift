@@ -190,6 +190,9 @@ public enum ComputeTokenProgressVisual: Equatable, Sendable {
     case done
     case skipped
     case receipt
+    case hotSwappable
+    case hotSwapping
+    case hotSwapConfirmed
 }
 
 // MARK: - V9 Single-Sentence Composer (Editable / Progress / Receipt)
@@ -206,7 +209,7 @@ struct ComputeSentenceComposerView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let config = viewModel.draftConfig
+        let config = (mode == .editable) ? viewModel.draftConfig : viewModel.effectiveExecutionConfig
         let isReceipt = (mode == .receipt)
         let fontSize: CGFloat = isReceipt ? 15 : (isCompact ? 18 : 20)
         let lineSpacing: CGFloat = isReceipt ? 4 : (isCompact ? 8 : 10)
@@ -217,12 +220,17 @@ struct ComputeSentenceComposerView: View {
 
         let gpuLabel = formattedGPULabel(config: config)
         let driveLabel = config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive
-        let modelLabel = formattedModelLabel(config: config)
         let portLabel = l10n.computeTokenLocalPort(config.localPort)
         let idleLabel = l10n.computeTokenIdleMinutes(config.idleShutdownMinutes)
         let shutdownLabel = resolvedShutdownLabel(config: config)
         let showStrict40GBClause = config.effectiveRequire80GB
         let showPublicAddon = config.enableCloudflareTunnel
+
+        let isHotSwappableReceipt = isReceipt && viewModel.canHotSwapModelInCurrentState
+        let modelToken: ComputePopoverToken = isHotSwappableReceipt ? .hotSwapModel : .model
+        let modelVisual: ComputeTokenProgressVisual = resolvedModelTokenVisual(isHotSwappableReceipt: isHotSwappableReceipt)
+        let modelTitle: String = resolvedModelDisplayTitle(config: config, isHotSwappableReceipt: isHotSwappableReceipt)
+        let modelHelp: String = isHotSwappableReceipt ? l10n.computeHotSwapHelpText : modelHelpText(config: config)
 
         SentenceFlowLayout(horizontalSpacing: isReceipt ? 1 : 2, lineSpacing: lineSpacing) {
             connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor, isReceipt: isReceipt)
@@ -260,10 +268,10 @@ struct ComputeSentenceComposerView: View {
             connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor, isReceipt: isReceipt)
 
             ComputeSentenceTokenPill(
-                token: .model,
-                title: modelLabel,
-                helpText: modelHelpText(config: config),
-                visual: tokenVisual(for: .model, skipped: false),
+                token: modelToken,
+                title: modelTitle,
+                helpText: modelHelp,
+                visual: modelVisual,
                 fontSize: fontSize,
                 isInvalid: false,
                 isFlashing: isFlashActive,
@@ -381,6 +389,30 @@ struct ComputeSentenceComposerView: View {
         return "\(gpu.cliFlagValue) · \(vram) GB"
     }
 
+    private func resolvedModelTokenVisual(isHotSwappableReceipt: Bool) -> ComputeTokenProgressVisual {
+        guard isHotSwappableReceipt else {
+            return tokenVisual(for: .model, skipped: false)
+        }
+        switch viewModel.modelSwapMachine.state {
+        case .swapping, .canceling:
+            return .hotSwapping
+        case .succeeded:
+            return .hotSwapConfirmed
+        case .idle, .failed:
+            return .hotSwappable
+        }
+    }
+
+    private func resolvedModelDisplayTitle(config: ComputeDraftConfig, isHotSwappableReceipt: Bool) -> String {
+        if isHotSwappableReceipt,
+           viewModel.modelSwapMachine.isBusy,
+           let target = viewModel.modelSwapMachine.activeTarget
+        {
+            return formattedModelLabel(config: target.applying(to: config))
+        }
+        return formattedModelLabel(config: config)
+    }
+
     private func formattedModelLabel(config: ComputeDraftConfig) -> String {
         let name: String
         if let custom = config.customModelRepoID, !custom.isEmpty {
@@ -389,14 +421,21 @@ struct ComputeSentenceComposerView: View {
         } else if config.modelID == "nb-blank" {
             name = l10n.computeBlankNotebookName
         } else {
-            name = viewModel.currentModelSpec?.displayName ?? config.modelID
+            name = viewModel.modelSpec(for: config)?.displayName ?? config.modelID
         }
         if config.recipe == .llm {
             let quantText: String
-            if config.quantization == .auto, let resolved = viewModel.currentVRAMEstimate.breakdown?.selectedQuantization {
-                quantText = resolved.rawValue
-            } else if config.quantization == .auto {
-                quantText = l10n.computePopQuantAuto
+            if config.quantization == .auto {
+                let estimate = ComputeVRAMEstimator.estimate(
+                    config: config,
+                    model: viewModel.modelSpec(for: config),
+                    actualMeasuredVRAMGB: viewModel.activeMeasuredVRAMGB
+                )
+                if let resolved = estimate.breakdown?.selectedQuantization {
+                    quantText = resolved.rawValue
+                } else {
+                    quantText = l10n.computePopQuantAuto
+                }
             } else {
                 quantText = config.quantization.rawValue
             }
@@ -577,6 +616,91 @@ private struct ComputeSentenceTokenPill: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
                 .padding(.horizontal, 2)
+
+        case .hotSwappable:
+            let baseAlpha = isDark ? 0.13 : 0.09
+            let hoverAlpha = isDark ? 0.20 : 0.15
+            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+            Button(action: onTap) {
+                HStack(spacing: 4) {
+                    Text(title)
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HimalayaIcon("arrow.triangle.2.circlepath", size: 10)
+                        .foregroundStyle(accent.opacity(isHovered ? 0.95 : 0.68))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 26)
+                .background(accent.opacity(isHovered ? hoverAlpha : baseAlpha), in: pillShape)
+                .overlay(
+                    pillShape.strokeBorder(accent.opacity(isHovered ? 0.34 : 0.22), lineWidth: 1)
+                )
+                .overlay(
+                    HimalayaFocusRing(shape: pillShape, isVisible: isKeyboardFocused)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HimalayaPressButtonStyle())
+            .focusEffectDisabled()
+            .focused($isFocused)
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
+            .help(helpText)
+            .accessibilityLabel("\(title), \(helpText)")
+
+        case .hotSwapping:
+            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            HStack(spacing: 5) {
+                LeadingIndicatorSlot(
+                    idleContent: .none,
+                    isLoading: true,
+                    isConfirmed: false,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    spinnerTint: accent
+                )
+                Text(title)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(accent.opacity(isDark ? 0.14 : 0.10), in: pillShape)
+            .overlay(
+                pillShape.strokeBorder(accent.opacity(0.24), lineWidth: 1)
+            )
+            .help(helpText)
+
+        case .hotSwapConfirmed:
+            let green = HimalayaColor.statusGreen(isDark)
+            let pillShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            HStack(spacing: 4) {
+                LeadingIndicatorSlot(
+                    idleContent: .none,
+                    isLoading: false,
+                    isConfirmed: true,
+                    checkmarkSize: 11,
+                    checkmarkColor: green
+                )
+                Text(title)
+                    .font(.system(size: fontSize, weight: .semibold))
+                    .foregroundStyle(green)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .padding(.horizontal, 7)
+            .frame(height: 26)
+            .background(green.opacity(isDark ? 0.14 : 0.10), in: pillShape)
+            .overlay(
+                pillShape.strokeBorder(green.opacity(0.28), lineWidth: 1)
+            )
+            .help(helpText)
 
         case .pending, .skipped:
             Text(title)
