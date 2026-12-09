@@ -477,6 +477,12 @@ struct ColabCorePropertyTests {
         #expect(tla.contains("SwapOnlyWhenPipelineRunning =="))
         #expect(tla.contains("NoStuckCanceling =="))
         #expect(tla.contains("ModelSwapSafetyInvariant =="))
+        #expect(tla.contains("PreflightSpec =="))
+        #expect(tla.contains("PreflightSafetyInvariant =="))
+        #expect(tla.contains("OrphanSessionsRefreshedDuringReattach =="))
+        #expect(tla.contains("ColabReadyChannelRestart("))
+        #expect(tla.contains("SniperUpdateCadenceExpired =="))
+        #expect(tla.contains("sniperConsecutiveThrottleOr412"))
     }
 
     // MARK: - 6. ColabPipelineMachine P0/P1/P2 Hardening Regressions
@@ -1283,6 +1289,25 @@ struct ColabCorePropertyTests {
         let second0130PST = Date(timeIntervalSince1970: 1793525400) // 2026-11-01T09:30:00Z = 01:30 PST
         let resRepeatedActive = SniperWindowMath.resolveWindow(for: repeatedWindow, at: second0130PST, calendar: cal)
         #expect(resRepeatedActive.active == SniperWindowInterval(start: expected0120PST, end: expected0150PST))
+
+        // CE #15 (Spring-forward 2024-03-10 America/Los_Angeles): skipped hour 02:00..03:00 MUST preserve intended duration
+        let springSkippedBoth = try #require(SniperWindowSchedule(startMinute: 2 * 60 + 15, endMinute: 2 * 60 + 45, recurrence: .daily))
+        let preSpring = try makeLocal(2024, 3, 10, 1, 30)
+        let resSpringBoth = SniperWindowMath.resolveWindow(for: springSkippedBoth, at: preSpring, calendar: cal)
+        let springBothNext = try #require(resSpringBoth.next)
+        #expect(springBothNext.end.timeIntervalSince(springBothNext.start) == 30 * 60)
+
+        let springSkippedStart = try #require(SniperWindowSchedule(startMinute: 2 * 60 + 15, endMinute: 3 * 60 + 5, recurrence: .daily))
+        let resSpringStart = SniperWindowMath.resolveWindow(for: springSkippedStart, at: preSpring, calendar: cal)
+        let springStartNext = try #require(resSpringStart.next)
+        #expect(springStartNext.end.timeIntervalSince(springStartNext.start) == 50 * 60)
+
+        // CE #15 (Fall-back 2024-11-03 America/Los_Angeles): `.daily` schedule emits ONLY ONE occurrence per local day (no double-fire!)
+        let fallBackDaily = try #require(SniperWindowSchedule(startMinute: 1 * 60 + 15, endMinute: 1 * 60 + 45, recurrence: .daily))
+        let first0145PDT = Date(timeIntervalSince1970: 1730623500) // 2024-11-03T08:45:00Z = 1st 01:45 PDT
+        let nextAfterFirst = try #require(SniperWindowMath.nextWindow(for: fallBackDaily, after: first0145PDT, calendar: cal))
+        let nextDayComps = cal.dateComponents([.year, .month, .day, .hour, .minute], from: nextAfterFirst.start)
+        #expect(nextDayComps.year == 2024 && nextDayComps.month == 11 && nextDayComps.day == 4 && nextDayComps.hour == 1 && nextDayComps.minute == 15)
     }
 
     @Test("SniperCadence enforces ±25% jitter & >=15s floor, and SniperCandidate ladder enforces VRAM safety")
@@ -1662,6 +1687,16 @@ struct ColabCorePropertyTests {
         """
         let sanitized = try #require(ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(rawDetail))
         #expect(sanitized.count <= ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+
+        // CE #11: Redact `*.trycloudflare.com`, `TUNNEL_TOKEN=<non-JWT>`, and caller-supplied `additionalSecrets`
+        let ce11Raw = "Quick URL https://quiet-forest-9821.trycloudflare.com/v1 TUNNEL_TOKEN=plain_non_jwt_secret live=MyCustomLiveSecret999"
+        let ce11Redacted = ComputeDiagnosticBundleFormatter.redactSecrets(ce11Raw, additionalSecrets: ["MyCustomLiveSecret999"])
+        #expect(!ce11Redacted.contains("quiet-forest-9821"))
+        #expect(ce11Redacted.contains("https://<redacted>.trycloudflare.com/v1"))
+        #expect(!ce11Redacted.contains("plain_non_jwt_secret"))
+        #expect(ce11Redacted.contains("TUNNEL_TOKEN=[REDACTED]"))
+        #expect(!ce11Redacted.contains("MyCustomLiveSecret999"))
+        #expect(ce11Redacted.contains("live=[REDACTED]"))
         #expect(sanitized.hasSuffix("FINAL_ROOT_CAUSE_LINE"))
         // Verify ZERO leaked secrets / tokens / public IPs / ANSI escapes
         for forbidden in [

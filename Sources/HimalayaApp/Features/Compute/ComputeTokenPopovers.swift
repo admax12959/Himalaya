@@ -30,6 +30,8 @@ struct ComputeTokenPopoverRouter: View {
             ComputeConnectionHealthPopoverView(viewModel: viewModel, l10n: l10n)
         case .codingAgents:
             ComputeCodingAgentsPopoverView(viewModel: viewModel, l10n: l10n)
+        case .sniperSchedule:
+            EmptyView()
         }
     }
 }

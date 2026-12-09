@@ -13,6 +13,7 @@ EXTENDS Naturals, Sequences, FiniteSets
     8. AntigravityTargetLifecycleMachine (dual-target App/CLI independent lifecycle FSM)
     9. CombinedColabSpec (ColabPipelineMachine + ColabTunnelMachine + ColabDriveConsentMachine + OrphanInstancesBannerMachine)
     10. ModelSwapSpec (Orthogonal ColabModelSwapMachine coupled with CombinedColabSpec)
+    11. PreflightSpec (ComputePreflightCheckMachine parallel fan-out & anti-vacuous readiness FSM)
 
   Plus the Combined joint specification coupling LaunchGateMachine and
   NetworkDiagnosticsMachine to prove launch-readiness verdict consistency,
@@ -2975,6 +2976,26 @@ ColabDualChannelIsolateFault(dropSSH) ==
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Channel restart while ready: restarting SSH while CF is active, or enabling CF while SSH is connected, preserves ready => AnyUsable *)
+ColabReadyChannelRestart(restartSSH) ==
+    /\ colabState = "ready"
+    /\ colabTunnelState = "active"
+    /\ IF restartSSH
+       THEN /\ colabTunnelCFPhase = "active"
+            /\ colabTunnelSSHPhase' = IF colabTunnelSSHPhase \in {"disabled", "failed"} THEN "connecting" ELSE "reconnecting"
+            /\ colabTunnelCFPhase' = colabTunnelCFPhase
+            /\ colabTunnelAttempt' = IF colabTunnelSSHPhase \in {"disabled", "failed"} THEN 0 ELSE 1
+       ELSE /\ colabTunnelSSHPhase = "connected"
+            /\ colabTunnelCFPhase \in {"disabled", "failed", "expired"}
+            /\ colabTunnelCFPhase' = "starting"
+            /\ colabTunnelSSHPhase' = colabTunnelSSHPhase
+            /\ colabTunnelAttempt' = colabTunnelAttempt
+    /\ colabPrevState' = colabState
+    /\ colabLastEffect' = "none"
+    /\ colabLastEvent' = "readyChannelRestart"
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
 (* Ready -> channelUnavailable when the sole remaining usable channel fails/expires/closes with no in-flight recovery *)
 ColabReadySoleChannelUnavailable(rid) ==
     /\ colabState = "ready"
@@ -3346,6 +3367,17 @@ OrphanScanFailed ==
     /\ colabLastEffect' = "none"
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow1, orphanRow2, orphanRowRestart>>
 
+(* CE #1: sessionsRefreshed while an external row is `.attaching` MUST preserve `.attaching` row & clear bulkStop *)
+OrphanSessionsRefreshedDuringReattach ==
+    /\ orphanRow1 = "attaching"
+    /\ colabPrevState' = colabState
+    /\ orphanRow1' = "attaching"
+    /\ orphanBulkStop' = "idle"
+    /\ orphanBannerPhase' = IF orphanBannerPhase \in {"hidden", "settled", "scanFailed"} THEN "collapsed" ELSE orphanBannerPhase
+    /\ colabLastEvent' = "orphanSessionsRefreshedDuringReattach"
+    /\ colabLastEffect' = "none"
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanRowRestart>>
+
 CombinedColabNext ==
     \/ ColabStartNewRun
     \/ \E rid \in ColabRunIDs : ColabPreflightPassed(rid)
@@ -3370,6 +3402,7 @@ CombinedColabNext ==
     \/ \E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabChannelUnavailableRecovered(rid, sshWon)
     \/ \E rid \in ColabRunIDs : ColabChannelUnavailable404(rid)
     \/ \E dropSSH \in BOOLEAN : ColabDualChannelIsolateFault(dropSSH)
+    \/ \E restartSSH \in BOOLEAN : ColabReadyChannelRestart(restartSSH)
     \/ \E rid \in ColabRunIDs : ColabReadySoleChannelUnavailable(rid)
     \/ \E rid \in ColabRunIDs : ColabReadyConfirmElapsed(rid)
     \/ \E rid \in ColabRunIDs : ColabTunnelDropped(rid)
@@ -3392,6 +3425,7 @@ CombinedColabNext ==
     \/ OrphanArmStopRow2
     \/ OrphanArmBulkStop
     \/ OrphanScanFailed
+    \/ OrphanSessionsRefreshedDuringReattach
 
 CombinedColabSpec == CombinedColabInit /\ [][CombinedColabNext]_CombinedColabVars
 
@@ -3464,6 +3498,7 @@ CombinedColabSafetyInvariant ==
 (***************************************************************************)
 SniperStates == {"idle", "armed", "waiting", "probing", "stopped"}
 SniperModes == {"immediate", "windowed"}
+SniperRecurrences == {"once", "daily"}
 SniperStopReasons == {"none", "acquired", "windowExpired", "exhausted", "hardBlocked", "cancelled"}
 SniperEffects == {"none", "startTick", "cancelTick", "sniperLaunch"}
 SniperGenIDs == {1, 2}
@@ -3471,11 +3506,13 @@ SniperGenIDs == {1, 2}
 VARIABLES
     sniperState,
     sniperMode,
+    sniperRecurrence,
     sniperGen,
     sniperNextGen,
     sniperAttempt,
     sniperConsecutive429,
     sniperConsecutive412,
+    sniperConsecutiveThrottleOr412,
     sniperConsecutiveProxyErr,
     sniperCandidatesLeft,
     sniperWindowOpen,
@@ -3487,11 +3524,13 @@ VARIABLES
 SniperVars == <<
     sniperState,
     sniperMode,
+    sniperRecurrence,
     sniperGen,
     sniperNextGen,
     sniperAttempt,
     sniperConsecutive429,
     sniperConsecutive412,
+    sniperConsecutiveThrottleOr412,
     sniperConsecutiveProxyErr,
     sniperCandidatesLeft,
     sniperWindowOpen,
@@ -3506,11 +3545,13 @@ CombinedSniperColabVars == <<CombinedColabVars, SniperVars>>
 SniperInit ==
     /\ sniperState = "idle"
     /\ sniperMode = "immediate"
+    /\ sniperRecurrence = "once"
     /\ sniperGen = 0
     /\ sniperNextGen = 1
     /\ sniperAttempt = 0
     /\ sniperConsecutive429 = 0
     /\ sniperConsecutive412 = 0
+    /\ sniperConsecutiveThrottleOr412 = 0
     /\ sniperConsecutiveProxyErr = 0
     /\ sniperCandidatesLeft = 2
     /\ sniperWindowOpen = FALSE
@@ -3529,11 +3570,13 @@ SniperStartImmediate ==
     /\ sniperCandidatesLeft >= 1
     /\ sniperState' = "waiting"
     /\ sniperMode' = "immediate"
+    /\ sniperRecurrence' = "once"
     /\ sniperGen' = sniperNextGen
     /\ sniperNextGen' = NextColabRunID(sniperNextGen)
     /\ sniperAttempt' = 1
     /\ sniperConsecutive429' = 0
     /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
@@ -3541,18 +3584,21 @@ SniperStartImmediate ==
     /\ sniperLastEffect' = "startTick"
     /\ UNCHANGED <<sniperCandidatesLeft, sniperWindowOpen, CombinedColabVars>>
 
-SniperStartWindowedArmed ==
+SniperStartWindowedArmed(recur) ==
+    /\ recur \in SniperRecurrences
     /\ sniperState \in {"idle", "stopped"}
     /\ ~ColabPipelineBusy(colabState)
     /\ sniperCandidatesLeft >= 1
     /\ ~sniperWindowOpen
     /\ sniperState' = "armed"
     /\ sniperMode' = "windowed"
+    /\ sniperRecurrence' = recur
     /\ sniperGen' = sniperNextGen
     /\ sniperNextGen' = NextColabRunID(sniperNextGen)
     /\ sniperAttempt' = 0
     /\ sniperConsecutive429' = 0
     /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
@@ -3566,10 +3612,10 @@ SniperClockWindowOpened ==
     /\ sniperWindowOpen' = TRUE
     /\ sniperWindowExpiredFlag' = FALSE
     /\ UNCHANGED <<
-        sniperState, sniperMode, sniperGen, sniperNextGen, sniperAttempt,
-        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
-        sniperCandidatesLeft, sniperHardBlocked, sniperStopReason,
-        sniperLastEffect, CombinedColabVars
+        sniperState, sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveThrottleOr412,
+        sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked,
+        sniperStopReason, sniperLastEffect, CombinedColabVars
        >>
 
 SniperClockWindowClosed ==
@@ -3578,17 +3624,48 @@ SniperClockWindowClosed ==
     /\ sniperWindowOpen' = FALSE
     /\ IF sniperState = "probing"
        THEN /\ sniperWindowExpiredFlag' = TRUE
-            /\ UNCHANGED <<sniperState, sniperStopReason, sniperLastEffect>>
+            /\ UNCHANGED <<sniperState, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperGen, sniperNextGen>>
        ELSE IF sniperState \in {"armed", "waiting"}
-            THEN /\ sniperState' = "stopped"
-                 /\ sniperStopReason' = "windowExpired"
-                 /\ sniperLastEffect' = "cancelTick"
-                 /\ UNCHANGED sniperWindowExpiredFlag
-            ELSE UNCHANGED <<sniperState, sniperWindowExpiredFlag, sniperStopReason, sniperLastEffect>>
+            THEN IF sniperRecurrence = "daily"
+                 THEN /\ sniperState' = "armed"
+                      /\ sniperConsecutiveThrottleOr412' = 0
+                      /\ sniperGen' = sniperNextGen
+                      /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                      /\ sniperLastEffect' = "startTick"
+                      /\ UNCHANGED <<sniperWindowExpiredFlag, sniperStopReason>>
+                 ELSE /\ sniperState' = "stopped"
+                      /\ sniperConsecutiveThrottleOr412' = 0
+                      /\ sniperStopReason' = "windowExpired"
+                      /\ sniperLastEffect' = "cancelTick"
+                      /\ UNCHANGED <<sniperWindowExpiredFlag, sniperGen, sniperNextGen>>
+            ELSE UNCHANGED <<sniperState, sniperWindowExpiredFlag, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperGen, sniperNextGen>>
     /\ UNCHANGED <<
-        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperMode, sniperRecurrence, sniperAttempt,
         sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
         sniperCandidatesLeft, sniperHardBlocked, CombinedColabVars
+       >>
+
+(* CE #13: updateCadence past windowEndAt expires/rolls over cleanly instead of arming tick past windowEndAt *)
+SniperUpdateCadenceExpired ==
+    /\ sniperState = "waiting"
+    /\ sniperMode = "windowed"
+    /\ ~sniperWindowOpen
+    /\ sniperConsecutiveThrottleOr412' = 0
+    /\ IF sniperRecurrence = "daily"
+       THEN /\ sniperState' = "armed"
+            /\ sniperGen' = sniperNextGen
+            /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+            /\ sniperLastEffect' = "startTick"
+            /\ UNCHANGED sniperStopReason
+       ELSE /\ sniperState' = "stopped"
+            /\ sniperStopReason' = "windowExpired"
+            /\ sniperLastEffect' = "cancelTick"
+            /\ UNCHANGED <<sniperGen, sniperNextGen>>
+    /\ UNCHANGED <<
+        sniperMode, sniperRecurrence, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
+        sniperHardBlocked, CombinedColabVars
        >>
 
 SniperLaunchProbe ==
@@ -3603,8 +3680,8 @@ SniperLaunchProbe ==
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperLastEffect' = "sniperLaunch"
     /\ UNCHANGED <<
-        sniperMode, sniperConsecutive429, sniperConsecutive412,
-        sniperConsecutiveProxyErr, sniperCandidatesLeft,
+        sniperMode, sniperRecurrence, sniperConsecutive429, sniperConsecutive412,
+        sniperConsecutiveThrottleOr412, sniperConsecutiveProxyErr, sniperCandidatesLeft,
         sniperWindowOpen, sniperHardBlocked, sniperStopReason
        >>
 
@@ -3612,10 +3689,11 @@ SniperProbeSucceeded ==
     /\ sniperState = "probing"
     /\ colabState \in {"ready", "channelUnavailable"}
     /\ sniperState' = "stopped"
+    /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperStopReason' = "acquired"
     /\ sniperLastEffect' = "cancelTick"
     /\ UNCHANGED <<
-        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperAttempt,
         sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
         sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
         sniperHardBlocked, CombinedColabVars
@@ -3627,47 +3705,62 @@ SniperProbeFailedSettled(outcome) ==
     /\ outcome \in {"hard401_403", "capacity503", "reject400", "limit429", "limit412", "proxyErr"}
     /\ IF outcome = "hard401_403" THEN
            /\ sniperState' = "stopped"
+           /\ sniperConsecutiveThrottleOr412' = 0
            /\ sniperHardBlocked' = TRUE
            /\ sniperStopReason' = "hardBlocked"
            /\ sniperLastEffect' = "cancelTick"
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperGen, sniperNextGen, sniperAttempt>>
        ELSE IF (sniperMode = "windowed" /\ (sniperWindowExpiredFlag \/ ~sniperWindowOpen)) THEN
-           /\ sniperState' = "stopped"
-           /\ sniperStopReason' = "windowExpired"
-           /\ sniperLastEffect' = "cancelTick"
-           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
-       ELSE IF outcome = "limit429" THEN
-           /\ IF sniperConsecutive429 + 1 >= 3 THEN
+           /\ sniperConsecutiveThrottleOr412' = 0
+           /\ IF sniperRecurrence = "daily" THEN
+                  /\ sniperState' = "armed"
+                  /\ sniperGen' = sniperNextGen
+                  /\ sniperNextGen' = NextColabRunID(sniperNextGen)
+                  /\ sniperLastEffect' = "startTick"
+                  /\ UNCHANGED <<sniperStopReason, sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperAttempt>>
+              ELSE
                   /\ sniperState' = "stopped"
-                  /\ sniperConsecutive429' = 3
+                  /\ sniperStopReason' = "windowExpired"
+                  /\ sniperLastEffect' = "cancelTick"
+                  /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
+       ELSE IF outcome = "limit429" THEN
+           /\ IF sniperConsecutive429 + 1 >= 3 \/ sniperConsecutiveThrottleOr412 + 1 >= 4 THEN
+                  /\ sniperState' = "stopped"
+                  /\ sniperConsecutive429' = IF sniperConsecutive429 + 1 >= 3 THEN 3 ELSE sniperConsecutive429 + 1
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperHardBlocked' = TRUE
                   /\ sniperStopReason' = "hardBlocked"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
               ELSE IF sniperAttempt >= 3 THEN
                   /\ sniperState' = "stopped"
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperStopReason' = "exhausted"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperConsecutive429, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
               ELSE
                   /\ sniperState' = "waiting"
                   /\ sniperConsecutive429' = sniperConsecutive429 + 1
+                  /\ sniperConsecutiveThrottleOr412' = sniperConsecutiveThrottleOr412 + 1
                   /\ sniperAttempt' = sniperAttempt + 1
                   /\ sniperGen' = sniperNextGen
                   /\ sniperNextGen' = NextColabRunID(sniperNextGen)
                   /\ sniperLastEffect' = "startTick"
                   /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
-           /\ UNCHANGED <<sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft>>
+           /\ sniperConsecutive412' = 0
+           /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperCandidatesLeft>>
        ELSE IF outcome = "proxyErr" THEN
            /\ IF sniperConsecutiveProxyErr + 1 >= 5 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperConsecutiveProxyErr' = 5
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperHardBlocked' = TRUE
                   /\ sniperStopReason' = "hardBlocked"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
               ELSE IF sniperAttempt >= 3 THEN
                   /\ sniperState' = "stopped"
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperStopReason' = "exhausted"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
@@ -3678,9 +3771,10 @@ SniperProbeFailedSettled(outcome) ==
                   /\ sniperGen' = sniperNextGen
                   /\ sniperNextGen' = NextColabRunID(sniperNextGen)
                   /\ sniperLastEffect' = "startTick"
-                  /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
+                  /\ UNCHANGED <<sniperConsecutiveThrottleOr412, sniperHardBlocked, sniperStopReason>>
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperCandidatesLeft>>
        ELSE IF outcome = "reject400" THEN
+           /\ sniperConsecutiveThrottleOr412' = 0
            /\ IF sniperCandidatesLeft <= 1 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperCandidatesLeft' = 0
@@ -3703,29 +3797,34 @@ SniperProbeFailedSettled(outcome) ==
                   /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr>>
        ELSE IF outcome = "limit412" THEN
-           /\ IF sniperConsecutive412 + 1 >= 3 THEN
+           /\ IF sniperConsecutive412 + 1 >= 3 \/ sniperConsecutiveThrottleOr412 + 1 >= 4 THEN
                   /\ sniperState' = "stopped"
-                  /\ sniperConsecutive412' = 3
+                  /\ sniperConsecutive412' = IF sniperConsecutive412 + 1 >= 3 THEN 3 ELSE sniperConsecutive412 + 1
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperHardBlocked' = TRUE
                   /\ sniperStopReason' = "hardBlocked"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperGen, sniperNextGen, sniperAttempt>>
               ELSE IF sniperAttempt >= 3 THEN
                   /\ sniperState' = "stopped"
+                  /\ sniperConsecutiveThrottleOr412' = 0
                   /\ sniperStopReason' = "exhausted"
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperConsecutive412, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
               ELSE
                   /\ sniperState' = "waiting"
                   /\ sniperConsecutive412' = sniperConsecutive412 + 1
+                  /\ sniperConsecutiveThrottleOr412' = sniperConsecutiveThrottleOr412 + 1
                   /\ sniperAttempt' = sniperAttempt + 1
                   /\ sniperGen' = sniperNextGen
                   /\ sniperNextGen' = NextColabRunID(sniperNextGen)
                   /\ sniperLastEffect' = "startTick"
                   /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
-           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutiveProxyErr, sniperCandidatesLeft>>
+           /\ sniperConsecutive429' = 0
+           /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperCandidatesLeft>>
        ELSE IF sniperAttempt >= 3 THEN
            /\ sniperState' = "stopped"
+           /\ sniperConsecutiveThrottleOr412' = 0
            /\ sniperStopReason' = "exhausted"
            /\ sniperLastEffect' = "cancelTick"
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
@@ -3733,24 +3832,42 @@ SniperProbeFailedSettled(outcome) ==
            /\ sniperState' = "waiting"
            /\ sniperConsecutive429' = 0
            /\ sniperConsecutive412' = 0
+           /\ sniperConsecutiveThrottleOr412' = 0
            /\ sniperConsecutiveProxyErr' = 0
            /\ sniperAttempt' = sniperAttempt + 1
            /\ sniperGen' = sniperNextGen
            /\ sniperNextGen' = NextColabRunID(sniperNextGen)
            /\ sniperLastEffect' = "startTick"
            /\ UNCHANGED <<sniperCandidatesLeft, sniperHardBlocked, sniperStopReason>>
-    /\ UNCHANGED <<sniperMode, sniperWindowOpen, sniperWindowExpiredFlag, CombinedColabVars>>
+    /\ UNCHANGED <<sniperMode, sniperRecurrence, sniperWindowOpen, sniperWindowExpiredFlag, CombinedColabVars>>
 
 SniperCancel ==
     /\ sniperState \in {"armed", "waiting", "probing"}
     /\ sniperState' = "stopped"
+    /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperStopReason' = "cancelled"
     /\ sniperLastEffect' = "cancelTick"
     /\ UNCHANGED <<
-        sniperMode, sniperGen, sniperNextGen, sniperAttempt,
+        sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperAttempt,
         sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
         sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
         sniperHardBlocked, CombinedColabVars
+       >>
+
+(* Manual pipeline launch while sniper is armed/waiting cancels sniper before starting pipeline *)
+SniperManualPipelineInterference ==
+    /\ sniperState \in {"armed", "waiting"}
+    /\ ~ColabPipelineBusy(colabState)
+    /\ ColabStartNewRun
+    /\ sniperState' = "stopped"
+    /\ sniperConsecutiveThrottleOr412' = 0
+    /\ sniperStopReason' = "cancelled"
+    /\ sniperLastEffect' = "cancelTick"
+    /\ UNCHANGED <<
+        sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperAttempt,
+        sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
+        sniperCandidatesLeft, sniperWindowOpen, sniperWindowExpiredFlag,
+        sniperHardBlocked
        >>
 
 SniperDismissToIdle ==
@@ -3759,24 +3876,27 @@ SniperDismissToIdle ==
     /\ sniperAttempt' = 0
     /\ sniperConsecutive429' = 0
     /\ sniperConsecutive412' = 0
+    /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
     /\ sniperCandidatesLeft' = 2
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
     /\ sniperStopReason' = "none"
     /\ sniperLastEffect' = "cancelTick"
-    /\ UNCHANGED <<sniperMode, sniperGen, sniperNextGen, sniperWindowOpen, CombinedColabVars>>
+    /\ UNCHANGED <<sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperWindowOpen, CombinedColabVars>>
 
 CombinedSniperColabNext ==
     \/ (sniperState \in {"idle", "stopped", "probing"} /\ CombinedColabNext /\ UNCHANGED SniperVars)
     \/ SniperStartImmediate
-    \/ SniperStartWindowedArmed
+    \/ \E recur \in SniperRecurrences : SniperStartWindowedArmed(recur)
     \/ SniperClockWindowOpened
     \/ SniperClockWindowClosed
+    \/ SniperUpdateCadenceExpired
     \/ SniperLaunchProbe
     \/ SniperProbeSucceeded
     \/ \E o \in {"hard401_403", "capacity503", "reject400", "limit429", "limit412", "proxyErr"} : SniperProbeFailedSettled(o)
     \/ SniperCancel
+    \/ SniperManualPipelineInterference
     \/ SniperDismissToIdle
 
 CombinedSniperColabSpec ==
@@ -3791,7 +3911,7 @@ SniperWindowGuard ==
         (sniperState /= "waiting" /\ sniperLastEffect /= "sniperLaunch" /\ (sniperState = "probing" => sniperWindowExpiredFlag))
 
 SniperCircuitBreaker ==
-    (sniperConsecutive429 >= 3 \/ sniperConsecutive412 >= 3 \/ sniperConsecutiveProxyErr >= 5 \/ sniperHardBlocked) =>
+    (sniperConsecutive429 >= 3 \/ sniperConsecutive412 >= 3 \/ sniperConsecutiveThrottleOr412 >= 4 \/ sniperConsecutiveProxyErr >= 5 \/ sniperHardBlocked) =>
         sniperState = "stopped"
 
 SniperLiveness ==
@@ -3800,11 +3920,13 @@ SniperLiveness ==
 SniperSafetyInvariant ==
     /\ sniperState \in SniperStates
     /\ sniperMode \in SniperModes
+    /\ sniperRecurrence \in SniperRecurrences
     /\ sniperStopReason \in SniperStopReasons
     /\ sniperLastEffect \in SniperEffects
     /\ sniperAttempt \in 0..3
     /\ sniperConsecutive429 \in 0..3
     /\ sniperConsecutive412 \in 0..3
+    /\ sniperConsecutiveThrottleOr412 \in 0..4
     /\ sniperConsecutiveProxyErr \in 0..5
     /\ sniperCandidatesLeft \in 0..2
     /\ SniperPipelineMutex
@@ -3989,9 +4111,10 @@ SwapRequestCancel ==
     /\ swapLastEvent' = "requestCancel"
     /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapFailureReason, CombinedColabVars>>
 
+(* CE #2: handles matching cancelCompleted in BOTH canceling AND swapping (unexpected backend cancellation) *)
 SwapCancelCompleted(rid, sid, reportedStillServing) ==
     /\ reportedStillServing \in BOOLEAN
-    /\ swapState = "canceling"
+    /\ swapState \in {"swapping", "canceling"}
     /\ rid = swapRunID
     /\ sid = swapID
     /\ LET effectiveStill == swapOldModelStillServing /\ reportedStillServing IN
@@ -4133,6 +4256,104 @@ ModelSwapSafetyInvariant ==
     /\ OldModelServingMonotonic
     /\ SwapOnlyWhenPipelineRunning
 
+(***************************************************************************)
+(* 11. ComputePreflightCheckMachine (Parallel Fan-Out & Anti-Vacuous Gate) *)
+(***************************************************************************)
+PreflightItems == {"account", "hfToken", "cfToken", "sshKey", "proxy", "cliToolchain", "keyring"}
+PreflightRequiredItems == PreflightItems \ {"cfToken"}
+PreflightStatuses == {"unchecked", "checking", "passed", "failed", "optionalUnset"}
+PreflightEffects == {"none", "runCheckAll", "cancelAllCheckTasks"}
+
+VARIABLES
+    preflightStatuses,
+    preflightGen,
+    preflightInFlight,
+    preflightLastEffect
+
+PreflightVars == <<preflightStatuses, preflightGen, preflightInFlight, preflightLastEffect>>
+
+PreflightInit ==
+    /\ preflightStatuses = [i \in PreflightItems |-> IF i = "cfToken" THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightGen = 0
+    /\ preflightInFlight = {}
+    /\ preflightLastEffect = "none"
+
+PreflightIsAllReady ==
+    /\ preflightInFlight = {}
+    /\ \A i \in PreflightRequiredItems : preflightStatuses[i] = "passed"
+    /\ preflightStatuses["cfToken"] \in {"passed", "optionalUnset"}
+
+PreflightStartCheckAll(hasCF) ==
+    /\ hasCF \in BOOLEAN
+    /\ preflightInFlight = {}
+    /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
+    /\ LET targets == IF hasCF THEN PreflightItems ELSE PreflightRequiredItems IN
+        /\ preflightInFlight' = targets
+        /\ preflightStatuses' = [i \in PreflightItems |-> IF i \in targets THEN "checking" ELSE "optionalUnset"]
+    /\ preflightLastEffect' = "runCheckAll"
+
+PreflightItemCompleted(gen, item, result) ==
+    /\ gen = preflightGen
+    /\ item \in preflightInFlight
+    /\ result \in {"passed", "failed"}
+    /\ preflightStatuses' = [preflightStatuses EXCEPT ![item] = result]
+    /\ preflightInFlight' = preflightInFlight \ {item}
+    /\ preflightLastEffect' = "none"
+    /\ UNCHANGED preflightGen
+
+PreflightItemTimedOut(gen, item) ==
+    /\ gen = preflightGen
+    /\ item \in preflightInFlight
+    /\ preflightStatuses' = [preflightStatuses EXCEPT ![item] = "failed"]
+    /\ preflightInFlight' = preflightInFlight \ {item}
+    /\ preflightLastEffect' = "none"
+    /\ UNCHANGED preflightGen
+
+PreflightInvalidate(item, hasCF) ==
+    /\ item \in PreflightItems
+    /\ hasCF \in BOOLEAN
+    /\ preflightStatuses' = [preflightStatuses EXCEPT ![item] = IF item = "cfToken" /\ ~hasCF THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightInFlight' = preflightInFlight \ {item}
+    /\ IF item \in preflightInFlight /\ (preflightInFlight \ {item}) = {}
+       THEN /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
+            /\ preflightLastEffect' = "cancelAllCheckTasks"
+       ELSE /\ UNCHANGED preflightGen
+            /\ preflightLastEffect' = "none"
+
+PreflightCancelCheckAll ==
+    /\ preflightInFlight /= {}
+    /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
+    /\ preflightStatuses' = [i \in PreflightItems |-> IF i \in preflightInFlight /\ preflightStatuses[i] = "checking" THEN "unchecked" ELSE preflightStatuses[i]]
+    /\ preflightInFlight' = {}
+    /\ preflightLastEffect' = "cancelAllCheckTasks"
+
+PreflightReset(hasCF) ==
+    /\ hasCF \in BOOLEAN
+    /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
+    /\ preflightStatuses' = [i \in PreflightItems |-> IF i = "cfToken" /\ ~hasCF THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightInFlight' = {}
+    /\ preflightLastEffect' = IF preflightInFlight /= {} THEN "cancelAllCheckTasks" ELSE "none"
+
+PreflightNext ==
+    \/ \E hasCF \in BOOLEAN : PreflightStartCheckAll(hasCF)
+    \/ \E g \in {1, 2}, i \in PreflightItems, r \in {"passed", "failed"} : PreflightItemCompleted(g, i, r)
+    \/ \E g \in {1, 2}, i \in PreflightItems : PreflightItemTimedOut(g, i)
+    \/ \E i \in PreflightItems, hasCF \in BOOLEAN : PreflightInvalidate(i, hasCF)
+    \/ PreflightCancelCheckAll
+    \/ \E hasCF \in BOOLEAN : PreflightReset(hasCF)
+
+PreflightSpec == PreflightInit /\ [][PreflightNext]_PreflightVars
+
+PreflightSafetyInvariant ==
+    /\ \A i \in PreflightItems : preflightStatuses[i] \in PreflightStatuses
+    /\ preflightInFlight \subseteq PreflightItems
+    /\ \A i \in preflightInFlight : preflightStatuses[i] = "checking"
+    /\ \A i \in PreflightRequiredItems : preflightStatuses[i] /= "optionalUnset"
+    /\ (PreflightIsAllReady => (\A i \in PreflightRequiredItems : preflightStatuses[i] = "passed"))
+
+PreflightLiveness ==
+    (preflightInFlight /= {}) ~> (preflightInFlight = {})
+
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
     /\ SidebarSafetyInvariant
@@ -4146,5 +4367,6 @@ AllMachinesSafetyInvariant ==
     /\ CombinedColabSafetyInvariant
     /\ SniperSafetyInvariant
     /\ ModelSwapSafetyInvariant
+    /\ PreflightSafetyInvariant
 
 =============================================================================

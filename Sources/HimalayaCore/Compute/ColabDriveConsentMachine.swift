@@ -1,17 +1,4 @@
-/// Explicit `Sendable` finite state machine governing per-VM Google Drive (`dfs_ephemeral`) consent
-/// and `/proc/mounts` `fuse.drive` anti-vacuous verification.
-///
-/// Key formal invariants (mirrored in `specs/HimalayaMachines.tla` `CombinedColabSpec` and verified by BFS):
-/// 1. **Anti-vacuous mount verification**: `.mounted` is reachable EXCLUSIVELY from `.verifyingMount(generation:)`
-///    when BOTH `hasFuseDriveInProcMounts == true` AND `hasMyDriveDirectory == true`; an empty `fuse.drive`
-///    mount without `MyDrive` fails closed to `.linkExpired` and NEVER enters `.mounted`.
-/// 2. **120-second bounded liveness**: Ticking down to `0` seconds (or firing `.countdownExpired`) from
-///    `.waitingForAuthLink`, `.awaitingUserConsent`, `.linkExpired`, or `.verifyingMount` transitions
-///    deterministically to `.timedOut` and emits `.abortDriveMountAndCancelPipeline`.
-/// 3. **Missed-link renewal**: `.renewAuthLink` bumps `generation` and restarts a fresh 120s window once
-///    the new link arrives.
-/// 4. **Skip safety**: `.skipDrive` cleanly aborts the consent process and emits `.continuePipelineWithoutDrive`.
-/// 5. **Monotonic generation**: Stale callbacks from superseded consent links are strict no-ops (`[]`).
+/// Explicit `Sendable` FSM governing per-VM Google Drive (`dfs_ephemeral`) consent and `/proc/mounts` verification.
 public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
     public static let consentTimeoutSeconds: Int = 120
 
@@ -21,286 +8,148 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
         case awaitingUserConsent(generation: UInt64, remainingSeconds: Int)
         case linkExpired(generation: UInt64, remainingSeconds: Int)
         case verifyingMount(generation: UInt64, remainingSeconds: Int)
-        case mounted
-        case skipped
-        case timedOut
-        case cancelled
+        case mounted, skipped, timedOut, cancelled
 
         public var activeGeneration: UInt64 {
             switch self {
-            case .waitingForAuthLink(let gen, _),
-                 .awaitingUserConsent(let gen, _),
-                 .linkExpired(let gen, _),
-                 .verifyingMount(let gen, _):
-                return gen
-            case .idle, .mounted, .skipped, .timedOut, .cancelled:
-                return 0
+            case .waitingForAuthLink(let g, _), .awaitingUserConsent(let g, _), .linkExpired(let g, _), .verifyingMount(let g, _): g
+            case .idle, .mounted, .skipped, .timedOut, .cancelled: 0
             }
         }
 
         public var remainingSeconds: Int {
             switch self {
-            case .waitingForAuthLink(_, let sec),
-                 .awaitingUserConsent(_, let sec),
-                 .linkExpired(_, let sec),
-                 .verifyingMount(_, let sec):
-                return sec
-            case .idle, .mounted, .skipped, .timedOut, .cancelled:
-                return 0
+            case .waitingForAuthLink(_, let s), .awaitingUserConsent(_, let s), .linkExpired(_, let s), .verifyingMount(_, let s): s
+            case .idle, .mounted, .skipped, .timedOut, .cancelled: 0
             }
         }
 
-        public var isInFlight: Bool {
-            activeGeneration != 0
-        }
-
-        public var isTerminal: Bool {
-            switch self {
-            case .mounted, .skipped, .timedOut, .cancelled:
-                return true
-            case .idle, .waitingForAuthLink, .awaitingUserConsent, .linkExpired, .verifyingMount:
-                return false
-            }
-        }
+        public var isInFlight: Bool { activeGeneration != 0 }
+        public var isTerminal: Bool { switch self { case .mounted, .skipped, .timedOut, .cancelled: true; default: false } }
     }
 
     public enum Event: Sendable, Equatable, Hashable {
-        case startConsent
-        case authLinkReceived(generation: UInt64)
-        case authLinkExpired(generation: UInt64)
-        case userConfirmedConsent
-        case renewAuthLink
-        case mountVerificationCompleted(
-            generation: UInt64,
-            hasFuseDriveInProcMounts: Bool,
-            hasMyDriveDirectory: Bool
-        )
-        case tickSecond
-        /// Generation-scoped countdown tick that drops cross-generation ticks (e.g. across `.renewAuthLink`).
-        case tickSecondForGeneration(generation: UInt64)
-        case countdownExpired(generation: UInt64)
-        case skipDrive
-        case cancel
-        case reset
+        case startConsent, authLinkReceived(generation: UInt64), authLinkExpired(generation: UInt64)
+        case userConfirmedConsent, renewAuthLink
+        case mountVerificationCompleted(generation: UInt64, hasFuseDriveInProcMounts: Bool, hasMyDriveDirectory: Bool)
+        case tickSecond, tickSecondForGeneration(generation: UInt64), countdownExpired(generation: UInt64)
+        case skipDrive, cancel, reset
     }
 
     public enum Effect: Sendable, Equatable, Hashable {
-        case requestDriveAuthLink(generation: UInt64)
-        case verifyProcMountsFuseDrive(generation: UInt64)
-        case notifyDriveMounted
-        case abortDriveMountProcess
-        case continuePipelineWithoutDrive
-        case abortDriveMountAndCancelPipeline
+        case requestDriveAuthLink(generation: UInt64), verifyProcMountsFuseDrive(generation: UInt64)
+        case notifyDriveMounted, abortDriveMountProcess, continuePipelineWithoutDrive, abortDriveMountAndCancelPipeline
     }
 
     public private(set) var state: State
     public private(set) var nextGeneration: UInt64
 
     public init(state: State = .idle, nextGeneration: UInt64 = 1) {
-        let sanitizedNext = nextGeneration == 0 ? 1 : nextGeneration
-        func sanitizeActive(_ gen: UInt64, _ sec: Int) -> (gen: UInt64, sec: Int, timedOut: Bool) {
-            let validGen = gen == 0 ? 1 : gen
+        let sanitized: State
+        if !state.isTerminal && state != .idle {
+            let gen = state.activeGeneration == 0 ? 1 : state.activeGeneration
+            let sec = state.remainingSeconds
             if sec <= 0 {
-                return (validGen, 0, true)
+                sanitized = .timedOut
+            } else {
+                let c = min(Self.consentTimeoutSeconds, sec)
+                sanitized = switch state {
+                case .waitingForAuthLink: .waitingForAuthLink(generation: gen, remainingSeconds: c)
+                case .awaitingUserConsent: .awaitingUserConsent(generation: gen, remainingSeconds: c)
+                case .linkExpired: .linkExpired(generation: gen, remainingSeconds: c)
+                case .verifyingMount: .verifyingMount(generation: gen, remainingSeconds: c)
+                default: state
+                }
             }
-            return (validGen, min(Self.consentTimeoutSeconds, sec), false)
-        }
-
-        let sanitizedState: State
-        switch state {
-        case .waitingForAuthLink(let gen, let sec):
-            let res = sanitizeActive(gen, sec)
-            sanitizedState = res.timedOut ? .timedOut : .waitingForAuthLink(generation: res.gen, remainingSeconds: res.sec)
-        case .awaitingUserConsent(let gen, let sec):
-            let res = sanitizeActive(gen, sec)
-            sanitizedState = res.timedOut ? .timedOut : .awaitingUserConsent(generation: res.gen, remainingSeconds: res.sec)
-        case .linkExpired(let gen, let sec):
-            let res = sanitizeActive(gen, sec)
-            sanitizedState = res.timedOut ? .timedOut : .linkExpired(generation: res.gen, remainingSeconds: res.sec)
-        case .verifyingMount(let gen, let sec):
-            let res = sanitizeActive(gen, sec)
-            sanitizedState = res.timedOut ? .timedOut : .verifyingMount(generation: res.gen, remainingSeconds: res.sec)
-        case .idle, .mounted, .skipped, .timedOut, .cancelled:
-            sanitizedState = state
-        }
-
-        self.state = sanitizedState
-        let active = sanitizedState.activeGeneration
-        if active > 0 {
-            let minNext = active &+ 1 == 0 ? 1 : active &+ 1
-            self.nextGeneration = max(sanitizedNext, minNext)
         } else {
-            self.nextGeneration = sanitizedNext
+            sanitized = state
         }
+        self.state = sanitized
+        self.nextGeneration = nextNonZeroAfter(sanitized.activeGeneration, minimum: nextGeneration)
     }
 
     public var activeGeneration: UInt64 { state.activeGeneration }
     public var remainingSeconds: Int { state.remainingSeconds }
     public var isInFlight: Bool { state.isInFlight }
 
-    private mutating func allocateGeneration() -> UInt64 {
-        let current = nextGeneration == 0 ? 1 : nextGeneration
-        var next = current &+ 1
-        if next == 0 { next = 1 }
-        nextGeneration = next
-        return current
+    private mutating func applyTick(requiredGen: UInt64? = nil) -> [Effect] {
+        guard state.isInFlight else { return [] }
+        let g = state.activeGeneration
+        if let requiredGen, requiredGen != g { return [] }
+        let next = state.remainingSeconds - 1
+        if next <= 0 { state = .timedOut; return [.abortDriveMountAndCancelPipeline] }
+        switch state {
+        case .waitingForAuthLink: state = .waitingForAuthLink(generation: g, remainingSeconds: next)
+        case .awaitingUserConsent: state = .awaitingUserConsent(generation: g, remainingSeconds: next)
+        case .linkExpired: state = .linkExpired(generation: g, remainingSeconds: next)
+        case .verifyingMount: state = .verifyingMount(generation: g, remainingSeconds: next)
+        default: break
+        }
+        return []
     }
 
     public mutating func transition(_ event: Event) -> [Effect] {
-        switch (state, event) {
-        case (_, .reset):
-            let wasInFlight = state.isInFlight
-            state = .idle
+        switch event {
+        case .reset:
+            let wasInFlight = state.isInFlight; state = .idle
             return wasInFlight ? [.abortDriveMountProcess] : []
 
-        // MARK: Idle
-        case (.idle, .startConsent):
-            let gen = allocateGeneration()
+        case .startConsent:
+            guard case .idle = state else { return [] }
+            let gen = allocateNonZeroGeneration(&nextGeneration)
             state = .waitingForAuthLink(generation: gen, remainingSeconds: Self.consentTimeoutSeconds)
             return [.requestDriveAuthLink(generation: gen)]
 
-        // MARK: Waiting for Auth Link
-        case (.waitingForAuthLink(let activeGen, let remaining), .authLinkReceived(let gen)):
-            guard gen == activeGen else { return [] }
-            let clamped = max(1, min(Self.consentTimeoutSeconds, remaining))
-            state = .awaitingUserConsent(generation: activeGen, remainingSeconds: clamped)
+        case .authLinkReceived(let gen):
+            guard case .waitingForAuthLink(let g, let rem) = state, gen == g else { return [] }
+            state = .awaitingUserConsent(generation: g, remainingSeconds: max(1, min(Self.consentTimeoutSeconds, rem)))
             return []
 
-        case (.waitingForAuthLink(let activeGen, let remaining), .authLinkExpired(let gen)):
-            guard gen == activeGen else { return [] }
-            let clamped = max(1, min(Self.consentTimeoutSeconds, remaining))
-            state = .linkExpired(generation: activeGen, remainingSeconds: clamped)
+        case .authLinkExpired(let gen):
+            switch state {
+            case .waitingForAuthLink(let g, let rem) where gen == g, .awaitingUserConsent(let g, let rem) where gen == g:
+                state = .linkExpired(generation: g, remainingSeconds: max(1, min(Self.consentTimeoutSeconds, rem)))
+            default: break
+            }
             return []
 
-        case (.waitingForAuthLink(let activeGen, let remaining), .tickSecond):
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .waitingForAuthLink(generation: activeGen, remainingSeconds: $0)
+        case .userConfirmedConsent:
+            guard case .awaitingUserConsent(let g, let rem) = state else { return [] }
+            state = .verifyingMount(generation: g, remainingSeconds: max(1, rem))
+            return [.verifyProcMountsFuseDrive(generation: g)]
+
+        case .renewAuthLink:
+            switch state {
+            case .awaitingUserConsent, .linkExpired:
+                let gen = allocateNonZeroGeneration(&nextGeneration)
+                state = .waitingForAuthLink(generation: gen, remainingSeconds: Self.consentTimeoutSeconds)
+                return [.abortDriveMountProcess, .requestDriveAuthLink(generation: gen)]
+            default: return []
             }
 
-        case (.waitingForAuthLink(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
-            guard gen == activeGen else { return [] }
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .waitingForAuthLink(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.waitingForAuthLink(let activeGen, _), .countdownExpired(let gen)):
-            guard gen == activeGen else { return [] }
-            state = .timedOut
-            return [.abortDriveMountAndCancelPipeline]
-
-        // MARK: Awaiting User Consent
-        case (.awaitingUserConsent(let activeGen, let remaining), .userConfirmedConsent):
-            state = .verifyingMount(generation: activeGen, remainingSeconds: max(1, remaining))
-            return [.verifyProcMountsFuseDrive(generation: activeGen)]
-
-        case (.awaitingUserConsent(let activeGen, let remaining), .authLinkExpired(let gen)):
-            guard gen == activeGen else { return [] }
-            state = .linkExpired(generation: activeGen, remainingSeconds: max(1, remaining))
+        case .mountVerificationCompleted(let gen, let hasFuseDrive, let hasMyDrive):
+            guard case .verifyingMount(let g, let rem) = state, gen == g else { return [] }
+            if hasFuseDrive && hasMyDrive { state = .mounted; return [.notifyDriveMounted] }
+            state = .linkExpired(generation: g, remainingSeconds: max(1, rem))
             return []
 
-        case (.awaitingUserConsent, .renewAuthLink):
-            let gen = allocateGeneration()
-            state = .waitingForAuthLink(generation: gen, remainingSeconds: Self.consentTimeoutSeconds)
-            return [.abortDriveMountProcess, .requestDriveAuthLink(generation: gen)]
+        case .tickSecond: return applyTick()
+        case .tickSecondForGeneration(let gen): return applyTick(requiredGen: gen)
 
-        case (.awaitingUserConsent(let activeGen, let remaining), .tickSecond):
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .awaitingUserConsent(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.awaitingUserConsent(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
-            guard gen == activeGen else { return [] }
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .awaitingUserConsent(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.awaitingUserConsent(let activeGen, _), .countdownExpired(let gen)):
-            guard gen == activeGen else { return [] }
+        case .countdownExpired(let gen):
+            guard state.isInFlight, gen == state.activeGeneration else { return [] }
             state = .timedOut
             return [.abortDriveMountAndCancelPipeline]
 
-        // MARK: Link Expired (DriveStep::Missed)
-        case (.linkExpired, .renewAuthLink):
-            let gen = allocateGeneration()
-            state = .waitingForAuthLink(generation: gen, remainingSeconds: Self.consentTimeoutSeconds)
-            return [.abortDriveMountProcess, .requestDriveAuthLink(generation: gen)]
-
-        case (.linkExpired(let activeGen, let remaining), .tickSecond):
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .linkExpired(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.linkExpired(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
-            guard gen == activeGen else { return [] }
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .linkExpired(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.linkExpired(let activeGen, _), .countdownExpired(let gen)):
-            guard gen == activeGen else { return [] }
-            state = .timedOut
-            return [.abortDriveMountAndCancelPipeline]
-
-        // MARK: Verifying /proc/mounts fuse.drive + MyDrive presence
-        case (.verifyingMount(let activeGen, let remaining), .mountVerificationCompleted(let gen, let hasFuseDrive, let hasMyDrive)):
-            guard gen == activeGen else { return [] }
-            if hasFuseDrive && hasMyDrive {
-                state = .mounted
-                return [.notifyDriveMounted]
-            } else {
-                // Fail-closed: exit 0 or empty `fuse.drive` without `MyDrive` NEVER counts as mounted.
-                state = .linkExpired(generation: activeGen, remainingSeconds: max(1, remaining))
-                return []
-            }
-
-        case (.verifyingMount(let activeGen, let remaining), .tickSecond):
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .verifyingMount(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.verifyingMount(let activeGen, let remaining), .tickSecondForGeneration(let gen)):
-            guard gen == activeGen else { return [] }
-            return applyTick(activeGen: activeGen, remaining: remaining) {
-                .verifyingMount(generation: activeGen, remainingSeconds: $0)
-            }
-
-        case (.verifyingMount(let activeGen, _), .countdownExpired(let gen)):
-            guard gen == activeGen else { return [] }
-            state = .timedOut
-            return [.abortDriveMountAndCancelPipeline]
-
-        // MARK: Skip & Cancel (from any active consent phase)
-        case (.waitingForAuthLink, .skipDrive),
-             (.awaitingUserConsent, .skipDrive),
-             (.linkExpired, .skipDrive),
-             (.verifyingMount, .skipDrive):
+        case .skipDrive:
+            guard state.isInFlight else { return [] }
             state = .skipped
             return [.abortDriveMountProcess, .continuePipelineWithoutDrive]
 
-        case (.waitingForAuthLink, .cancel),
-             (.awaitingUserConsent, .cancel),
-             (.linkExpired, .cancel),
-             (.verifyingMount, .cancel):
+        case .cancel:
+            guard state.isInFlight else { return [] }
             state = .cancelled
             return [.abortDriveMountProcess]
-
-        default:
-            return []
         }
-    }
-
-    private mutating func applyTick(
-        activeGen: UInt64,
-        remaining: Int,
-        rebuild: (Int) -> State
-    ) -> [Effect] {
-        _ = activeGen
-        let nextRemaining = remaining - 1
-        if nextRemaining <= 0 {
-            state = .timedOut
-            return [.abortDriveMountAndCancelPipeline]
-        }
-        state = rebuild(nextRemaining)
-        return []
     }
 }
