@@ -2,6 +2,18 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.14.0] - 2026-12-09
+
+### 新增 / Added
+- **定时时间窗 GPU 抢算力（Scheduled GPU Sniper）**：新增 `ComputeSniperMachine`，支持跨午夜与夏令时（DST）安全的时间窗预约抢卡、常驻 Python 分配 worker、幽灵会话自动对账、显存安全降级梯队、防 App Nap / 空闲休眠活动断言及本地分时段胜率统计。
+- **双通道常态共存与保卡优先恢复（Preserve-GPU-First）**：彻底解耦本地 SSH 与会话生命周期 Cloudflare 隧道（先可用先就绪，永不因通道失败自动释放已抢到的 GPU）；新增 `.channelUnavailable` 保卡恢复卡、一键复制 4 KiB 脱敏诊断包与完整筛选日志，以及 `Python CLI 链路` 说明入口。
+- **保卡原地热切换模型（In-Place Model Hot-Swap）**：引入与管道/隧道正交的 `ColabModelSwapMachine`，在不释放 GPU 且不断开通道的前提下原地切换同配方模型与量化档位；支持实测显存 + KV Cache 预算门禁、分层磁盘清理（保护活跃 `mmap` 进程组与 Drive 符号链接）、保留看门狗截止时间与下载心跳、结构化远端错误码（`HIMALAYA_WORKLOAD_ERR:`），以及切模后自动重绑已导入的 Coding Agent。
+- **自定义收藏模型元数据跨重启持久化**：将 `customModelMetadataCache` 纳入容错（lossy）持久化，消除代理冷启动竞态导致的负缓存锁死，支持按仓库并发预取并在启动、代理同步、收藏与弹窗打开时自动补全缺失元数据。
+
+### 修复与优化 / Fixed & Improved
+- **Colab 子系统代码减半与热路径提速**：在零功能、零体验减损的前提下将 Colab 生产代码精简 **52.1%**（`42,316 → 20,288` 行）；预编译全量诊断/日志脱敏正则（诊断包提速 **~86×–140×**），复用常驻 worker 处理控制面 RPC，启用 SSH `ControlMaster` 复用与压缩传输加速 60s 产物同步，合并工具链单进程探针 + 2s `stat` 缓存，升级 HF 元数据并发拉取与单遍 UTF-8 JSONC 解析，远端大权重支持 4 段分块校验并行下载，并隔离 `modelSwapProgress` / 1Hz 叶子视图与 Popover 触发器消除 `@Observable` 重绘风暴。
+- **形式化不变量证明、15 项反例根治与全历史 Bug 属性测试**：将 `PreflightSpec` 升级为真实全状态空间 BFS 并优化联合 `BFS 5` 提速 **~11×–15.7×**；根治外接 GPU 刷新+取消接管隐身计费、热切换意外取消死锁、分配中取消 fail-open 漏停卡、`lockedShutdownEndpoints` 毒化重启恢复、重启 Cloudflare 违背通道就绪不变量、重启恢复覆盖 GPU 型号、Watchdog 续期锁死、Sniper 429/412 交替绕过熔断与 DST 边界等 15 项真实反例；新增覆盖全部历史 Colab Bug 与 15 项反例的 18 组随机属性测试套件（3,744+ 轮验证）。
+
 ## [v0.13.3] - 2026-12-08
 
 ### 新增 / Added
