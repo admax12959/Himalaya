@@ -162,7 +162,7 @@ struct ComputeConfigCenterView: View {
                 configCheckToolbarCluster(isDark: isDark) {
                     HimalayaHelpPopoverTrigger(accessibilityLabel: l10n.computeConfigKeysHelpButton, helpText: l10n.computeConfigKeysHelpButton, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(l10n.computeHFTokenGuide); Text(l10n.computeCFTokenGuide)
+                            Text(l10n.computeHFTokenGuide); Text(l10n.computeCFTokenGuide); Text(l10n.computeSSHKeyGuide)
                             Text(l10n.computeConfigKeysHelp).foregroundStyle(HimalayaColor.textTertiary(isDark))
                         }
                         .font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
@@ -175,7 +175,7 @@ struct ComputeConfigCenterView: View {
                 HimalayaRowDivider()
                 secretTokenRow(kind: .cloudflareTunnel, checkItem: .cfToken, guide: l10n.computeCFTokenGuide, openHelp: l10n.computeCFTokenOpenPage, pageURL: "https://one.dash.cloudflare.com/", isDark: isDark)
                 HimalayaRowDivider()
-                adaptiveRow(l10n.computeCheckItemName(.sshKey), isDark: isDark) {
+                adaptiveRow(l10n.computeCheckItemName(.sshKey), helpText: l10n.computeSSHKeyGuide, isDark: isDark) {
                     ComputeCheckStatusIndicator(status: viewModel.preflightCheckMachine.status(for: .sshKey), l10n: l10n, isDark: isDark)
                     let supported = viewModel.toolchainReport?.sshKeyStatus.isSupportedByColab == true
                     HimalayaSecondaryButton(supported ? l10n.computeRegenerateKeyAction : l10n.computeFixGenerateKey) {

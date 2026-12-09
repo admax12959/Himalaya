@@ -6177,4 +6177,82 @@ struct ColabInfraContractTests {
         #expect(pyAuditSandbox.exitCode == 0, "stderr: \(pyAuditSandbox.stderr)\nstdout: \(pyAuditSandbox.stdout)")
         #expect(pyAuditSandbox.stdout.contains("REDTEAM_INFRA_HARDENING_ALL_OK"))
     }
+
+    @Test("Dedicated SSH key generation & regeneration never modifies default id_ed25519/id_rsa and takes identity priority")
+    func testDedicatedSSHKeyIsolationPreservesDefaultUserKeys() async throws {
+        let tempRoot = try makeTempDir("ssh-key-isolation")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let fakeHome = tempRoot.appendingPathComponent("home", isDirectory: true)
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+
+        let defaultPrivURL = sshDir.appendingPathComponent("id_ed25519", isDirectory: false)
+        let defaultPubURL = sshDir.appendingPathComponent("id_ed25519.pub", isDirectory: false)
+        let rsaPrivURL = sshDir.appendingPathComponent("id_rsa", isDirectory: false)
+        let gitlabPrivSentinel = Data("-----BEGIN OPENSSH PRIVATE KEY-----\nGITLAB_DO_NOT_OVERWRITE\n-----END OPENSSH PRIVATE KEY-----\n".utf8)
+        let gitlabPubSentinel = Data("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGITLABUSER gitlab@corp.example\n".utf8)
+        let rsaSentinel = Data("RSA_DO_NOT_OVERWRITE\n".utf8)
+
+        try AtomicFileStore.writeAtomically(gitlabPrivSentinel, to: defaultPrivURL, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(gitlabPubSentinel, to: defaultPubURL, permissions: 0o644)
+        try AtomicFileStore.writeAtomically(rsaSentinel, to: rsaPrivURL, permissions: 0o600)
+
+        let paths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("support", isDirectory: true))
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: nil, cliPythonURL: nil, pySocksAvailable: true, cloudflaredURL: nil, certifiBundlePath: nil, colabCLIVersion: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            homeDirectoryURL: fakeHome
+        )
+        let secretStore = ComputeSecretStore(paths: paths)
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            homeDirectoryURL: fakeHome
+        )
+
+        // Before generating dedicated key: fallback read-only resolution still supports existing id_ed25519.
+        #expect(ColabCLIRunner.resolveSupportedSSHIdentityPath(homeDirectory: fakeHome) == defaultPrivURL.path)
+        #expect(await runner.inspectSSHKeyStatus() == .ed25519Ready)
+
+        // Regenerate MUST create ~/.ssh/himalaya_colab_ed25519 and leave ~/.ssh/id_ed25519 & id_rsa byte-identical.
+        let status1 = try await runner.ensureEd25519SSHKey(regenerate: true)
+        #expect(status1 == .ed25519Ready)
+
+        let dedicatedPrivURL = sshDir.appendingPathComponent(ColabCLIRunner.dedicatedSSHKeyFilename, isDirectory: false)
+        let dedicatedPubURL = sshDir.appendingPathComponent("\(ColabCLIRunner.dedicatedSSHKeyFilename).pub", isDirectory: false)
+        #expect(FileManager.default.isReadableFile(atPath: dedicatedPrivURL.path))
+        #expect(FileManager.default.isReadableFile(atPath: dedicatedPubURL.path))
+        let firstDedicatedPub = try Data(contentsOf: dedicatedPubURL)
+        #expect(String(decoding: firstDedicatedPub, as: UTF8.self).hasPrefix("ssh-ed25519 "))
+        #expect(try Data(contentsOf: defaultPrivURL) == gitlabPrivSentinel)
+        #expect(try Data(contentsOf: defaultPubURL) == gitlabPubSentinel)
+        #expect(try Data(contentsOf: rsaPrivURL) == rsaSentinel)
+
+        // Once generated, Himalaya MUST prioritize the dedicated key over default id_ed25519.
+        #expect(ColabCLIRunner.resolveSupportedSSHIdentityPath(homeDirectory: fakeHome) == dedicatedPrivURL.path)
+
+        // Calling ensure(regenerate: false) must keep the existing dedicated key intact.
+        _ = try await runner.ensureEd25519SSHKey(regenerate: false)
+        #expect(try Data(contentsOf: dedicatedPubURL) == firstDedicatedPub)
+
+        // Calling ensure(regenerate: true) again rotates ONLY the dedicated key; default GitLab key stays untouched.
+        _ = try await runner.ensureEd25519SSHKey(regenerate: true)
+        let secondDedicatedPub = try Data(contentsOf: dedicatedPubURL)
+        #expect(secondDedicatedPub != firstDedicatedPub)
+        #expect(try Data(contentsOf: defaultPrivURL) == gitlabPrivSentinel)
+        #expect(try Data(contentsOf: defaultPubURL) == gitlabPubSentinel)
+        #expect(try Data(contentsOf: rsaPrivURL) == rsaSentinel)
+
+        // Even when default id_ed25519 is absent and only id_rsa + dedicated key exist, status is .ed25519Ready.
+        try FileManager.default.removeItem(at: defaultPrivURL)
+        try FileManager.default.removeItem(at: defaultPubURL)
+        #expect(ColabCLIRunner.inspectSSHKeyStatusOnDisk(homeDirectory: fakeHome) == .ed25519Ready)
+        #expect(ColabCLIRunner.resolveSupportedSSHIdentityPath(homeDirectory: fakeHome) == dedicatedPrivURL.path)
+    }
 }

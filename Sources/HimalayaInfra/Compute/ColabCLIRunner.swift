@@ -1869,16 +1869,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     // MARK: - Local SSH Keys, Version Probe & Local-Only Shutdown
 
+    public static let dedicatedSSHKeyFilename = "himalaya_colab_ed25519"
+
     public func inspectSSHKeyStatus() async -> ComputeSSHKeyStatus { Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL) }
 
     public func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus {
-        if !regenerate && Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL) == .ed25519Ready { return .ed25519Ready }
         let sshDir = homeDirectoryURL.appendingPathComponent(".ssh", isDirectory: true).standardizedFileURL
         try ComputeInfraHelpers.ensurePrivateDirectory(sshDir)
-        let privURL = sshDir.appendingPathComponent("id_ed25519", isDirectory: false)
-        let pubURL = sshDir.appendingPathComponent("id_ed25519.pub", isDirectory: false)
+        let privURL = sshDir.appendingPathComponent(Self.dedicatedSSHKeyFilename, isDirectory: false)
+        let pubURL = sshDir.appendingPathComponent("\(Self.dedicatedSSHKeyFilename).pub", isDirectory: false)
         try AtomicFileStore.rejectIfSymlink(at: privURL); try AtomicFileStore.rejectIfSymlink(at: pubURL)
-        if regenerate { try? FileManager.default.removeItem(at: privURL); try? FileManager.default.removeItem(at: pubURL) }
+        if !regenerate,
+           FileManager.default.isReadableFile(atPath: privURL.path),
+           FileManager.default.isReadableFile(atPath: pubURL.path) {
+            return .ed25519Ready
+        }
+        // Only manage Himalaya's dedicated key pair; never overwrite or delete default ~/.ssh/id_ed25519, id_ecdsa, or id_rsa.
+        try? FileManager.default.removeItem(at: privURL); try? FileManager.default.removeItem(at: pubURL)
         var env = baseEnvironmentProvider(); env["HOME"] = homeDirectoryURL.path
         let out = await AsyncProcessRunner.run(executable: sshKeygenExecutableURL, arguments: ["-t", "ed25519", "-N", "", "-C", "himalaya-colab", "-f", privURL.path], environment: env, timeout: .seconds(10))
         guard out.exitCode == 0, !out.timedOut else { throw ComputeBackendError.backendFailure(code: "ssh_keygen_failed") }
@@ -2224,9 +2231,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 && soError == 0
     }
 
-    private static func resolveSupportedSSHIdentityPath(homeDirectory: URL) -> String? {
+    static func resolveSupportedSSHIdentityPath(homeDirectory: URL) -> String? {
         let sshDir = homeDirectory.appendingPathComponent(".ssh", isDirectory: true)
-        for name in ["id_ed25519", "id_ecdsa"] {
+        for name in [Self.dedicatedSSHKeyFilename, "id_ed25519", "id_ecdsa"] {
             let p = sshDir.appendingPathComponent(name, isDirectory: false).path
             if FileManager.default.isReadableFile(atPath: p) { return p }
         }
@@ -2236,6 +2243,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     static func inspectSSHKeyStatusOnDisk(homeDirectory: URL) -> ComputeSSHKeyStatus {
         let sshDir = homeDirectory.appendingPathComponent(".ssh", isDirectory: true)
         let fm = FileManager.default
+        if fm.fileExists(atPath: sshDir.appendingPathComponent(Self.dedicatedSSHKeyFilename).path) { return .ed25519Ready }
         if fm.fileExists(atPath: sshDir.appendingPathComponent("id_ed25519").path) { return .ed25519Ready }
         if fm.fileExists(atPath: sshDir.appendingPathComponent("id_ecdsa").path) { return .ecdsaReady }
         if fm.fileExists(atPath: sshDir.appendingPathComponent("id_rsa").path) { return .rsaOnly }
