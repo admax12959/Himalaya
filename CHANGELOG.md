@@ -2,6 +2,19 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.15.0] - 2026-12-09
+
+### 新增 / Added
+- **Colab CLI 全生命周期引导中心（零内置 · 代理加速）**：新增单画布 `ComputeToolchainSheet`（`520×460`）与通用 `NetworkRouteStrip`，面向非研发用户打通 **首次安装 / 升级与切回兼容版 / 原地修复（`--reinstall`） / 分层卸载（L1 仅卸工具保登录、L2 先在应用内悲观执行 `purge-all-slots` 清除本机 Google 登录、L3 共享 `uv` 保护） / 卸载后重装（L1 自动找回原登录、L2 无缝衔接 Google 登录、自动清除失效自定义路径）** 全部闭环。
+- **零 TCC 终端通道、凭据严格隔离与真实网络预检**：抽取 `TerminalScriptLauncher`（`0700` 权限、防符号链接穿越、退出自清理 `trap`、支持遵循用户终端偏好并安全回退）；代理加速仅导出白名单 `host:port` 大小写环境变量（零凭据落盘、绝不注入未确认默认端口），并通过 `ProxyAwareHTTPClient` 对 `astral.sh` / `github.com` / `pypi.org` 执行三端点并发真实 HEAD 预检；单次 Python 探针同步校验 17 项私有桥接符号，移除无消费方的本机 `cloudflared` 探测，并新增运行中互斥门禁 `ComputeToolchainMutationGate` 与钥匙串 ACL 琥珀恢复提示。
+- **支持「闲置不关闭 / 最长运行不限（永久保留实例）」**：云算力主舞台闲置气泡与配置中心「花费保护」均新增 `0`（「不自动关闭 / 不限」）选项；远端看门狗与本地守卫同步跳过闲置/超时强停，且每次会话开机快照当次 `maxRunMinutes`（运行中修改默认保护不会误杀正在运行的「不限」实例，且续期截止时间优先于累计运行时长）。
+
+### 修复与优化 / Fixed & Improved
+- **修复模型选择弹窗「收藏钮」点击无刷新**：为 `ComputeViewModel` 中 `isFavoriteBuiltInModel`、`isFavoriteCustomModel`、`customModelEntry`、`sniperBestHoursSummary` 与 `resolvedArtifactSyncBaseDirectoryDisplayPath` 的 `@ObservationIgnored` 缓存读取补齐 `access(keyPath:)`，恢复 SwiftUI `@Observable` 实时重绘。
+- **修复点击侧边栏「云算力」停留在设置页的问题**：为 `AppShellView` 与 `SidebarNavItem` 新增 `onModuleTapped` 回调及按压反馈，无论当前停留在云算力配置中心还是从其他模块切回「云算力」，点击侧边栏均回到云算力主页（同步适配 Antigravity 详情页回主舱）。
+- **修复首次默认同值代理（Clash Verge `127.0.0.1:7897`）确认短路死锁**：`ProxyHubViewModel` 在自动查找代理、导入系统代理与端点预设赋值后统一调用 `confirmCurrentConfig()` 并通知下游刷新路由，消除首次安装卡死「尚未设置网络代理」的问题。
+- **专用 SSH 密钥隔离与 69 项生命周期/安全回归测试**：隔离云算力 SSH 密钥至专用 `himalaya_colab_ed25519`（`75742fc`），新增覆盖状态机、凭据防泄露 Canary、脚本沙盒实跑、L1/L2/L3 卸载重装、收藏追踪与不限保留的 69 项非空真属性/契约测试（全量 261 项测试与 DisplayLink 反汇编门禁 100% 通过）。
+
 ## [v0.14.0] - 2026-12-09
 
 ### 新增 / Added
