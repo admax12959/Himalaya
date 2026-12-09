@@ -2,27 +2,14 @@ public import Foundation
 public import HimalayaCore
 import os
 
-/// Live production implementation of `ComputeBackendService` composing:
-/// - `ColabSlotCoordinator` (single-slot global keyring serialization + per-account `--config` isolation)
-/// - `ColabCLIRunner` (proxy-sanitized CLI, FD-3 OpenSSH tunnel, Drive mount bridge, dual-side secret redaction)
-/// - `ComputeSecretStore` (`AtomicFileStore` `0o600` + `FIFOPersistenceQueue`, zero Keychain APIs)
-/// - `HuggingFaceCatalogClient` (`ProxyAwareHTTPClient` with `allowFailover = false`)
-/// - `ColabToolchainResolver` (strictly non-billing CLI / Python / PySocks probe)
-///
-/// Thread safety: all mutable state is strictly isolated inside actors (`ColabSlotCoordinator`,
-/// `ColabCLIRunner`) or `FIFOPersistenceQueue` (`ComputeSecretStore`).
 public final class LiveComputeBackendService: ComputeBackendService, @unchecked Sendable {
     public typealias ProxyProber = @Sendable (ProxyConfig) async -> ProxyHealthReport
-
-    private struct StartupHistoryScrubState: Sendable {
-        var hasScrubbedResidualHistoryOnStartup: Bool = false
-    }
 
     private struct CachedToolchainReportState: Sendable {
         var report: ComputeToolchainReport?
         var cachedAt: ContinuousClock.Instant?
-        var requiresPySocks: Bool = false
-        var routingSignature: String = ""
+        var requiresPySocks = false
+        var routingSignature = ""
     }
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "LiveComputeBackendService")
@@ -44,7 +31,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let toolchainCacheTTL: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
-    private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: StartupHistoryScrubState())
+    private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: false)
     private let toolchainCacheLock = OSAllocatedUnfairLock(initialState: CachedToolchainReportState())
 
     public init(
@@ -82,821 +69,319 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.customCloudflaredPath = customCloudflaredPath
         self.checkTimeout = checkTimeout
         self.toolchainCacheTTL = max(.zero, toolchainCacheTTL)
-        self.proxyProber = proxyProber ?? { config in
-            await ProxyHealthProbe.probe(config: config, timeoutMs: 2_500)
-        }
-
-        let resolvedSecretStore = secretStore ?? ComputeSecretStore(paths: appSupportPaths)
-        self.secretStore = resolvedSecretStore
-
+        self.proxyProber = proxyProber ?? { await ProxyHealthProbe.probe(config: $0, timeoutMs: 2_500) }
+        let store = secretStore ?? ComputeSecretStore(paths: appSupportPaths)
+        self.secretStore = store
         let toolchainProvider: @Sendable () async -> ColabToolchainSnapshot = {
-            await toolchainResolver.resolve(
-                customColabPath: customColabPath,
-                customCloudflaredPath: customCloudflaredPath,
-                environment: baseEnvironmentProvider()
-            )
+            await toolchainResolver.resolve(customColabPath: customColabPath, customCloudflaredPath: customCloudflaredPath, environment: baseEnvironmentProvider())
         }
-
-        let resolvedCoordinator = slotCoordinator ?? ColabSlotCoordinator(
-            paths: appSupportPaths,
-            proxyConfigProvider: proxyConfigProvider,
-            toolchainProvider: toolchainProvider,
-            baseEnvironmentProvider: baseEnvironmentProvider,
-            homeDirectoryURL: homeDirectoryURL,
-            logCenter: logCenter,
-            logCategory: logCategory
+        let coord = slotCoordinator ?? ColabSlotCoordinator(
+            paths: appSupportPaths, proxyConfigProvider: proxyConfigProvider, toolchainProvider: toolchainProvider,
+            baseEnvironmentProvider: baseEnvironmentProvider, homeDirectoryURL: homeDirectoryURL, logCenter: logCenter, logCategory: logCategory
         )
-        self.slotCoordinator = resolvedCoordinator
-
+        self.slotCoordinator = coord
         self.cliRunner = cliRunner ?? ColabCLIRunner(
-            paths: appSupportPaths,
-            slotCoordinator: resolvedCoordinator,
-            secretStore: resolvedSecretStore,
-            proxyConfigProvider: proxyConfigProvider,
-            toolchainProvider: toolchainProvider,
-            baseEnvironmentProvider: baseEnvironmentProvider,
-            homeDirectoryURL: homeDirectoryURL,
-            sshExecutableURL: sshExecutableURL,
-            sshKeygenExecutableURL: sshKeygenExecutableURL,
-            stopVerificationTimeout: stopVerificationTimeout,
-            stopVerificationPollInterval: stopVerificationPollInterval,
-            tunnelStartupGracePeriod: tunnelStartupGracePeriod,
-            logCenter: logCenter,
-            logCategory: logCategory
+            paths: appSupportPaths, slotCoordinator: coord, secretStore: store, proxyConfigProvider: proxyConfigProvider,
+            toolchainProvider: toolchainProvider, baseEnvironmentProvider: baseEnvironmentProvider, homeDirectoryURL: homeDirectoryURL,
+            sshExecutableURL: sshExecutableURL, sshKeygenExecutableURL: sshKeygenExecutableURL,
+            stopVerificationTimeout: stopVerificationTimeout, stopVerificationPollInterval: stopVerificationPollInterval,
+            tunnelStartupGracePeriod: tunnelStartupGracePeriod, logCenter: logCenter, logCategory: logCategory
         )
     }
 
-    // MARK: - Accounts & OAuth
+    // MARK: - Accounts, Sessions, Drive, Workload & Tunnels
 
-    public func listAccounts() async throws -> [ComputeAccountSummary] {
-        try await slotCoordinator.listAccounts()
-    }
-
-    public func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary? {
-        try await slotCoordinator.adoptActiveKeyringAccount()
-    }
-
-    public func beginAccountAuthorization(
-        reauthorizingAccountID: String?
-    ) async throws -> ComputeOAuthBeginResult {
-        try await slotCoordinator.beginAccountAuthorization(reauthorizingAccountID: reauthorizingAccountID)
-    }
-
-    public func completeAccountAuthorization(
-        authorizationCode: String,
-        reauthorizingAccountID: String?
-    ) async throws -> ComputeAccountSummary {
-        try await slotCoordinator.completeAccountAuthorization(
-            authorizationCode: authorizationCode,
-            reauthorizingAccountID: reauthorizingAccountID
-        )
-    }
-
-    public func cancelAccountAuthorization() async {
-        await slotCoordinator.cancelAccountAuthorization()
-    }
-
-    public func switchActiveAccount(accountID: String) async throws {
-        try await slotCoordinator.switchActiveAccount(accountID: accountID)
-    }
-
-    public func removeAccount(accountID: String) async throws {
-        try await slotCoordinator.removeAccount(accountID: accountID)
-    }
-
-    // MARK: - Usage & Remote Sessions
-
-    public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
-        do {
-            return try await cliRunner.fetchUsage(accountID: accountID)
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
-        }
-    }
-
-    public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
-        do {
-            return try await cliRunner.listServerSessions(accountID: accountID)
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
-        }
-    }
-
-    // MARK: - Runtime Allocation, External Adoption & Verified Teardown
-
-    public func allocateSession(
-        request: ComputeAllocationRequest
-    ) async throws -> ComputeAllocationResult {
-        do {
-            return try await cliRunner.allocateSession(request: request)
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
-        }
-    }
-
-    public func adoptExternalSession(
-        accountID: String,
-        endpoint: String
-    ) async throws -> String {
-        try await cliRunner.adoptExternalSession(accountID: accountID, endpoint: endpoint)
-    }
-
-    public func releaseAdoptedExternalBinding(
-        accountID: String,
-        endpoint: String
-    ) async {
-        await cliRunner.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint)
-    }
-
-    public func stopAndVerifySession(
-        accountID: String,
-        endpoint: String,
-        sessionName: String?,
-        saveToDrive: Bool
-    ) async throws -> ComputeStopVerificationResult {
-        try await cliRunner.stopAndVerifySession(
-            accountID: accountID,
-            endpoint: endpoint,
-            sessionName: sessionName,
-            saveToDrive: saveToDrive
-        )
-    }
-
-    // MARK: - Google Drive Consent & Verification
-
-    public func requestDriveMount(
-        accountID: String,
-        sessionName: String
-    ) async throws -> ComputeDriveMountChallenge {
-        try await cliRunner.requestDriveMount(accountID: accountID, sessionName: sessionName)
-    }
-
-    public func confirmDriveMountAndVerify(
-        accountID: String,
-        sessionName: String
-    ) async throws -> ComputeDriveMountResult {
-        try await cliRunner.confirmDriveMountAndVerify(accountID: accountID, sessionName: sessionName)
-    }
-
-    public func cancelPendingDriveMount(accountID: String, sessionName: String) async {
-        await cliRunner.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
-    }
-
-    // MARK: - Remote Workload Bootstrap & Watchdog
+    public func listAccounts() async throws -> [ComputeAccountSummary] { try await slotCoordinator.listAccounts() }
+    public func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary? { try await slotCoordinator.adoptActiveKeyringAccount() }
+    public func beginAccountAuthorization(reauthorizingAccountID: String?) async throws -> ComputeOAuthBeginResult { try await slotCoordinator.beginAccountAuthorization(reauthorizingAccountID: reauthorizingAccountID) }
+    public func completeAccountAuthorization(authorizationCode: String, reauthorizingAccountID: String?) async throws -> ComputeAccountSummary { try await slotCoordinator.completeAccountAuthorization(authorizationCode: authorizationCode, reauthorizingAccountID: reauthorizingAccountID) }
+    public func cancelAccountAuthorization() async { await slotCoordinator.cancelAccountAuthorization() }
+    public func switchActiveAccount(accountID: String) async throws { try await slotCoordinator.switchActiveAccount(accountID: accountID) }
+    public func removeAccount(accountID: String) async throws { try await slotCoordinator.removeAccount(accountID: accountID) }
+    public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot { try await withToolchainInvalidation { try await cliRunner.fetchUsage(accountID: accountID) } }
+    public func listServerSessions(accountID: String) async throws -> [ColabServerSession] { try await withToolchainInvalidation { try await cliRunner.listServerSessions(accountID: accountID) } }
+    public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult { try await withToolchainInvalidation { try await cliRunner.allocateSession(request: request) } }
+    public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await cliRunner.adoptExternalSession(accountID: accountID, endpoint: endpoint) }
+    public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async { await cliRunner.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint) }
+    public func unlockEndpointForReattach(_ endpoint: String) async { await cliRunner.unlockEndpointForReattach(endpoint) }
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult { try await cliRunner.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive) }
+    public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge { try await cliRunner.requestDriveMount(accountID: accountID, sessionName: sessionName) }
+    public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult { try await cliRunner.confirmDriveMountAndVerify(accountID: accountID, sessionName: sessionName) }
+    public func cancelPendingDriveMount(accountID: String, sessionName: String) async { await cliRunner.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
+    public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws { try await cliRunner.extendWatchdogDeadline(accountID: accountID, sessionName: sessionName, additionalSeconds: additionalSeconds) }
+    public func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult { try await cliRunner.sendKernelHeartbeat(accountID: accountID, sessionName: sessionName, endpoint: endpoint) }
+    public func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult { try await cliRunner.syncRemoteArtifacts(request: request) }
+    public func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle { try await withToolchainInvalidation { try await cliRunner.openLocalTunnel(accountID: accountID, sessionName: sessionName, endpoint: endpoint, localPort: localPort, remotePort: remotePort) } }
+    public func closeLocalTunnel(endpoint: String) async { await cliRunner.closeLocalTunnel(endpoint: endpoint) }
+    public func isLocalTunnelAlive(endpoint: String) async -> Bool { await cliRunner.isLocalTunnelAlive(endpoint: endpoint) }
+    public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle { try await withToolchainInvalidation { try await cliRunner.openCloudflareExposure(accountID: accountID, sessionName: sessionName, remotePort: remotePort, exposureMinutes: exposureMinutes) } }
+    public func closeCloudflareExposure(accountID: String, sessionName: String) async { await cliRunner.closeCloudflareExposure(accountID: accountID, sessionName: sessionName) }
+    public func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus { try await cliRunner.ensureEd25519SSHKey(regenerate: regenerate) }
 
     public func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
+        accountID: String, sessionName: String, config: ComputeDraftConfig,
+        maxRunMinutesOverride: Int? = nil, preserveWatchdogDeadline: Bool = false,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            maxRunMinutesOverride: nil,
-            preserveWatchdogDeadline: false,
-            onProgress: onProgress
-        )
-    }
-
-    public func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            maxRunMinutesOverride: maxRunMinutesOverride,
-            preserveWatchdogDeadline: false,
-            onProgress: onProgress
-        )
-    }
-
-    public func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        preserveWatchdogDeadline: Bool,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        do {
+        try await withToolchainInvalidation {
             try await cliRunner.bootstrapWorkload(
-                accountID: accountID,
-                sessionName: sessionName,
-                config: config,
-                maxRunMinutesOverride: maxRunMinutesOverride,
-                preserveWatchdogDeadline: preserveWatchdogDeadline,
-                onProgress: onProgress
+                accountID: accountID, sessionName: sessionName, config: config,
+                maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: preserveWatchdogDeadline, onProgress: onProgress
             )
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
         }
     }
 
-    public func extendWatchdogDeadline(
-        accountID: String,
-        sessionName: String,
-        additionalSeconds: Int
-    ) async throws {
-        try await cliRunner.extendWatchdogDeadline(
-            accountID: accountID,
-            sessionName: sessionName,
-            additionalSeconds: additionalSeconds
-        )
-    }
-
-    public func sendKernelHeartbeat(
-        accountID: String,
-        sessionName: String,
-        endpoint: String
-    ) async throws -> ComputeKernelHeartbeatResult {
-        try await cliRunner.sendKernelHeartbeat(
-            accountID: accountID,
-            sessionName: sessionName,
-            endpoint: endpoint
-        )
-    }
-
-    public func syncRemoteArtifacts(
-        request: ComputeArtifactSyncRequest
-    ) async throws -> ComputeArtifactSyncResult {
-        try await cliRunner.syncRemoteArtifacts(request: request)
-    }
-
-    // MARK: - Local SSH Forwarding & Optional Public Exposure
-
-    public func openLocalTunnel(
-        accountID: String,
-        sessionName: String?,
-        endpoint: String,
-        localPort: Int,
-        remotePort: Int
-    ) async throws -> ComputeTunnelHandle {
-        do {
-            return try await cliRunner.openLocalTunnel(
-                accountID: accountID,
-                sessionName: sessionName,
-                endpoint: endpoint,
-                localPort: localPort,
-                remotePort: remotePort
-            )
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
-        }
-    }
-
-    public func closeLocalTunnel(endpoint: String) async {
-        await cliRunner.closeLocalTunnel(endpoint: endpoint)
-    }
-
-    public func isLocalTunnelAlive(endpoint: String) async -> Bool {
-        await cliRunner.isLocalTunnelAlive(endpoint: endpoint)
-    }
-
-    public func openCloudflareExposure(
-        accountID: String,
-        sessionName: String,
-        remotePort: Int,
-        exposureMinutes: Int
-    ) async throws -> ComputePublicExposureHandle {
-        do {
-            return try await cliRunner.openCloudflareExposure(
-                accountID: accountID,
-                sessionName: sessionName,
-                remotePort: remotePort,
-                exposureMinutes: exposureMinutes
-            )
-        } catch let error as ComputeBackendError {
-            invalidateToolchainCacheIfNeeded(for: error)
-            throw error
-        }
-    }
-
-    public func closeCloudflareExposure(accountID: String, sessionName: String) async {
-        await cliRunner.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
-    }
-
-    // MARK: - App-Private Secrets & Local SSH Keys
+    // MARK: - Secrets & Hugging Face Catalog
 
     public func loadSecretMetadata() async throws -> [ComputeSecretMetadata] {
-        do {
+        try await mapSecretErrors(defaultCode: "secret_load_failed") {
             let payload = try await secretStore.loadAsync()
             triggerStartupHistoryScrubIfNeeded(preloadedPayload: payload)
             return ComputeSecretKind.allCases.map { kind in
-                let key = Self.secretKey(for: kind)
-                let raw = payload.token(for: key)
-                let preview: String? = if let raw, !raw.isEmpty {
-                    ComputeSecretStore.maskSecret(raw)
-                } else {
-                    nil
-                }
-                return ComputeSecretMetadata(
-                    kind: kind,
-                    isPresent: preview != nil,
-                    maskedPreview: preview
-                )
+                let preview = payload.token(for: Self.secretKey(for: kind)).flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
+                return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview)
             }
-        } catch let error as ComputeBackendError {
-            throw error
-        } catch {
-            throw Self.mapSecretStoreError(error, defaultCode: "secret_load_failed")
         }
     }
 
-    public func saveSecret(
-        kind: ComputeSecretKind,
-        value: String
-    ) async throws -> ComputeSecretMetadata {
+    public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
         let key = Self.secretKey(for: kind)
-        do {
+        return try await mapSecretErrors(defaultCode: "secret_save_failed") {
             try await secretStore.setToken(value, for: key)
-            let raw = try await secretStore.tokenAsync(for: key)
-            let preview: String? = if let raw, !raw.isEmpty {
-                ComputeSecretStore.maskSecret(raw)
-            } else {
-                nil
-            }
+            let preview = (try await secretStore.tokenAsync(for: key)).flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
             logInfo("Updated compute secret metadata for \(kind.rawValue)")
-            return ComputeSecretMetadata(
-                kind: kind,
-                isPresent: preview != nil,
-                maskedPreview: preview
-            )
-        } catch let error as ComputeBackendError {
-            throw error
-        } catch {
-            throw Self.mapSecretStoreError(error, defaultCode: "secret_save_failed")
+            return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview)
         }
     }
 
     public func removeSecret(kind: ComputeSecretKind) async throws {
-        let key = Self.secretKey(for: kind)
-        do {
-            try await secretStore.setToken(nil, for: key)
-        } catch let error as ComputeBackendError {
-            throw error
-        } catch {
-            throw Self.mapSecretStoreError(error, defaultCode: "secret_remove_failed")
-        }
+        try await mapSecretErrors(defaultCode: "secret_remove_failed") { try await secretStore.setToken(nil, for: Self.secretKey(for: kind)) }
         logInfo("Removed compute secret for \(kind.rawValue)")
     }
 
-    public func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus {
-        try await cliRunner.ensureEd25519SSHKey(regenerate: regenerate)
-    }
-
-    // MARK: - Hugging Face Metadata, Live GGUF Search & Toolchain Self-Checks
-
     public func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
-        let proxyConfig = proxyConfigProvider()
-        let hfToken = try? await secretStore.tokenAsync(for: .huggingFaceToken)
-        return await hfCatalogClient.fetchModelMetadata(
-            repoID: repoID,
-            proxyConfig: proxyConfig,
-            hfToken: hfToken
-        )
+        await hfCatalogClient.fetchModelMetadata(repoID: repoID, proxyConfig: proxyConfigProvider(), hfToken: try? await secretStore.tokenAsync(for: .huggingFaceToken))
     }
 
     public func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {
-        let proxyConfig = proxyConfigProvider()
-        let hfToken = try? await secretStore.tokenAsync(for: .huggingFaceToken)
         do {
-            let items = try await hfCatalogClient.searchGGUFModels(
-                query: query,
-                proxyConfig: proxyConfig,
-                hfToken: hfToken,
-                limit: limit
-            )
-            return items.map { item in
-                ComputeHFModelSearchItem(
-                    repoID: item.repoID,
-                    downloads: item.downloads,
-                    likes: item.likes,
-                    isGated: item.isGated
-                )
+            return try await hfCatalogClient.searchGGUFModels(query: query, proxyConfig: proxyConfigProvider(), hfToken: try? await secretStore.tokenAsync(for: .huggingFaceToken), limit: limit)
+                .map { ComputeHFModelSearchItem(repoID: $0.repoID, downloads: $0.downloads, likes: $0.likes, isGated: $0.isGated) }
+        } catch is CancellationError { throw ComputeBackendError.cancelled }
+        catch let err as ComputeBackendError { throw err }
+        catch let err as HTTPClientError {
+            switch err {
+            case .invalidProxyConfiguration: throw ComputeBackendError.proxyOffline
+            case .networkFailed(let d): throw d.contains("-999") ? ComputeBackendError.cancelled : .proxyOffline
+            default: throw ComputeBackendError.backendFailure(code: "hf_search_failed")
             }
-        } catch is CancellationError {
-            throw ComputeBackendError.cancelled
-        } catch let error as ComputeBackendError {
-            throw error
-        } catch let error as HTTPClientError {
-            switch error {
-            case .invalidProxyConfiguration:
-                throw ComputeBackendError.proxyOffline
-            case .networkFailed(let detail):
-                if detail.contains("-999") {
-                    throw ComputeBackendError.cancelled
-                }
-                throw ComputeBackendError.proxyOffline
-            default:
-                throw ComputeBackendError.backendFailure(code: "hf_search_failed")
-            }
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "hf_search_failed")
-        }
+        } catch { throw ComputeBackendError.backendFailure(code: "hf_search_failed") }
     }
+
+    // MARK: - Toolchain Self-Checks & Preflight Items
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
         try await inspectToolchain(requiresPySocks: requiresPySocks, forceRefresh: false)
     }
 
-    public func inspectToolchain(
-        requiresPySocks: Bool,
-        forceRefresh: Bool
-    ) async throws -> ComputeToolchainReport {
+    public func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport {
         triggerStartupHistoryScrubIfNeeded()
         let proxyConfig = proxyConfigProvider()
-        let effectiveRequiresPySocks = requiresPySocks
-            || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy)
-        let routingSignature = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(customColabPath ?? "")|\(customCloudflaredPath ?? "")"
-
+        let needPySocks = requiresPySocks || (proxyConfig.usesExternalProxy && !proxyConfig.supportsHTTPProxy)
+        let sig = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(customColabPath ?? "")|\(customCloudflaredPath ?? "")"
         if !forceRefresh, toolchainCacheTTL > .zero {
             let now = ContinuousClock.now
-            let cachedReport: ComputeToolchainReport? = toolchainCacheLock.withLock { state in
-                guard let report = state.report,
-                      let cachedAt = state.cachedAt,
-                      now - cachedAt < toolchainCacheTTL,
-                      state.routingSignature == routingSignature,
-                      (!effectiveRequiresPySocks || state.requiresPySocks || report.hasPySocks),
-                      Self.isHealthyForCacheReuse(report, requiresPySocks: effectiveRequiresPySocks)
-                else {
-                    return nil
-                }
-                return report
-            }
-            if let cachedReport {
-                return cachedReport
-            }
+            if let hit = toolchainCacheLock.withLock({ st -> ComputeToolchainReport? in
+                guard let r = st.report, let at = st.cachedAt, now - at < toolchainCacheTTL, st.routingSignature == sig,
+                      (!needPySocks || st.requiresPySocks || r.hasPySocks), Self.isHealthyForCacheReuse(r, requiresPySocks: needPySocks) else { return nil }
+                return r
+            }) { return hit }
         }
-
         await toolchainResolver.invalidateCache()
-        async let sshStatusProbe = cliRunner.inspectSSHKeyStatus()
+        async let sshProbe = cliRunner.inspectSSHKeyStatus()
         let snapshot = await resolveToolchainSnapshot()
-        async let versionProbe: String? = snapshot.colabExecutableURL != nil
-            ? await cliRunner.probeColabVersion()
-            : nil
-        async let keyringProbe: Bool = {
-            guard snapshot.cliPythonURL != nil else { return false }
-            guard let status = try? await slotCoordinator.inspectKeyringStatus() else { return false }
-            return !status.legacyTokenFilePresent && !status.hasPendingBackup
+        async let verProbe: String? = {
+            if let v = snapshot.colabCLIVersion { return v }
+            return snapshot.colabExecutableURL != nil ? await cliRunner.probeColabVersion() : nil
         }()
-
-        let (sshStatus, version, keyringAvailable) = await (sshStatusProbe, versionProbe, keyringProbe)
-
-        if effectiveRequiresPySocks && !snapshot.pySocksAvailable {
-            logWarning("PySocks unavailable while SOCKS5-only routing is active")
-        }
-
+        async let krProbe: Bool = {
+            guard snapshot.cliPythonURL != nil, let st = try? await slotCoordinator.inspectKeyringStatus() else { return false }
+            return !st.legacyTokenFilePresent && !st.hasPendingBackup
+        }()
+        let (sshStatus, version, keyringOK) = await (sshProbe, verProbe, krProbe)
+        if needPySocks && !snapshot.pySocksAvailable { logWarning("PySocks unavailable while SOCKS5-only routing is active") }
         let report = ComputeToolchainReport(
-            colabExecutablePath: snapshot.colabExecutableURL?.path,
-            cliPythonPath: snapshot.cliPythonURL?.path,
-            colabVersion: version,
-            hasPySocks: snapshot.pySocksAvailable,
-            cloudflaredPath: snapshot.cloudflaredURL?.path,
-            sshKeyStatus: sshStatus,
-            isKeyringAvailable: keyringAvailable
+            colabExecutablePath: snapshot.colabExecutableURL?.path, cliPythonPath: snapshot.cliPythonURL?.path,
+            colabVersion: version, hasPySocks: snapshot.pySocksAvailable,
+            cloudflaredPath: snapshot.cloudflaredURL?.path, sshKeyStatus: sshStatus, isKeyringAvailable: keyringOK
         )
-        toolchainCacheLock.withLock { state in
-            if toolchainCacheTTL > .zero,
-               Self.isHealthyForCacheReuse(report, requiresPySocks: effectiveRequiresPySocks)
-            {
-                state.report = report
-                state.cachedAt = ContinuousClock.now
-                state.requiresPySocks = effectiveRequiresPySocks
-                state.routingSignature = routingSignature
-            } else {
-                state = CachedToolchainReportState()
-            }
+        toolchainCacheLock.withLock { st in
+            st = (toolchainCacheTTL > .zero && Self.isHealthyForCacheReuse(report, requiresPySocks: needPySocks))
+                ? CachedToolchainReportState(report: report, cachedAt: ContinuousClock.now, requiresPySocks: needPySocks, routingSignature: sig)
+                : CachedToolchainReportState()
         }
         return report
     }
 
-    public func invalidateToolchainCache() async {
-        toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
-        await toolchainResolver.invalidateCache()
-    }
-
-    private func invalidateToolchainCacheIfNeeded(for error: ComputeBackendError) {
-        switch error {
-        case .toolchainMissing, .socks5MissingPySocks, .keyringUnavailable:
-            toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
-        default:
-            break
-        }
-    }
-
-    private static func isHealthyForCacheReuse(
-        _ report: ComputeToolchainReport,
-        requiresPySocks: Bool
-    ) -> Bool {
-        guard let colabPath = report.colabExecutablePath,
-              let pyPath = report.cliPythonPath,
-              report.isKeyringAvailable,
-              report.sshKeyStatus == .ed25519Ready || report.sshKeyStatus == .ecdsaReady,
-              !requiresPySocks || report.hasPySocks,
-              FileManager.default.isExecutableFile(atPath: colabPath),
-              FileManager.default.isExecutableFile(atPath: pyPath)
-        else {
-            return false
-        }
-        return true
-    }
-
-    public func runCheckItem(
-        _ item: ComputeCheckItemID,
-        accountID: String?,
-        requiresPySocks: Bool
-    ) async -> ComputeCheckStatus {
-        await runWithBoundedTimeout(timeout: checkTimeout) { [self] in
-            switch item {
-            case .account:
-                return await self.checkAccount(accountID: accountID)
-            case .hfToken:
-                return await self.checkHFToken()
-            case .cfToken:
-                return await self.checkCFToken()
-            case .sshKey:
-                return await self.checkSSHKey()
-            case .proxy:
-                return await self.checkProxy(requiresPySocks: requiresPySocks)
-            case .cliToolchain:
-                return await self.checkCLIToolchain(requiresPySocks: requiresPySocks)
-            case .keyring:
-                return await self.checkKeyring()
-            }
-        }
-    }
-
-    /// Hook invoked by `applicationWillTerminate`: terminates ONLY local SSH tunnels and local
-    /// auxiliary subprocesses (Drive/OAuth helpers). NEVER stops remote billable Colab VMs.
-    public func shutdownLocalSubprocessesOnly() async {
-        logInfo("Shutting down local compute subprocesses only (preserving remote Colab VMs)")
-        await cliRunner.shutdownLocalSubprocessesOnly()
-    }
-
-    // MARK: - Individual Preflight Check Implementations (All 7 Items)
-
-    private func checkAccount(accountID: String?) async -> ComputeCheckStatus {
-        guard let accounts = try? await slotCoordinator.listAccounts() else {
-            return .failed(.unavailable)
-        }
-        let target: ComputeAccountSummary?
-        if let accountID, !accountID.isEmpty {
-            target = accounts.first { $0.id == accountID }
-        } else {
-            target = accounts.first { $0.isActive } ?? accounts.first
-        }
-        guard let target else {
-            return .failed(.missing)
-        }
-        if target.isExpired {
-            return .failed(.expired)
-        }
-
-        do {
-            _ = try await cliRunner.fetchUsage(accountID: target.id)
-            return .passed
-        } catch let error as ComputeBackendError {
-            switch error {
-            case .oauthAuthorizationRequired, .oauthRejected, .oauthTimedOut:
-                return .failed(.expired)
-            case .keyringUnavailable, .activeAccountNotAdopted:
-                return .failed(.locked)
-            case .legacyTokenFileConflict:
-                return .failed(.invalid)
-            case .socks5MissingPySocks:
-                return .failed(.missingPySocks)
-            case .proxyOffline:
-                return .failed(.offline)
-            case .toolchainMissing:
-                return .failed(.unavailable)
-            default:
-                return .failed(.unavailable)
-            }
-        } catch {
-            return .failed(.unavailable)
-        }
-    }
-
-    private func checkHFToken() async -> ComputeCheckStatus {
-        guard let token = try? await secretStore.tokenAsync(for: .huggingFaceToken),
-              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            return .failed(.missing)
-        }
-        return await hfCatalogClient.verifyToken(token, proxyConfig: proxyConfigProvider())
-    }
-
-    private func checkCFToken() async -> ComputeCheckStatus {
-        guard let token = try? await secretStore.tokenAsync(for: .cloudflareTunnelToken),
-              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else {
-            return .optionalUnset
-        }
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
-        let validChars = trimmed.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7E }
-        guard validChars, trimmed.count >= 16 else {
-            return .failed(.invalid)
-        }
-        return .passed
-    }
-
-    private func checkSSHKey() async -> ComputeCheckStatus {
-        switch await cliRunner.inspectSSHKeyStatus() {
-        case .ed25519Ready, .ecdsaReady:
-            return .passed
-        case .rsaOnly:
-            return .failed(.rsaOnlyKey)
-        case .missing:
-            return .failed(.missing)
-        }
-    }
-
-    private func checkProxy(requiresPySocks: Bool) async -> ComputeCheckStatus {
-        let config = proxyConfigProvider()
-        if config.routingMode == .direct {
-            return .passed
-        }
-        let report = await proxyProber(config)
-        guard report.isHealthy else {
-            return .failed(.offline)
-        }
-        if requiresPySocks || !config.supportsHTTPProxy {
-            let snapshot = await resolveToolchainSnapshot()
-            if !snapshot.pySocksAvailable {
-                return .failed(.missingPySocks)
-            }
-        }
-        return .passed
-    }
-
-    private func checkCLIToolchain(requiresPySocks: Bool) async -> ComputeCheckStatus {
-        let snapshot = await resolveToolchainSnapshot()
-        guard snapshot.isColabReady else {
-            return .failed(.unavailable)
-        }
-        let config = proxyConfigProvider()
-        if (requiresPySocks || (config.usesExternalProxy && !config.supportsHTTPProxy)) && !snapshot.pySocksAvailable {
-            return .failed(.missingPySocks)
-        }
-        return .passed
-    }
-
-    private func checkKeyring() async -> ComputeCheckStatus {
-        do {
-            let status = try await slotCoordinator.inspectKeyringStatus()
-            if status.legacyTokenFilePresent {
-                return .failed(.invalid)
-            }
-            if status.hasPendingBackup {
-                return .failed(.locked)
-            }
-            return .passed
-        } catch let error as ComputeBackendError {
-            switch error {
-            case .legacyTokenFileConflict:
-                return .failed(.invalid)
-            case .toolchainMissing:
-                return .failed(.unavailable)
-            default:
-                return .failed(.locked)
-            }
-        } catch {
-            return .failed(.locked)
-        }
-    }
-
-    // MARK: - Helpers
-
-    private func triggerStartupHistoryScrubIfNeeded(preloadedPayload: ComputeSecretsPayload? = nil) {
-        let shouldRun = startupHistoryScrubLock.withLock { state -> Bool in
-            guard !state.hasScrubbedResidualHistoryOnStartup else { return false }
-            state.hasScrubbedResidualHistoryOnStartup = true
-            return true
-        }
-        guard shouldRun else { return }
-
-        if let preloadedPayload, Self.extractNonEmptySecrets(from: preloadedPayload).isEmpty {
-            return
-        }
-
-        let capturedHome = homeDirectoryURL
-        let capturedSecretStore = secretStore
-        let capturedLogCenter = logCenter
-        let capturedLogCategory = logCategory
-        Task.detached(priority: .utility) {
-            let payload: ComputeSecretsPayload? = if let preloadedPayload {
-                preloadedPayload
-            } else {
-                try? await capturedSecretStore.loadAsync()
-            }
-            guard let payload else { return }
-            let secrets = Self.extractNonEmptySecrets(from: payload)
-            guard !secrets.isEmpty else { return }
-            Self.runStartupHistoryScrub(
-                homeDirectory: capturedHome,
-                secrets: secrets,
-                logCenter: capturedLogCenter,
-                logCategory: capturedLogCategory
-            )
-        }
-    }
-
-    private static func runStartupHistoryScrub(
-        homeDirectory: URL,
-        secrets: [String],
-        logCenter: AppLogCenter?,
-        logCategory: AppLogCategory
-    ) {
-        let scrubbedCount = ColabHistoryRedactor.scrubAllHistoryFiles(
-            homeDirectory: homeDirectory,
-            secrets: secrets
-        ) { error in
-            logger.warning("Startup history scrub encountered file error: \(error.localizedDescription, privacy: .public)")
-        }
-        if scrubbedCount > 0 {
-            let message = "Scrubbed \(scrubbedCount) residual secret occurrence(s) from Colab CLI history on startup"
-            logger.info("\(message, privacy: .public)")
-            logCenter?.info(category: logCategory, source: "Compute", message)
-        }
-    }
-
-    private static func extractNonEmptySecrets(from payload: ComputeSecretsPayload) -> [String] {
-        ComputeSecretKey.allCases.compactMap { key in
-            guard let value = payload.token(for: key), !value.isEmpty else { return nil }
-            return value
-        }
-    }
-
-    private func resolveToolchainSnapshot() async -> ColabToolchainSnapshot {
-        await toolchainResolver.resolve(
-            customColabPath: customColabPath,
-            customCloudflaredPath: customCloudflaredPath,
-            environment: baseEnvironmentProvider()
-        )
-    }
-
-    private func runWithBoundedTimeout(
-        timeout: Duration,
-        operation: @escaping @Sendable () async -> ComputeCheckStatus
-    ) async -> ComputeCheckStatus {
+    public func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {
         await withTaskGroup(of: ComputeCheckStatus.self) { group in
-            group.addTask {
-                await operation()
+            group.addTask { [self] in
+                switch item {
+                case .account: return await self.checkAccount(accountID: accountID)
+                case .hfToken: return await self.checkHFToken()
+                case .cfToken: return await self.checkCFToken()
+                case .sshKey: return await self.checkSSHKey()
+                case .proxy: return await self.checkProxy(requiresPySocks: requiresPySocks)
+                case .cliToolchain: return await self.checkCLIToolchain(requiresPySocks: requiresPySocks)
+                case .keyring: return await self.checkKeyring()
+                }
             }
-            group.addTask {
-                try? await Task.sleep(for: timeout)
-                return Task.isCancelled ? .unchecked : .failed(.timeout)
-            }
+            group.addTask { [checkTimeout] in try? await Task.sleep(for: checkTimeout); return Task.isCancelled ? .unchecked : .failed(.timeout) }
             let first = await group.next() ?? .failed(.timeout)
             group.cancelAll()
             return first
         }
     }
 
-    private static func mapSecretStoreError(_ error: any Error, defaultCode: String) -> ComputeBackendError {
-        if let secretError = error as? ComputeSecretStoreError {
-            switch secretError {
-            case .invalidSecretControlCharacters:
-                return .backendFailure(code: "secret_invalid_characters")
-            case .invalidSessionName:
-                return .backendFailure(code: "invalid_session_name")
-            case .corruptSecretsFile:
-                return .backendFailure(code: "secret_store_corrupt")
-            case .persistenceFailed:
-                return .backendFailure(code: defaultCode)
+    public func shutdownLocalSubprocessesOnly() async {
+        logInfo("Shutting down local compute subprocesses only (preserving remote Colab VMs)")
+        await cliRunner.shutdownLocalSubprocessesOnly()
+    }
+
+    // MARK: - Preflight Check Implementations
+
+    private func checkAccount(accountID: String?) async -> ComputeCheckStatus {
+        guard let accounts = try? await slotCoordinator.listAccounts() else { return .failed(.unavailable) }
+        let target = (accountID?.isEmpty == false) ? accounts.first { $0.id == accountID } : (accounts.first { $0.isActive } ?? accounts.first)
+        guard let target else { return .failed(.missing) }
+        if target.isExpired { return .failed(.expired) }
+        do { _ = try await cliRunner.fetchUsage(accountID: target.id); return .passed }
+        catch let err as ComputeBackendError {
+            switch err {
+            case .oauthAuthorizationRequired, .oauthRejected, .oauthTimedOut: return .failed(.expired)
+            case .keyringUnavailable, .activeAccountNotAdopted: return .failed(.locked)
+            case .legacyTokenFileConflict: return .failed(.invalid)
+            case .socks5MissingPySocks: return .failed(.missingPySocks)
+            case .proxyOffline: return .failed(.offline)
+            default: return .failed(.unavailable)
+            }
+        } catch { return .failed(.unavailable) }
+    }
+
+    private func checkHFToken() async -> ComputeCheckStatus {
+        guard let token = try? await secretStore.tokenAsync(for: .huggingFaceToken),
+              !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failed(.missing) }
+        return await hfCatalogClient.verifyToken(token, proxyConfig: proxyConfigProvider())
+    }
+
+    private func checkCFToken() async -> ComputeCheckStatus {
+        guard let raw = try? await secretStore.tokenAsync(for: .cloudflareTunnelToken) else { return .optionalUnset }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return .optionalUnset }
+        return (trimmed.count >= 16 && trimmed.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7E }) ? .passed : .failed(.invalid)
+    }
+
+    private func checkSSHKey() async -> ComputeCheckStatus {
+        switch await cliRunner.inspectSSHKeyStatus() {
+        case .ed25519Ready, .ecdsaReady: return .passed
+        case .rsaOnly: return .failed(.rsaOnlyKey)
+        case .missing: return .failed(.missing)
+        }
+    }
+
+    private func checkProxy(requiresPySocks: Bool) async -> ComputeCheckStatus {
+        let config = proxyConfigProvider()
+        if config.routingMode == .direct { return .passed }
+        guard (await proxyProber(config)).isHealthy else { return .failed(.offline) }
+        if requiresPySocks || !config.supportsHTTPProxy, !(await resolveToolchainSnapshot()).pySocksAvailable { return .failed(.missingPySocks) }
+        return .passed
+    }
+
+    private func checkCLIToolchain(requiresPySocks: Bool) async -> ComputeCheckStatus {
+        let snapshot = await resolveToolchainSnapshot()
+        guard snapshot.isColabReady else { return .failed(.unavailable) }
+        let config = proxyConfigProvider()
+        return (requiresPySocks || (config.usesExternalProxy && !config.supportsHTTPProxy)) && !snapshot.pySocksAvailable ? .failed(.missingPySocks) : .passed
+    }
+
+    private func checkKeyring() async -> ComputeCheckStatus {
+        do {
+            let status = try await slotCoordinator.inspectKeyringStatus()
+            return status.legacyTokenFilePresent ? .failed(.invalid) : (status.hasPendingBackup ? .failed(.locked) : .passed)
+        } catch let err as ComputeBackendError {
+            switch err {
+            case .legacyTokenFileConflict: return .failed(.invalid)
+            case .toolchainMissing: return .failed(.unavailable)
+            default: return .failed(.locked)
+            }
+        } catch { return .failed(.locked) }
+    }
+
+    // MARK: - Internal Helpers
+
+    private func withToolchainInvalidation<T>(_ body: () async throws -> T) async throws -> T {
+        do { return try await body() }
+        catch let err as ComputeBackendError {
+            switch err {
+            case .toolchainMissing, .socks5MissingPySocks, .keyringUnavailable: toolchainCacheLock.withLock { $0 = CachedToolchainReportState() }
+            default: break
+            }
+            throw err
+        }
+    }
+
+    private static func isHealthyForCacheReuse(_ r: ComputeToolchainReport, requiresPySocks: Bool) -> Bool {
+        guard let c = r.colabExecutablePath, let p = r.cliPythonPath, r.isKeyringAvailable,
+              r.sshKeyStatus == .ed25519Ready || r.sshKeyStatus == .ecdsaReady, !requiresPySocks || r.hasPySocks,
+              FileManager.default.isExecutableFile(atPath: c), FileManager.default.isExecutableFile(atPath: p) else { return false }
+        return true
+    }
+
+    private func triggerStartupHistoryScrubIfNeeded(preloadedPayload: ComputeSecretsPayload? = nil) {
+        let shouldRun = startupHistoryScrubLock.withLock { done -> Bool in guard !done else { return false }; done = true; return true }
+        guard shouldRun else { return }
+        if let preloadedPayload, Self.extractNonEmptySecrets(from: preloadedPayload).isEmpty { return }
+        let home = homeDirectoryURL, store = secretStore, lc = logCenter, cat = logCategory
+        Task.detached(priority: .utility) {
+            let loaded: ComputeSecretsPayload? = if let preloadedPayload { preloadedPayload } else { try? await store.loadAsync() }
+            guard let payload = loaded else { return }
+            let secrets = Self.extractNonEmptySecrets(from: payload)
+            guard !secrets.isEmpty else { return }
+            let count = ColabHistoryRedactor.scrubAllHistoryFiles(homeDirectory: home, secrets: secrets) {
+                Self.logger.warning("Startup history scrub encountered file error: \($0.localizedDescription, privacy: .public)")
+            }
+            if count > 0 {
+                let msg = "Scrubbed \(count) residual secret occurrence(s) from Colab CLI history on startup"
+                Self.logger.info("\(msg, privacy: .public)"); lc?.info(category: cat, source: "Compute", msg)
             }
         }
-        return .backendFailure(code: defaultCode)
+    }
+
+    private static func extractNonEmptySecrets(from payload: ComputeSecretsPayload) -> [String] {
+        ComputeSecretKey.allCases.compactMap { payload.token(for: $0).flatMap { $0.isEmpty ? nil : $0 } }
+    }
+
+    private func resolveToolchainSnapshot() async -> ColabToolchainSnapshot {
+        await toolchainResolver.resolve(customColabPath: customColabPath, customCloudflaredPath: customCloudflaredPath, environment: baseEnvironmentProvider())
+    }
+
+    private func mapSecretErrors<T>(defaultCode: String, _ body: () async throws -> T) async throws -> T {
+        do { return try await body() }
+        catch let err as ComputeBackendError { throw err }
+        catch let err as ComputeSecretStoreError {
+            switch err {
+            case .invalidSecretControlCharacters: throw ComputeBackendError.backendFailure(code: "secret_invalid_characters")
+            case .invalidSessionName: throw ComputeBackendError.backendFailure(code: "invalid_session_name")
+            case .corruptSecretsFile: throw ComputeBackendError.backendFailure(code: "secret_store_corrupt")
+            case .persistenceFailed: throw ComputeBackendError.backendFailure(code: defaultCode)
+            }
+        } catch { throw ComputeBackendError.backendFailure(code: defaultCode) }
     }
 
     private static func secretKey(for kind: ComputeSecretKind) -> ComputeSecretKey {
-        switch kind {
-        case .huggingFace:
-            return .huggingFaceToken
-        case .cloudflareTunnel:
-            return .cloudflareTunnelToken
-        }
+        kind == .huggingFace ? .huggingFaceToken : .cloudflareTunnelToken
     }
 
-    private func logInfo(_ message: String) {
-        Self.logger.info("\(message, privacy: .public)")
-        logCenter?.info(category: logCategory, source: "Compute", message)
-    }
-
-    private func logWarning(_ message: String) {
-        Self.logger.warning("\(message, privacy: .public)")
-        logCenter?.warning(category: logCategory, source: "Compute", message)
-    }
+    private func logInfo(_ m: String) { Self.logger.info("\(m, privacy: .public)"); logCenter?.info(category: logCategory, source: "Compute", m) }
+    private func logWarning(_ m: String) { Self.logger.warning("\(m, privacy: .public)"); logCenter?.warning(category: logCategory, source: "Compute", m) }
 }

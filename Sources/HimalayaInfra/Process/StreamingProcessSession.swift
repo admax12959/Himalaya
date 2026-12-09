@@ -177,6 +177,8 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
     public let serverAliveCountMax: Int
     public let connectTimeoutSeconds: Int
     public let sshExecutableURL: URL
+    public let controlMaster: String?
+    public let controlPath: String?
 
     public init(
         localPort: Int,
@@ -188,7 +190,9 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
         serverAliveIntervalSeconds: Int = 15,
         serverAliveCountMax: Int = 3,
         connectTimeoutSeconds: Int = 10,
-        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh")
+        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
+        controlMaster: String? = nil,
+        controlPath: String? = nil
     ) {
         self.localPort = localPort
         self.remotePort = remotePort
@@ -200,6 +204,8 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
         self.serverAliveCountMax = serverAliveCountMax
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.sshExecutableURL = sshExecutableURL
+        self.controlMaster = controlMaster
+        self.controlPath = controlPath
     }
 }
 
@@ -214,6 +220,9 @@ public struct OpenSSHExecSpec: Sendable, Equatable {
     public let serverAliveCountMax: Int
     public let connectTimeoutSeconds: Int
     public let sshExecutableURL: URL
+    public let controlMaster: String?
+    public let controlPath: String?
+    public let compression: Bool
 
     public init(
         proxyCommand: String,
@@ -224,7 +233,10 @@ public struct OpenSSHExecSpec: Sendable, Equatable {
         serverAliveIntervalSeconds: Int = 15,
         serverAliveCountMax: Int = 3,
         connectTimeoutSeconds: Int = 10,
-        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh")
+        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
+        controlMaster: String? = nil,
+        controlPath: String? = nil,
+        compression: Bool = false
     ) {
         self.proxyCommand = proxyCommand
         self.remoteCommand = remoteCommand
@@ -235,6 +247,9 @@ public struct OpenSSHExecSpec: Sendable, Equatable {
         self.serverAliveCountMax = serverAliveCountMax
         self.connectTimeoutSeconds = connectTimeoutSeconds
         self.sshExecutableURL = sshExecutableURL
+        self.controlMaster = controlMaster
+        self.controlPath = controlPath
+        self.compression = compression
     }
 }
 
@@ -306,6 +321,12 @@ public enum OpenSSHTunnelCommandBuilder {
             args.append(contentsOf: ["-i", identityPath, "-o", "IdentitiesOnly=yes"])
         }
 
+        try appendControlMultiplexArguments(
+            to: &args,
+            controlMaster: spec.controlMaster,
+            controlPath: spec.controlPath
+        )
+
         args.append("\(user)@\(host)")
         return args
     }
@@ -353,6 +374,15 @@ public enum OpenSSHTunnelCommandBuilder {
             args.append(contentsOf: ["-i", identityPath, "-o", "IdentitiesOnly=yes"])
         }
 
+        if spec.compression {
+            args.append("-C")
+        }
+        try appendControlMultiplexArguments(
+            to: &args,
+            controlMaster: spec.controlMaster,
+            controlPath: spec.controlPath
+        )
+
         args.append("\(user)@\(host)")
         args.append(remoteCommand)
         return args
@@ -373,6 +403,30 @@ public enum OpenSSHTunnelCommandBuilder {
             gracePeriodMs: gracePeriodMs,
             abortOnNonInteractiveOAuthPrompt: true
         )
+    }
+
+    private static let allowedControlMasterModes: Set<String> = ["auto", "yes", "no", "autoask", "ask"]
+
+    private static func appendControlMultiplexArguments(
+        to args: inout [String],
+        controlMaster: String?,
+        controlPath: String?
+    ) throws {
+        if let rawMaster = controlMaster?.trimmingCharacters(in: .whitespacesAndNewlines), !rawMaster.isEmpty {
+            try validateNoControlScalars(rawMaster, label: "controlMaster")
+            guard allowedControlMasterModes.contains(rawMaster) else {
+                throw StreamingProcessError.invalidTunnelParameter("Unsupported ControlMaster value")
+            }
+            args.append(contentsOf: ["-o", "ControlMaster=\(rawMaster)"])
+        }
+        if let rawPath = controlPath?.trimmingCharacters(in: .whitespacesAndNewlines), !rawPath.isEmpty {
+            try validateNoControlScalars(rawPath, label: "controlPath")
+            guard rawPath.utf8.count < 95 else {
+                throw StreamingProcessError.invalidTunnelParameter("ControlPath exceeds POSIX sun_path safe limit")
+            }
+            let escapedPath = rawPath.replacingOccurrences(of: "%", with: "%%")
+            args.append(contentsOf: ["-o", "ControlPath=\(escapedPath)"])
+        }
     }
 
     private static func validateNoControlScalars(_ value: String, label: String) throws {

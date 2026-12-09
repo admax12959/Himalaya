@@ -12,18 +12,9 @@ public struct ActiveColabTunnelRecord: Sendable, Equatable {
     public let pid: Int32
     public let identitySnapshot: ProcessIdentitySnapshot?
 
-    public init(
-        endpoint: String,
-        localPort: Int,
-        remotePort: Int,
-        pid: Int32,
-        identitySnapshot: ProcessIdentitySnapshot?
-    ) {
-        self.endpoint = endpoint
-        self.localPort = localPort
-        self.remotePort = remotePort
-        self.pid = pid
-        self.identitySnapshot = identitySnapshot
+    public init(endpoint: String, localPort: Int, remotePort: Int, pid: Int32, identitySnapshot: ProcessIdentitySnapshot?) {
+        self.endpoint = endpoint; self.localPort = localPort; self.remotePort = remotePort
+        self.pid = pid; self.identitySnapshot = identitySnapshot
     }
 }
 
@@ -34,67 +25,22 @@ public protocol ColabCLIRunning: Sendable {
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
     func adoptExternalSession(accountID: String, endpoint: String) async throws -> String
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
-    func stopAndVerifySession(
-        accountID: String,
-        endpoint: String,
-        sessionName: String?,
-        saveToDrive: Bool
-    ) async throws -> ComputeStopVerificationResult
+    func unlockEndpointForReattach(_ endpoint: String) async
+    func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
     func cancelPendingDriveMount(accountID: String, sessionName: String) async
-    func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws
-    func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws
-    func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        preserveWatchdogDeadline: Bool,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws
-    func extendWatchdogDeadline(
-        accountID: String,
-        sessionName: String,
-        additionalSeconds: Int
-    ) async throws
-    func sendKernelHeartbeat(
-        accountID: String,
-        sessionName: String,
-        endpoint: String
-    ) async throws -> ComputeKernelHeartbeatResult
-    func syncRemoteArtifacts(
-        request: ComputeArtifactSyncRequest
-    ) async throws -> ComputeArtifactSyncResult
-    func openLocalTunnel(
-        accountID: String,
-        sessionName: String?,
-        endpoint: String,
-        localPort: Int,
-        remotePort: Int
-    ) async throws -> ComputeTunnelHandle
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws
+    func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws
+    func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult
+    func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
+    func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
     func closeLocalTunnel(endpoint: String) async
     func isLocalTunnelAlive(endpoint: String) async -> Bool
     func lockTunnelForShutdown(endpoint: String) async
     func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord?
     func isTunnelLockedForShutdown(endpoint: String) async -> Bool
-    func openCloudflareExposure(
-        accountID: String,
-        sessionName: String,
-        remotePort: Int,
-        exposureMinutes: Int
-    ) async throws -> ComputePublicExposureHandle
+    func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle
     func closeCloudflareExposure(accountID: String, sessionName: String) async
     func inspectSSHKeyStatus() async -> ComputeSSHKeyStatus
     func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus
@@ -102,974 +48,347 @@ public protocol ColabCLIRunning: Sendable {
     func shutdownLocalSubprocessesOnly() async
 }
 
-/// Thread-safe event collector for a running `drive_mount.py` `StreamingProcessSession`.
+public extension ColabCLIRunning {
+    func unlockEndpointForReattach(_ endpoint: String) async {}
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+        try await bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: false, onProgress: onProgress)
+    }
+}
+
+// MARK: - Event Collectors (Backed by OneShotTimedEventWaiter)
+
 private final class DriveMountEventCollector: @unchecked Sendable {
-    enum DriveChallengeOutcome: Sendable {
-        case authURL(URL)
-        case completedImmediately(ComputeDriveMountResult?)
+    enum DriveChallengeOutcome: Sendable { case authURL(URL), completedImmediately(ComputeDriveMountResult?) }
+    struct Snapshot: Sendable {
+        var authURL: URL?; var completed = false; var driveCheck: ComputeDriveMountResult?
+        var cancelled = false; var errorCode: String?; var errorType: String?; var httpStatus: Int?
     }
 
-    private struct State {
-        var authURL: URL?
-        var completed = false
-        var driveCheck: ComputeDriveMountResult?
-        var cancelled = false
-        var waitCancelledByTask = false
-        var errorCode: String?
-        var errorType: String?
-        var httpStatus: Int?
-        var exitResult: StreamingProcessExitResult?
-        var challengeWaiter: CheckedContinuation<DriveChallengeOutcome, any Error>?
-    }
-
-    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let state = OSAllocatedUnfairLock(initialState: Snapshot())
+    private let challengeWaiter = OneShotTimedEventWaiter<DriveChallengeOutcome>()
 
     static func mapDriveError(code: String?, type: String?, httpStatus: Int?) -> ComputeBackendError {
-        if code == "slot_not_found" || code == "keyring_unavailable" {
-            return .keyringUnavailable
+        if code == "slot_not_found" || code == "keyring_unavailable" { return .keyringUnavailable }
+        if httpStatus == 401 || httpStatus == 403 { return .oauthAuthorizationRequired }
+        if httpStatus == 404 { return .sessionLost404 }
+        if let lo = type?.lowercased() {
+            if lo.contains("cancelled") { return .cancelled }
+            if ["timeout", "proxy", "connection", "ssl", "socks"].contains(where: { lo.contains($0) }) { return .proxyOffline }
         }
-        if httpStatus == 401 || httpStatus == 403 {
-            return .oauthAuthorizationRequired
-        }
-        if httpStatus == 404 {
-            return .sessionLost404
-        }
-        if let type {
-            let lowerType = type.lowercased()
-            if lowerType.contains("cancelled") {
-                return .cancelled
-            }
-            if lowerType.contains("timeout") || lowerType.contains("proxy") || lowerType.contains("connection") || lowerType.contains("ssl") || lowerType.contains("socks") {
-                return .proxyOffline
-            }
-        }
-        if let httpStatus, (500...599).contains(httpStatus) || httpStatus == 429 {
-            return .proxyOffline
-        }
+        if let st = httpStatus, (500...599).contains(st) || st == 429 { return .proxyOffline }
         return .driveMountUnverified
     }
 
     func handleStdoutLine(_ line: String) {
-        let prefix = "HIMALAYA_DRIVE_EVENT:"
-        guard let range = line.range(of: prefix) else { return }
-        let jsonText = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = jsonText.data(using: .utf8),
+        guard let r = line.range(of: "HIMALAYA_DRIVE_EVENT:"),
+              let data = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let event = obj["event"] as? String
-        else {
-            return
+              let event = obj["event"] as? String else { return }
+        let check: ComputeDriveMountResult? = (obj["drive_check"] as? [String: Any]).flatMap { c in
+            guard let m = c["mounted"] as? Bool else { return nil }
+            return ComputeDriveMountResult(isMounted: m, mountPoint: c["mount_point"] as? String, verifiedViaProcMounts: (c["fuse_present"] as? Bool) ?? false, hasMyDriveDirectory: (c["my_drive_present"] as? Bool) ?? false)
         }
-        let rawURL = obj["url"] as? String
-        let parsedErrorCode = obj["error_code"] as? String
-        let parsedErrorType = obj["error_type"] as? String
-        let parsedHTTPStatus = obj["http_status"] as? Int
-        let parsedDriveCheck: ComputeDriveMountResult? = {
-            guard let checkObj = obj["drive_check"] as? [String: Any],
-                  let mounted = checkObj["mounted"] as? Bool
-            else {
-                return nil
+        switch event {
+        case "auth_url":
+            if let raw = obj["url"] as? String, let u = URL(string: raw), u.scheme?.lowercased() == "https", let h = u.host, !h.isEmpty {
+                state.withLock { $0.authURL = u }; challengeWaiter.succeed(.authURL(u))
             }
-            return ComputeDriveMountResult(
-                isMounted: mounted,
-                mountPoint: checkObj["mount_point"] as? String,
-                verifiedViaProcMounts: (checkObj["fuse_present"] as? Bool) ?? false,
-                hasMyDriveDirectory: (checkObj["my_drive_present"] as? Bool) ?? false
-            )
-        }()
-
-        enum Action {
-            case none
-            case resumeSuccess(CheckedContinuation<DriveChallengeOutcome, any Error>, DriveChallengeOutcome)
-            case resumeFailure(CheckedContinuation<DriveChallengeOutcome, any Error>, ComputeBackendError)
-        }
-
-        let action: Action = state.withLock { st in
-            switch event {
-            case "auth_url":
-                if let rawURL,
-                   let url = URL(string: rawURL),
-                   url.scheme?.lowercased() == "https",
-                   let host = url.host,
-                   !host.isEmpty
-                {
-                    st.authURL = url
-                    if let waiter = st.challengeWaiter {
-                        st.challengeWaiter = nil
-                        return .resumeSuccess(waiter, .authURL(url))
-                    }
-                }
-            case "completed":
-                st.completed = true
-                if let parsedDriveCheck {
-                    st.driveCheck = parsedDriveCheck
-                }
-                if let waiter = st.challengeWaiter {
-                    st.challengeWaiter = nil
-                    return .resumeSuccess(waiter, .completedImmediately(st.driveCheck))
-                }
-            case "cancelled":
-                st.cancelled = true
-                if let waiter = st.challengeWaiter {
-                    st.challengeWaiter = nil
-                    return .resumeFailure(waiter, .cancelled)
-                }
-            case "error":
-                st.errorCode = parsedErrorCode ?? parsedErrorType ?? "drive_mount_error"
-                st.errorType = parsedErrorType
-                st.httpStatus = parsedHTTPStatus
-                if let waiter = st.challengeWaiter {
-                    st.challengeWaiter = nil
-                    return .resumeFailure(
-                        waiter,
-                        Self.mapDriveError(code: parsedErrorCode, type: parsedErrorType, httpStatus: parsedHTTPStatus)
-                    )
-                }
-            default:
-                break
-            }
-            return .none
-        }
-
-        switch action {
-        case .none:
-            break
-        case .resumeSuccess(let waiter, let outcome):
-            waiter.resume(returning: outcome)
-        case .resumeFailure(let waiter, let error):
-            waiter.resume(throwing: error)
+        case "completed":
+            challengeWaiter.succeed(.completedImmediately(state.withLock { st in st.completed = true; if let check { st.driveCheck = check }; return st.driveCheck }))
+        case "cancelled":
+            state.withLock { $0.cancelled = true }; challengeWaiter.fail(ComputeBackendError.cancelled)
+        case "error":
+            let code = obj["error_code"] as? String, type = obj["error_type"] as? String, status = obj["http_status"] as? Int
+            state.withLock { $0.errorCode = code ?? type ?? "drive_mount_error"; $0.errorType = type; $0.httpStatus = status }
+            challengeWaiter.fail(Self.mapDriveError(code: code, type: type, httpStatus: status))
+        default: break
         }
     }
 
     func markExited(_ result: StreamingProcessExitResult) {
-        let waiterToFail: (CheckedContinuation<DriveChallengeOutcome, any Error>, ComputeBackendError)? = state.withLock { st in
-            st.exitResult = result
-            guard let waiter = st.challengeWaiter else { return nil }
-            st.challengeWaiter = nil
-            if result.oauthPromptDetected {
-                return (waiter, .oauthAuthorizationRequired)
-            }
-            if st.cancelled || result.cancelled {
-                return (waiter, .cancelled)
-            }
-            if st.errorCode != nil || st.httpStatus != nil || st.errorType != nil {
-                return (waiter, Self.mapDriveError(code: st.errorCode, type: st.errorType, httpStatus: st.httpStatus))
-            }
-            return (waiter, .driveMountUnverified)
-        }
-        if let (waiter, error) = waiterToFail {
-            waiter.resume(throwing: error)
-        }
+        challengeWaiter.fail(state.withLock { st -> ComputeBackendError in
+            if result.oauthPromptDetected { return .oauthAuthorizationRequired }
+            if st.cancelled || result.cancelled { return .cancelled }
+            if st.errorCode != nil || st.httpStatus != nil || st.errorType != nil { return Self.mapDriveError(code: st.errorCode, type: st.errorType, httpStatus: st.httpStatus) }
+            return .driveMountUnverified
+        })
     }
 
     func waitForChallenge(timeout: Duration) async throws -> DriveChallengeOutcome {
-        if Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        return try await withThrowingTaskGroup(of: DriveChallengeOutcome.self) { group in
-            group.addTask { [self] in
-                try await withTaskCancellationHandler {
-                    try await withCheckedThrowingContinuation { continuation in
-                        if Task.isCancelled {
-                            continuation.resume(throwing: ComputeBackendError.cancelled)
-                            return
-                        }
-                        enum Immediate {
-                            case none
-                            case succeed(DriveChallengeOutcome)
-                            case fail(ComputeBackendError)
-                        }
-                        let immediate: Immediate = self.state.withLock { st in
-                            if st.waitCancelledByTask {
-                                return .fail(.cancelled)
-                            }
-                            if let url = st.authURL {
-                                return .succeed(.authURL(url))
-                            }
-                            if st.completed {
-                                return .succeed(.completedImmediately(st.driveCheck))
-                            }
-                            if st.cancelled {
-                                return .fail(.cancelled)
-                            }
-                            if st.errorCode != nil || st.httpStatus != nil || st.errorType != nil {
-                                return .fail(
-                                    Self.mapDriveError(code: st.errorCode, type: st.errorType, httpStatus: st.httpStatus)
-                                )
-                            }
-                            if let exitResult = st.exitResult {
-                                if exitResult.oauthPromptDetected {
-                                    return .fail(.oauthAuthorizationRequired)
-                                }
-                                if exitResult.cancelled {
-                                    return .fail(.cancelled)
-                                }
-                                return .fail(.driveMountUnverified)
-                            }
-                            st.challengeWaiter = continuation
-                            return .none
-                        }
-                        switch immediate {
-                        case .none:
-                            break
-                        case .succeed(let outcome):
-                            continuation.resume(returning: outcome)
-                        case .fail(let error):
-                            continuation.resume(throwing: error)
-                        }
-                    }
-                } onCancel: {
-                    self.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
-                }
-            }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw ComputeBackendError.driveMountUnverified
-            }
-            do {
-                guard let first = try await group.next() else {
-                    throw ComputeBackendError.driveMountUnverified
-                }
-                group.cancelAll()
-                self.cancelPendingWaiter(with: .driveMountUnverified)
-                return first
-            } catch {
-                group.cancelAll()
-                let isOuterCancelled = Task.isCancelled
-                self.cancelPendingWaiter(with: isOuterCancelled ? .cancelled : .driveMountUnverified)
-                throw isOuterCancelled ? ComputeBackendError.cancelled : error
-            }
-        }
+        try await challengeWaiter.wait(timeout: timeout, timeoutError: { ComputeBackendError.driveMountUnverified }, cancelError: { ComputeBackendError.cancelled })
     }
 
     func cancelPendingWaiter(with error: ComputeBackendError, markTaskCancelled: Bool = false) {
-        let waiter: CheckedContinuation<DriveChallengeOutcome, any Error>? = state.withLock { st in
-            if markTaskCancelled {
-                st.waitCancelledByTask = true
-            }
-            let w = st.challengeWaiter
-            st.challengeWaiter = nil
-            return w
-        }
-        waiter?.resume(throwing: error)
+        if markTaskCancelled { challengeWaiter.fail(error) } else { challengeWaiter.cancelPending(with: error) }
     }
 
-    func snapshot() -> (
-        completed: Bool,
-        cancelled: Bool,
-        errorCode: String?,
-        errorType: String?,
-        httpStatus: Int?,
-        driveCheck: ComputeDriveMountResult?
-    ) {
-        state.withLock { ($0.completed, $0.cancelled, $0.errorCode, $0.errorType, $0.httpStatus, $0.driveCheck) }
-    }
+    func snapshot() -> Snapshot { state.withLock { $0 } }
 }
 
-/// Thread-safe lifecycle & stderr collector for an active OpenSSH tunnel session.
-/// Allows non-destructive early-exit observation without cancelling `StreamingProcessSession.waitUntilExited()`.
 private final class TunnelLifecycleCollector: @unchecked Sendable {
-    private struct State {
-        var stderrLines: [String] = []
-        var exitResult: StreamingProcessExitResult?
-        var earlyExitWaiter: CheckedContinuation<StreamingProcessExitResult?, Never>?
-        var intentionalClose = false
-    }
-
+    private struct State { var stderrLines: [String] = []; var intentionalClose = false }
     private let state = OSAllocatedUnfairLock(initialState: State())
+    private let exitWaiter = OneShotTimedEventWaiter<StreamingProcessExitResult>()
 
-    func markIntentionalClose() {
-        state.withLock { $0.intentionalClose = true }
-    }
-
-    func isIntentionalClose() -> Bool {
-        state.withLock { $0.intentionalClose }
-    }
-
-    func appendStderr(_ line: String) {
-        state.withLock { st in
-            st.stderrLines.append(line)
-            if st.stderrLines.count > 128 {
-                st.stderrLines.removeFirst(st.stderrLines.count - 128)
-            }
-        }
-    }
-
-    func markExited(_ result: StreamingProcessExitResult) {
-        let waiter: CheckedContinuation<StreamingProcessExitResult?, Never>? = state.withLock { st in
-            st.exitResult = result
-            let existing = st.earlyExitWaiter
-            st.earlyExitWaiter = nil
-            return existing
-        }
-        waiter?.resume(returning: result)
-    }
-
-    func cancelEarlyExitWaiter() {
-        let waiter: CheckedContinuation<StreamingProcessExitResult?, Never>? = state.withLock { st in
-            let existing = st.earlyExitWaiter
-            st.earlyExitWaiter = nil
-            return existing
-        }
-        waiter?.resume(returning: nil)
-    }
-
-    /// Observes whether the tunnel exits within `gracePeriod` WITHOUT terminating the tunnel when the timer elapses.
+    func appendStderr(_ line: String) { state.withLock { $0.stderrLines.append(line) } }
+    func markIntentionalClose() { state.withLock { $0.intentionalClose = true } }
+    func isIntentionalClose() -> Bool { state.withLock { $0.intentionalClose } }
+    func markExited(_ result: StreamingProcessExitResult) { exitWaiter.succeed(result) }
+    func joinedStderr() -> String { state.withLock { $0.stderrLines.joined(separator: "\n") } }
     func waitForEarlyExit(gracePeriod: Duration) async -> StreamingProcessExitResult? {
-        await withTaskGroup(of: StreamingProcessExitResult?.self) { group in
-            group.addTask { [self] in
-                await withTaskCancellationHandler {
-                    await withCheckedContinuation { continuation in
-                        let existing: StreamingProcessExitResult? = self.state.withLock { st in
-                            if let res = st.exitResult {
-                                return res
-                            }
-                            st.earlyExitWaiter = continuation
-                            return nil
-                        }
-                        if let existing {
-                            continuation.resume(returning: existing)
-                        }
-                    }
-                } onCancel: {
-                    self.cancelEarlyExitWaiter()
-                }
-            }
-            group.addTask {
-                try? await Task.sleep(for: gracePeriod)
-                return nil
-            }
-            let first = await group.next() ?? nil
-            group.cancelAll()
-            self.cancelEarlyExitWaiter()
-            return first
-        }
-    }
-
-    func joinedStderr() -> String {
-        state.withLock { $0.stderrLines.joined(separator: "\n") }
+        try? await exitWaiter.wait(timeout: gracePeriod, timeoutError: { CancellationError() }, cancelError: { CancellationError() })
     }
 }
 
-public extension ColabCLIRunning {
-    func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride _: Int?,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            onProgress: onProgress
-        )
-    }
+// MARK: - Persistent Warm Control-Plane Worker
 
-    func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        preserveWatchdogDeadline _: Bool,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            maxRunMinutesOverride: maxRunMinutesOverride,
-            onProgress: onProgress
-        )
-    }
-}
-
-private struct AssignWorkerKey: Equatable, Hashable, Sendable {
-    let accountID: String
-    let proxyConfigFingerprint: String
-    let colabExecutablePath: String
-    let cliPythonPath: String
-}
-
-private struct AssignWorkerSessionPayload: Sendable {
-    let sessionName: String
-    let endpoint: String
-    let accelerator: String
-    let variant: String
-    let machineShape: String
-    let runtimeProxyURL: String
-    let runtimeProxyToken: String
-    let tokenExpiresAtISO: String?
-}
+private struct AssignWorkerKey: Equatable, Hashable, Sendable { let accountID: String; let proxyConfigFingerprint: String; let colabExecutablePath: String; let cliPythonPath: String }
+private struct AssignWorkerSessionPayload: Sendable { let sessionName: String; let endpoint: String; let accelerator: String; let variant: String; let machineShape: String; let runtimeProxyURL: String; let runtimeProxyToken: String; let tokenExpiresAtISO: String? }
+private struct AssignWorkerListedSession: Sendable { let name: String?; let endpoint: String; let accelerator: String; let machineShape: String }
 
 private struct AssignWorkerResponse: Sendable {
-    let id: String?
-    let event: String?
-    let ok: Bool
-    let cmd: String?
-    let errorCode: String?
-    let errorType: String?
-    let statusCode: Int?
-    let retryAfterSeconds: Int?
-    let bodyCodes: [String]
-    let isReadTimeout: Bool
-    let isProxyError: Bool
-    let session: AssignWorkerSessionPayload?
-    let activeAssignments: Int?
-    let newMatchingEndpoints: [String]
-    let allEndpoints: [String]
-    let supportsNBHReconcile: Bool
+    let id: String?; let event: String?; let ok: Bool; let cmd: String?
+    let errorCode: String?; let errorType: String?; let statusCode: Int?; let retryAfterSeconds: Int?
+    let bodyCodes: [String]; let isReadTimeout: Bool; let isProxyError: Bool
+    let session: AssignWorkerSessionPayload?; let activeAssignments: Int?
+    let newMatchingEndpoints: [String]; let allEndpoints: [String]; let supportsNBHReconcile: Bool
+    let balanceCU: Double?; let burnRateCUPerHour: Double?; let listedSessions: [AssignWorkerListedSession]; let verifiedAbsent: Bool
 
     static func parse(line: String) -> AssignWorkerResponse? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("{"),
-              let data = trimmed.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return nil
-        }
-
-        let id = obj["id"] as? String
-        let event = obj["event"] as? String
-        let ok = (obj["ok"] as? Bool) ?? false
-        let cmd = obj["cmd"] as? String
-        let errorCode = obj["error_code"] as? String
-        let errorType = obj["error_type"] as? String
-        let statusCode = (obj["status_code"] as? NSNumber)?.intValue
-        let retryAfterSeconds = (obj["retry_after_seconds"] as? NSNumber)?.intValue
-        let bodyCodes = (obj["body_codes"] as? [String]) ?? []
-        let isReadTimeout = (obj["is_read_timeout"] as? Bool) ?? false
-        let isProxyError = (obj["is_proxy_error"] as? Bool) ?? false
-        let activeAssignments = (obj["active_assignments"] as? NSNumber)?.intValue
-        let newMatchingEndpoints = (obj["new_matching_endpoints"] as? [String]) ?? []
-        let supportsNBHReconcile = (obj["supports_nbh_reconcile"] as? Bool) ?? false
-
-        var allEndpoints: [String] = []
-        if let rows = obj["assignments"] as? [[String: Any]] {
-            allEndpoints = rows.compactMap { $0["endpoint"] as? String }.filter { !$0.isEmpty }
-        }
-
-        var sessionPayload: AssignWorkerSessionPayload?
+        guard trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+        let ok = (obj["ok"] as? Bool) ?? false, cmd = obj["cmd"] as? String
+        let allEndpoints = (obj["assignments"] as? [[String: Any]])?.compactMap { $0["endpoint"] as? String }.filter { !$0.isEmpty } ?? []
+        var sess: AssignWorkerSessionPayload?
         if cmd == "assign", ok, let ep = obj["endpoint"] as? String, !ep.isEmpty {
-            sessionPayload = AssignWorkerSessionPayload(
-                sessionName: (obj["session_name"] as? String) ?? "",
-                endpoint: ep,
-                accelerator: (obj["accelerator"] as? String) ?? "NONE",
-                variant: (obj["variant"] as? String) ?? "GPU",
-                machineShape: (obj["machine_shape"] as? String) ?? "STANDARD",
-                runtimeProxyURL: (obj["runtime_proxy_url"] as? String) ?? "",
-                runtimeProxyToken: (obj["runtime_proxy_token"] as? String) ?? "",
-                tokenExpiresAtISO: obj["token_expires_at_iso"] as? String
-            )
-        } else if cmd == "reconcile", ok,
-                  let claimed = obj["claimed_session"] as? [String: Any],
-                  let ep = claimed["endpoint"] as? String,
-                  !ep.isEmpty
-        {
-            sessionPayload = AssignWorkerSessionPayload(
-                sessionName: (claimed["session_name"] as? String) ?? "",
-                endpoint: ep,
-                accelerator: (claimed["accelerator"] as? String) ?? "NONE",
-                variant: (claimed["variant"] as? String) ?? "GPU",
-                machineShape: (claimed["machine_shape"] as? String) ?? "STANDARD",
-                runtimeProxyURL: (claimed["runtime_proxy_url"] as? String) ?? "",
-                runtimeProxyToken: "",
-                tokenExpiresAtISO: nil
-            )
+            sess = AssignWorkerSessionPayload(sessionName: (obj["session_name"] as? String) ?? "", endpoint: ep, accelerator: (obj["accelerator"] as? String) ?? "NONE", variant: (obj["variant"] as? String) ?? "GPU", machineShape: (obj["machine_shape"] as? String) ?? "STANDARD", runtimeProxyURL: (obj["runtime_proxy_url"] as? String) ?? "", runtimeProxyToken: (obj["runtime_proxy_token"] as? String) ?? "", tokenExpiresAtISO: obj["token_expires_at_iso"] as? String)
+        } else if cmd == "reconcile", ok, let c = obj["claimed_session"] as? [String: Any], let ep = c["endpoint"] as? String, !ep.isEmpty {
+            sess = AssignWorkerSessionPayload(sessionName: (c["session_name"] as? String) ?? "", endpoint: ep, accelerator: (c["accelerator"] as? String) ?? "NONE", variant: (c["variant"] as? String) ?? "GPU", machineShape: (c["machine_shape"] as? String) ?? "STANDARD", runtimeProxyURL: (c["runtime_proxy_url"] as? String) ?? "", runtimeProxyToken: "", tokenExpiresAtISO: nil)
         }
-
+        let listed: [AssignWorkerListedSession] = (obj["sessions"] as? [[String: Any]])?.compactMap { row in
+            guard let ep = row["endpoint"] as? String, !ep.isEmpty else { return nil }
+            let rn = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return AssignWorkerListedSession(name: (rn?.isEmpty == false && rn != "[?]" && rn != "?") ? rn : nil, endpoint: ep, accelerator: (row["accelerator"] as? String) ?? "GPU", machineShape: (row["machine_shape"] as? String) ?? "STANDARD")
+        } ?? []
         return AssignWorkerResponse(
-            id: id,
-            event: event,
-            ok: ok,
-            cmd: cmd,
-            errorCode: errorCode,
-            errorType: errorType,
-            statusCode: statusCode,
-            retryAfterSeconds: retryAfterSeconds,
-            bodyCodes: bodyCodes,
-            isReadTimeout: isReadTimeout,
-            isProxyError: isProxyError,
-            session: sessionPayload,
-            activeAssignments: activeAssignments,
-            newMatchingEndpoints: newMatchingEndpoints,
-            allEndpoints: allEndpoints,
-            supportsNBHReconcile: supportsNBHReconcile
+            id: obj["id"] as? String, event: obj["event"] as? String, ok: ok, cmd: cmd,
+            errorCode: obj["error_code"] as? String, errorType: obj["error_type"] as? String,
+            statusCode: (obj["status_code"] as? NSNumber)?.intValue, retryAfterSeconds: (obj["retry_after_seconds"] as? NSNumber)?.intValue,
+            bodyCodes: (obj["body_codes"] as? [String]) ?? [], isReadTimeout: (obj["is_read_timeout"] as? Bool) ?? false, isProxyError: (obj["is_proxy_error"] as? Bool) ?? false,
+            session: sess, activeAssignments: (obj["active_assignments"] as? NSNumber)?.intValue ?? (obj["assignments_count"] as? NSNumber)?.intValue,
+            newMatchingEndpoints: (obj["new_matching_endpoints"] as? [String]) ?? [], allEndpoints: allEndpoints,
+            supportsNBHReconcile: (obj["supports_nbh_reconcile"] as? Bool) ?? false,
+            balanceCU: (obj["balance_cu"] as? NSNumber)?.doubleValue, burnRateCUPerHour: (obj["burn_rate_cu_per_hour"] as? NSNumber)?.doubleValue,
+            listedSessions: listed, verifiedAbsent: (obj["verified_absent"] as? Bool) ?? false
         )
     }
 }
 
 private enum AssignWorkerCommand: Sendable {
-    case ping
+    case usage, sessions
     case assign(sessionName: String, accelerator: String, variant: String, highMem: Bool, requestTimeoutSeconds: Int, notebookHash: String)
     case persistSession(AssignWorkerSessionPayload)
     case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?)
     case unassign(endpoint: String)
+    case unassignAndVerify(endpoint: String, skipUnassign: Bool, skipVerify: Bool, verifyTimeoutSeconds: Double, verifyPollIntervalSeconds: Double)
 
     func jsonLine(id: String) throws -> String {
         var obj: [String: Any] = ["id": id]
         switch self {
-        case .ping:
-            obj["cmd"] = "ping"
-        case .assign(let sessionName, let accelerator, let variant, let highMem, let requestTimeoutSeconds, let notebookHash):
-            obj["cmd"] = "assign"
-            obj["session_name"] = sessionName
-            obj["accelerator"] = accelerator
-            obj["variant"] = variant
-            obj["high_mem"] = highMem
-            obj["persist"] = false
-            obj["request_timeout_sec"] = requestTimeoutSeconds
-            obj["notebook_hash"] = notebookHash
-        case .persistSession(let payload):
-            obj["cmd"] = "persist_session"
-            obj["session_name"] = payload.sessionName
-            obj["endpoint"] = payload.endpoint
-            obj["accelerator"] = payload.accelerator
-            obj["variant"] = payload.variant
-            obj["machine_shape"] = payload.machineShape
-            obj["runtime_proxy_url"] = payload.runtimeProxyURL
-            obj["runtime_proxy_token"] = payload.runtimeProxyToken
-            if let exp = payload.tokenExpiresAtISO {
-                obj["token_expires_at_iso"] = exp
-            }
-        case .reconcile(let claimSessionName, let knownEndpoints, let expectedAccelerator, let expectedHighMem, let notebookHash):
-            obj["cmd"] = "reconcile"
-            obj["known_endpoints"] = knownEndpoints
-            obj["include_ccu"] = true
-            obj["expected_high_mem"] = expectedHighMem
-            obj["expected_variant"] = "GPU"
-            if let claimSessionName {
-                obj["claim_session_name"] = claimSessionName
-            }
-            if let expectedAccelerator {
-                obj["expected_accelerator"] = expectedAccelerator
-            }
-            if let notebookHash {
-                obj["notebook_hash"] = notebookHash
-            }
-        case .unassign(let endpoint):
-            obj["cmd"] = "unassign"
-            obj["endpoint"] = endpoint
+        case .usage: obj["cmd"] = "usage"
+        case .sessions: obj["cmd"] = "sessions"
+        case .assign(let sn, let acc, let v, let hm, let t, let nbh):
+            obj["cmd"] = "assign"; obj["session_name"] = sn; obj["accelerator"] = acc; obj["variant"] = v; obj["high_mem"] = hm; obj["request_timeout_sec"] = t; obj["notebook_hash"] = nbh; obj["persist"] = false
+        case .persistSession(let p):
+            obj["cmd"] = "persist_session"; obj["session_name"] = p.sessionName; obj["endpoint"] = p.endpoint; obj["accelerator"] = p.accelerator; obj["variant"] = p.variant; obj["machine_shape"] = p.machineShape; obj["runtime_proxy_url"] = p.runtimeProxyURL; obj["runtime_proxy_token"] = p.runtimeProxyToken
+            if let exp = p.tokenExpiresAtISO { obj["token_expires_at_iso"] = exp }
+        case .reconcile(let claim, let known, let acc, let hm, let nbh):
+            obj["cmd"] = "reconcile"; obj["known_endpoints"] = known; obj["expected_high_mem"] = hm; obj["expected_variant"] = "GPU"
+            if let claim { obj["claim_session_name"] = claim }
+            if let acc { obj["expected_accelerator"] = acc }
+            if let nbh { obj["notebook_hash"] = nbh }
+        case .unassign(let ep): obj["cmd"] = "unassign"; obj["endpoint"] = ep
+        case .unassignAndVerify(let ep, let su, let sv, let vt, let vp):
+            obj["cmd"] = "unassign_and_verify"; obj["endpoint"] = ep; obj["skip_unassign"] = su; obj["skip_verify"] = sv; obj["verify_timeout_sec"] = vt; obj["verify_poll_interval_sec"] = vp
         }
-        let data = try JSONSerialization.data(withJSONObject: obj, options: [])
-        guard let line = String(data: data, encoding: .utf8) else {
-            throw ComputeBackendError.backendFailure(code: "assign_worker_encode_failed")
-        }
-        return line
+        return String(decoding: try JSONSerialization.data(withJSONObject: obj, options: []), as: UTF8.self)
     }
 }
 
 private struct AssignWorkerTimeoutError: Error, Sendable {}
 
 private actor AssignWorkerProcess {
-    enum StartupOutcome: Sendable {
-        case ready
-        case importUnavailable
-    }
-
+    enum StartupOutcome: Sendable { case ready, importUnavailable }
     private struct WaiterState: Sendable {
-        var bufferedReady: AssignWorkerResponse?
-        var readyWaiter: CheckedContinuation<AssignWorkerResponse, any Error>?
-        var replyWaiter: (id: String, continuation: CheckedContinuation<AssignWorkerResponse, any Error>)?
-        var exitError: (any Error)?
-        var isClosed = false
-    }
-
-    private struct CommandLockWaiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, any Error>
+        var bufferedReady: AssignWorkerResponse?; var readyWaiter: CheckedContinuation<AssignWorkerResponse, any Error>?
+        var replyWaiter: (id: String, continuation: CheckedContinuation<AssignWorkerResponse, any Error>)?; var exitError: (any Error)?; var isClosed = false
     }
 
     private let session: StreamingProcessSession
     private let waiterState = OSAllocatedUnfairLock(initialState: WaiterState())
+    private let commandLock = CancellableAsyncMutex()
     private var drainTask: Task<Void, Never>?
     private var nextReqID: UInt64 = 0
-    private var commandBusy = false
-    private var commandWaiters: [CommandLockWaiter] = []
     private(set) var supportsNBHReconcile = false
 
-    init(
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        accountID: String,
-        environment: [String: String]
-    ) throws {
+    init(cliPythonURL: URL, stateFileURL: URL, accountID: String, environment: [String: String]) throws {
         var env = environment
         env["COLAB_CLI_ASSIGN_RETRIES"] = "0"
-        if (env["COLAB_CLI_REQUEST_TIMEOUT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            env["COLAB_CLI_REQUEST_TIMEOUT"] = "50"
-        }
-        let args: [String] = [
-            "-u",
-            "-c",
-            ColabPythonBridgeScripts.colabAssignWorker,
-            "--config", stateFileURL.path,
-            "--account-id", accountID,
-            "--timeout", "10"
-        ]
-        let cfg = StreamingProcessConfiguration(
-            executable: cliPythonURL,
-            arguments: args,
-            environment: env,
-            enableStdin: true,
-            timeout: nil,
-            abortOnNonInteractiveOAuthPrompt: true
-        )
-        self.session = try StreamingProcessSession.launch(configuration: cfg)
+        if (env["COLAB_CLI_REQUEST_TIMEOUT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { env["COLAB_CLI_REQUEST_TIMEOUT"] = "50" }
+        self.session = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
+            executable: cliPythonURL, arguments: ["-u", "-c", ColabPythonBridgeScripts.colabAssignWorker, "--config", stateFileURL.path, "--account-id", accountID, "--timeout", "10"],
+            environment: env, enableStdin: true, timeout: nil, abortOnNonInteractiveOAuthPrompt: true
+        ))
     }
 
-    var isAlive: Bool {
-        let closed = waiterState.withLock { $0.isClosed || $0.exitError != nil }
-        return !closed && session.isSameProcessAlive()
-    }
+    var isAlive: Bool { !waiterState.withLock { $0.isClosed || $0.exitError != nil } && session.isSameProcessAlive() }
 
     func startAndWaitReady(timeout: Duration = .seconds(10)) async throws -> StartupOutcome {
         startDrainingIfNeeded()
         let resp = try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { group in
-                group.addTask { [self] in
-                    try await self.waitForReadyResponse()
-                }
-                group.addTask {
-                    try await Task.sleep(for: timeout)
-                    throw AssignWorkerTimeoutError()
-                }
-                guard let first = try await group.next() else {
-                    throw AssignWorkerTimeoutError()
-                }
-                group.cancelAll()
-                return first
+            try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { g in
+                g.addTask { [self] in try await self.waitForReadyResponse() }
+                g.addTask { try await Task.sleep(for: timeout); throw AssignWorkerTimeoutError() }
+                guard let first = try await g.next() else { throw AssignWorkerTimeoutError() }
+                g.cancelAll(); return first
             }
-        } onCancel: {
-            Task { await self.terminateNow() }
-        }
-
-        if resp.ok {
-            supportsNBHReconcile = resp.supportsNBHReconcile
-            return .ready
-        }
-        if resp.errorCode == "worker_import_error" {
-            await terminateNow()
-            return .importUnavailable
-        }
+        } onCancel: { Task { await self.terminateNow() } }
+        if resp.ok { supportsNBHReconcile = resp.supportsNBHReconcile; return .ready }
         await terminateNow()
+        if resp.errorCode == "worker_import_error" { return .importUnavailable }
         throw Self.mapErrorResponse(resp)
     }
 
     func send(_ command: AssignWorkerCommand, timeout: Duration) async throws -> AssignWorkerResponse {
-        try await withCommandLock {
-            try await self._sendUnlocked(command, timeout: timeout)
-        }
+        do { return try await commandLock.withLock { try await self._sendUnlocked(command, timeout: timeout) } }
+        catch is CancellationError { throw ComputeBackendError.cancelled }
     }
 
     func shutdown() async {
-        let alreadyClosed = waiterState.withLock { st -> Bool in
-            if st.isClosed { return true }
-            st.isClosed = true
-            return false
-        }
-        if !alreadyClosed {
-            let quitLine = #"{"id":"quit","cmd":"quit"}"#
-            _ = try? session.writeStdinLine(quitLine)
-            session.closeStdin()
+        let already = waiterState.withLock { st -> Bool in if st.isClosed { return true }; st.isClosed = true; return false }
+        if !already {
+            _ = try? session.writeStdinLine(#"{"id":"quit","cmd":"quit"}"#); session.closeStdin()
             let exited = await Task.detached(priority: .userInitiated) { [session] in
-                let deadline = ContinuousClock.now.advanced(by: .milliseconds(350))
-                while ContinuousClock.now < deadline {
-                    if !session.isSameProcessAlive() {
-                        return true
-                    }
-                    try? await Task.sleep(for: .milliseconds(25))
-                }
+                let dl = ContinuousClock.now.advanced(by: .milliseconds(350))
+                while ContinuousClock.now < dl { if !session.isSameProcessAlive() { return true }; try? await Task.sleep(for: .milliseconds(25)) }
                 return !session.isSameProcessAlive()
             }.value
-            if !exited && session.isSameProcessAlive() {
-                session.terminate(gracePeriodMs: 200)
-                _ = await session.waitUntilExited()
-            }
+            if !exited && session.isSameProcessAlive() { session.terminate(gracePeriodMs: 200); _ = await session.waitUntilExited() }
         }
-        failAllWaiters(with: ComputeBackendError.cancelled)
-        drainTask?.cancel()
-        drainTask = nil
+        failAllWaiters(with: ComputeBackendError.cancelled); drainTask?.cancel(); drainTask = nil
     }
 
     func terminateNow() async {
-        waiterState.withLock { st in
-            st.isClosed = true
-        }
-        failAllWaiters(with: ComputeBackendError.cancelled)
-        session.closeStdin()
-        if session.isSameProcessAlive() {
-            session.terminate(gracePeriodMs: 150)
-            _ = await session.waitUntilExited()
-        }
-        drainTask?.cancel()
-        drainTask = nil
+        waiterState.withLock { $0.isClosed = true }; failAllWaiters(with: ComputeBackendError.cancelled); session.closeStdin()
+        if session.isSameProcessAlive() { session.terminate(gracePeriodMs: 150); _ = await session.waitUntilExited() }
+        drainTask?.cancel(); drainTask = nil
     }
 
     private func startDrainingIfNeeded() {
         guard drainTask == nil else { return }
-        let capturedSession = session
-        let capturedWaiters = waiterState
+        let s = session, w = waiterState
         drainTask = Task.detached(priority: .userInitiated) {
-            for await event in capturedSession.events {
+            for await event in s.events {
                 switch event {
                 case .stdoutLine(let line):
                     guard let resp = AssignWorkerResponse.parse(line: line) else { continue }
-                    let readyCont: CheckedContinuation<AssignWorkerResponse, any Error>?
-                    let replyCont: CheckedContinuation<AssignWorkerResponse, any Error>?
-                    (readyCont, replyCont) = capturedWaiters.withLock { st in
-                        if resp.event == "ready" {
-                            if let rw = st.readyWaiter {
-                                st.readyWaiter = nil
-                                return (rw, nil)
-                            }
-                            st.bufferedReady = resp
-                            return (nil, nil)
-                        }
-                        if let rep = st.replyWaiter, resp.id == rep.id {
-                            st.replyWaiter = nil
-                            return (nil, rep.continuation)
-                        }
+                    let (rc, rep) = w.withLock { st -> (CheckedContinuation<AssignWorkerResponse, any Error>?, CheckedContinuation<AssignWorkerResponse, any Error>?) in
+                        if resp.event == "ready" { if let rw = st.readyWaiter { st.readyWaiter = nil; return (rw, nil) }; st.bufferedReady = resp; return (nil, nil) }
+                        if let rw = st.replyWaiter, resp.id == rw.id { st.replyWaiter = nil; return (nil, rw.continuation) }
                         return (nil, nil)
                     }
-                    readyCont?.resume(returning: resp)
-                    replyCont?.resume(returning: resp)
-                case .stderrLine:
-                    break
-                case .exited(let exitRes):
-                    let err: any Error = if exitRes.oauthPromptDetected {
-                        ComputeBackendError.oauthAuthorizationRequired
-                    } else if exitRes.cancelled {
-                        ComputeBackendError.cancelled
-                    } else {
-                        ComputeBackendError.backendFailure(code: "assign_worker_exited_\(exitRes.exitCode)")
+                    rc?.resume(returning: resp); rep?.resume(returning: resp)
+                case .stderrLine: break
+                case .exited(let ex):
+                    let err: any Error = ex.oauthPromptDetected ? ComputeBackendError.oauthAuthorizationRequired : (ex.cancelled ? ComputeBackendError.cancelled : ComputeBackendError.backendFailure(code: "assign_worker_exited_\(ex.exitCode)"))
+                    let (a, b) = w.withLock { st -> (CheckedContinuation<AssignWorkerResponse, any Error>?, CheckedContinuation<AssignWorkerResponse, any Error>?) in
+                        st.exitError = err; st.isClosed = true; let x = st.readyWaiter, y = st.replyWaiter?.continuation; st.readyWaiter = nil; st.replyWaiter = nil; return (x, y)
                     }
-                    let (rw, rep) = capturedWaiters.withLock { st -> (CheckedContinuation<AssignWorkerResponse, any Error>?, CheckedContinuation<AssignWorkerResponse, any Error>?) in
-                        st.exitError = err
-                        st.isClosed = true
-                        let a = st.readyWaiter
-                        let b = st.replyWaiter?.continuation
-                        st.readyWaiter = nil
-                        st.replyWaiter = nil
-                        return (a, b)
-                    }
-                    rw?.resume(throwing: err)
-                    rep?.resume(throwing: err)
+                    a?.resume(throwing: err); b?.resume(throwing: err)
                 }
             }
         }
     }
 
     private func waitForReadyResponse() async throws -> AssignWorkerResponse {
-        try await withCheckedThrowingContinuation { continuation in
-            let immediate: Result<AssignWorkerResponse, any Error>? = waiterState.withLock { st in
-                if let buffered = st.bufferedReady {
-                    st.bufferedReady = nil
-                    return .success(buffered)
-                }
-                if let err = st.exitError {
-                    return .failure(err)
-                }
-                if st.isClosed {
-                    return .failure(ComputeBackendError.cancelled)
-                }
-                st.readyWaiter = continuation
-                return nil
+        try await withCheckedThrowingContinuation { cont in
+            let imm: Result<AssignWorkerResponse, any Error>? = waiterState.withLock { st in
+                if let b = st.bufferedReady { st.bufferedReady = nil; return .success(b) }
+                if let e = st.exitError { return .failure(e) }
+                if st.isClosed { return .failure(ComputeBackendError.cancelled) }
+                st.readyWaiter = cont; return nil
             }
-            if let immediate {
-                continuation.resume(with: immediate)
-            }
+            if let imm { cont.resume(with: imm) }
         }
     }
 
     private func _sendUnlocked(_ command: AssignWorkerCommand, timeout: Duration) async throws -> AssignWorkerResponse {
-        guard isAlive else {
-            throw ComputeBackendError.backendFailure(code: "assign_worker_not_alive")
-        }
-        nextReqID &+= 1
-        let reqID = "req-\(nextReqID)"
-        let line = try command.jsonLine(id: reqID)
-
+        guard isAlive else { throw ComputeBackendError.backendFailure(code: "assign_worker_not_alive") }
+        nextReqID &+= 1; let reqID = "req-\(nextReqID)"; let line = try command.jsonLine(id: reqID)
         return try await withTaskCancellationHandler {
-            try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { group in
-                group.addTask { [self] in
-                    try await withCheckedThrowingContinuation { continuation in
-                        let failure: (any Error)? = self.waiterState.withLock { st in
-                            if let err = st.exitError { return err }
-                            if st.isClosed { return ComputeBackendError.cancelled }
-                            st.replyWaiter = (reqID, continuation)
-                            return nil
+            try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { g in
+                g.addTask { [self] in
+                    try await withCheckedThrowingContinuation { cont in
+                        let fail: (any Error)? = self.waiterState.withLock { st in
+                            if let e = st.exitError { return e }; if st.isClosed { return ComputeBackendError.cancelled }; st.replyWaiter = (reqID, cont); return nil
                         }
-                        if let failure {
-                            continuation.resume(throwing: failure)
-                            return
-                        }
-                        do {
-                            try self.session.writeStdinLine(line)
-                        } catch {
-                            let waiter = self.waiterState.withLock { st -> CheckedContinuation<AssignWorkerResponse, any Error>? in
-                                let w = st.replyWaiter?.continuation
-                                st.replyWaiter = nil
-                                return w
-                            }
-                            waiter?.resume(throwing: ComputeBackendError.backendFailure(code: "assign_worker_stdin_failed"))
+                        if let fail { cont.resume(throwing: fail); return }
+                        do { try self.session.writeStdinLine(line) } catch {
+                            let w = self.waiterState.withLock { st -> CheckedContinuation<AssignWorkerResponse, any Error>? in let c = st.replyWaiter?.continuation; st.replyWaiter = nil; return c }
+                            w?.resume(throwing: ComputeBackendError.backendFailure(code: "assign_worker_stdin_failed"))
                         }
                     }
                 }
-                group.addTask {
-                    try await Task.sleep(for: timeout)
-                    throw AssignWorkerTimeoutError()
-                }
-                do {
-                    guard let first = try await group.next() else {
-                        throw AssignWorkerTimeoutError()
-                    }
-                    group.cancelAll()
-                    return first
-                } catch {
-                    group.cancelAll()
-                    await self.terminateNow()
-                    throw error
-                }
+                g.addTask { try await Task.sleep(for: timeout); throw AssignWorkerTimeoutError() }
+                do { guard let first = try await g.next() else { throw AssignWorkerTimeoutError() }; g.cancelAll(); return first }
+                catch { g.cancelAll(); await self.terminateNow(); throw error }
             }
-        } onCancel: {
-            Task { await self.terminateNow() }
-        }
+        } onCancel: { Task { await self.terminateNow() } }
     }
 
     private func failAllWaiters(with error: any Error) {
-        let (rw, rep) = waiterState.withLock { st -> (CheckedContinuation<AssignWorkerResponse, any Error>?, CheckedContinuation<AssignWorkerResponse, any Error>?) in
-            let a = st.readyWaiter
-            let b = st.replyWaiter?.continuation
-            st.readyWaiter = nil
-            st.replyWaiter = nil
-            return (a, b)
+        let (a, b) = waiterState.withLock { st -> (CheckedContinuation<AssignWorkerResponse, any Error>?, CheckedContinuation<AssignWorkerResponse, any Error>?) in
+            let x = st.readyWaiter, y = st.replyWaiter?.continuation; st.readyWaiter = nil; st.replyWaiter = nil; return (x, y)
         }
-        rw?.resume(throwing: error)
-        rep?.resume(throwing: error)
-    }
-
-    private func withCommandLock<T: Sendable>(_ operation: () async throws -> T) async throws -> T {
-        if Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if commandBusy {
-            let waiterID = UUID()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: ComputeBackendError.cancelled)
-                        return
-                    }
-                    if !commandBusy {
-                        commandBusy = true
-                        continuation.resume()
-                        return
-                    }
-                    commandWaiters.append(CommandLockWaiter(id: waiterID, continuation: continuation))
-                }
-            } onCancel: {
-                Task { await self.cancelCommandWaiter(id: waiterID) }
-            }
-        } else {
-            commandBusy = true
-        }
-        defer { releaseCommandLock() }
-        return try await operation()
-    }
-
-    private func cancelCommandWaiter(id: UUID) {
-        guard let idx = commandWaiters.firstIndex(where: { $0.id == id }) else { return }
-        let w = commandWaiters.remove(at: idx)
-        w.continuation.resume(throwing: ComputeBackendError.cancelled)
-    }
-
-    private func releaseCommandLock() {
-        while !commandWaiters.isEmpty {
-            let next = commandWaiters.removeFirst()
-            next.continuation.resume()
-            return
-        }
-        commandBusy = false
+        a?.resume(throwing: error); b?.resume(throwing: error)
     }
 
     static func mapErrorResponse(_ resp: AssignWorkerResponse) -> ComputeBackendError {
-        if resp.errorCode == "oauth_authorization_required"
-            || resp.statusCode == 401
-            || resp.bodyCodes.contains("UNAUTHENTICATED")
-        {
-            return .oauthAuthorizationRequired
-        }
-        if resp.errorCode == "slot_not_found" {
-            return .oauthAuthorizationRequired
-        }
-        if resp.errorCode == "keyring_timeout" || resp.errorCode == "keyring_unavailable" {
-            return .keyringUnavailable
-        }
-        if resp.statusCode == 412
-            || resp.bodyCodes.contains("TooManyAssignments")
-            || resp.bodyCodes.contains("PreconditionFailed")
-        {
-            return .precondition412(activeAssignments: nil)
-        }
-        if resp.statusCode == 429 || resp.bodyCodes.contains("RATE_LIMIT_EXCEEDED") {
-            return .assignRateLimit429(retryAfterSeconds: resp.retryAfterSeconds)
-        }
-        if resp.statusCode == 403 {
-            if resp.bodyCodes.contains("DENYLISTED") {
-                return .denylisted403
-            }
-            return .quotaExceeded403
-        }
-        if resp.statusCode == 400 || resp.bodyCodes.contains("INVALID_ARGUMENT") {
-            return .acceleratorRejected400
-        }
-        if resp.statusCode == 502 || resp.statusCode == 504 {
-            return .gatewayTimeout502_504
-        }
-        if resp.statusCode == 503 || resp.isReadTimeout {
-            return .allocationCapacity503
-        }
-        if resp.isProxyError {
-            return .proxyOffline
-        }
+        if resp.errorCode == "oauth_authorization_required" || resp.statusCode == 401 || resp.bodyCodes.contains("UNAUTHENTICATED") || resp.errorCode == "slot_not_found" { return .oauthAuthorizationRequired }
+        if resp.errorCode == "keyring_timeout" || resp.errorCode == "keyring_unavailable" { return .keyringUnavailable }
+        if resp.statusCode == 412 || resp.bodyCodes.contains("TooManyAssignments") || resp.bodyCodes.contains("PreconditionFailed") { return .precondition412(activeAssignments: nil) }
+        if resp.statusCode == 429 || resp.bodyCodes.contains("RATE_LIMIT_EXCEEDED") { return .assignRateLimit429(retryAfterSeconds: resp.retryAfterSeconds) }
+        if resp.statusCode == 403 { return resp.bodyCodes.contains("DENYLISTED") ? .denylisted403 : .quotaExceeded403 }
+        if resp.statusCode == 400 || resp.bodyCodes.contains("INVALID_ARGUMENT") { return .acceleratorRejected400 }
+        if resp.statusCode == 502 || resp.statusCode == 504 { return .gatewayTimeout502_504 }
+        if resp.statusCode == 503 || resp.isReadTimeout { return .allocationCapacity503 }
+        if resp.isProxyError { return .proxyOffline }
         return .backendFailure(code: resp.errorCode ?? "assign_worker_failed_\(resp.statusCode.map(String.init) ?? "unknown")")
     }
 }
 
-/// Production Colab CLI, Python bridge, Drive mount, workload bootstrap, and hardened OpenSSH tunnel runner.
-///
-/// Enforces every safety contract:
-/// - Proxy environment sanitization via `DirectOriginalEngine.buildProxyEnvironment` + `applyEnvironment`
-///   stripping stale host `HTTP(S)_PROXY` under `.direct` and `.socks5Only`, and fail-closed `PySocks` check.
-/// - `colab new` injects `COLAB_CLI_ASSIGN_RETRIES=0`, strips `--high-mem` on G4/H100, prevents session name
-///   collisions, and immediately `SIGKILL`s process groups on non-interactive OAuth stderr prompts.
-/// - `stopAndVerifySession` ALWAYS locks & terminates the local SSH tunnel FIRST, routes unnamed `[?]` or
-///   cross-account instances through `unassignEndpointBridge --account-id`, and polls `assignments` to verify
-///   disappearance (returning `verifiedStopped: false` on timeout; never falsely reporting stopped).
-/// - `bootstrapWorkload` / `openCloudflareExposure` combine `remotePopSensitiveEnvPrelude` with
-///   `ColabHistoryRedactor.withGuaranteedRedaction` across success, failure, and cancellation paths.
-/// - `shutdownLocalSubprocessesOnly()` tears down ONLY local tunnels/helpers and NEVER stops remote VMs.
+// MARK: - ColabCLIRunner
+
 public actor ColabCLIRunner: ColabCLIRunning {
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ColabCLIRunner")
     public static let adoptedExternalSessionPrefix = "himalaya-adopt-"
-
-    private struct ActiveTunnelEntry {
-        let record: ActiveColabTunnelRecord
-        let session: StreamingProcessSession
-        let lifecycleCollector: TunnelLifecycleCollector
-        let drainTask: Task<Void, Never>
-    }
-
-    private struct PendingDriveMountEntry {
-        let session: StreamingProcessSession
-        let collector: DriveMountEventCollector
-        let drainTask: Task<Void, Never>
-        let completedImmediately: Bool
-        let driveCheck: ComputeDriveMountResult?
-    }
-
     public static let defaultTunnelStartupGracePeriod: Duration = .seconds(25)
+
+    // Precompiled regexes (zero per-call NSRegularExpression compilation).
+    private static let macOSUserHomePattern = #"(?<![A-Za-z0-9_])"# + "/" + "Users" + "/" + #"[A-Za-z0-9._-]+"#
+    private static let tunnelTokenRegex = try! NSRegularExpression(pattern: #"(?i)("?TUNNEL_TOKEN"?\s*[:=]\s*["']?)[^\s"',;\}]+"#)
+    private static let macOSUserHomeRegex = try! NSRegularExpression(pattern: macOSUserHomePattern)
+    private static let cliTokenFlagRegex = try! NSRegularExpression(pattern: #"(?i)(--token(?:\s+|=)["']?)[^\s"']+"#)
+    private static let bearerRegex = try! NSRegularExpression(pattern: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#)
+    private static let jsonSecretRegex = try! NSRegularExpression(pattern: #"(?i)("[^"\r\n]*(?:token|secret|password|passwd|api_key|authorization|key)[^"\r\n]*"\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#)
+    private static let kvSecretRegex = try! NSRegularExpression(pattern: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#)
+    private static let hfTokenRegex = try! NSRegularExpression(pattern: #"\bhf_[A-Za-z0-9]{10,}\b"#)
+    private static let allocatedEndpointRegex = try! NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#)
+
+    private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String? }
+    private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
+    private struct ProxyGuardDiskCache { let url: URL; let dev: dev_t; let ino: ino_t; let size: off_t; let mtimeSec: Int; let mtimeNsec: Int }
 
     public nonisolated let paths: AppSupportPaths
     public nonisolated let homeDirectoryURL: URL
@@ -1090,11 +409,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
-    private struct StateLockWaiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Void, any Error>
-    }
-
+    private let accountStateLocks = KeyedAsyncMutex<String>()
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
     private var activeArtifactSyncSessions: [UUID: (endpoint: String, session: StreamingProcessSession)] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
@@ -1103,312 +418,156 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var driveMountGenerationByKey: [String: UInt64] = [:]
     private var tunnelOpenGenerationByEndpoint: [String: UInt64] = [:]
     private var measuredVRAMGBBySession: [String: Double] = [:]
-    private var lockedAccountStates: Set<String> = []
-    private var accountStateWaiters: [String: [StateLockWaiter]] = [:]
     private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
     private var activeAssignWorker: (key: AssignWorkerKey, worker: AssignWorkerProcess)?
     private var assignWorkerImportUnsupportedKeys: Set<AssignWorkerKey> = []
     private var knownServerEndpointsByAccount: [String: Set<String>] = [:]
+    private var cachedProxyGuard: ProxyGuardDiskCache?
 
     public init(
-        paths: AppSupportPaths = AppSupportPaths(),
-        slotCoordinator: ColabSlotCoordinator,
-        secretStore: ComputeSecretStore,
-        proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
-        toolchainProvider: @escaping @Sendable () async -> ColabToolchainSnapshot,
+        paths: AppSupportPaths = AppSupportPaths(), slotCoordinator: ColabSlotCoordinator, secretStore: ComputeSecretStore,
+        proxyConfigProvider: @escaping @Sendable () -> ProxyConfig, toolchainProvider: @escaping @Sendable () async -> ColabToolchainSnapshot,
         baseEnvironmentProvider: @escaping @Sendable () -> [String: String] = { ProcessInfo.processInfo.environment },
         homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser,
-        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"),
-        sshKeygenExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
-        processInspector: ManagedProcessInspector = .live(),
-        stopVerificationTimeout: Duration = .seconds(12),
-        stopVerificationPollInterval: Duration = .milliseconds(250),
-        tunnelStartupGracePeriod: Duration = ColabCLIRunner.defaultTunnelStartupGracePeriod,
-        driveChallengeTimeout: Duration = .seconds(20),
-        driveConfirmTimeout: Duration = .seconds(60),
-        logCenter: AppLogCenter? = .shared,
-        logCategory: AppLogCategory = .compute
+        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh"), sshKeygenExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh-keygen"),
+        processInspector: ManagedProcessInspector = .live(), stopVerificationTimeout: Duration = .seconds(12),
+        stopVerificationPollInterval: Duration = .milliseconds(250), tunnelStartupGracePeriod: Duration = ColabCLIRunner.defaultTunnelStartupGracePeriod,
+        driveChallengeTimeout: Duration = .seconds(20), driveConfirmTimeout: Duration = .seconds(60),
+        logCenter: AppLogCenter? = .shared, logCategory: AppLogCategory = .compute
     ) {
-        self.paths = paths
-        self.slotCoordinator = slotCoordinator
-        self.secretStore = secretStore
-        self.proxyConfigProvider = proxyConfigProvider
-        self.toolchainProvider = toolchainProvider
-        self.baseEnvironmentProvider = baseEnvironmentProvider
-        self.homeDirectoryURL = homeDirectoryURL.standardizedFileURL
-        self.sshExecutableURL = sshExecutableURL.standardizedFileURL
-        self.sshKeygenExecutableURL = sshKeygenExecutableURL.standardizedFileURL
-        self.processInspector = processInspector
-        self.stopVerificationTimeout = stopVerificationTimeout
-        self.stopVerificationPollInterval = stopVerificationPollInterval
-        self.tunnelStartupGracePeriod = tunnelStartupGracePeriod
-        self.driveChallengeTimeout = driveChallengeTimeout
-        self.driveConfirmTimeout = driveConfirmTimeout
-        self.logCenter = logCenter
-        self.logCategory = logCategory
+        self.paths = paths; self.slotCoordinator = slotCoordinator; self.secretStore = secretStore
+        self.proxyConfigProvider = proxyConfigProvider; self.toolchainProvider = toolchainProvider; self.baseEnvironmentProvider = baseEnvironmentProvider
+        self.homeDirectoryURL = homeDirectoryURL.standardizedFileURL; self.sshExecutableURL = sshExecutableURL.standardizedFileURL
+        self.sshKeygenExecutableURL = sshKeygenExecutableURL.standardizedFileURL; self.processInspector = processInspector
+        self.stopVerificationTimeout = stopVerificationTimeout; self.stopVerificationPollInterval = stopVerificationPollInterval
+        self.tunnelStartupGracePeriod = tunnelStartupGracePeriod; self.driveChallengeTimeout = driveChallengeTimeout
+        self.driveConfirmTimeout = driveConfirmTimeout; self.logCenter = logCenter; self.logCategory = logCategory
     }
 
-    // MARK: - Subprocess Environment Sanitization
-
-    /// Constructs a validated subprocess environment that explicitly strips inherited host
-    /// `HTTP(S)_PROXY` under `.direct` and `.socks5Only`, pins `HOME` to `homeDirectory`,
-    /// and auto-heals `SSL_CERT_FILE` from `certifiBundlePath` when unset by the user.
-    public static func buildSubprocessEnvironment(
-        proxyConfig: ProxyConfig,
-        baseEnvironment: [String: String],
-        homeDirectory: URL,
-        certifiBundlePath: String? = nil,
-        extraEnvironment: [String: String] = [:]
-    ) throws -> [String: String] {
-        let proxyEnv: [String: String]
-        do {
-            proxyEnv = try DirectOriginalEngine.buildProxyEnvironment(config: proxyConfig)
-        } catch {
-            throw ComputeBackendError.proxyOffline
-        }
-        var merged = DirectOriginalEngine.applyEnvironment(
-            proxyEnv,
-            for: proxyConfig,
-            to: baseEnvironment
-        )
-        merged["HOME"] = homeDirectory.standardizedFileURL.path
-        let existingSSLCert = merged["SSL_CERT_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if existingSSLCert.isEmpty,
-           let certifiPath = certifiBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !certifiPath.isEmpty
-        {
-            merged["SSL_CERT_FILE"] = certifiPath
-        }
-        for (key, value) in extraEnvironment {
-            merged[key] = value
-        }
-        return merged
+    public static func buildSubprocessEnvironment(proxyConfig: ProxyConfig, baseEnvironment: [String: String], homeDirectory: URL, certifiBundlePath: String? = nil, extraEnvironment: [String: String] = [:]) throws -> [String: String] {
+        try ComputeInfraHelpers.buildSanitizedEnvironment(proxyConfig: proxyConfig, baseEnvironment: baseEnvironment, homeDirectoryURL: homeDirectory.standardizedFileURL, certifiBundlePath: certifiBundlePath, extraEnv: extraEnvironment)
     }
 
-    // MARK: - Usage & Server Sessions
+    private func withAccountStateLock<T: Sendable>(accountID: String, _ op: @Sendable () async throws -> T) async throws -> T {
+        do { return try await accountStateLocks.withLock(for: accountID, op) }
+        catch is CancellationError { throw ComputeBackendError.cancelled }
+    }
 
-    private func withAccountStateLock<T: Sendable>(
+    // MARK: - Unified CLI Runner Helper
+
+    private func runColabCLI(
         accountID: String,
-        _ operation: @Sendable () async throws -> T
-    ) async throws -> T {
-        if Task.isCancelled {
-            throw ComputeBackendError.cancelled
+        colabURL: URL,
+        arguments: [String],
+        environment: [String: String],
+        timeout: Duration = .seconds(20),
+        commandLabel: String,
+        markAccountExpiredOnOAuth: Bool = false,
+        stdinPayload: String? = nil
+    ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
+        let result = try await Self.runStreamingCommand(
+            executable: colabURL, arguments: arguments, environment: environment,
+            timeout: timeout, abortOnNonInteractiveOAuthPrompt: true, stdinPayload: stdinPayload
+        )
+        if result.exit.oauthPromptDetected {
+            await slotCoordinator.invalidateActiveSlotVerification()
+            if markAccountExpiredOnOAuth { _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true) }
+            throw ComputeBackendError.oauthAuthorizationRequired
         }
-        if lockedAccountStates.contains(accountID) {
-            let waiterID = UUID()
-            try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: ComputeBackendError.cancelled)
-                        return
-                    }
-                    if !lockedAccountStates.contains(accountID) {
-                        lockedAccountStates.insert(accountID)
-                        continuation.resume()
-                        return
-                    }
-                    accountStateWaiters[accountID, default: []].append(
-                        StateLockWaiter(id: waiterID, continuation: continuation)
-                    )
-                }
-            } onCancel: {
-                Task { await self.cancelAccountStateLockWaiter(accountID: accountID, id: waiterID) }
+        if result.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        guard result.exit.exitCode == 0 else {
+            logCLIErrorSummary(command: commandLabel, exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
+                if markAccountExpiredOnOAuth { _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true) }
             }
-        } else {
-            lockedAccountStates.insert(accountID)
+            throw mapped
         }
-        defer { releaseAccountStateLock(accountID: accountID) }
-        return try await operation()
+        return result
     }
 
-    private func cancelAccountStateLockWaiter(accountID: String, id: UUID) {
-        guard var list = accountStateWaiters[accountID],
-              let idx = list.firstIndex(where: { $0.id == id })
-        else {
-            return
-        }
-        let waiter = list.remove(at: idx)
-        accountStateWaiters[accountID] = list.isEmpty ? nil : list
-        waiter.continuation.resume(throwing: ComputeBackendError.cancelled)
-    }
+    // MARK: - Usage & Server Sessions (Warm Worker Fast Path + CLI Fallback)
 
-    private func releaseAccountStateLock(accountID: String) {
-        while var list = accountStateWaiters[accountID], !list.isEmpty {
-            let next = list.removeFirst()
-            accountStateWaiters[accountID] = list.isEmpty ? nil : list
-            next.continuation.resume()
-            return
-        }
-        lockedAccountStates.remove(accountID)
+    private func sendWarmWorkerControlRPC(accountID: String, proxyConfig: ProxyConfig, certifi: String?, colabURL: URL, cliPythonURL: URL, stateFileURL: URL, env: [String: String], cmd: AssignWorkerCommand, ignoreAttributeError: Bool = false) async throws -> AssignWorkerResponse? {
+        let key = makeWorkerKey(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL)
+        guard let worker = try await ensureAssignWorkerIfSupported(key: key, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env) else { return nil }
+        do {
+            let resp = try await worker.send(cmd, timeout: .seconds(20))
+            if resp.ok { return resp }
+            if ignoreAttributeError && resp.errorType == "AttributeError" { return nil }
+            let mapped = AssignWorkerProcess.mapErrorResponse(resp)
+            if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
+                _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
+            }
+            throw mapped
+        } catch let err as ComputeBackendError {
+            if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") { return nil }
+            throw err
+        } catch is AssignWorkerTimeoutError { return nil }
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
         let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
 
-        let result = try await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: ["--config", stateFileURL.path, "usage"],
-            environment: env,
-            timeout: .seconds(20),
-            abortOnNonInteractiveOAuthPrompt: true
-        )
-
-        if result.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
-            throw ComputeBackendError.oauthAuthorizationRequired
+        if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .usage, ignoreAttributeError: true),
+           let bal = resp.balanceCU
+        {
+            let snap = ComputeUsageSnapshot(balanceCU: max(0.0, bal), usageRateCUPerHour: max(0.0, resp.burnRateCUPerHour ?? 0.0), activeAssignments: max(0, resp.activeAssignments ?? 0), fetchedAt: Date())
+            _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
+            return snap
         }
-        if result.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if result.exit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
-        guard result.exit.exitCode == 0 else {
-            logCLIErrorSummary(
-                command: "colab usage",
-                exitCode: result.exit.exitCode,
-                stdout: result.stdout,
-                stderr: result.stderr
-            )
-            let mapped = ColabSlotCoordinator.mapCLIError(
-                stdout: result.stdout,
-                stderr: result.stderr,
-                exitCode: result.exit.exitCode
-            )
-            if mapped == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
-            }
-            throw mapped
-        }
-
-        let snapshot = Self.parseUsageSnapshot(stdout: result.stdout, now: Date())
-        _ = try? await slotCoordinator.updateAccountMetadata(
-            accountID: accountID,
-            isExpired: false,
-            lastKnownBalanceCU: snapshot.balanceCU,
-            lastSyncedAt: snapshot.fetchedAt
-        )
-        return snapshot
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "usage"], environment: env, commandLabel: "colab usage", markAccountExpiredOnOAuth: true)
+        let snap = Self.parseUsageSnapshot(stdout: result.stdout, now: Date())
+        _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
+        return snap
     }
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
         let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
 
-        let result = try await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: ["--config", stateFileURL.path, "sessions"],
-            environment: env,
-            timeout: .seconds(20),
-            abortOnNonInteractiveOAuthPrompt: true
-        )
-
-        if result.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
-        if result.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if result.exit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
-        guard result.exit.exitCode == 0 else {
-            logCLIErrorSummary(
-                command: "colab sessions",
-                exitCode: result.exit.exitCode,
-                stdout: result.stdout,
-                stderr: result.stderr
-            )
-            let mapped = ColabSlotCoordinator.mapCLIError(
-                stdout: result.stdout,
-                stderr: result.stderr,
-                exitCode: result.exit.exitCode
-            )
-            if mapped == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
+        if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .sessions) {
+            let localManaged = try await withAccountStateLock(accountID: accountID) { Self.readLocalManagedSessionMap(stateFileURL: stateFileURL) }
+            let sessions = resp.listedSessions.map { row -> ColabServerSession in
+                let accel = ColabAccelerator.parseCLIHardware(row.accelerator), managed = localManaged[row.endpoint]
+                let origin: ColabSessionOrigin = managed != nil ? .managedByHimalaya : (row.name == nil ? .unnamedExternal : .externalTerminal)
+                return ColabServerSession(endpoint: row.endpoint, sessionName: managed ?? row.name, accelerator: accel, hardwareLabel: row.accelerator, isHighMem: row.machineShape.uppercased().contains("HIGH"), origin: origin, estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0, ageMinutes: nil, accountID: accountID)
             }
-            throw mapped
+            knownServerEndpointsByAccount[accountID] = Set(sessions.map(\.endpoint))
+            return sessions
         }
-
-        let localManagedNames = try await withAccountStateLock(accountID: accountID) {
-            Self.readLocalManagedSessionMap(stateFileURL: stateFileURL)
-        }
-        let parsed = Self.parseServerSessions(
-            stdout: result.stdout,
-            accountID: accountID,
-            localManagedByEndpoint: localManagedNames
-        )
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
+        let localManaged = try await withAccountStateLock(accountID: accountID) { Self.readLocalManagedSessionMap(stateFileURL: stateFileURL) }
+        let parsed = Self.parseServerSessions(stdout: result.stdout, accountID: accountID, localManagedByEndpoint: localManaged)
         knownServerEndpointsByAccount[accountID] = Set(parsed.map(\.endpoint))
         return parsed
     }
 
-    private func reserveCollisionFreeSessionName(
-        accountID: String,
-        requested: String,
-        stateFileURL: URL
-    ) async throws -> String {
-        try await withAccountStateLock(accountID: accountID) {
-            try await self._reserveSessionNameUnlocked(
-                accountID: accountID,
-                requested: requested,
-                stateFileURL: stateFileURL
-            )
-        }
-    }
-
-    private func _reserveSessionNameUnlocked(
-        accountID: String,
-        requested: String,
-        stateFileURL: URL
-    ) throws -> String {
-        let reserved = inFlightAllocatedSessionNames[accountID] ?? []
-        let resolved = try Self.resolveCollisionFreeSessionName(
-            requested: requested,
-            stateFileURL: stateFileURL,
-            additionalReservedNames: reserved
-        )
-        inFlightAllocatedSessionNames[accountID, default: []].insert(resolved)
-        return resolved
-    }
-
-    // MARK: - Runtime Allocation (`COLAB_CLI_ASSIGN_RETRIES=0`, G4/H100 `--high-mem` Strip, Collision Guard)
+    // MARK: - Runtime Allocation
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let effectiveHighMem = request.accelerator.effectiveHighMemFlag(requested: request.requestHighMem)
 
-        // Force COLAB_CLI_ASSIGN_RETRIES=0 to prevent hidden 3x CLI backoff loops behind the FSM,
-        // and align COLAB_CLI_REQUEST_TIMEOUT with our 60s allocation timeout when not user-specified.
         var allocateExtraEnv: [String: String] = ["COLAB_CLI_ASSIGN_RETRIES": "0"]
-        let existingReqTimeout = baseEnvironmentProvider()["COLAB_CLI_REQUEST_TIMEOUT"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let existingReqTimeout = baseEnvironmentProvider()["COLAB_CLI_REQUEST_TIMEOUT"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let requestTimeoutSeconds = Int(existingReqTimeout).flatMap { $0 > 0 ? $0 : nil } ?? 50
-        if existingReqTimeout.isEmpty {
-            allocateExtraEnv["COLAB_CLI_REQUEST_TIMEOUT"] = "\(requestTimeoutSeconds)"
-        }
-        let env = try makeSubprocessEnv(
-            proxyConfig: proxyConfig,
-            certifiBundlePath: certifiBundlePath,
-            extraEnvironment: allocateExtraEnv
-        )
+        if existingReqTimeout.isEmpty { allocateExtraEnv["COLAB_CLI_REQUEST_TIMEOUT"] = "\(requestTimeoutSeconds)" }
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath, extraEnvironment: allocateExtraEnv)
 
         let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: request.accountID)
-        let uniqueSessionName = try await reserveCollisionFreeSessionName(
-            accountID: request.accountID,
-            requested: request.sessionName,
-            stateFileURL: stateFileURL
-        )
+        let uniqueSessionName = try await withAccountStateLock(accountID: request.accountID) {
+            try await self.reserveSessionNameUnlocked(accountID: request.accountID, requested: request.sessionName, stateFileURL: stateFileURL)
+        }
         defer {
             var set = inFlightAllocatedSessionNames[request.accountID] ?? []
             set.remove(uniqueSessionName)
@@ -1416,71 +575,36 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let localEndpoints = try await withAccountStateLock(accountID: request.accountID) {
-            let root = Self.readRawStateJSON(at: stateFileURL)
-            return Set(root.values.compactMap { ($0 as? [String: Any])?["endpoint"] as? String }.filter { !$0.isEmpty })
+            Set(Self.readRawStateJSON(at: stateFileURL).values.compactMap { ($0 as? [String: Any])?["endpoint"] as? String }.filter { !$0.isEmpty })
         }
-        var preAssignKnownEndpoints = localEndpoints.union(knownServerEndpointsByAccount[request.accountID] ?? [])
+        var preAssignKnown = localEndpoints.union(knownServerEndpointsByAccount[request.accountID] ?? [])
         let notebookHash = UUID().uuidString
-
-        let workerKey = AssignWorkerKey(
-            accountID: request.accountID,
-            proxyConfigFingerprint: Self.makeProxyConfigFingerprint(proxyConfig, certifiBundlePath: certifiBundlePath),
-            colabExecutablePath: colabURL.standardizedFileURL.path,
-            cliPythonPath: cliPythonURL.standardizedFileURL.path
-        )
+        let workerKey = makeWorkerKey(accountID: request.accountID, proxyConfig: proxyConfig, certifi: certifiBundlePath, colabURL: colabURL, cliPythonURL: cliPythonURL)
 
         let endpoint: String
-        if let worker = try await ensureAssignWorkerIfSupported(
-            key: workerKey,
-            cliPythonURL: cliPythonURL,
-            stateFileURL: stateFileURL,
-            environment: env
-        ) {
-            if await !worker.supportsNBHReconcile {
-                // Capture pre-existing server assignments (e.g. external browser sessions) when the
-                // underlying Client lacks native `_get_assignment(nbh)` probe support.
-                if let snapshotResp = try? await worker.send(
-                    .reconcile(
-                        claimSessionName: nil,
-                        knownEndpoints: Array(preAssignKnownEndpoints),
-                        expectedAccelerator: nil,
-                        expectedHighMem: false,
-                        notebookHash: nil
-                    ),
-                    timeout: .seconds(10)
-                ), snapshotResp.ok {
-                    let serverSet = Set(snapshotResp.allEndpoints)
-                    preAssignKnownEndpoints.formUnion(serverSet)
-                    knownServerEndpointsByAccount[request.accountID] = serverSet
-                }
+        if let worker = try await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env) {
+            if await !worker.supportsNBHReconcile,
+               let snap = try? await worker.send(.reconcile(claimSessionName: nil, knownEndpoints: Array(preAssignKnown), expectedAccelerator: nil, expectedHighMem: false, notebookHash: nil), timeout: .seconds(10)),
+               snap.ok
+            {
+                let serverSet = Set(snap.allEndpoints)
+                preAssignKnown.formUnion(serverSet)
+                knownServerEndpointsByAccount[request.accountID] = serverSet
             }
             endpoint = try await allocateViaPersistentWorker(
-                worker: worker,
-                workerKey: workerKey,
-                request: request,
-                uniqueSessionName: uniqueSessionName,
-                effectiveHighMem: effectiveHighMem,
-                requestTimeoutSeconds: requestTimeoutSeconds,
-                notebookHash: notebookHash,
-                preAssignKnownEndpoints: preAssignKnownEndpoints,
-                colabURL: colabURL,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: env
+                worker: worker, workerKey: workerKey, request: request, uniqueSessionName: uniqueSessionName,
+                effectiveHighMem: effectiveHighMem, requestTimeoutSeconds: requestTimeoutSeconds,
+                notebookHash: notebookHash, preAssignKnownEndpoints: preAssignKnown,
+                cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env
             )
         } else {
             if let existingSessions = try? await listServerSessions(accountID: request.accountID) {
-                preAssignKnownEndpoints.formUnion(existingSessions.map(\.endpoint))
+                preAssignKnown.formUnion(existingSessions.map(\.endpoint))
             }
             endpoint = try await allocateViaCLIFallback(
-                request: request,
-                uniqueSessionName: uniqueSessionName,
-                effectiveHighMem: effectiveHighMem,
-                preAssignKnownEndpoints: preAssignKnownEndpoints,
-                colabURL: colabURL,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: env
+                request: request, uniqueSessionName: uniqueSessionName, effectiveHighMem: effectiveHighMem,
+                preAssignKnownEndpoints: preAssignKnown, colabURL: colabURL, cliPythonURL: cliPythonURL,
+                stateFileURL: stateFileURL, environment: env
             )
         }
 
@@ -1488,135 +612,65 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let measuredGB: Double
         if request.requiresBlockingVRAMProbe {
-            // Measure real GPU VRAM via nvidia-smi ONLY when strict 80 GB filtering is requested.
-            // Zero-orphan guarantee: if the probe triggers non-interactive OAuth, cancels, or throws,
-            // unassign the freshly allocated `endpoint` before propagating the error.
-            let vramProbeScript = """
-            import subprocess, sys
-            try:
-                out = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                    text=True,
-                    timeout=15
-                ).strip().splitlines()[0].strip()
-                print("HIMALAYA_VRAM_MIB:" + out)
-            except Exception as exc:
-                print("HIMALAYA_VRAM_ERR:" + type(exc).__name__)
-                sys.exit(1)
-            """
-
+            let vramProbeScript = "import subprocess, sys\ntry:\n    out = subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'],text=True,timeout=15).strip().splitlines()[0].strip()\n    print('HIMALAYA_VRAM_MIB:' + out)\nexcept Exception as exc:\n    print('HIMALAYA_VRAM_ERR:' + type(exc).__name__); sys.exit(1)\n"
             let vramExec: (stdout: String, stderr: String, exit: StreamingProcessExitResult)
             do {
                 vramExec = try await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: [
-                        "--config", stateFileURL.path,
-                        "exec",
-                        "-s", uniqueSessionName
-                    ],
-                    environment: env,
-                    timeout: .seconds(30),
-                    abortOnNonInteractiveOAuthPrompt: true,
-                    stdinPayload: vramProbeScript
+                    executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", uniqueSessionName],
+                    environment: env, timeout: .seconds(30), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: vramProbeScript
                 )
             } catch {
-                await unassignGhostEndpointsBounded(
-                    endpoints: [endpoint],
-                    workerKey: workerKey,
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    environment: env
-                )
+                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
                 throw error
             }
-
             if vramExec.exit.oauthPromptDetected {
                 await slotCoordinator.invalidateActiveSlotVerification()
-                await unassignGhostEndpointsBounded(
-                    endpoints: [endpoint],
-                    workerKey: workerKey,
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    environment: env
-                )
+                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
             if vramExec.exit.cancelled || Task.isCancelled {
-                await unassignGhostEndpointsBounded(
-                    endpoints: [endpoint],
-                    workerKey: workerKey,
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    environment: env
-                )
+                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
                 throw ComputeBackendError.cancelled
             }
-
-            measuredGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout)
-                ?? request.accelerator.conservativeWorstCaseVRAMGB
+            measuredGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout) ?? request.accelerator.conservativeWorstCaseVRAMGB
         } else {
             measuredGB = request.accelerator.conservativeWorstCaseVRAMGB
         }
 
-        let allocated = (endpoint: endpoint, sessionName: uniqueSessionName, measuredVRAMGB: measuredGB)
-
-        lockedShutdownEndpoints.remove(allocated.endpoint)
-        measuredVRAMGBBySession[allocated.sessionName] = allocated.measuredVRAMGB
-        logInfo("Allocated Colab session \(allocated.sessionName) (\(request.accelerator.cliFlagValue), \(allocated.measuredVRAMGB) GiB)")
-
-        return ComputeAllocationResult(
-            endpoint: allocated.endpoint,
-            sessionName: allocated.sessionName,
-            accelerator: request.accelerator,
-            measuredVRAMGB: allocated.measuredVRAMGB,
-            isHighMem: effectiveHighMem
-        )
+        lockedShutdownEndpoints.remove(endpoint)
+        measuredVRAMGBBySession[uniqueSessionName] = measuredGB
+        logInfo("Allocated Colab session \(uniqueSessionName) (\(request.accelerator.cliFlagValue), \(measuredGB) GiB)")
+        return ComputeAllocationResult(endpoint: endpoint, sessionName: uniqueSessionName, accelerator: request.accelerator, measuredVRAMGB: measuredGB, isHighMem: effectiveHighMem)
     }
 
-    private static func makeProxyConfigFingerprint(
-        _ config: ProxyConfig,
-        certifiBundlePath: String?
-    ) -> String {
-        "\(config.routingMode.rawValue)|\(config.portMode.rawValue)|\(config.host)|\(config.mixedPort)|\(config.socksPort)|\(config.httpPort)|\(config.httpsPort)|\(config.noProxy)|\(certifiBundlePath ?? "")"
+    private func reserveSessionNameUnlocked(accountID: String, requested: String, stateFileURL: URL) throws -> String {
+        let resolved = try Self.resolveCollisionFreeSessionName(requested: requested, stateFileURL: stateFileURL, additionalReservedNames: inFlightAllocatedSessionNames[accountID] ?? [])
+        inFlightAllocatedSessionNames[accountID, default: []].insert(resolved)
+        return resolved
     }
 
-    private func ensureAssignWorkerIfSupported(
-        key: AssignWorkerKey,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
-    ) async throws -> AssignWorkerProcess? {
+    private func makeWorkerKey(accountID: String, proxyConfig: ProxyConfig, certifi: String?, colabURL: URL, cliPythonURL: URL) -> AssignWorkerKey {
+        let fp = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(proxyConfig.host)|\(proxyConfig.mixedPort)|\(proxyConfig.socksPort)|\(proxyConfig.httpPort)|\(proxyConfig.httpsPort)|\(proxyConfig.noProxy)|\(certifi ?? "")"
+        return AssignWorkerKey(accountID: accountID, proxyConfigFingerprint: fp, colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
+    }
+
+    private func ensureAssignWorkerIfSupported(key: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async throws -> AssignWorkerProcess? {
         if let existing = activeAssignWorker, existing.key != key {
             activeAssignWorker = nil
             await existing.worker.shutdown()
         }
-        if assignWorkerImportUnsupportedKeys.contains(key) {
-            return nil
-        }
-        if let existing = activeAssignWorker, existing.key == key, await existing.worker.isAlive {
-            return existing.worker
-        }
+        if assignWorkerImportUnsupportedKeys.contains(key) { return nil }
+        if let existing = activeAssignWorker, existing.key == key, await existing.worker.isAlive { return existing.worker }
         activeAssignWorker = nil
 
-        let worker = try AssignWorkerProcess(
-            cliPythonURL: cliPythonURL,
-            stateFileURL: stateFileURL,
-            accountID: key.accountID,
-            environment: environment
-        )
+        let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
         do {
             switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
-            case .ready:
-                activeAssignWorker = (key, worker)
-                return worker
-            case .importUnavailable:
-                assignWorkerImportUnsupportedKeys.insert(key)
-                return nil
+            case .ready: activeAssignWorker = (key, worker); return worker
+            case .importUnavailable: assignWorkerImportUnsupportedKeys.insert(key); return nil
             }
         } catch let err as ComputeBackendError {
-            if err == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-            }
+            if err == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
             throw err
         } catch is AssignWorkerTimeoutError {
             await worker.terminateNow()
@@ -1625,169 +679,70 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func allocateViaPersistentWorker(
-        worker: AssignWorkerProcess,
-        workerKey: AssignWorkerKey,
-        request: ComputeAllocationRequest,
-        uniqueSessionName: String,
-        effectiveHighMem: Bool,
-        requestTimeoutSeconds: Int,
-        notebookHash: String,
-        preAssignKnownEndpoints: Set<String>,
-        colabURL: URL,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
+        worker: AssignWorkerProcess, workerKey: AssignWorkerKey, request: ComputeAllocationRequest,
+        uniqueSessionName: String, effectiveHighMem: Bool, requestTimeoutSeconds: Int,
+        notebookHash: String, preAssignKnownEndpoints: Set<String>,
+        cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> String {
-        let commandTimeout = Duration.seconds(Int64(max(20, requestTimeoutSeconds + 15)))
-        let effectiveHighMemFlag = effectiveHighMem && request.accelerator.supportsHighMem
-        let assignCmd = AssignWorkerCommand.assign(
-            sessionName: uniqueSessionName,
-            accelerator: request.accelerator.cliFlagValue,
-            variant: "GPU",
-            highMem: effectiveHighMemFlag,
-            requestTimeoutSeconds: requestTimeoutSeconds,
-            notebookHash: notebookHash
+        let cmdTimeout = Duration.seconds(Int64(max(20, requestTimeoutSeconds + 15)))
+        let hmFlag = effectiveHighMem && request.accelerator.supportsHighMem
+        let cmd = AssignWorkerCommand.assign(
+            sessionName: uniqueSessionName, accelerator: request.accelerator.cliFlagValue,
+            variant: "GPU", highMem: hmFlag, requestTimeoutSeconds: requestTimeoutSeconds, notebookHash: notebookHash
         )
-
         do {
-            let resp = try await worker.send(assignCmd, timeout: commandTimeout)
-            if resp.ok, let sessionPayload = resp.session {
+            let resp = try await worker.send(cmd, timeout: cmdTimeout)
+            if resp.ok, let payload = resp.session {
                 if Task.isCancelled {
-                    await unassignGhostEndpointsBounded(
-                        endpoints: [sessionPayload.endpoint],
-                        workerKey: workerKey,
-                        cliPythonURL: cliPythonURL,
-                        stateFileURL: stateFileURL,
-                        environment: environment
-                    )
+                    await unassignGhostEndpointsBounded(endpoints: [payload.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
                     throw ComputeBackendError.cancelled
                 }
                 try await withAccountStateLock(accountID: request.accountID) {
-                    let persistResp = try await worker.send(.persistSession(sessionPayload), timeout: .seconds(10))
-                    if !persistResp.ok {
-                        throw AssignWorkerProcess.mapErrorResponse(persistResp)
-                    }
+                    let p = try await worker.send(.persistSession(payload), timeout: .seconds(10))
+                    if !p.ok { throw AssignWorkerProcess.mapErrorResponse(p) }
                 }
-                return sessionPayload.endpoint
+                return payload.endpoint
             }
-
-            let mappedError = AssignWorkerProcess.mapErrorResponse(resp)
-            if mappedError == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                throw mappedError
+            let mapped = AssignWorkerProcess.mapErrorResponse(resp)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mapped }
+            let is412: Bool = { if case .precondition412 = mapped { return true }; return false }()
+            guard resp.isReadTimeout || resp.statusCode == 502 || resp.statusCode == 504 || mapped == .gatewayTimeout502_504 || is412 || Task.isCancelled else {
+                throw mapped
             }
-
-            let isPrecondition412: Bool = {
-                if case .precondition412 = mappedError { return true }
-                return false
-            }()
-            let shouldReconcile = resp.isReadTimeout
-                || resp.statusCode == 502
-                || resp.statusCode == 504
-                || mappedError == .gatewayTimeout502_504
-                || isPrecondition412
-                || Task.isCancelled
-
-            if !shouldReconcile {
-                throw mappedError
-            }
-
             if Task.isCancelled {
-                await reconcileAndUnassignOnCancel(
-                    workerKey: workerKey,
-                    accountID: request.accountID,
-                    expectedAccelerator: request.accelerator,
-                    expectedHighMem: effectiveHighMemFlag,
-                    notebookHash: notebookHash,
-                    knownEndpoints: preAssignKnownEndpoints,
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    environment: environment
-                )
+                await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
                 throw ComputeBackendError.cancelled
             }
-
-            // CRITICAL: On HTTP 412 (`isPrecondition412`), NEVER claim any server session
-            // (`claimSessionName: nil`); only query `activeAssignments` so existing browser sessions cannot be hijacked.
-            if let reconciled = try await reconcileWithWorker(
-                worker: worker,
-                accountID: request.accountID,
-                claimSessionName: isPrecondition412 ? nil : uniqueSessionName,
-                knownEndpoints: preAssignKnownEndpoints,
-                expectedAccelerator: request.accelerator,
-                expectedHighMem: effectiveHighMemFlag,
-                notebookHash: isPrecondition412 ? nil : notebookHash
+            if let rec = try await reconcileWithWorker(
+                worker: worker, accountID: request.accountID,
+                claimSessionName: is412 ? nil : uniqueSessionName, knownEndpoints: preAssignKnownEndpoints,
+                expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: is412 ? nil : notebookHash
             ) {
-                if !isPrecondition412, let claimed = reconciled.claimedEndpoint {
-                    return claimed
-                }
-                if isPrecondition412 {
-                    throw ComputeBackendError.precondition412(activeAssignments: reconciled.activeAssignments)
-                }
+                if !is412, let claimed = rec.claimedEndpoint { return claimed }
+                if is412 { throw ComputeBackendError.precondition412(activeAssignments: rec.activeAssignments) }
             }
-            throw mappedError
-        } catch let cancelErr where (cancelErr is CancellationError || (cancelErr as? ComputeBackendError) == .cancelled || Task.isCancelled) {
-            if activeAssignWorker?.key == workerKey {
-                activeAssignWorker = nil
-            }
+            throw mapped
+        } catch let e where (e is CancellationError || (e as? ComputeBackendError) == .cancelled || Task.isCancelled) {
+            if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
             await worker.terminateNow()
-            await reconcileAndUnassignOnCancel(
-                workerKey: workerKey,
-                accountID: request.accountID,
-                expectedAccelerator: request.accelerator,
-                expectedHighMem: effectiveHighMemFlag,
-                notebookHash: notebookHash,
-                knownEndpoints: preAssignKnownEndpoints,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: environment
-            )
+            await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         } catch is AssignWorkerTimeoutError {
-            if activeAssignWorker?.key == workerKey {
-                activeAssignWorker = nil
-            }
+            if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
             await worker.terminateNow()
-            if let freshWorker = try? await ensureAssignWorkerIfSupported(
-                key: workerKey,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: environment
-            ), let reconciled = try? await reconcileWithWorker(
-                worker: freshWorker,
-                accountID: request.accountID,
-                claimSessionName: uniqueSessionName,
-                knownEndpoints: preAssignKnownEndpoints,
-                expectedAccelerator: request.accelerator,
-                expectedHighMem: effectiveHighMemFlag,
-                notebookHash: notebookHash
-            ), let claimed = reconciled.claimedEndpoint {
-                return claimed
-            }
+            if let fresh = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
+               let rec = try? await reconcileWithWorker(worker: fresh, accountID: request.accountID, claimSessionName: uniqueSessionName, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash),
+               let claimed = rec.claimedEndpoint { return claimed }
             throw ComputeBackendError.allocationCapacity503
         }
     }
 
     private func reconcileWithWorker(
-        worker: AssignWorkerProcess,
-        accountID: String,
-        claimSessionName: String?,
-        knownEndpoints: Set<String>,
-        expectedAccelerator: ColabAccelerator,
-        expectedHighMem: Bool,
-        notebookHash: String?
+        worker: AssignWorkerProcess, accountID: String, claimSessionName: String?, knownEndpoints: Set<String>,
+        expectedAccelerator: ColabAccelerator, expectedHighMem: Bool, notebookHash: String?
     ) async throws -> (claimedEndpoint: String?, activeAssignments: Int?)? {
         let resp = try await withAccountStateLock(accountID: accountID) {
-            try await worker.send(
-                .reconcile(
-                    claimSessionName: claimSessionName,
-                    knownEndpoints: Array(knownEndpoints),
-                    expectedAccelerator: expectedAccelerator.cliFlagValue,
-                    expectedHighMem: expectedHighMem,
-                    notebookHash: notebookHash
-                ),
-                timeout: .seconds(15)
-            )
+            try await worker.send(.reconcile(claimSessionName: claimSessionName, knownEndpoints: Array(knownEndpoints), expectedAccelerator: expectedAccelerator.cliFlagValue, expectedHighMem: expectedHighMem, notebookHash: notebookHash), timeout: .seconds(15))
         }
         guard resp.ok else {
             if resp.errorCode == "oauth_authorization_required" || resp.statusCode == 401 {
@@ -1796,41 +751,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
             return nil
         }
-        if !resp.allEndpoints.isEmpty {
-            knownServerEndpointsByAccount[accountID] = Set(resp.allEndpoints)
-        }
-        return (claimedEndpoint: resp.session?.endpoint, activeAssignments: resp.activeAssignments)
+        if !resp.allEndpoints.isEmpty { knownServerEndpointsByAccount[accountID] = Set(resp.allEndpoints) }
+        return (resp.session?.endpoint, resp.activeAssignments)
     }
 
     private func reconcileAndUnassignOnCancel(
-        workerKey: AssignWorkerKey,
-        accountID: String,
-        expectedAccelerator: ColabAccelerator,
-        expectedHighMem: Bool,
-        notebookHash: String?,
-        knownEndpoints: Set<String>,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
+        workerKey: AssignWorkerKey, accountID: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
+        notebookHash: String?, knownEndpoints: Set<String>, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async {
         await Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
                     await self.performReconcileAndUnassignOnCancel(
-                        workerKey: workerKey,
-                        accountID: accountID,
-                        expectedAccelerator: expectedAccelerator,
-                        expectedHighMem: expectedHighMem,
-                        notebookHash: notebookHash,
-                        knownEndpoints: knownEndpoints,
-                        cliPythonURL: cliPythonURL,
-                        stateFileURL: stateFileURL,
-                        environment: environment
+                        workerKey: workerKey, accountID: accountID, expectedAccelerator: expectedAccelerator,
+                        expectedHighMem: expectedHighMem, notebookHash: notebookHash, knownEndpoints: knownEndpoints,
+                        cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment
                     )
                 }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(10))
-                }
+                group.addTask { try? await Task.sleep(for: .seconds(10)) }
                 _ = await group.next()
                 group.cancelAll()
             }
@@ -1838,33 +776,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func performReconcileAndUnassignOnCancel(
-        workerKey: AssignWorkerKey,
-        accountID: String,
-        expectedAccelerator: ColabAccelerator,
-        expectedHighMem: Bool,
-        notebookHash: String?,
-        knownEndpoints: Set<String>,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
+        workerKey: AssignWorkerKey, accountID: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
+        notebookHash: String?, knownEndpoints: Set<String>, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async {
         if !assignWorkerImportUnsupportedKeys.contains(workerKey),
-           let worker = try? await ensureAssignWorkerIfSupported(
-               key: workerKey,
-               cliPythonURL: cliPythonURL,
-               stateFileURL: stateFileURL,
-               environment: environment
-           ),
-           let resp = try? await worker.send(
-               .reconcile(
-                   claimSessionName: nil,
-                   knownEndpoints: Array(knownEndpoints),
-                   expectedAccelerator: expectedAccelerator.cliFlagValue,
-                   expectedHighMem: expectedHighMem,
-                   notebookHash: notebookHash
-               ),
-               timeout: .seconds(8)
-           ),
+           let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
+           let resp = try? await worker.send(.reconcile(claimSessionName: nil, knownEndpoints: Array(knownEndpoints), expectedAccelerator: expectedAccelerator.cliFlagValue, expectedHighMem: expectedHighMem, notebookHash: notebookHash), timeout: .seconds(8)),
            resp.ok
         {
             for ep in resp.newMatchingEndpoints {
@@ -1873,291 +790,112 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
             return
         }
-
         if let sessions = try? await listServerSessions(accountID: accountID) {
-            let matching = sessions.filter {
-                !knownEndpoints.contains($0.endpoint)
-                    && ($0.accelerator == nil || $0.accelerator == expectedAccelerator)
-            }
-            for session in matching {
-                _ = try? await runUnassignEndpointBridge(
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    endpoint: session.endpoint,
-                    accountID: accountID,
-                    environment: environment,
-                    skipUnassign: false,
-                    skipVerify: true,
-                    verifyTimeout: .seconds(0),
-                    verifyPollInterval: .milliseconds(200)
-                )
-                knownServerEndpointsByAccount[accountID]?.remove(session.endpoint)
+            for s in sessions where !knownEndpoints.contains(s.endpoint) && (s.accelerator == nil || s.accelerator == expectedAccelerator) {
+                _ = try? await runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: s.endpoint, accountID: accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
+                knownServerEndpointsByAccount[accountID]?.remove(s.endpoint)
             }
         }
     }
 
-    private func unassignGhostEndpointsBounded(
-        endpoints: [String],
-        workerKey: AssignWorkerKey,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
-    ) async {
+    private func unassignGhostEndpointsBounded(endpoints: [String], workerKey: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async {
         await Task {
-            await self.performUnassignGhostEndpoints(
-                endpoints: endpoints,
-                workerKey: workerKey,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: environment
-            )
+            for ep in endpoints where Self.isValidEndpoint(ep) {
+                if let active = self.activeAssignWorker, active.key == workerKey {
+                    _ = try? await active.worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
+                } else {
+                    _ = try? await self.runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: ep, accountID: workerKey.accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
+                }
+                self.knownServerEndpointsByAccount[workerKey.accountID]?.remove(ep)
+            }
         }.value
     }
 
-    private func performUnassignGhostEndpoints(
-        endpoints: [String],
-        workerKey: AssignWorkerKey,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
-    ) async {
-        for ep in endpoints where Self.isValidEndpoint(ep) {
-            if let active = activeAssignWorker, active.key == workerKey {
-                _ = try? await active.worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
-            } else {
-                _ = try? await runUnassignEndpointBridge(
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    endpoint: ep,
-                    accountID: workerKey.accountID,
-                    environment: environment,
-                    skipUnassign: false,
-                    skipVerify: true,
-                    verifyTimeout: .seconds(0),
-                    verifyPollInterval: .milliseconds(200)
-                )
-            }
-            knownServerEndpointsByAccount[workerKey.accountID]?.remove(ep)
-        }
-    }
-
     private func allocateViaCLIFallback(
-        request: ComputeAllocationRequest,
-        uniqueSessionName: String,
-        effectiveHighMem: Bool,
-        preAssignKnownEndpoints: Set<String>,
-        colabURL: URL,
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        environment: [String: String]
+        request: ComputeAllocationRequest, uniqueSessionName: String, effectiveHighMem: Bool,
+        preAssignKnownEndpoints: Set<String>, colabURL: URL, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> String {
-        var args: [String] = [
-            "--config", stateFileURL.path,
-            "new",
-            "--gpu", request.accelerator.cliFlagValue
-        ]
-        // Hard contract: G4 and H100 NEVER emit --high-mem.
-        if effectiveHighMem && request.accelerator.supportsHighMem {
-            args.append("--high-mem")
-        }
+        var args = ["--config", stateFileURL.path, "new", "--gpu", request.accelerator.cliFlagValue]
+        if effectiveHighMem && request.accelerator.supportsHighMem { args.append("--high-mem") }
         args.append(contentsOf: ["-s", uniqueSessionName])
 
-        let newResult = try await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: args,
-            environment: environment,
-            timeout: .seconds(60),
-            abortOnNonInteractiveOAuthPrompt: true
-        )
-
-        if newResult.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
+        let newResult = try await Self.runStreamingCommand(executable: colabURL, arguments: args, environment: environment, timeout: .seconds(60), abortOnNonInteractiveOAuthPrompt: true)
+        if newResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if newResult.exit.cancelled || Task.isCancelled {
-            await reconcileAndUnassignOnCancel(
-                workerKey: AssignWorkerKey(
-                    accountID: request.accountID,
-                    proxyConfigFingerprint: "",
-                    colabExecutablePath: colabURL.standardizedFileURL.path,
-                    cliPythonPath: cliPythonURL.standardizedFileURL.path
-                ),
-                accountID: request.accountID,
-                expectedAccelerator: request.accelerator,
-                expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem,
-                notebookHash: nil,
-                knownEndpoints: preAssignKnownEndpoints,
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                environment: environment
-            )
+            let key = AssignWorkerKey(accountID: request.accountID, proxyConfigFingerprint: "", colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
+            await reconcileAndUnassignOnCancel(workerKey: key, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         }
         if newResult.exit.timedOut {
-            if let claimed = try await reconcileViaCLIFallback(
-                accountID: request.accountID,
-                sessionName: uniqueSessionName,
-                stateFileURL: stateFileURL,
-                knownEndpoints: preAssignKnownEndpoints,
-                expectedAccelerator: request.accelerator
-            ).claimedEndpoint {
-                return claimed
-            }
+            if let claimed = try await reconcileViaCLIFallback(accountID: request.accountID, sessionName: uniqueSessionName, stateFileURL: stateFileURL, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator).claimedEndpoint { return claimed }
             throw ComputeBackendError.allocationCapacity503
         }
         guard newResult.exit.exitCode == 0 else {
-            logCenter?.warning(
-                category: logCategory,
-                source: "Compute",
-                Self.formatCLIErrorLog(
-                    command: "colab new",
-                    exitCode: newResult.exit.exitCode,
-                    stdout: newResult.stdout,
-                    stderr: newResult.stderr
-                )
-            )
-            let mapped = ColabSlotCoordinator.mapCLIError(
-                stdout: newResult.stdout,
-                stderr: newResult.stderr,
-                exitCode: newResult.exit.exitCode
-            )
-            if mapped == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                throw mapped
-            }
+            logCLIErrorSummary(command: "colab new", exitCode: newResult.exit.exitCode, stdout: newResult.stdout, stderr: newResult.stderr)
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: newResult.stdout, stderr: newResult.stderr, exitCode: newResult.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mapped }
             if mapped == .allocationRefused412 {
-                if let sessions = try? await listServerSessions(accountID: request.accountID) {
-                    throw ComputeBackendError.precondition412(activeAssignments: sessions.count)
-                }
+                if let sessions = try? await listServerSessions(accountID: request.accountID) { throw ComputeBackendError.precondition412(activeAssignments: sessions.count) }
                 throw mapped
             }
-            if mapped == .gatewayTimeout502_504 {
-                if let rec = try? await reconcileViaCLIFallback(
-                    accountID: request.accountID,
-                    sessionName: uniqueSessionName,
-                    stateFileURL: stateFileURL,
-                    knownEndpoints: preAssignKnownEndpoints,
-                    expectedAccelerator: request.accelerator
-                ), let claimed = rec.claimedEndpoint {
-                    return claimed
-                }
-            }
+            if mapped == .gatewayTimeout502_504,
+               let claimed = try? await reconcileViaCLIFallback(accountID: request.accountID, sessionName: uniqueSessionName, stateFileURL: stateFileURL, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator).claimedEndpoint { return claimed }
             throw mapped
         }
-
         let endpoint = try await withAccountStateLock(accountID: request.accountID) {
-            Self.parseAllocatedEndpoint(
-                stdout: newResult.stdout,
-                stderr: newResult.stderr,
-                sessionName: uniqueSessionName,
-                stateFileURL: stateFileURL
-            )
+            Self.parseAllocatedEndpoint(stdout: newResult.stdout, stderr: newResult.stderr, sessionName: uniqueSessionName, stateFileURL: stateFileURL)
         }
-        guard let endpoint, Self.isValidEndpoint(endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed")
-        }
+        guard let endpoint, Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed") }
         return endpoint
     }
 
-    private func reconcileViaCLIFallback(
-        accountID: String,
-        sessionName: String,
-        stateFileURL: URL,
-        knownEndpoints: Set<String>,
-        expectedAccelerator: ColabAccelerator
-    ) async throws -> (claimedEndpoint: String?, activeAssignments: Int) {
+    private func reconcileViaCLIFallback(accountID: String, sessionName: String, stateFileURL: URL, knownEndpoints: Set<String>, expectedAccelerator: ColabAccelerator) async throws -> (claimedEndpoint: String?, activeAssignments: Int) {
         let sessions = try await listServerSessions(accountID: accountID)
-        let matching = sessions.filter {
-            !knownEndpoints.contains($0.endpoint)
-                && ($0.accelerator == nil || $0.accelerator == expectedAccelerator)
-        }
-        if let matched = matching.first {
+        if let matched = sessions.first(where: { !knownEndpoints.contains($0.endpoint) && ($0.accelerator == nil || $0.accelerator == expectedAccelerator) }) {
             try await withAccountStateLock(accountID: accountID) {
                 var rootObj = Self.readRawStateJSON(at: stateFileURL)
                 rootObj[sessionName] = [
-                    "name": sessionName,
-                    "endpoint": matched.endpoint,
-                    "token": "",
-                    "url": "",
-                    "variant": "GPU",
-                    "accelerator": (matched.accelerator ?? expectedAccelerator).cliFlagValue,
+                    "name": sessionName, "endpoint": matched.endpoint, "token": "", "url": "",
+                    "variant": "GPU", "accelerator": (matched.accelerator ?? expectedAccelerator).cliFlagValue,
                     "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
                 ]
                 try Self.writeRawStateJSON(rootObj, to: stateFileURL)
             }
-            return (claimedEndpoint: matched.endpoint, activeAssignments: sessions.count)
+            return (matched.endpoint, sessions.count)
         }
-        return (claimedEndpoint: nil, activeAssignments: sessions.count)
+        return (nil, sessions.count)
     }
 
-    // MARK: - External Session Adoption & Non-Destructive Detach
+    // MARK: - External Session Adoption, Reattach Unlock & Verified Stop
 
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String {
-        guard Self.isValidEndpoint(endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
-        }
-
+        guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         let syntheticName = try Self.makeSyntheticSessionName(for: endpoint)
-
-        // Real google-colab-cli StateStore schema is top-level `{ "<session>": SessionState }`.
-        // Leaving `token_expires_at` omitted causes `common.py` to refresh proxy `token`/`url` via `list_assignments()`.
         try await withAccountStateLock(accountID: accountID) {
             var rootObj = Self.readRawStateJSON(at: stateFileURL)
-            rootObj[syntheticName] = [
-                "name": syntheticName,
-                "endpoint": endpoint,
-                "token": "",
-                "url": ""
-            ]
+            rootObj[syntheticName] = ["name": syntheticName, "endpoint": endpoint, "token": "", "url": ""]
             try Self.writeRawStateJSON(rootObj, to: stateFileURL)
         }
-
         lockedShutdownEndpoints.remove(endpoint)
         logInfo("Adopted external endpoint into isolated synthetic session \(syntheticName)")
         return syntheticName
     }
 
     public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async {
-        // Strictly local detachment: close local tunnel and prune synthetic state entry; NEVER unassign remote VM.
         await closeLocalTunnel(endpoint: endpoint)
-        guard let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID) else {
-            return
-        }
-        try? await withAccountStateLock(accountID: accountID) {
-            var rootObj = Self.readRawStateJSON(at: stateFileURL)
-            var changed = false
-            for (name, rawEntry) in rootObj {
-                if name.hasPrefix(Self.adoptedExternalSessionPrefix),
-                   let entry = rawEntry as? [String: Any],
-                   (entry["endpoint"] as? String) == endpoint
-                {
-                    rootObj.removeValue(forKey: name)
-                    changed = true
-                }
-            }
-            if changed {
-                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
-            }
-        }
+        guard let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID) else { return }
+        await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: true)
     }
 
-    // MARK: - Stop & Verify (Tunnel Lock FIRST -> Teardown -> Assignments Verification)
+    public func unlockEndpointForReattach(_ endpoint: String) async {
+        lockedShutdownEndpoints.remove(endpoint)
+    }
 
-    public func stopAndVerifySession(
-        accountID: String,
-        endpoint: String,
-        sessionName: String?,
-        saveToDrive: Bool
-    ) async throws -> ComputeStopVerificationResult {
-        guard Self.isValidEndpoint(endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
-        }
-
-        // MANDATORY STEP 1: Lock and terminate local SSH tunnel FIRST so reconnect cannot race teardown.
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
         await lockTunnelForShutdown(endpoint: endpoint)
         knownServerEndpointsByAccount[accountID]?.remove(endpoint)
-
         if let sessionName {
             measuredVRAMGBBySession.removeValue(forKey: sessionName)
             await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
@@ -2172,171 +910,116 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let isOAuthPending = await slotCoordinator.isOAuthInProgress
         let useDirectBridge = (sessionName == nil) || isCrossAccount || isOAuthPending
 
-        // Optional Step 2: Best-effort bounded flush/save before shutdown when requested on a named session.
-        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending {
-            if let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID) {
-                _ = try? await Self.runStreamingCommand(
-                    executable: colabURL,
-                    arguments: [
-                        "--config", stateFileURL.path,
-                        "exec",
-                        "-s", sessionName
-                    ],
-                    environment: env,
-                    timeout: .seconds(8),
-                    abortOnNonInteractiveOAuthPrompt: true,
-                    stdinPayload: "import os\nos.sync()\n"
-                )
+        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending,
+           let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        {
+            _ = try? await Self.runStreamingCommand(
+                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+                environment: env, timeout: .seconds(8), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: "import os\nos.sync()\n"
+            )
+        }
+
+        // Fast path: reuse warm persistent worker for single-process unassign + verification when available.
+        let verifySec = Self.durationSeconds(stopVerificationTimeout)
+        let pollSec = max(0.05, Self.durationSeconds(stopVerificationPollInterval))
+        if !isOAuthPending {
+            let workerKey = makeWorkerKey(accountID: accountID, proxyConfig: proxyConfig, certifi: certifiBundlePath, colabURL: colabURL, cliPythonURL: cliPythonURL)
+            let canUseWorker = (!isCrossAccount) || (activeAssignWorker?.key == workerKey)
+            if canUseWorker,
+               let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID),
+               let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
+            {
+                let cmdTimeout = Duration.seconds(Int64(max(25.0, ceil(verifySec) + 15.0)))
+                if let resp = try? await worker.send(.unassignAndVerify(endpoint: endpoint, skipUnassign: false, skipVerify: false, verifyTimeoutSeconds: verifySec, verifyPollIntervalSeconds: pollSec), timeout: cmdTimeout) {
+                    await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
+                    if resp.ok {
+                        if resp.verifiedAbsent { logInfo("Verified remote endpoint stopped via persistent control-plane worker") }
+                        return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: resp.verifiedAbsent)
+                    }
+                    let mapped = AssignWorkerProcess.mapErrorResponse(resp)
+                    if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mapped }
+                    if case .keyringUnavailable = mapped { throw mapped }
+                }
             }
         }
 
-        // Step 3: Execute teardown (unnamed `[?]`, cross-account, or active OAuth flow ALWAYS uses direct SLOT_SERVICE bridge).
         if useDirectBridge {
             let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
             let bridgeResult = try await runUnassignEndpointBridge(
-                cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL,
-                endpoint: endpoint,
-                accountID: accountID,
-                environment: env,
-                skipUnassign: false,
-                skipVerify: false,
-                verifyTimeout: stopVerificationTimeout,
-                verifyPollInterval: stopVerificationPollInterval
+                cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: endpoint, accountID: accountID,
+                environment: env, skipUnassign: false, skipVerify: false,
+                verifyTimeout: stopVerificationTimeout, verifyPollInterval: stopVerificationPollInterval
             )
-            await pruneAdoptedEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL)
-            if !bridgeResult.ok {
-                throw Self.mapUnassignBridgeError(bridgeResult)
-            }
-            if bridgeResult.verifiedAbsent {
-                logInfo("Verified remote endpoint stopped via isolated single-process unassign bridge")
-            }
+            await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
+            if !bridgeResult.ok { throw Self.mapUnassignBridgeError(bridgeResult) }
+            if bridgeResult.verifiedAbsent { logInfo("Verified remote endpoint stopped via isolated single-process unassign bridge") }
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: bridgeResult.verifiedAbsent)
         } else if let sessionName {
             let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
             let stopOutcome = try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
-                environment: env,
-                timeout: .seconds(25),
-                abortOnNonInteractiveOAuthPrompt: true
+                executable: colabURL, arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
+                environment: env, timeout: .seconds(25), abortOnNonInteractiveOAuthPrompt: true
             )
-
-            if stopOutcome.exit.oauthPromptDetected {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-            if stopOutcome.exit.cancelled || Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
+            if stopOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+            if stopOutcome.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
 
             let combined = "\(stopOutcome.stdout)\n\(stopOutcome.stderr)".lowercased()
-            let stopSucceededOr404 = stopOutcome.exit.exitCode == 0
-                || combined.contains("404")
-                || combined.contains("not found")
+            let stopOK = stopOutcome.exit.exitCode == 0 || combined.contains("404") || combined.contains("not found")
+            await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
 
-            await pruneAdoptedEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL)
-
-            if !stopSucceededOr404 {
-                let mappedCLI = ColabSlotCoordinator.mapCLIError(
-                    stdout: stopOutcome.stdout,
-                    stderr: stopOutcome.stderr,
-                    exitCode: stopOutcome.exit.exitCode
-                )
-                if mappedCLI == .oauthAuthorizationRequired {
-                    await slotCoordinator.invalidateActiveSlotVerification()
-                    throw mappedCLI
+            if !stopOK {
+                let mappedCLI = ColabSlotCoordinator.mapCLIError(stdout: stopOutcome.stdout, stderr: stopOutcome.stderr, exitCode: stopOutcome.exit.exitCode)
+                if mappedCLI == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mappedCLI }
+                if let fb = try? await runUnassignEndpointBridge(
+                    cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: endpoint, accountID: accountID,
+                    environment: env, skipUnassign: false, skipVerify: false,
+                    verifyTimeout: stopVerificationTimeout, verifyPollInterval: stopVerificationPollInterval
+                ), fb.ok {
+                    return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: fb.verifiedAbsent)
                 }
-                // Fallback to direct Client.unassign bridge for stubborn or out-of-sync local state.
-                if let fallbackOutcome = try? await runUnassignEndpointBridge(
-                    cliPythonURL: cliPythonURL,
-                    stateFileURL: stateFileURL,
-                    endpoint: endpoint,
-                    accountID: accountID,
-                    environment: env,
-                    skipUnassign: false,
-                    skipVerify: false,
-                    verifyTimeout: stopVerificationTimeout,
-                    verifyPollInterval: stopVerificationPollInterval
-                ), fallbackOutcome.ok {
-                    return ComputeStopVerificationResult(
-                        endpoint: endpoint,
-                        verifiedStopped: fallbackOutcome.verifiedAbsent
-                    )
-                }
-                if stopOutcome.exit.timedOut {
-                    throw ComputeBackendError.proxyOffline
-                }
+                if stopOutcome.exit.timedOut { throw ComputeBackendError.proxyOffline }
             }
-
-            // Step 4: Mandatory assignments verification loop — NEVER falsely report stopped on timeout.
-            let verified = try await pollUntilEndpointAbsentViaSessions(
-                accountID: accountID,
-                endpoint: endpoint
-            )
+            let verified = try await pollUntilEndpointAbsentViaSessions(accountID: accountID, endpoint: endpoint)
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: verified)
         }
-
         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
     }
 
-    private func pruneAdoptedEntriesForEndpoint(
-        accountID: String,
-        endpoint: String,
-        stateFileURL: URL
-    ) async {
+    private func pruneLocalStateEntriesForEndpoint(accountID: String, endpoint: String, stateFileURL: URL, adoptedOnly: Bool) async {
         try? await withAccountStateLock(accountID: accountID) {
             var rootObj = Self.readRawStateJSON(at: stateFileURL)
             var changed = false
             for (name, rawEntry) in rootObj {
-                if name.hasPrefix(Self.adoptedExternalSessionPrefix),
-                   let entry = rawEntry as? [String: Any],
-                   (entry["endpoint"] as? String) == endpoint
-                {
+                if adoptedOnly && !name.hasPrefix(Self.adoptedExternalSessionPrefix) { continue }
+                if let entry = rawEntry as? [String: Any], (entry["endpoint"] as? String) == endpoint {
                     rootObj.removeValue(forKey: name)
                     changed = true
                 }
             }
-            if changed {
-                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
-            }
+            if changed { try Self.writeRawStateJSON(rootObj, to: stateFileURL) }
         }
     }
 
-    // MARK: - Google Drive Consent & Dual Verification (`/proc/mounts` `fuse.drive` + `MyDrive`)
+    // MARK: - Google Drive Consent & Dual Verification
 
-    private static func gracefulCancelDriveSession(
-        _ session: StreamingProcessSession,
-        drainTask: Task<Void, Never>,
-        graceDuration: Duration = .milliseconds(1800)
-    ) async {
+    private static func gracefulCancelDriveSession(_ session: StreamingProcessSession, drainTask: Task<Void, Never>?, graceDuration: Duration = .milliseconds(1800)) async {
         _ = try? session.writeStdinLine("cancel")
         session.closeStdin()
-        let exitedCleanly = await Task.detached(priority: .userInitiated) {
-            (try? await Self.waitForExit(session, timeout: graceDuration)) != nil
+        let exited = await Task.detached(priority: .userInitiated) {
+            (try? await ComputeInfraHelpers.waitForExit(session, timeout: graceDuration, timeoutError: { CancellationError() })) != nil
         }.value
-        if !exitedCleanly && session.isSameProcessAlive() {
+        if !exited && session.isSameProcessAlive() {
             session.terminate()
-            _ = await Task.detached(priority: .userInitiated) {
-                await session.waitUntilExited()
-            }.value
+            _ = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
         }
-        drainTask.cancel()
+        drainTask?.cancel()
     }
 
-    public func requestDriveMount(
-        accountID: String,
-        sessionName: String
-    ) async throws -> ComputeDriveMountChallenge {
-        do {
-            try ColabHistoryRedactor.validateSessionName(sessionName)
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
-
+    public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
 
-        let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        let key = "\(accountID)::\(sessionName)"
         driveMountGenerationByKey[key, default: 0] &+= 1
         let generation = driveMountGenerationByKey[key] ?? 1
 
@@ -2344,51 +1027,26 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
-
-        if Task.isCancelled || driveMountGenerationByKey[key] != generation {
-            throw ComputeBackendError.cancelled
-        }
-
-        let config = StreamingProcessConfiguration(
-            executable: cliPythonURL,
-            arguments: [
-                "-c",
-                ColabPythonBridgeScripts.driveMountBridge,
-                "--config", stateFileURL.path,
-                "-s", sessionName,
-                "--mount-path", "/content/drive",
-                "--timeout", "120",
-                "--account-id", accountID
-            ],
-            environment: env,
-            enableStdin: true,
-            timeout: .seconds(150),
-            abortOnNonInteractiveOAuthPrompt: true
-        )
+        if Task.isCancelled || driveMountGenerationByKey[key] != generation { throw ComputeBackendError.cancelled }
 
         let process: StreamingProcessSession
         do {
-            process = try StreamingProcessSession.launch(configuration: config, inspector: processInspector)
-        } catch {
-            throw ComputeBackendError.toolchainMissing
-        }
+            process = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
+                executable: cliPythonURL,
+                arguments: ["-c", ColabPythonBridgeScripts.driveMountBridge, "--config", stateFileURL.path, "-s", sessionName, "--mount-path", "/content/drive", "--timeout", "120", "--account-id", accountID],
+                environment: env, enableStdin: true, timeout: .seconds(150), abortOnNonInteractiveOAuthPrompt: true
+            ), inspector: processInspector)
+        } catch { throw ComputeBackendError.toolchainMissing }
         inFlightDriveSessions[key] = process
-        defer {
-            if inFlightDriveSessions[key]?.pid == process.pid {
-                inFlightDriveSessions.removeValue(forKey: key)
-            }
-        }
+        defer { if inFlightDriveSessions[key]?.pid == process.pid { inFlightDriveSessions.removeValue(forKey: key) } }
 
         let collector = DriveMountEventCollector()
         let drainTask = Task {
             for await event in process.events {
                 switch event {
-                case .stdoutLine(let line):
-                    collector.handleStdoutLine(line)
-                case .stderrLine:
-                    break
-                case .exited(let result):
-                    collector.markExited(result)
+                case .stdoutLine(let line): collector.handleStdoutLine(line)
+                case .stderrLine: break
+                case .exited(let res): collector.markExited(res)
                 }
             }
         }
@@ -2398,18 +1056,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
             outcome = try await collector.waitForChallenge(timeout: driveChallengeTimeout)
         } catch {
             await Self.gracefulCancelDriveSession(process, drainTask: drainTask)
-            if driveMountGenerationByKey[key] != generation || Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
+            if driveMountGenerationByKey[key] != generation || Task.isCancelled { throw ComputeBackendError.cancelled }
             if let backendErr = error as? ComputeBackendError {
-                if backendErr == .oauthAuthorizationRequired {
-                    await slotCoordinator.invalidateActiveSlotVerification()
-                }
+                if backendErr == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
                 throw backendErr
             }
             throw ComputeBackendError.driveMountUnverified
         }
-
         if Task.isCancelled || driveMountGenerationByKey[key] != generation {
             await Self.gracefulCancelDriveSession(process, drainTask: drainTask)
             throw ComputeBackendError.cancelled
@@ -2417,722 +1070,325 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         switch outcome {
         case .authURL(let url):
-            pendingDriveMounts[key] = PendingDriveMountEntry(
-                session: process,
-                collector: collector,
-                drainTask: drainTask,
-                completedImmediately: false,
-                driveCheck: nil
-            )
-            return ComputeDriveMountChallenge(
-                authorizationURL: url,
-                expiresAt: Date().addingTimeInterval(120)
-            )
+            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, drainTask: drainTask, completedImmediately: false, driveCheck: nil)
+            return ComputeDriveMountChallenge(authorizationURL: url, expiresAt: Date().addingTimeInterval(120))
         case .completedImmediately(let inlineCheck):
-            pendingDriveMounts[key] = PendingDriveMountEntry(
-                session: process,
-                collector: collector,
-                drainTask: drainTask,
-                completedImmediately: true,
-                driveCheck: inlineCheck
-            )
-            // Safe placeholder HTTPS URL representing already-authorized Drive consent ready for confirm/verify.
-            guard let fallbackURL = URL(string: "https://accounts.google.com/o/oauth2/auth") else {
-                throw ComputeBackendError.driveMountUnverified
-            }
-            return ComputeDriveMountChallenge(
-                authorizationURL: fallbackURL,
-                expiresAt: Date().addingTimeInterval(120)
-            )
+            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, drainTask: drainTask, completedImmediately: true, driveCheck: inlineCheck)
+            guard let fallbackURL = URL(string: "https://accounts.google.com/o/oauth2/auth") else { throw ComputeBackendError.driveMountUnverified }
+            return ComputeDriveMountChallenge(authorizationURL: fallbackURL, expiresAt: Date().addingTimeInterval(120))
         }
     }
 
-    public func confirmDriveMountAndVerify(
-        accountID: String,
-        sessionName: String
-    ) async throws -> ComputeDriveMountResult {
-        do {
-            try ColabHistoryRedactor.validateSessionName(sessionName)
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
+    public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
 
-        let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        let key = "\(accountID)::\(sessionName)"
         if let pending = pendingDriveMounts.removeValue(forKey: key) {
             if !pending.completedImmediately {
-                do {
-                    try pending.session.writeStdinLine("continue")
-                } catch {
+                do { try pending.session.writeStdinLine("continue") } catch {
                     await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask)
                     throw ComputeBackendError.driveMountUnverified
                 }
             }
-
             let exitResult: StreamingProcessExitResult
             do {
-                exitResult = try await Self.waitForExit(pending.session, timeout: driveConfirmTimeout)
+                exitResult = try await ComputeInfraHelpers.waitForExit(pending.session, timeout: driveConfirmTimeout, timeoutError: { ComputeBackendError.driveMountUnverified })
             } catch {
                 await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask)
-                if Task.isCancelled || error is CancellationError {
-                    throw ComputeBackendError.cancelled
-                }
+                if Task.isCancelled || error is CancellationError { throw ComputeBackendError.cancelled }
                 throw ComputeBackendError.driveMountUnverified
             }
-
             await pending.drainTask.value
             let snap = pending.collector.snapshot()
-            if exitResult.oauthPromptDetected {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-            if snap.cancelled || exitResult.cancelled || Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
+            if exitResult.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+            if snap.cancelled || exitResult.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
             if snap.errorCode != nil || snap.httpStatus != nil || snap.errorType != nil || !snap.completed || exitResult.exitCode != 0 {
-                let mapped = DriveMountEventCollector.mapDriveError(
-                    code: snap.errorCode,
-                    type: snap.errorType,
-                    httpStatus: snap.httpStatus
-                )
+                let mapped = DriveMountEventCollector.mapDriveError(code: snap.errorCode, type: snap.errorType, httpStatus: snap.httpStatus)
                 switch mapped {
-                case .oauthAuthorizationRequired:
-                    await slotCoordinator.invalidateActiveSlotVerification()
-                    throw mapped
-                case .keyringUnavailable, .sessionLost404, .proxyOffline, .cancelled:
-                    throw mapped
-                default:
-                    return ComputeDriveMountResult(
-                        isMounted: false,
-                        mountPoint: nil,
-                        verifiedViaProcMounts: false,
-                        hasMyDriveDirectory: false
-                    )
+                case .oauthAuthorizationRequired: await slotCoordinator.invalidateActiveSlotVerification(); throw mapped
+                case .keyringUnavailable, .sessionLost404, .proxyOffline, .cancelled: throw mapped
+                default: return ComputeDriveMountResult(isMounted: false, mountPoint: nil, verifiedViaProcMounts: false, hasMyDriveDirectory: false)
                 }
             }
-
-            if let inlineCheck = snap.driveCheck ?? pending.driveCheck {
-                return inlineCheck
-            }
+            if let inlineCheck = snap.driveCheck ?? pending.driveCheck { return inlineCheck }
         }
 
-        // Fallback verification via `/proc/mounts` `fuse.drive` AND `MyDrive` when bridge did not emit inline check.
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-
         let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: "/content/drive")
         let checkResult = try await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: [
-                "--config", stateFileURL.path,
-                "exec",
-                "-s", sessionName
-            ],
-            environment: env,
-            timeout: .seconds(25),
-            abortOnNonInteractiveOAuthPrompt: true,
-            stdinPayload: verifyScript
+            executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+            environment: env, timeout: .seconds(25), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: verifyScript
         )
-
-        if checkResult.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
-        if checkResult.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if checkResult.exit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
-        if checkResult.stdout.contains("HIMALAYA_DRIVE_CHECK:") {
-            return Self.parseDriveVerificationResult(stdout: checkResult.stdout)
-        }
-        if checkResult.exit.exitCode != 0 {
-            throw ColabSlotCoordinator.mapCLIError(
-                stdout: checkResult.stdout,
-                stderr: checkResult.stderr,
-                exitCode: checkResult.exit.exitCode
-            )
-        }
-
+        if checkResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if checkResult.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if checkResult.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if checkResult.stdout.contains("HIMALAYA_DRIVE_CHECK:") { return Self.parseDriveVerificationResult(stdout: checkResult.stdout) }
+        if checkResult.exit.exitCode != 0 { throw ColabSlotCoordinator.mapCLIError(stdout: checkResult.stdout, stderr: checkResult.stderr, exitCode: checkResult.exit.exitCode) }
         return Self.parseDriveVerificationResult(stdout: checkResult.stdout)
     }
 
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async {
-        let key = Self.driveKey(accountID: accountID, sessionName: sessionName)
+        let key = "\(accountID)::\(sessionName)"
         driveMountGenerationByKey[key, default: 0] &+= 1
-
         if let inFlight = inFlightDriveSessions.removeValue(forKey: key) {
-            _ = try? inFlight.writeStdinLine("cancel")
-            inFlight.closeStdin()
-            let exited = await Task.detached(priority: .userInitiated) {
-                (try? await Self.waitForExit(inFlight, timeout: .milliseconds(1800))) != nil
-            }.value
-            if !exited && inFlight.isSameProcessAlive() {
-                inFlight.terminate()
-                _ = await Task.detached(priority: .userInitiated) {
-                    await inFlight.waitUntilExited()
-                }.value
-            }
+            await Self.gracefulCancelDriveSession(inFlight, drainTask: nil)
         }
-
-        guard let pending = pendingDriveMounts.removeValue(forKey: key) else {
-            return
-        }
+        guard let pending = pendingDriveMounts.removeValue(forKey: key) else { return }
         pending.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
         await Self.gracefulCancelDriveSession(pending.session, drainTask: pending.drainTask, graceDuration: .seconds(2))
     }
 
-    // MARK: - Remote Workload Bootstrap & Watchdog (Guaranteed Dual-Side Secret Redaction)
+    // MARK: - Remote Workload Bootstrap, Watchdog & Kernel Heartbeat
 
     public func bootstrapWorkload(
         accountID: String,
         sessionName: String,
         config: ComputeDraftConfig,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            maxRunMinutesOverride: nil,
-            preserveWatchdogDeadline: false,
-            onProgress: onProgress
-        )
-    }
-
-    public func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
-        try await bootstrapWorkload(
-            accountID: accountID,
-            sessionName: sessionName,
-            config: config,
-            maxRunMinutesOverride: maxRunMinutesOverride,
-            preserveWatchdogDeadline: false,
-            onProgress: onProgress
-        )
-    }
-
-    public func bootstrapWorkload(
-        accountID: String,
-        sessionName: String,
-        config: ComputeDraftConfig,
-        maxRunMinutesOverride: Int?,
-        preserveWatchdogDeadline: Bool,
+        maxRunMinutesOverride: Int? = nil,
+        preserveWatchdogDeadline: Bool = false,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
     ) async throws {
         let historyFileURL: URL
-        do {
-            historyFileURL = try ColabHistoryRedactor.historyFileURL(
-                homeDirectory: homeDirectoryURL,
-                sessionName: sessionName
-            )
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
+        do { historyFileURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: homeDirectoryURL, sessionName: sessionName) }
+        catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
 
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         var injectedEnv: [String: String] = [:]
-        if let hfToken = try? secretStore.token(for: .huggingFaceToken), !hfToken.isEmpty {
-            injectedEnv["HF_TOKEN"] = hfToken
-        }
-        if config.enableCloudflareTunnel,
-           let cfToken = try? secretStore.token(for: .cloudflareTunnelToken),
-           !cfToken.isEmpty
-        {
-            injectedEnv["CF_TUNNEL_TOKEN"] = cfToken
-        }
-
+        if let hf = try? secretStore.token(for: .huggingFaceToken), !hf.isEmpty { injectedEnv["HF_TOKEN"] = hf }
+        if config.enableCloudflareTunnel, let cf = try? secretStore.token(for: .cloudflareTunnelToken), !cf.isEmpty { injectedEnv["CF_TUNNEL_TOKEN"] = cf }
         let secretValues = Array(injectedEnv.values)
-
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
-            keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"],
-            injectedEnv: injectedEnv
-        )
-        let maxRunMinutes: Int = {
-            if let overrideMinutes = maxRunMinutesOverride {
-                return max(15, min(overrideMinutes, ComputeGuardsConfig.maxRunMinutesLimit))
-            }
-            return min(
-                Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL),
-                ComputeGuardsConfig.maxRunMinutesLimit
-            )
-        }()
-        let measuredVRAMGB = measuredVRAMGBBySession[sessionName]
+        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"], injectedEnv: injectedEnv)
+        let maxRunMinutes = maxRunMinutesOverride.map { max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
+            ?? min(Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL), ComputeGuardsConfig.maxRunMinutesLimit)
         let remoteScript = Self.buildRemoteWorkloadScript(
-            prelude: prelude,
-            config: config,
-            maxRunMinutes: maxRunMinutes,
-            measuredVRAMGB: measuredVRAMGB,
-            preserveWatchdogDeadline: preserveWatchdogDeadline
+            prelude: prelude, config: config, maxRunMinutes: maxRunMinutes,
+            measuredVRAMGB: measuredVRAMGBBySession[sessionName], preserveWatchdogDeadline: preserveWatchdogDeadline
         )
 
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.05))
-
-        let (progressStream, progressContinuation) = AsyncStream.makeStream(of: ComputeWorkloadProgress.self)
-        let coordinator = slotCoordinator
-        let capturedLogCenter = logCenter
-        let capturedLogCategory = logCategory
+        let (progressStream, progressCont) = AsyncStream.makeStream(of: ComputeWorkloadProgress.self)
+        let coord = slotCoordinator, lc = logCenter, cat = logCategory
         let execTask = Task<Void, any Error> {
-            defer { progressContinuation.finish() }
-            try await Self.executeRedactedBootstrap(
-                slotCoordinator: coordinator,
-                accountID: accountID,
-                sessionName: sessionName,
-                colabURL: colabURL,
-                environment: env,
-                historyFileURL: historyFileURL,
-                secretValues: secretValues,
-                remoteScript: remoteScript,
-                progressContinuation: progressContinuation,
-                logCenter: capturedLogCenter,
-                logCategory: capturedLogCategory
-            )
+            defer { progressCont.finish() }
+            try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: secretValues) {
+                let stateFileURL = try await coord.prepareAccountSlot(accountID: accountID)
+                let out = try await Self.runStreamingCommand(
+                    executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "0"],
+                    environment: env, timeout: .seconds(600), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript,
+                    onStdoutLine: { line in
+                        if let p = Self.parseWorkloadProgress(from: line) { progressCont.yield(p) }
+                        else if let v = Self.parseMeasuredVRAMGB(stdout: line) {
+                            progressCont.yield(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.06, measuredVRAMGB: v))
+                        }
+                    }
+                )
+                if out.exit.oauthPromptDetected { await coord.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+                if out.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+                if out.exit.timedOut { throw ComputeBackendError.backendFailure(code: "workload_bootstrap_timeout") }
+                guard out.exit.exitCode == 0 else {
+                    lc?.warning(category: cat, source: "Compute", Self.formatCLIErrorLog(command: "colab exec (bootstrap)", exitCode: out.exit.exitCode, stdout: out.stdout, stderr: out.stderr))
+                    let mapped = Self.classifyBootstrapFailure(stdout: out.stdout, stderr: out.stderr, exitCode: out.exit.exitCode, extraSecrets: secretValues)
+                    if mapped == .oauthAuthorizationRequired { await coord.invalidateActiveSlotVerification() }
+                    throw mapped
+                }
+            }
         }
 
         var sawOldServerStopped = false
         await withTaskCancellationHandler {
             for await update in progressStream {
-                if let vram = update.measuredVRAMGB {
-                    measuredVRAMGBBySession[sessionName] = vram
-                }
-                if update.oldServerStopped {
-                    sawOldServerStopped = true
-                }
-                let normalized = (sawOldServerStopped && !update.oldServerStopped)
-                    ? ComputeWorkloadProgress(
-                        stage: update.stage,
-                        fractionCompleted: update.fractionCompleted,
-                        downloadedGB: update.downloadedGB,
-                        totalGB: update.totalGB,
-                        measuredVRAMGB: update.measuredVRAMGB,
-                        oldServerStopped: true
-                    )
-                    : update
-                onProgress(normalized)
+                if let vram = update.measuredVRAMGB { measuredVRAMGBBySession[sessionName] = vram }
+                if update.oldServerStopped { sawOldServerStopped = true }
+                onProgress((sawOldServerStopped && !update.oldServerStopped)
+                    ? ComputeWorkloadProgress(stage: update.stage, fractionCompleted: update.fractionCompleted, downloadedGB: update.downloadedGB, totalGB: update.totalGB, measuredVRAMGB: update.measuredVRAMGB, oldServerStopped: true)
+                    : update)
             }
-        } onCancel: {
-            execTask.cancel()
-        }
+        } onCancel: { execTask.cancel() }
 
         try await execTask.value
-        onProgress(
-            ComputeWorkloadProgress(
-                stage: .healthChecking,
-                fractionCompleted: 1.0,
-                oldServerStopped: sawOldServerStopped
-            )
-        )
+        onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: sawOldServerStopped))
     }
 
-    private static func executeRedactedBootstrap(
-        slotCoordinator: ColabSlotCoordinator,
-        accountID: String,
-        sessionName: String,
-        colabURL: URL,
-        environment: [String: String],
-        historyFileURL: URL,
-        secretValues: [String],
-        remoteScript: String,
-        progressContinuation: AsyncStream<ComputeWorkloadProgress>.Continuation,
-        logCenter: AppLogCenter?,
-        logCategory: AppLogCategory
-    ) async throws {
-        // Mandatory contract: redact `<HOME>/.config/colab-cli/history/<session>.jsonl` across
-        // success, error, AND Task cancellation paths. Never pass secrets via `colab exec --env` argv.
-        try await ColabHistoryRedactor.withGuaranteedRedaction(
-            historyFileURL: historyFileURL,
-            secrets: secretValues
-        ) {
-            let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-            let args: [String] = [
-                "--config", stateFileURL.path,
-                "exec",
-                "-s", sessionName,
-                "--timeout", "0"
-            ]
-
-            let execOutcome = try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: args,
-                environment: environment,
-                timeout: .seconds(600),
-                abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: remoteScript,
-                onStdoutLine: { line in
-                    if let progress = Self.parseWorkloadProgress(from: line) {
-                        progressContinuation.yield(progress)
-                    } else if let measuredVRAM = Self.parseMeasuredVRAMGB(stdout: line) {
-                        progressContinuation.yield(
-                            ComputeWorkloadProgress(
-                                stage: .installingWatchdog,
-                                fractionCompleted: 0.06,
-                                measuredVRAMGB: measuredVRAM
-                            )
-                        )
-                    }
-                }
-            )
-
-            if execOutcome.exit.oauthPromptDetected {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-            if execOutcome.exit.cancelled || Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
-            if execOutcome.exit.timedOut {
-                throw ComputeBackendError.backendFailure(code: "workload_bootstrap_timeout")
-            }
-            guard execOutcome.exit.exitCode == 0 else {
-                logCenter?.warning(
-                    category: logCategory,
-                    source: "Compute",
-                    Self.formatCLIErrorLog(
-                        command: "colab exec (bootstrap)",
-                        exitCode: execOutcome.exit.exitCode,
-                        stdout: execOutcome.stdout,
-                        stderr: execOutcome.stderr
-                    )
-                )
-                let mapped = Self.classifyBootstrapFailure(
-                    stdout: execOutcome.stdout,
-                    stderr: execOutcome.stderr,
-                    exitCode: execOutcome.exit.exitCode,
-                    extraSecrets: secretValues
-                )
-                if mapped == .oauthAuthorizationRequired {
-                    await slotCoordinator.invalidateActiveSlotVerification()
-                }
-                throw mapped
-            }
-        }
-    }
-
-    public func extendWatchdogDeadline(
-        accountID: String,
-        sessionName: String,
-        additionalSeconds: Int
-    ) async throws {
-        do {
-            try ColabHistoryRedactor.validateSessionName(sessionName)
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
-
-        let clampedSeconds = max(60, min(additionalSeconds, 43_200))
+    public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        let clamped = max(60, min(additionalSeconds, 43_200))
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
-
+        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
         let script = """
         import json, os, time
-        deadline_path = "/tmp/himalaya-watchdog.deadline"
-        heartbeat_path = "/tmp/himalaya-watchdog.heartbeat"
-        config_path = "/tmp/himalaya-watchdog.json"
+        dp, hp, cp = "/tmp/himalaya-watchdog.deadline", "/tmp/himalaya-watchdog.heartbeat", "/tmp/himalaya-watchdog.json"
         now = time.time()
+        try: cur = float(open(dp, "r", encoding="utf-8").read().strip())
+        except Exception: cur = now
+        upd = max(cur, now) + \(clamped)
+        open(dp, "w", encoding="utf-8").write(f"{upd:.2f}\\n")
+        try: open(hp, "w", encoding="utf-8").write(f"{now:.2f}\\n")
+        except Exception: pass
         try:
-            with open(deadline_path, "r", encoding="utf-8") as fh:
-                current = float(fh.read().strip())
-        except Exception:
-            current = now
-        updated = max(current, now) + \(clampedSeconds)
-        with open(deadline_path, "w", encoding="utf-8") as fh:
-            fh.write(f"{updated:.2f}\\n")
-        try:
-            with open(heartbeat_path, "w", encoding="utf-8") as fh:
-                fh.write(f"{now:.2f}\\n")
-        except Exception:
-            pass
-        try:
-            cfg = {}
-            if os.path.isfile(config_path):
-                with open(config_path, "r", encoding="utf-8") as fh:
-                    loaded = json.load(fh)
-                    if isinstance(loaded, dict):
-                        cfg = loaded
-            cfg["deadline_epoch"] = updated
-            tmp_path = config_path + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as fh:
-                json.dump(cfg, fh)
-            os.replace(tmp_path, config_path)
-        except Exception:
-            pass
-        print(f"HIMALAYA_WATCHDOG_DEADLINE:{updated:.2f}")
+            cfg = json.load(open(cp, "r", encoding="utf-8")) if os.path.isfile(cp) else {}
+            if not isinstance(cfg, dict): cfg = {}
+            cfg["deadline_epoch"] = upd
+            open(cp + ".tmp", "w", encoding="utf-8").write(json.dumps(cfg))
+            os.replace(cp + ".tmp", cp)
+        except Exception: pass
+        print(f"HIMALAYA_WATCHDOG_DEADLINE:{upd:.2f}")
         """
-
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-        let result = try await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-            environment: env,
-            timeout: .seconds(20),
-            abortOnNonInteractiveOAuthPrompt: true,
-            stdinPayload: script
+        _ = try await runColabCLI(
+            accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+            environment: env, commandLabel: "colab exec (watchdog)", stdinPayload: script
         )
-        if result.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
-        if result.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if result.exit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
-        guard result.exit.exitCode == 0 else {
-            logCLIErrorSummary(
-                command: "colab exec (watchdog)",
-                exitCode: result.exit.exitCode,
-                stdout: result.stdout,
-                stderr: result.stderr
-            )
-            let mapped = ColabSlotCoordinator.mapCLIError(
-                stdout: result.stdout,
-                stderr: result.stderr,
-                exitCode: result.exit.exitCode
-            )
-            if mapped == .oauthAuthorizationRequired {
-                await slotCoordinator.invalidateActiveSlotVerification()
-            }
-            throw mapped
-        }
     }
 
-    // MARK: - Guarded Kernel Heartbeat (`proxy_guard.py` + `colab exec`, orthogonal to idle watchdog)
-
-    public func sendKernelHeartbeat(
-        accountID: String,
-        sessionName: String,
-        endpoint: String
-    ) async throws -> ComputeKernelHeartbeatResult {
-        guard Self.isValidEndpoint(endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
-        }
-        do {
-            try ColabHistoryRedactor.validateSessionName(sessionName)
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
-        guard !lockedShutdownEndpoints.contains(endpoint) else {
-            throw ComputeBackendError.cancelled
-        }
+    public func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult {
+        guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        guard !lockedShutdownEndpoints.contains(endpoint) else { throw ComputeBackendError.cancelled }
 
         let proxyConfig = proxyConfigProvider()
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
-        let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
 
         return try await withAccountStateLock(accountID: accountID) { [self] in
-            let isLocked = await self.isTunnelLockedForShutdown(endpoint: endpoint)
-            if Task.isCancelled || isLocked {
-                throw ComputeBackendError.cancelled
-            }
+            if Task.isCancelled { throw ComputeBackendError.cancelled }
+            if await self.isTunnelLockedForShutdown(endpoint: endpoint) { throw ComputeBackendError.cancelled }
             let result = try await Self.runStreamingCommand(
                 executable: cliPythonURL,
-                arguments: [
-                    proxyGuardScriptURL.path,
-                    "--himalaya-account-id", accountID,
-                    "--config", stateFileURL.path,
-                    "exec",
-                    "-s", sessionName,
-                    "--timeout", "15"
-                ],
-                environment: env,
-                timeout: .seconds(20),
-                abortOnNonInteractiveOAuthPrompt: true,
+                arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "15"],
+                environment: env, timeout: .seconds(20), abortOnNonInteractiveOAuthPrompt: true,
                 stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
             )
-            if result.exit.oauthPromptDetected {
-                await self.slotCoordinator.invalidateActiveSlotVerification()
-                throw ComputeBackendError.oauthAuthorizationRequired
-            }
-            if result.exit.cancelled || Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
-            let combinedLower = "\(result.stdout)\n\(result.stderr)".lowercased()
-            if result.exit.exitCode == 3
-                || combinedLower.contains("himalaya-proxy-guard")
-                || combinedLower.contains("blocked forbidden client.assign")
-            {
+            if result.exit.oauthPromptDetected { await self.slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+            if result.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+            let lower = "\(result.stdout)\n\(result.stderr)".lowercased()
+            if result.exit.exitCode == 3 || lower.contains("himalaya-proxy-guard") || lower.contains("blocked forbidden client.assign") {
                 throw ComputeBackendError.proxyGuardBlockedAssign
             }
-            if result.exit.timedOut {
-                throw ComputeBackendError.proxyOffline
-            }
+            if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
             guard result.exit.exitCode == 0 else {
-                await self.logCLIErrorSummary(
-                    command: "colab exec (kernel heartbeat)",
-                    exitCode: result.exit.exitCode,
-                    stdout: result.stdout,
-                    stderr: result.stderr
-                )
-                let mapped = ColabSlotCoordinator.mapCLIError(
-                    stdout: result.stdout,
-                    stderr: result.stderr,
-                    exitCode: result.exit.exitCode
-                )
-                if mapped == .oauthAuthorizationRequired {
-                    await self.slotCoordinator.invalidateActiveSlotVerification()
-                }
+                await self.logCLIErrorSummary(command: "colab exec (kernel heartbeat)", exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
+                let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
+                if mapped == .oauthAuthorizationRequired { await self.slotCoordinator.invalidateActiveSlotVerification() }
                 throw mapped
             }
-            guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else {
-                throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified")
-            }
+            guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else { throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified") }
             return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
         }
     }
 
-    // MARK: - Guarded Incremental Remote-to-Local Artifact Sync (SSH + `proxy_guard.py` + Atomic Write)
+    // MARK: - Guarded Incremental Artifact Sync (SSH ControlMaster Multiplexing + Compression)
 
-    public func syncRemoteArtifacts(
-        request: ComputeArtifactSyncRequest
-    ) async throws -> ComputeArtifactSyncResult {
-        guard Self.isValidEndpoint(request.endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
-        }
-        if let sessionName = request.sessionName {
-            do {
-                try ColabHistoryRedactor.validateSessionName(sessionName)
-            } catch {
-                throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-            }
+    public func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult {
+        guard Self.isValidEndpoint(request.endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
+        if let sn = request.sessionName {
+            do { try ColabHistoryRedactor.validateSessionName(sn) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         }
         let remoteDir = request.remoteDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let localDirPath = request.localDirectoryPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard remoteDir.hasPrefix("/"),
-              !remoteDir.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
-              !localDirPath.isEmpty,
-              !localDirPath.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
-        else {
-            throw ComputeBackendError.backendFailure(code: "invalid_artifact_sync_path")
-        }
-        guard !lockedShutdownEndpoints.contains(request.endpoint) else {
-            throw ComputeBackendError.cancelled
-        }
+        guard remoteDir.hasPrefix("/"), !remoteDir.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }),
+              !localDirPath.isEmpty, !localDirPath.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else { throw ComputeBackendError.backendFailure(code: "invalid_artifact_sync_path") }
+        guard !lockedShutdownEndpoints.contains(request.endpoint) else { throw ComputeBackendError.cancelled }
 
         let localRootURL = URL(fileURLWithPath: localDirPath, isDirectory: true)
         if FileManager.default.fileExists(atPath: localRootURL.path) {
-            do {
-                try AtomicFileStore.rejectIfSymlink(at: localRootURL)
-            } catch {
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink")
-            }
+            do { try AtomicFileStore.rejectIfSymlink(at: localRootURL) } catch { throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink") }
         }
 
         let proxyConfig = proxyConfigProvider()
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: request.accountID)
-        let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
+        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) { throw ComputeBackendError.cancelled }
 
-        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) {
-            throw ComputeBackendError.cancelled
-        }
-
-        let knownManifest = await Task.detached(priority: .utility) {
-            Self.scanLocalArtifactManifest(rootURL: localRootURL)
-        }.value
-
-        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) {
-            throw ComputeBackendError.cancelled
-        }
+        let knownManifest = await Task.detached(priority: .utility) { Self.scanLocalArtifactManifest(rootURL: localRootURL) }.value
+        if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) { throw ComputeBackendError.cancelled }
 
         let targetSessionArg = request.sessionName ?? request.endpoint
         let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
-
-        var proxyCommandParts: [String] = [
-            Self.posixShellQuote(cliPythonURL.path),
-            Self.posixShellQuote(proxyGuardScriptURL.path),
-            "--himalaya-account-id",
-            Self.posixShellQuote(request.accountID),
-            "--config",
-            Self.posixShellQuote(stateFileURL.path),
-            "ssh",
-            "--proxy-mode",
-            "-s",
-            Self.posixShellQuote(targetSessionArg)
-        ]
-        if let identityFilePath, !identityFilePath.isEmpty {
-            proxyCommandParts.append(contentsOf: ["-i", Self.posixShellQuote(identityFilePath)])
-        }
-        let rawProxyCommand = proxyCommandParts.joined(separator: " ")
+        let rawProxyCommand = Self.buildProxyGuardCommand(cliPythonURL: cliPythonURL, proxyGuardURL: proxyGuardURL, accountID: request.accountID, stateFileURL: stateFileURL, targetSessionArg: targetSessionArg, identityFilePath: identityFilePath)
         let encodedRemoteScript = Data(ColabPythonBridgeScripts.remoteArtifactSyncScript.utf8).base64EncodedString()
         let remoteCommand = "python3 -c \"import base64;exec(base64.b64decode('\(encodedRemoteScript)').decode('utf-8'))\""
 
-        let execSpec = OpenSSHExecSpec(
-            proxyCommand: rawProxyCommand,
-            remoteCommand: remoteCommand,
-            remoteHost: "colab-runtime",
-            remoteUser: "root",
-            identityFilePath: identityFilePath,
-            sshExecutableURL: sshExecutableURL
-        )
-
-        let sshArgs: [String]
-        do {
-            sshArgs = try OpenSSHTunnelCommandBuilder.buildExecArguments(spec: execSpec)
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_ssh_sync_spec")
-        }
-
-        let manifestObject: [String: Any] = [
-            "root": remoteDir,
-            "known": knownManifest,
-            "exclude_dirs": request.excludedDirectories,
-            "max_file_bytes": request.maxFileBytes,
-            "min_age_seconds": request.minFileAgeSeconds
-        ]
         let manifestData: Data
         do {
-            manifestData = try JSONSerialization.data(withJSONObject: manifestObject, options: [])
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_manifest_encode_failed")
-        }
+            manifestData = try JSONSerialization.data(withJSONObject: [
+                "root": remoteDir, "known": knownManifest, "exclude_dirs": request.excludedDirectories,
+                "max_file_bytes": request.maxFileBytes, "min_age_seconds": request.minFileAgeSeconds
+            ], options: [])
+        } catch { throw ComputeBackendError.backendFailure(code: "artifact_sync_manifest_encode_failed") }
 
-        let config = StreamingProcessConfiguration(
-            executable: sshExecutableURL,
-            arguments: sshArgs,
-            environment: env,
-            enableStdin: true,
-            timeout: .seconds(request.timeoutSeconds),
-            abortOnNonInteractiveOAuthPrompt: true
+        let liveControlPath: String? = {
+            guard let cp = activeTunnels[request.endpoint]?.controlSocketPath,
+                  FileManager.default.fileExists(atPath: cp) else { return nil }
+            return cp
+        }()
+
+        // Attempt multiplexed sync over the live SSH ControlMaster socket first (~40-100ms),
+        // falling back gracefully to direct compressed SSH if the control socket fails.
+        if let ctrlPath = liveControlPath {
+            do {
+                return try await executeArtifactSyncSSH(
+                    request: request, remoteDir: remoteDir, localRootURL: localRootURL,
+                    rawProxyCommand: rawProxyCommand, remoteCommand: remoteCommand,
+                    identityFilePath: identityFilePath, env: env, manifestData: manifestData,
+                    controlMaster: "no", controlPath: ctrlPath
+                )
+            } catch let err as ComputeBackendError {
+                if case .backendFailure(let code) = err, code == "artifact_sync_exit_255" {
+                    /* ControlMaster socket unavailable/closed; retry direct below */
+                } else { throw err }
+            }
+        }
+        return try await executeArtifactSyncSSH(
+            request: request, remoteDir: remoteDir, localRootURL: localRootURL,
+            rawProxyCommand: rawProxyCommand, remoteCommand: remoteCommand,
+            identityFilePath: identityFilePath, env: env, manifestData: manifestData,
+            controlMaster: nil, controlPath: nil
         )
+    }
+
+    private func executeArtifactSyncSSH(
+        request: ComputeArtifactSyncRequest, remoteDir: String, localRootURL: URL,
+        rawProxyCommand: String, remoteCommand: String, identityFilePath: String?,
+        env: [String: String], manifestData: Data, controlMaster: String?, controlPath: String?
+    ) async throws -> ComputeArtifactSyncResult {
+        let sshArgs: [String]
+        do {
+            sshArgs = try OpenSSHTunnelCommandBuilder.buildExecArguments(spec: OpenSSHExecSpec(
+                proxyCommand: rawProxyCommand, remoteCommand: remoteCommand,
+                identityFilePath: identityFilePath, sshExecutableURL: sshExecutableURL,
+                controlMaster: controlMaster, controlPath: controlPath, compression: true
+            ))
+        } catch { throw ComputeBackendError.backendFailure(code: "invalid_ssh_sync_spec") }
 
         let session: StreamingProcessSession
         do {
-            session = try StreamingProcessSession.launch(configuration: config, inspector: processInspector)
-        } catch {
-            throw ComputeBackendError.toolchainMissing
-        }
+            session = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
+                executable: sshExecutableURL, arguments: sshArgs, environment: env, enableStdin: true,
+                timeout: .seconds(request.timeoutSeconds), abortOnNonInteractiveOAuthPrompt: true
+            ), inspector: processInspector)
+        } catch { throw ComputeBackendError.toolchainMissing }
 
         let syncToken = UUID()
         activeArtifactSyncSessions[syncToken] = (endpoint: request.endpoint, session: session)
-        defer {
-            activeArtifactSyncSessions.removeValue(forKey: syncToken)
-        }
+        defer { activeArtifactSyncSessions.removeValue(forKey: syncToken) }
 
-        // Write manifest concurrently with stdout/stderr draining to prevent pipe buffer deadlocks.
         let stdinWriter = Task.detached(priority: .utility) {
             try? session.writeStdin(manifestData)
             session.closeStdin()
         }
-
-        let receiver = ArtifactSyncFrameReceiver(
-            localRootURL: localRootURL,
-            maxFileBytes: request.maxFileBytes
-        )
+        let receiver = ArtifactSyncFrameReceiver(localRootURL: localRootURL, maxFileBytes: request.maxFileBytes)
         var stderrLines: [String] = []
         var exitResult: StreamingProcessExitResult?
 
@@ -3140,398 +1396,206 @@ public actor ColabCLIRunner: ColabCLIRunning {
             try await withTaskCancellationHandler {
                 for await event in session.events {
                     switch event {
-                    case .stdoutLine(let line):
-                        try receiver.handleLine(line)
-                    case .stderrLine(let line):
-                        if stderrLines.count < 120 {
-                            stderrLines.append(line)
-                        }
-                    case .exited(let exit):
-                        exitResult = exit
+                    case .stdoutLine(let line): try receiver.handleLine(line)
+                    case .stderrLine(let line): if stderrLines.count < 120 { stderrLines.append(line) }
+                    case .exited(let exit): exitResult = exit
                     }
                 }
-            } onCancel: {
-                session.terminate(gracePeriodMs: 200)
-            }
+            } onCancel: { session.terminate(gracePeriodMs: 200) }
         } catch {
-            session.terminate(gracePeriodMs: 200)
-            stdinWriter.cancel()
-            receiver.cleanupActiveTempFile()
-            if Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
-            throw error
+            session.terminate(gracePeriodMs: 200); stdinWriter.cancel(); receiver.cleanupActiveTempFile()
+            throw Task.isCancelled ? ComputeBackendError.cancelled : error
         }
-
-        stdinWriter.cancel()
-        receiver.cleanupActiveTempFile()
+        stdinWriter.cancel(); receiver.cleanupActiveTempFile()
 
         let finalExit: StreamingProcessExitResult
-        if let exitResult {
-            finalExit = exitResult
-        } else {
-            finalExit = await session.waitUntilExited()
-        }
-
+        if let exitResult { finalExit = exitResult } else { finalExit = await session.waitUntilExited() }
         let stderrText = stderrLines.joined(separator: "\n")
-        if finalExit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
-        if finalExit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
+        if finalExit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if finalExit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
         let lowerStderr = stderrText.lowercased()
-        if finalExit.exitCode == 3
-            || lowerStderr.contains("himalaya-proxy-guard")
-            || lowerStderr.contains("blocked forbidden client.assign")
-        {
+        if finalExit.exitCode == 3 || lowerStderr.contains("himalaya-proxy-guard") || lowerStderr.contains("blocked forbidden client.assign") {
             throw ComputeBackendError.proxyGuardBlockedAssign
         }
-        if finalExit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
+        if finalExit.timedOut { throw ComputeBackendError.proxyOffline }
         guard finalExit.exitCode == 0 else {
-            logCLIErrorSummary(
-                command: "ssh artifact sync",
-                exitCode: finalExit.exitCode,
-                stdout: "",
-                stderr: stderrText
-            )
-            if lowerStderr.contains("404") || lowerStderr.contains("not found") || lowerStderr.contains("appears to be lost") {
-                throw ComputeBackendError.sessionLost404
-            }
-            if lowerStderr.contains("429") || lowerStderr.contains("too many") {
-                throw ComputeBackendError.sshConcurrencyLimit429
-            }
+            logCLIErrorSummary(command: "ssh artifact sync", exitCode: finalExit.exitCode, stdout: "", stderr: stderrText)
+            if lowerStderr.contains("404") || lowerStderr.contains("not found") || lowerStderr.contains("appears to be lost") { throw ComputeBackendError.sessionLost404 }
+            if lowerStderr.contains("429") || lowerStderr.contains("too many") { throw ComputeBackendError.sshConcurrencyLimit429 }
             throw ComputeBackendError.backendFailure(code: "artifact_sync_exit_\(finalExit.exitCode)")
         }
-
-        guard let summary = receiver.summary, summary.ok else {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_unverified")
-        }
-
+        guard let summary = receiver.summary, summary.ok else { throw ComputeBackendError.backendFailure(code: "artifact_sync_unverified") }
         return ComputeArtifactSyncResult(
-            remoteDirectory: remoteDir,
-            localDirectoryPath: localRootURL.path,
-            scannedFiles: summary.scanned,
-            downloadedFiles: receiver.committedFilesCount,
-            skippedUpToDateFiles: summary.skipped,
-            skippedActiveFiles: summary.skippedActive,
-            skippedOversizeFiles: summary.skippedOversize,
-            downloadedBytes: receiver.committedBytesCount,
-            remoteDirectoryMissing: summary.missingRoot,
-            completedAt: Date()
+            remoteDirectory: remoteDir, localDirectoryPath: localRootURL.path,
+            scannedFiles: summary.scanned, downloadedFiles: receiver.committedFilesCount,
+            skippedUpToDateFiles: summary.skipped, skippedActiveFiles: summary.skippedActive,
+            skippedOversizeFiles: summary.skippedOversize, downloadedBytes: receiver.committedBytesCount,
+            remoteDirectoryMissing: summary.missingRoot, completedAt: Date()
         )
     }
 
-    // MARK: - Hardened Local SSH Tunnel (FD-3 Guard + `proxy_guard.py` + 4-Tuple Registry)
+    // MARK: - Hardened Local SSH Tunnel (FD-3 Guard + ControlMaster + `proxy_guard.py`)
 
-    public func openLocalTunnel(
-        accountID: String,
-        sessionName: String?,
-        endpoint: String,
-        localPort: Int,
-        remotePort: Int
-    ) async throws -> ComputeTunnelHandle {
-        guard Self.isValidEndpoint(endpoint) else {
-            throw ComputeBackendError.backendFailure(code: "invalid_endpoint")
+    private static func makeControlSocketPath(homeDirectory: URL, endpoint: String) -> String {
+        let hash = SHA256.hash(data: Data("\(homeDirectory.path)|\(endpoint)".utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
+        return "/tmp/hc-\(hash).sock"
+    }
+
+    private static func buildProxyGuardCommand(cliPythonURL: URL, proxyGuardURL: URL, accountID: String, stateFileURL: URL, targetSessionArg: String, identityFilePath: String?) -> String {
+        var parts = [
+            posixShellQuote(cliPythonURL.path), posixShellQuote(proxyGuardURL.path),
+            "--himalaya-account-id", posixShellQuote(accountID),
+            "--config", posixShellQuote(stateFileURL.path),
+            "ssh", "--proxy-mode", "-s", posixShellQuote(targetSessionArg)
+        ]
+        if let id = identityFilePath, !id.isEmpty { parts.append(contentsOf: ["-i", posixShellQuote(id)]) }
+        return parts.joined(separator: " ")
+    }
+
+    public func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle {
+        guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
+        if let sn = sessionName {
+            do { try ColabHistoryRedactor.validateSessionName(sn) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         }
-        if let sessionName {
-            do {
-                try ColabHistoryRedactor.validateSessionName(sessionName)
-            } catch {
-                throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-            }
-        }
-        guard !lockedShutdownEndpoints.contains(endpoint) else {
-            throw ComputeBackendError.cancelled
-        }
-        guard ComputeDraftConfig.validatePort(localPort) == nil else {
-            throw ComputeBackendError.localPortInUse(localPort)
-        }
-        guard ComputeDraftConfig.validatePort(remotePort) == nil else {
-            throw ComputeBackendError.backendFailure(code: "forbidden_remote_port")
-        }
+        guard !lockedShutdownEndpoints.contains(endpoint) else { throw ComputeBackendError.cancelled }
+        guard ComputeDraftConfig.validatePort(localPort) == nil else { throw ComputeBackendError.localPortInUse(localPort) }
+        guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
-        let openGeneration = tunnelOpenGenerationByEndpoint[endpoint] ?? 1
-
-        // Close any stale local tunnel previously owned by Himalaya for this exact endpoint.
+        let openGen = tunnelOpenGenerationByEndpoint[endpoint] ?? 1
         await closeLocalTunnel(endpoint: endpoint)
-
-        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
-            throw ComputeBackendError.cancelled
-        }
-
-        // Fail-closed local loopback port availability check.
-        guard Self.isLoopbackPortAvailable(localPort) else {
-            throw ComputeBackendError.localPortInUse(localPort)
-        }
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
+        guard Self.isLoopbackPortAvailable(localPort) else { throw ComputeBackendError.localPortInUse(localPort) }
 
         let proxyConfig = proxyConfigProvider()
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
-
-        // Read slot token directly inside `proxy_guard.py` via `--himalaya-account-id` without taking global slotLock.
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
 
-        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
-            throw ComputeBackendError.cancelled
-        }
-
-        let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
         let targetSessionArg = sessionName ?? endpoint
         let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
+        let rawProxyCommand = Self.buildProxyGuardCommand(cliPythonURL: cliPythonURL, proxyGuardURL: proxyGuardURL, accountID: accountID, stateFileURL: stateFileURL, targetSessionArg: targetSessionArg, identityFilePath: identityFilePath)
 
-        var proxyCommandParts: [String] = [
-            Self.posixShellQuote(cliPythonURL.path),
-            Self.posixShellQuote(proxyGuardScriptURL.path),
-            "--himalaya-account-id",
-            Self.posixShellQuote(accountID),
-            "--config",
-            Self.posixShellQuote(stateFileURL.path),
-            "ssh",
-            "--proxy-mode",
-            "-s",
-            Self.posixShellQuote(targetSessionArg)
-        ]
-        if let identityFilePath, !identityFilePath.isEmpty {
-            proxyCommandParts.append(contentsOf: ["-i", Self.posixShellQuote(identityFilePath)])
-        }
-        let rawProxyCommand = proxyCommandParts.joined(separator: " ")
-
-        let tunnelSpec = OpenSSHTunnelSpec(
-            localPort: localPort,
-            remotePort: remotePort,
-            proxyCommand: rawProxyCommand,
-            remoteHost: "colab-runtime",
-            remoteUser: "root",
-            identityFilePath: identityFilePath,
-            sshExecutableURL: sshExecutableURL
-        )
+        // Enable SSH ControlMaster multiplexing with a short (<95 bytes) socket path when using real OpenSSH.
+        let controlSocketPath: String? = (sshExecutableURL.path == "/usr/bin/ssh")
+            ? Self.makeControlSocketPath(homeDirectory: homeDirectoryURL, endpoint: endpoint)
+            : nil
+        if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
 
         let guardedConfig: StreamingProcessConfiguration
         do {
             guardedConfig = try OpenSSHTunnelCommandBuilder.buildGuardedConfiguration(
-                spec: tunnelSpec,
-                environment: env,
-                gracePeriodMs: 400
+                spec: OpenSSHTunnelSpec(
+                    localPort: localPort, remotePort: remotePort, proxyCommand: rawProxyCommand,
+                    identityFilePath: identityFilePath, sshExecutableURL: sshExecutableURL,
+                    controlMaster: controlSocketPath != nil ? "yes" : nil, controlPath: controlSocketPath
+                ),
+                environment: env, gracePeriodMs: 400
             )
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_ssh_tunnel_spec")
-        }
+        } catch { throw ComputeBackendError.backendFailure(code: "invalid_ssh_tunnel_spec") }
 
         let session: StreamingProcessSession
-        do {
-            session = try StreamingProcessSession.launch(configuration: guardedConfig, inspector: processInspector)
-        } catch {
-            throw ComputeBackendError.toolchainMissing
-        }
+        do { session = try StreamingProcessSession.launch(configuration: guardedConfig, inspector: processInspector) }
+        catch { throw ComputeBackendError.toolchainMissing }
 
         let lifecycleCollector = TunnelLifecycleCollector()
-        let capturedLogCenter = logCenter
-        let capturedLogCategory = logCategory
-        let capturedHomeDirectoryURL = homeDirectoryURL
+        let lc = logCenter, cat = logCategory, home = homeDirectoryURL
         let routingSummary = Self.formatTunnelRoutingSummary(proxyConfig)
-        let graceLabel = Self.formatDurationSeconds(tunnelStartupGracePeriod)
-        let startupBanner = "Starting local SSH tunnel: 127.0.0.1:\(localPort) -> remote:\(remotePort) | session=\(targetSessionArg) endpoint=\(endpoint) | \(routingSummary) | grace=\(graceLabel) | pid=\(session.pid)"
+        let startupBanner = "Starting local SSH tunnel: 127.0.0.1:\(localPort) -> remote:\(remotePort) | session=\(targetSessionArg) endpoint=\(endpoint) | \(routingSummary) | grace=\(Self.formatDurationSeconds(tunnelStartupGracePeriod)) | pid=\(session.pid)"
         Self.logger.info("\(startupBanner, privacy: .public)")
-        logCenter?.info(
-            category: logCategory,
-            source: "ComputeTunnel",
-            startupBanner
-        )
+        lc?.info(category: cat, source: "ComputeTunnel", startupBanner)
 
         let drainTask = Task {
             for await event in session.events {
                 switch event {
                 case .stderrLine(let line):
                     lifecycleCollector.appendStderr(line)
-                    if let summary = Self.sanitizeDiagnosticDetail(
-                        line,
-                        homeDirectory: capturedHomeDirectoryURL,
-                        maxCharacters: 1_024
-                    ) {
-                        capturedLogCenter?.warning(
-                            category: capturedLogCategory,
-                            source: "ComputeTunnel",
-                            "SSH tunnel stderr: \(summary)"
-                        )
+                    if let summary = Self.sanitizeDiagnosticDetail(line, homeDirectory: home, maxCharacters: 1_024) {
+                        lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel stderr: \(summary)")
                     }
                 case .exited(let result):
                     lifecycleCollector.markExited(result)
                     if !result.cancelled && !lifecycleCollector.isIntentionalClose() && result.exitCode != 0 {
-                        let stderrSummary = Self.sanitizeDiagnosticDetail(
-                            lifecycleCollector.joinedStderr(),
-                            homeDirectory: capturedHomeDirectoryURL,
-                            maxCharacters: 1_024
-                        ) ?? ""
-                        let detail = stderrSummary.isEmpty ? "" : " (\(stderrSummary))"
-                        capturedLogCenter?.warning(
-                            category: capturedLogCategory,
-                            source: "ComputeTunnel",
-                            "SSH tunnel exited unexpectedly with code \(result.exitCode)\(detail)"
-                        )
+                        let s = Self.sanitizeDiagnosticDetail(lifecycleCollector.joinedStderr(), homeDirectory: home, maxCharacters: 1_024) ?? ""
+                        lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel exited unexpectedly with code \(result.exitCode)\(s.isEmpty ? "" : " (\(s))")")
                     }
-                case .stdoutLine:
-                    break
+                case .stdoutLine: break
                 }
             }
         }
 
-        let startupOutcome = await Self.waitForTunnelStartupOutcome(
-            collector: lifecycleCollector,
-            localPort: localPort,
-            gracePeriod: tunnelStartupGracePeriod
-        )
-
-        if case .cancelled = startupOutcome {
+        func abortTunnelSession() async -> StreamingProcessExitResult {
             lifecycleCollector.markIntentionalClose()
-            session.closeStdin()
-            session.terminate(gracePeriodMs: 200)
-            _ = await Task.detached(priority: .userInitiated) {
-                await session.waitUntilExited()
-            }.value
-            drainTask.cancel()
+            session.closeStdin(); session.terminate(gracePeriodMs: 200)
+            let ex = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
+            if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+            return ex
+        }
+
+        let startupOutcome = await Self.waitForTunnelStartupOutcome(collector: lifecycleCollector, localPort: localPort, gracePeriod: tunnelStartupGracePeriod)
+        switch startupOutcome {
+        case .cancelled:
+            _ = await abortTunnelSession(); drainTask.cancel()
             throw ComputeBackendError.cancelled
-        }
-
-        if case .exited(let earlyExit) = startupOutcome {
+        case .exited(let earlyExit):
+            await drainTask.value
+            if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+            throw Self.mapTunnelFailure(exitResult: earlyExit, stderr: lifecycleCollector.joinedStderr(), localPort: localPort, homeDirectory: homeDirectoryURL)
+        case .graceElapsed where !Self.isLoopbackPortReachable(localPort):
+            let exitResult = await abortTunnelSession()
             await drainTask.value
             let stderrText = lifecycleCollector.joinedStderr()
-            throw Self.mapTunnelFailure(
-                exitResult: earlyExit,
-                stderr: stderrText,
-                localPort: localPort,
-                homeDirectory: homeDirectoryURL
-            )
-        }
-
-        if case .graceElapsed = startupOutcome, !Self.isLoopbackPortReachable(localPort) {
-            lifecycleCollector.markIntentionalClose()
-            session.closeStdin()
-            session.terminate(gracePeriodMs: 200)
-            let exitResult = await Task.detached(priority: .userInitiated) {
-                await session.waitUntilExited()
-            }.value
-            await drainTask.value
-            let stderrText = lifecycleCollector.joinedStderr()
-            if let specificError = Self.mapSpecificTunnelFailure(
-                exitResult: exitResult,
-                stderr: stderrText,
-                localPort: localPort
-            ) {
-                throw specificError
-            }
-            if Self.isLocalProxyRefusal(stderr: stderrText, proxyConfig: proxyConfig) {
-                throw ComputeBackendError.proxyOffline
-            }
-            let graceSeconds = max(1, Int(Self.durationSeconds(tunnelStartupGracePeriod).rounded(.up)))
-            let sanitizedDetail = Self.sanitizeDiagnosticDetail(
-                stderrText,
-                homeDirectory: homeDirectoryURL,
-                maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters
-            )
-            let logDetail = Self.sanitizeDiagnosticDetail(
-                stderrText,
-                homeDirectory: homeDirectoryURL,
-                maxCharacters: 1_024
-            )
-            let detailSuffix = logDetail.map { " (\($0))" } ?? ""
-            logCenter?.warning(
-                category: logCategory,
-                source: "ComputeTunnel",
-                "Local SSH tunnel startup timed out after \(graceSeconds)s on 127.0.0.1:\(localPort) -> remote:\(remotePort) | \(routingSummary)\(detailSuffix)"
-            )
-            throw ComputeBackendError.tunnelStartupTimedOut(seconds: graceSeconds, detail: sanitizedDetail)
+            if let specific = Self.mapSpecificTunnelFailure(exitResult: exitResult, stderr: stderrText, localPort: localPort) { throw specific }
+            if Self.isLocalProxyRefusal(stderr: stderrText, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
+            let graceSecs = max(1, Int(Self.durationSeconds(tunnelStartupGracePeriod).rounded(.up)))
+            let sanitized = Self.sanitizeDiagnosticDetail(stderrText, homeDirectory: homeDirectoryURL, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+            let logDet = Self.sanitizeDiagnosticDetail(stderrText, homeDirectory: homeDirectoryURL, maxCharacters: 1_024).map { " (\($0))" } ?? ""
+            lc?.warning(category: cat, source: "ComputeTunnel", "Local SSH tunnel startup timed out after \(graceSecs)s on 127.0.0.1:\(localPort) -> remote:\(remotePort) | \(routingSummary)\(logDet)")
+            throw ComputeBackendError.tunnelStartupTimedOut(seconds: graceSecs, detail: sanitized)
+        default: break
         }
 
         if !session.isSameProcessAlive() {
-            let exitResult = await session.waitUntilExited()
-            await drainTask.value
-            let stderrText = lifecycleCollector.joinedStderr()
-            throw Self.mapTunnelFailure(
-                exitResult: exitResult,
-                stderr: stderrText,
-                localPort: localPort,
-                homeDirectory: homeDirectoryURL
-            )
+            let ex = await session.waitUntilExited(); await drainTask.value
+            if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+            throw Self.mapTunnelFailure(exitResult: ex, stderr: lifecycleCollector.joinedStderr(), localPort: localPort, homeDirectory: homeDirectoryURL)
         }
-
-        // Re-check generation and shutdown lock after startup suspension points (prevents concurrent overwrite or stop races).
-        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGeneration || lockedShutdownEndpoints.contains(endpoint) {
-            lifecycleCollector.markIntentionalClose()
-            session.closeStdin()
-            session.terminate(gracePeriodMs: 200)
-            _ = await Task.detached(priority: .userInitiated) {
-                await session.waitUntilExited()
-            }.value
-            drainTask.cancel()
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) {
+            _ = await abortTunnelSession(); drainTask.cancel()
             throw ComputeBackendError.cancelled
         }
 
-        // Close any competing tunnel that could have registered concurrently just before this point.
         await closeLocalTunnel(endpoint: endpoint)
-
-        let record = ActiveColabTunnelRecord(
-            endpoint: endpoint,
-            localPort: localPort,
-            remotePort: remotePort,
-            pid: session.pid,
-            identitySnapshot: session.identitySnapshot
-        )
-        activeTunnels[endpoint] = ActiveTunnelEntry(
-            record: record,
-            session: session,
-            lifecycleCollector: lifecycleCollector,
-            drainTask: drainTask
-        )
-
+        let record = ActiveColabTunnelRecord(endpoint: endpoint, localPort: localPort, remotePort: remotePort, pid: session.pid, identitySnapshot: session.identitySnapshot)
+        activeTunnels[endpoint] = ActiveTunnelEntry(record: record, session: session, lifecycleCollector: lifecycleCollector, drainTask: drainTask, controlSocketPath: controlSocketPath)
         guard let localURL = URL(string: "http://127.0.0.1:\(localPort)") else {
             await closeLocalTunnel(endpoint: endpoint)
             throw ComputeBackendError.localPortInUse(localPort)
         }
-
         logInfo("Opened hardened local SSH tunnel on 127.0.0.1:\(localPort) -> remote:\(remotePort) (pid \(session.pid))")
-        return ComputeTunnelHandle(
-            endpoint: endpoint,
-            localPort: localPort,
-            remotePort: remotePort,
-            localURL: localURL,
-            publicURL: nil,
-            publicExpiresAt: nil,
-            tunnelPID: session.pid
-        )
+        return ComputeTunnelHandle(endpoint: endpoint, localPort: localPort, remotePort: remotePort, localURL: localURL, publicURL: nil, publicExpiresAt: nil, tunnelPID: session.pid)
     }
 
     public func closeLocalTunnel(endpoint: String) async {
-        guard let entry = activeTunnels.removeValue(forKey: endpoint) else {
-            return
-        }
+        guard let entry = activeTunnels.removeValue(forKey: endpoint) else { return }
         entry.lifecycleCollector.markIntentionalClose()
-        // Close parent stdin FIRST so the FD-3 parent-death guard sends SIGTERM -> bounded SIGKILL
-        // to the exact SSH TARGET_PID and `wait "$TARGET_PID"` only returns AFTER SSH has exited.
         entry.session.closeStdin()
-        let exitedCleanly = await Task.detached(priority: .userInitiated) {
-            (try? await Self.waitForExit(entry.session, timeout: .seconds(2))) != nil
+        let exited = await Task.detached(priority: .userInitiated) {
+            (try? await ComputeInfraHelpers.waitForExit(entry.session, timeout: .seconds(2), timeoutError: { CancellationError() })) != nil
         }.value
-        if !exitedCleanly {
+        if !exited {
             entry.session.terminate(gracePeriodMs: 200)
-            _ = await Task.detached(priority: .userInitiated) {
-                await entry.session.waitUntilExited()
-            }.value
+            _ = await Task.detached(priority: .userInitiated) { await entry.session.waitUntilExited() }.value
         }
         entry.drainTask.cancel()
+        if let cp = entry.controlSocketPath { _ = Darwin.unlink(cp) }
     }
 
     public func isLocalTunnelAlive(endpoint: String) async -> Bool {
-        guard let entry = activeTunnels[endpoint] else {
-            return false
-        }
-        if entry.session.isSameProcessAlive() && Self.isLoopbackPortReachable(entry.record.localPort) {
-            return true
-        }
+        guard let entry = activeTunnels[endpoint] else { return false }
+        if entry.session.isSameProcessAlive() && Self.isLoopbackPortReachable(entry.record.localPort) { return true }
         await closeLocalTunnel(endpoint: endpoint)
         return false
     }
@@ -3540,1214 +1604,530 @@ public actor ColabCLIRunner: ColabCLIRunning {
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
         lockedShutdownEndpoints.insert(endpoint)
         await closeLocalTunnel(endpoint: endpoint)
-        let syncMatches = activeArtifactSyncSessions.filter { $0.value.endpoint == endpoint }
-        for (token, entry) in syncMatches {
+        for (token, entry) in activeArtifactSyncSessions where entry.endpoint == endpoint {
             activeArtifactSyncSessions.removeValue(forKey: token)
             entry.session.terminate(gracePeriodMs: 200)
         }
     }
 
-    public func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord? {
-        activeTunnels[endpoint]?.record
-    }
-
-    public func isTunnelLockedForShutdown(endpoint: String) async -> Bool {
-        lockedShutdownEndpoints.contains(endpoint)
-    }
+    public func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord? { activeTunnels[endpoint]?.record }
+    public func isTunnelLockedForShutdown(endpoint: String) async -> Bool { lockedShutdownEndpoints.contains(endpoint) }
 
     // MARK: - Optional Remote Cloudflare Exposure
 
-    public func openCloudflareExposure(
-        accountID: String,
-        sessionName: String,
-        remotePort: Int,
-        exposureMinutes: Int
-    ) async throws -> ComputePublicExposureHandle {
+    public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
         let historyFileURL: URL
-        do {
-            historyFileURL = try ColabHistoryRedactor.historyFileURL(
-                homeDirectory: homeDirectoryURL,
-                sessionName: sessionName
-            )
-        } catch {
-            throw ComputeBackendError.backendFailure(code: "invalid_session_name")
-        }
-        guard ComputeDraftConfig.validatePort(remotePort) == nil else {
-            throw ComputeBackendError.backendFailure(code: "forbidden_remote_port")
-        }
+        do { historyFileURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: homeDirectoryURL, sessionName: sessionName) }
+        catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
         let proxyConfig = proxyConfigProvider()
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
-        let cfToken = try? secretStore.token(for: .cloudflareTunnelToken)
-        let trimmedCFToken = (cfToken?.isEmpty ?? true) ? nil : cfToken
-        let hasToken = trimmedCFToken != nil
-        let injectedSecrets = trimmedCFToken.map { [$0] } ?? []
-        let injectedEnv = trimmedCFToken.map { ["CF_TUNNEL_TOKEN": $0] } ?? [:]
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
-            keys: ["CF_TUNNEL_TOKEN"],
-            injectedEnv: injectedEnv
-        )
+        let cfToken = (try? secretStore.token(for: .cloudflareTunnelToken)).flatMap { $0.isEmpty ? nil : $0 }
+        let hasToken = cfToken != nil
+        let injectedSecrets = cfToken.map { [$0] } ?? []
+        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["CF_TUNNEL_TOKEN"], injectedEnv: cfToken.map { ["CF_TUNNEL_TOKEN": $0] } ?? [:])
         let normalizedMinutes = ComputeGuardsConfig.clampCloudflareMinutes(exposureMinutes)
         let isSessionLifetime = normalizedMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes
         let lifetimeLabel = isSessionLifetime ? "session" : "\(normalizedMinutes)m"
-        let cfStartBanner = "Starting Cloudflare tunnel: mode=\(hasToken ? "named" : "quick") remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
-        Self.logger.info("\(cfStartBanner, privacy: .public)")
-        logCenter?.info(category: logCategory, source: "ComputeTunnel", cfStartBanner)
+        let banner = "Starting Cloudflare tunnel: mode=\(hasToken ? "named" : "quick") remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
+        Self.logger.info("\(banner, privacy: .public)")
+        logCenter?.info(category: logCategory, source: "ComputeTunnel", banner)
 
-        let expiryTimerSection: String
-        if isSessionLifetime {
-            expiryTimerSection = ""
-        } else {
-            expiryTimerSection = """
-
-            EXPOSURE_SECONDS = \(normalizedMinutes * 60)
-            # Spawn detached expiry timer that ONLY stops this exact cloudflared PID when exposureMinutes elapses.
-            timer_code = (
-                "import os, signal, sys, time\\n"
-                "pid_file = sys.argv[1]\\n"
-                "expected_pid = int(sys.argv[2])\\n"
-                "delay_s = float(sys.argv[3])\\n"
-                "time.sleep(max(1.0, delay_s))\\n"
-                "try:\\n"
-                "    with open(pid_file, 'r', encoding='utf-8') as fh:\\n"
-                "        current_pid = int(fh.read().strip())\\n"
-                "except Exception:\\n"
-                "    sys.exit(0)\\n"
-                "if current_pid != expected_pid or expected_pid <= 1:\\n"
-                "    sys.exit(0)\\n"
-                "try:\\n"
-                "    os.kill(expected_pid, signal.SIGTERM)\\n"
-                "except ProcessLookupError:\\n"
-                "    sys.exit(0)\\n"
-                "deadline = time.monotonic() + 3.0\\n"
-                "while time.monotonic() < deadline:\\n"
-                "    try:\\n"
-                "        os.kill(expected_pid, 0)\\n"
-                "    except ProcessLookupError:\\n"
-                "        break\\n"
-                "    time.sleep(0.1)\\n"
-                "else:\\n"
-                "    try:\\n"
-                "        os.kill(expected_pid, signal.SIGKILL)\\n"
-                "    except ProcessLookupError:\\n"
-                "        pass\\n"
-                "try:\\n"
-                "    os.remove(pid_file)\\n"
-                "except OSError:\\n"
-                "    pass\\n"
-            )
-            subprocess.Popen(
-                [sys.executable, "-c", timer_code, PID_FILE, str(proc.pid), str(EXPOSURE_SECONDS)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=True,
-            )
-            """
-        }
+        let expiryTimerSection = isSessionLifetime ? "" : """
+        EXPOSURE_SECONDS = \(normalizedMinutes * 60)
+        timer_code = "import os,signal,sys,time\\npf,ep,ds=sys.argv[1],int(sys.argv[2]),float(sys.argv[3])\\ntime.sleep(max(1.0,ds))\\ntry: cp=int(open(pf).read().strip())\\nexcept Exception: sys.exit(0)\\nif cp!=ep or ep<=1: sys.exit(0)\\ntry: os.kill(ep,signal.SIGTERM)\\nexcept ProcessLookupError: sys.exit(0)\\ndl=time.monotonic()+3.0\\nwhile time.monotonic()<dl:\\n try: os.kill(ep,0)\\n except ProcessLookupError: break\\n time.sleep(0.1)\\nelse:\\n try: os.kill(ep,signal.SIGKILL)\\n except ProcessLookupError: pass\\ntry: os.remove(pf)\\nexcept OSError: pass\\n"
+        subprocess.Popen([sys.executable, "-c", timer_code, PID_FILE, str(proc.pid), str(EXPOSURE_SECONDS)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        """
 
         let remoteScript = """
         \(prelude)
-        import os
-        import re
-        import shutil
-        import signal
-        import subprocess
-        import sys
-        import time
-        import urllib.parse
-
+        import os, re, shutil, signal, subprocess, sys, time
         PID_FILE = "/tmp/himalaya-cloudflared.pid"
         LOG_FILE = "/tmp/himalaya-cloudflared.log"
         BIN_FALLBACK = "/tmp/cloudflared"
-
-        def _stop_old_pid(pid_path, grace_s=3.0):
-            if not os.path.isfile(pid_path):
-                return
-            try:
-                with open(pid_path, "r", encoding="utf-8") as fh:
-                    old_pid = int(fh.read().strip())
-            except Exception:
-                return
-            if old_pid <= 1 or old_pid == os.getpid():
-                return
-            try:
-                os.kill(old_pid, signal.SIGTERM)
+        def _stop_old_pid(p, g=3.0):
+            if not os.path.isfile(p): return
+            try: pid = int(open(p, "r", encoding="utf-8").read().strip())
+            except Exception: return
+            if pid <= 1 or pid == os.getpid(): return
+            try: os.kill(pid, signal.SIGTERM)
             except ProcessLookupError:
-                try:
-                    os.remove(pid_path)
-                except OSError:
-                    pass
+                try: os.remove(p)
+                except OSError: pass
                 return
-            deadline = time.monotonic() + grace_s
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(old_pid, 0)
-                except ProcessLookupError:
-                    break
+            dl = time.monotonic() + g
+            while time.monotonic() < dl:
+                try: os.kill(pid, 0)
+                except ProcessLookupError: break
                 time.sleep(0.1)
             else:
-                try:
-                    os.kill(old_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-            try:
-                os.remove(pid_path)
-            except OSError:
-                pass
-
-        def _ensure_cloudflared():
+                try: os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+            try: os.remove(p)
+            except OSError: pass
+        def _ensure_cf():
             found = shutil.which("cloudflared")
-            if found:
-                return found
-            if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK):
-                return BIN_FALLBACK
-            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
-            subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", BIN_FALLBACK, url], check=True)
-            os.chmod(BIN_FALLBACK, 0o755)
-            return BIN_FALLBACK
-
-        def _emit_cloudflared_failure(reason, secret_token=None):
+            if found: return found
+            if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK): return BIN_FALLBACK
+            subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
+            os.chmod(BIN_FALLBACK, 0o755); return BIN_FALLBACK
+        def _emit_cloudflared_failure(reason, tok=None):
             sys.stderr.write(f"HIMALAYA_CF_ERROR: {reason}\\n")
             try:
                 if os.path.isfile(LOG_FILE):
-                    with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
-                        log_tail = fh.read()[-8192:]
-                    if secret_token:
-                        log_tail = log_tail.replace(secret_token, "[REDACTED]")
-                    if log_tail.strip():
-                        sys.stderr.write(log_tail)
-                        if not log_tail.endswith("\\n"):
-                            sys.stderr.write("\\n")
-            except OSError:
-                pass
+                    tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-8192:]
+                    if tok: tail = tail.replace(tok, "[REDACTED]")
+                    if tail.strip(): sys.stderr.write(tail + ("" if tail.endswith("\\n") else "\\n"))
+            except OSError: pass
             sys.stderr.flush()
-
-        def _extract_public_url(log_text, is_named):
-            if not is_named:
-                m = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", log_text)
+        def _extract_public_url(txt, named):
+            if not named:
+                m = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", txt)
                 return m.group(0) if m else None
-            hm = re.search(r'\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\\\?"', log_text)
-            if not hm:
-                hm = re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', log_text)
+            hm = re.search(r'\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\\\?"', txt) or re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', txt)
             if hm:
-                host = hm.group(1).strip().rstrip(".,;:)]}'\\"")
-                lower_host = host.lower()
-                if (
-                    host
-                    and lower_host != "cloudflare.com"
-                    and not lower_host.endswith(".cloudflare.com")
-                    and lower_host != "argotunnel.com"
-                    and not lower_host.endswith(".argotunnel.com")
-                    and lower_host != "github.com"
-                    and not lower_host.endswith(".github.com")
-                ):
-                    return "https://" + host
+                h = hm.group(1).strip().rstrip(".,;:)]}'\\"")
+                lh = h.lower()
+                if h and not any(lh == d or lh.endswith("." + d) for d in ("cloudflare.com", "argotunnel.com", "github.com")):
+                    return "https://" + h
             return None
-
         _stop_old_pid(PID_FILE)
         token = _himalaya_env.get("CF_TUNNEL_TOKEN")
         is_named = bool(token)
-        try:
-            cf_bin = _ensure_cloudflared()
-        except Exception as exc:
-            _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}", token)
-            sys.exit(1)
-
-        cmd = [cf_bin, "tunnel", "--no-autoupdate"]
-        cf_env = dict(os.environ)
+        try: cf_bin = _ensure_cf()
+        except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}", token); sys.exit(1)
+        cmd, cf_env = [cf_bin, "tunnel", "--no-autoupdate"], dict(os.environ)
         cf_env.pop("CF_TUNNEL_TOKEN", None)
-        if is_named:
-            cf_env["TUNNEL_TOKEN"] = token
-            cmd.extend(["run"])
-        else:
-            cmd.extend(["--url", "http://127.0.0.1:\(remotePort)"])
-
+        if is_named: cf_env["TUNNEL_TOKEN"] = token; cmd.append("run")
+        else: cmd.extend(["--url", "http://127.0.0.1:\(remotePort)"])
         try:
-            with open(LOG_FILE, "w", encoding="utf-8") as log_fh:
-                proc = subprocess.Popen(
-                    cmd,
-                    env=cf_env,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log_fh,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-        except Exception as exc:
-            _emit_cloudflared_failure(f"failed to launch cloudflared: {exc}", token)
-            sys.exit(1)
-
-        with open(PID_FILE, "w", encoding="utf-8") as fh:
-            fh.write(f"{proc.pid}\\n")
-
-        deadline = time.monotonic() + 25.0
-        found_url = None
-        registered_since = None
-        emitted_failure = False
-        while time.monotonic() < deadline:
-            exit_rc = proc.poll()
-            if exit_rc is not None:
-                _emit_cloudflared_failure(f"cloudflared exited with code {exit_rc}", token)
-                _stop_old_pid(PID_FILE, grace_s=0.5)
-                sys.exit(1)
+            with open(LOG_FILE, "w", encoding="utf-8") as lfh:
+                proc = subprocess.Popen(cmd, env=cf_env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+        except Exception as exc: _emit_cloudflared_failure(f"failed to launch cloudflared: {exc}", token); sys.exit(1)
+        open(PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
+        dl, found_url, reg_since, emitted_fail = time.monotonic() + 25.0, None, None, False
+        while time.monotonic() < dl:
+            if proc.poll() is not None: _emit_cloudflared_failure(f"cloudflared exited with code {proc.returncode}", token); _stop_old_pid(PID_FILE, 0.5); sys.exit(1)
             try:
-                with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
-                    text = fh.read()
-                found_url = _extract_public_url(text, is_named)
-                if found_url:
-                    break
-                if is_named and "Registered tunnel connection" in text:
-                    if registered_since is None:
-                        registered_since = time.monotonic()
-                    elif time.monotonic() - registered_since >= 5.0:
-                        _emit_cloudflared_failure("named_tunnel_hostname_not_logged", token)
-                        emitted_failure = True
-                        break
-            except OSError:
-                pass
+                txt = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()
+                found_url = _extract_public_url(txt, is_named)
+                if found_url: break
+                if is_named and "Registered tunnel connection" in txt:
+                    if reg_since is None: reg_since = time.monotonic()
+                    elif time.monotonic() - reg_since >= 5.0: _emit_cloudflared_failure("named_tunnel_hostname_not_logged", token); emitted_fail = True; break
+            except OSError: pass
             time.sleep(0.2)
-
         if not found_url:
-            if not emitted_failure:
-                _emit_cloudflared_failure("timed out waiting for cloudflared public URL", token)
-            _stop_old_pid(PID_FILE, grace_s=1.0)
-            sys.exit(1)
+            if not emitted_fail: _emit_cloudflared_failure("timed out waiting for cloudflared public URL", token)
+            _stop_old_pid(PID_FILE, 1.0); sys.exit(1)
         \(expiryTimerSection)
         print("HIMALAYA_CF_URL:" + found_url)
         """
 
-        let execOutcome = try await Self.executeRedactedCloudflareStart(
-            slotCoordinator: slotCoordinator,
-            accountID: accountID,
-            sessionName: sessionName,
-            colabURL: colabURL,
-            environment: env,
-            historyFileURL: historyFileURL,
-            injectedSecrets: injectedSecrets,
-            remoteScript: remoteScript
-        )
-
-        if execOutcome.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
+        let coord = slotCoordinator
+        let execOutcome = try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: injectedSecrets) {
+            let stateFileURL = try await coord.prepareAccountSlot(accountID: accountID)
+            return try await Self.runStreamingCommand(
+                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+                environment: env, timeout: .seconds(35), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
+            )
         }
-        if execOutcome.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
+        if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if execOutcome.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
 
-        let rawDiagnosticOutput: String = {
-            let err = execOutcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            let out = execOutcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !err.isEmpty && !out.isEmpty {
-                return "\(err)\n\(out)"
-            }
-            return !err.isEmpty ? err : out
-        }()
-        let sanitizedDetail = Self.sanitizeDiagnosticDetail(
-            rawDiagnosticOutput,
-            homeDirectory: homeDirectoryURL,
-            extraSecrets: injectedSecrets,
-            maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters
-        )
-        let logDetail = Self.sanitizeDiagnosticDetail(
-            rawDiagnosticOutput,
-            homeDirectory: homeDirectoryURL,
-            extraSecrets: injectedSecrets,
-            maxCharacters: 1_024
-        )
+        let errTrim = execOutcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let outTrim = execOutcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawDiag = (!errTrim.isEmpty && !outTrim.isEmpty) ? "\(errTrim)\n\(outTrim)" : (!errTrim.isEmpty ? errTrim : outTrim)
+        let sanitized = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, extraSecrets: injectedSecrets, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+        let logDet = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, extraSecrets: injectedSecrets, maxCharacters: 1_024).map { ": \($0)" } ?? ""
 
         if execOutcome.exit.timedOut {
-            if Self.isLocalProxyRefusal(stderr: rawDiagnosticOutput, proxyConfig: proxyConfig) {
-                throw ComputeBackendError.proxyOffline
-            }
-            let detailSuffix = logDetail.map { ": \($0)" } ?? ""
-            logCenter?.warning(
-                category: logCategory,
-                source: "ComputeTunnel",
-                "Cloudflare tunnel startup timed out (session=\(sessionName))\(detailSuffix)"
-            )
-            throw ComputeBackendError.cloudflareTunnelFailed(
-                detail: sanitizedDetail ?? "Timed out waiting for cloudflared tunnel startup"
-            )
+            if Self.isLocalProxyRefusal(stderr: rawDiag, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
+            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel startup timed out (session=\(sessionName))\(logDet)")
+            throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized ?? "Timed out waiting for cloudflared tunnel startup")
         }
-        guard execOutcome.exit.exitCode == 0,
-              let url = Self.parseCloudflareURL(stdout: execOutcome.stdout)
-        else {
-            let cliMapped = ColabSlotCoordinator.mapCLIError(
-                stdout: execOutcome.stdout,
-                stderr: execOutcome.stderr,
-                exitCode: execOutcome.exit.exitCode
-            )
-            if cliMapped == .sessionLost404 {
+        guard execOutcome.exit.exitCode == 0, let url = Self.parseCloudflareURL(stdout: execOutcome.stdout) else {
+            if ColabSlotCoordinator.mapCLIError(stdout: execOutcome.stdout, stderr: execOutcome.stderr, exitCode: execOutcome.exit.exitCode) == .sessionLost404 {
                 throw ComputeBackendError.sessionLost404
             }
-            let detailSuffix = logDetail.map { ": \($0)" } ?? ""
-            logCenter?.warning(
-                category: logCategory,
-                source: "ComputeTunnel",
-                "Cloudflare tunnel failed (session=\(sessionName), exit=\(execOutcome.exit.exitCode))\(detailSuffix)"
-            )
-            throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitizedDetail)
+            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel failed (session=\(sessionName), exit=\(execOutcome.exit.exitCode))\(logDet)")
+            throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized)
         }
-
-        let expiresAt: Date? = isSessionLifetime
-            ? nil
-            : Date().addingTimeInterval(Double(normalizedMinutes) * 60.0)
-        logCenter?.info(
-            category: logCategory,
-            source: "ComputeTunnel",
-            "Opened Cloudflare tunnel: \(url.absoluteString) (mode=\(hasToken ? "named" : "quick"), lifetime=\(lifetimeLabel))"
-        )
-        return ComputePublicExposureHandle(
-            publicURL: url,
-            expiresAt: expiresAt,
-            hasQuickAccessKey: !hasToken
-        )
-    }
-
-    private static func executeRedactedCloudflareStart(
-        slotCoordinator: ColabSlotCoordinator,
-        accountID: String,
-        sessionName: String,
-        colabURL: URL,
-        environment: [String: String],
-        historyFileURL: URL,
-        injectedSecrets: [String],
-        remoteScript: String
-    ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
-        try await ColabHistoryRedactor.withGuaranteedRedaction(
-            historyFileURL: historyFileURL,
-            secrets: injectedSecrets
-        ) {
-            let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-            let args: [String] = [
-                "--config", stateFileURL.path,
-                "exec",
-                "-s", sessionName
-            ]
-            return try await Self.runStreamingCommand(
-                executable: colabURL,
-                arguments: args,
-                environment: environment,
-                timeout: .seconds(35),
-                abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: remoteScript
-            )
-        }
+        logCenter?.info(category: logCategory, source: "ComputeTunnel", "Opened Cloudflare tunnel: \(url.absoluteString) (mode=\(hasToken ? "named" : "quick"), lifetime=\(lifetimeLabel))")
+        return ComputePublicExposureHandle(publicURL: url, expiresAt: isSessionLifetime ? nil : Date().addingTimeInterval(Double(normalizedMinutes) * 60.0), hasQuickAccessKey: !hasToken)
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async {
-        guard (try? ColabHistoryRedactor.validateSessionName(sessionName)) != nil else {
-            return
-        }
+        guard (try? ColabHistoryRedactor.validateSessionName(sessionName)) != nil else { return }
         let proxyConfig = proxyConfigProvider()
-        guard let (colabURL, _, certifiBundlePath) = try? await resolveValidatedToolchain(for: proxyConfig),
-              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath),
-              let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID)
-        else {
-            return
-        }
-
-        let stopScript = ColabPythonBridgeScripts.remoteStopByPidFileScript(
-            pidFilePath: "/tmp/himalaya-cloudflared.pid",
-            graceSeconds: 3.0
-        )
+        guard let (colabURL, _, certifi) = try? await resolveValidatedToolchain(for: proxyConfig),
+              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi),
+              let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID) else { return }
         _ = try? await Self.runStreamingCommand(
-            executable: colabURL,
-            arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-            environment: env,
-            timeout: .seconds(15),
-            abortOnNonInteractiveOAuthPrompt: true,
-            stdinPayload: stopScript
+            executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
+            environment: env, timeout: .seconds(15), abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: "/tmp/himalaya-cloudflared.pid", graceSeconds: 3.0)
         )
     }
 
-    // MARK: - Local SSH Keys & Version Probe
+    // MARK: - Local SSH Keys, Version Probe & Local-Only Shutdown
 
-    public func inspectSSHKeyStatus() async -> ComputeSSHKeyStatus {
-        Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL)
-    }
+    public func inspectSSHKeyStatus() async -> ComputeSSHKeyStatus { Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL) }
 
     public func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus {
-        let current = Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL)
-        if !regenerate && current == .ed25519Ready {
-            return .ed25519Ready
-        }
-
+        if !regenerate && Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL) == .ed25519Ready { return .ed25519Ready }
         let sshDir = homeDirectoryURL.appendingPathComponent(".ssh", isDirectory: true).standardizedFileURL
-        try AtomicFileStore.rejectIfSymlink(at: sshDir)
-        try FileManager.default.createDirectory(
-            at: sshDir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        _ = chmod(sshDir.path, 0o700)
-
+        try ComputeInfraHelpers.ensurePrivateDirectory(sshDir)
         let privURL = sshDir.appendingPathComponent("id_ed25519", isDirectory: false)
         let pubURL = sshDir.appendingPathComponent("id_ed25519.pub", isDirectory: false)
-        try AtomicFileStore.rejectIfSymlink(at: privURL)
-        try AtomicFileStore.rejectIfSymlink(at: pubURL)
-
-        if regenerate {
-            try? FileManager.default.removeItem(at: privURL)
-            try? FileManager.default.removeItem(at: pubURL)
-        }
-
-        var env = baseEnvironmentProvider()
-        env["HOME"] = homeDirectoryURL.path
-        let out = await AsyncProcessRunner.run(
-            executable: sshKeygenExecutableURL,
-            arguments: ["-t", "ed25519", "-N", "", "-C", "himalaya-colab", "-f", privURL.path],
-            environment: env,
-            timeout: .seconds(10)
-        )
-        guard out.exitCode == 0, !out.timedOut else {
-            throw ComputeBackendError.backendFailure(code: "ssh_keygen_failed")
-        }
+        try AtomicFileStore.rejectIfSymlink(at: privURL); try AtomicFileStore.rejectIfSymlink(at: pubURL)
+        if regenerate { try? FileManager.default.removeItem(at: privURL); try? FileManager.default.removeItem(at: pubURL) }
+        var env = baseEnvironmentProvider(); env["HOME"] = homeDirectoryURL.path
+        let out = await AsyncProcessRunner.run(executable: sshKeygenExecutableURL, arguments: ["-t", "ed25519", "-N", "", "-C", "himalaya-colab", "-f", privURL.path], environment: env, timeout: .seconds(10))
+        guard out.exitCode == 0, !out.timedOut else { throw ComputeBackendError.backendFailure(code: "ssh_keygen_failed") }
         return Self.inspectSSHKeyStatusOnDisk(homeDirectory: homeDirectoryURL)
     }
 
     public func probeColabVersion() async -> String? {
         let toolchain = await toolchainProvider()
         guard let colabURL = toolchain.colabExecutableURL else { return nil }
-        let proxyConfig = proxyConfigProvider()
-        let env = (try? makeSubprocessEnv(
-            proxyConfig: proxyConfig,
-            certifiBundlePath: toolchain.certifiBundlePath
-        )) ?? baseEnvironmentProvider()
-        let out = await AsyncProcessRunner.run(
-            executable: colabURL,
-            arguments: ["version"],
-            environment: env,
-            timeout: .seconds(5)
-        )
+        let env = (try? makeSubprocessEnv(proxyConfig: proxyConfigProvider(), certifiBundlePath: toolchain.certifiBundlePath)) ?? baseEnvironmentProvider()
+        let out = await AsyncProcessRunner.run(executable: colabURL, arguments: ["version"], environment: env, timeout: .seconds(5))
         guard out.exitCode == 0, !out.timedOut else { return nil }
-        let nonBannerLines = out.stdout
-            .components(separatedBy: .newlines)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && !$0.lowercased().hasPrefix("[colab]") }
-        let candidate = nonBannerLines.first(where: { $0.lowercased().hasPrefix("version:") })
-            ?? nonBannerLines.first
-            ?? ""
-        guard !candidate.isEmpty else { return nil }
-        if candidate.lowercased().hasPrefix("version:") {
-            let stripped = candidate.dropFirst("version:".count).trimmingCharacters(in: .whitespacesAndNewlines)
-            return stripped.isEmpty ? nil : stripped
+        let lines = out.stdout.components(separatedBy: .newlines).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty && !$0.lowercased().hasPrefix("[colab]") }
+        let cand = lines.first(where: { $0.lowercased().hasPrefix("version:") }) ?? lines.first ?? ""
+        guard !cand.isEmpty else { return nil }
+        if cand.lowercased().hasPrefix("version:") {
+            let s = cand.dropFirst("version:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            return s.isEmpty ? nil : s
         }
-        return candidate
+        return cand
     }
 
-    // MARK: - App Exit Local-Only Teardown (NEVER Stops Remote Billable VMs)
-
-    /// Terminates ONLY local SSH tunnels and local auxiliary subprocesses (Drive/OAuth helpers).
-    /// Strictly forbidden from issuing `colab stop` or `unassignEndpointBridge` against remote VMs.
     public func shutdownLocalSubprocessesOnly() async {
-        let tunnelEndpoints = Array(activeTunnels.keys)
-        for endpoint in tunnelEndpoints {
-            await closeLocalTunnel(endpoint: endpoint)
-        }
-
-        let activeSyncs = Array(activeArtifactSyncSessions.values)
-        activeArtifactSyncSessions.removeAll()
-        for entry in activeSyncs {
-            entry.session.terminate(gracePeriodMs: 200)
-        }
-
-        let inFlightKeys = Array(inFlightDriveSessions.keys)
-        for key in inFlightKeys {
+        for endpoint in Array(activeTunnels.keys) { await closeLocalTunnel(endpoint: endpoint) }
+        let syncs = Array(activeArtifactSyncSessions.values); activeArtifactSyncSessions.removeAll()
+        for entry in syncs { entry.session.terminate(gracePeriodMs: 200) }
+        for key in Array(inFlightDriveSessions.keys) {
             driveMountGenerationByKey[key, default: 0] &+= 1
             if let proc = inFlightDriveSessions.removeValue(forKey: key) {
-                _ = try? proc.writeStdinLine("cancel")
-                proc.closeStdin()
-                let exited = (try? await Self.waitForExit(proc, timeout: .milliseconds(500))) != nil
-                if !exited && proc.isSameProcessAlive() {
-                    proc.terminate(gracePeriodMs: 200)
-                    _ = await proc.waitUntilExited()
-                }
+                await Self.gracefulCancelDriveSession(proc, drainTask: nil, graceDuration: .milliseconds(500))
             }
         }
-
-        let pendingDriveEntries = Array(pendingDriveMounts.values)
-        pendingDriveMounts.removeAll()
-        for entry in pendingDriveEntries {
+        let pending = Array(pendingDriveMounts.values); pendingDriveMounts.removeAll()
+        for entry in pending {
             entry.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
             await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: .milliseconds(500))
         }
-
-        if let active = activeAssignWorker {
-            activeAssignWorker = nil
-            await active.worker.shutdown()
-        }
-
+        if let active = activeAssignWorker { activeAssignWorker = nil; await active.worker.shutdown() }
         await slotCoordinator.shutdownLocalSubprocessesOnly()
     }
 
     // MARK: - Internal Helpers
 
-    private func resolveValidatedToolchain(
-        for proxyConfig: ProxyConfig
-    ) async throws -> (colabURL: URL, cliPythonURL: URL, certifiBundlePath: String?) {
+    private func resolveValidatedToolchain(for proxyConfig: ProxyConfig) async throws -> (colabURL: URL, cliPythonURL: URL, certifiBundlePath: String?) {
         let snapshot = await toolchainProvider()
-        do {
-            try ColabToolchainResolver.validate(snapshot: snapshot, for: proxyConfig)
-        } catch let error as ColabToolchainValidationError {
-            switch error {
-            case .missingColabCLI, .missingCLIPython:
-                throw ComputeBackendError.toolchainMissing
-            case .missingPySocksForSocks5Only:
-                throw ComputeBackendError.socks5MissingPySocks
-            }
-        }
-        guard let colabURL = snapshot.colabExecutableURL,
-              let cliPythonURL = snapshot.cliPythonURL
-        else {
-            throw ComputeBackendError.toolchainMissing
-        }
+        let (colabURL, cliPythonURL) = try ComputeInfraHelpers.validateToolchainForNetwork(snapshot, proxyConfig: proxyConfig)
         return (colabURL, cliPythonURL, snapshot.certifiBundlePath)
     }
 
-    private func makeSubprocessEnv(
-        proxyConfig: ProxyConfig,
-        certifiBundlePath: String? = nil,
-        extraEnvironment: [String: String] = [:]
-    ) throws -> [String: String] {
-        try Self.buildSubprocessEnvironment(
-            proxyConfig: proxyConfig,
-            baseEnvironment: baseEnvironmentProvider(),
-            homeDirectory: homeDirectoryURL,
-            certifiBundlePath: certifiBundlePath,
-            extraEnvironment: extraEnvironment
-        )
+    private func makeSubprocessEnv(proxyConfig: ProxyConfig, certifiBundlePath: String? = nil, extraEnvironment: [String: String] = [:]) throws -> [String: String] {
+        try Self.buildSubprocessEnvironment(proxyConfig: proxyConfig, baseEnvironment: baseEnvironmentProvider(), homeDirectory: homeDirectoryURL, certifiBundlePath: certifiBundlePath, extraEnvironment: extraEnvironment)
     }
 
     private func ensureProxyGuardScriptOnDisk() throws -> URL {
+        if let cached = cachedProxyGuard {
+            var st = stat()
+            if lstat(cached.url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG,
+               st.st_dev == cached.dev, st.st_ino == cached.ino, st.st_size == cached.size,
+               st.st_mtimespec.tv_sec == cached.mtimeSec, st.st_mtimespec.tv_nsec == cached.mtimeNsec
+            {
+                return cached.url
+            }
+        }
         try paths.ensureBaseDirectories()
         let scriptsDir = paths.computeDirectoryURL.appendingPathComponent("scripts", isDirectory: true)
-        try AtomicFileStore.rejectIfSymlink(at: scriptsDir)
-        try FileManager.default.createDirectory(
-            at: scriptsDir,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        if chmod(scriptsDir.path, 0o700) != 0 {
-            throw AtomicFileStoreError.writeFailed(errno, scriptsDir.path)
-        }
+        try ComputeInfraHelpers.ensurePrivateDirectory(scriptsDir)
         let guardURL = scriptsDir.appendingPathComponent("proxy_guard.py", isDirectory: false)
-        try AtomicFileStore.writeAtomically(
-            Data(ColabPythonBridgeScripts.proxyGuard.utf8),
-            to: guardURL,
-            permissions: 0o600
-        )
+        try AtomicFileStore.writeAtomically(Data(ColabPythonBridgeScripts.proxyGuard.utf8), to: guardURL, permissions: 0o600)
+        var st = stat()
+        if lstat(guardURL.path, &st) == 0 {
+            cachedProxyGuard = ProxyGuardDiskCache(url: guardURL, dev: st.st_dev, ino: st.st_ino, size: st.st_size, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec)
+        }
         return guardURL
     }
 
-    private static func mapUnassignBridgeError(_ outcome: UnassignBridgeOutcome) -> ComputeBackendError {
-        if let code = outcome.errorCode {
-            switch code {
-            case "slot_not_found", "keyring_unavailable", "invalid_slot_payload":
-                return .keyringUnavailable
-            case "keyring_timeout":
-                return .proxyOffline
-            case "invalid_endpoint", "invalid_arguments":
-                return .backendFailure(code: code)
-            default:
-                break
-            }
-        }
-        if let status = outcome.httpStatus {
-            if status == 401 || status == 403 {
-                return .oauthAuthorizationRequired
-            }
-            if status == 429 || (500...599).contains(status) {
-                return .proxyOffline
-            }
-        }
-        if let errType = outcome.errorType?.lowercased() {
-            if errType.contains("timeout") || errType.contains("proxy") || errType.contains("connection") || errType.contains("ssl") || errType.contains("socks") || errType.contains("urlerror") {
-                return .proxyOffline
-            }
-            if errType.contains("keyring") {
-                return .keyringUnavailable
-            }
-        }
-        return .backendFailure(code: outcome.errorCode ?? outcome.errorType ?? "unassign_bridge_failed")
-    }
+    private struct UnassignBridgeOutcome: Sendable { let ok: Bool; let verifiedAbsent: Bool; let errorCode: String?; let errorType: String?; let httpStatus: Int? }
 
-    private struct UnassignBridgeOutcome: Sendable {
-        let ok: Bool
-        let verifiedAbsent: Bool
-        let errorCode: String?
-        let errorType: String?
-        let httpStatus: Int?
+    private static func mapUnassignBridgeError(_ o: UnassignBridgeOutcome) -> ComputeBackendError {
+        switch o.errorCode {
+        case "slot_not_found", "keyring_unavailable", "invalid_slot_payload": return .keyringUnavailable
+        case "keyring_timeout": return .proxyOffline
+        case "invalid_endpoint", "invalid_arguments": return .backendFailure(code: o.errorCode!)
+        default: break
+        }
+        if let st = o.httpStatus {
+            if st == 401 || st == 403 { return .oauthAuthorizationRequired }
+            if st == 429 || (500...599).contains(st) { return .proxyOffline }
+        }
+        if let lower = o.errorType?.lowercased() {
+            if ["timeout", "proxy", "connection", "ssl", "socks", "urlerror"].contains(where: { lower.contains($0) }) { return .proxyOffline }
+            if lower.contains("keyring") { return .keyringUnavailable }
+        }
+        return .backendFailure(code: o.errorCode ?? o.errorType ?? "unassign_bridge_failed")
     }
 
     private func runUnassignEndpointBridge(
-        cliPythonURL: URL,
-        stateFileURL: URL,
-        endpoint: String,
-        accountID: String,
-        environment: [String: String],
-        skipUnassign: Bool,
-        skipVerify: Bool,
-        verifyTimeout: Duration,
-        verifyPollInterval: Duration
+        cliPythonURL: URL, stateFileURL: URL, endpoint: String, accountID: String, environment: [String: String],
+        skipUnassign: Bool, skipVerify: Bool, verifyTimeout: Duration, verifyPollInterval: Duration
     ) async throws -> UnassignBridgeOutcome {
-        let verifyTimeoutSeconds = max(0.0, Double(verifyTimeout.components.seconds) + Double(verifyTimeout.components.attoseconds) / 1e18)
-        let pollIntervalSeconds = max(0.05, Double(verifyPollInterval.components.seconds) + Double(verifyPollInterval.components.attoseconds) / 1e18)
-        var args: [String] = [
-            "-c",
-            ColabPythonBridgeScripts.unassignEndpointBridge,
-            "--config", stateFileURL.path,
-            "--endpoint", endpoint,
-            "--account-id", accountID,
-            "--timeout", "10",
-            "--verify-timeout", String(format: "%.3f", verifyTimeoutSeconds),
-            "--verify-poll-interval", String(format: "%.3f", pollIntervalSeconds)
-        ]
-        if skipUnassign {
-            args.append("--skip-unassign")
-        }
-        if skipVerify {
-            args.append("--skip-verify")
-        }
+        let vt = max(0.0, Self.durationSeconds(verifyTimeout))
+        let pi = max(0.05, Self.durationSeconds(verifyPollInterval))
+        var args = ["-c", ColabPythonBridgeScripts.unassignEndpointBridge, "--config", stateFileURL.path, "--endpoint", endpoint, "--account-id", accountID, "--timeout", "10", "--verify-timeout", String(format: "%.3f", vt), "--verify-poll-interval", String(format: "%.3f", pi)]
+        if skipUnassign { args.append("--skip-unassign") }
+        if skipVerify { args.append("--skip-verify") }
 
-        let commandTimeout = Duration.seconds(Int64(max(25.0, ceil(verifyTimeoutSeconds) + 15.0)))
-        let cmd = try await Self.runStreamingCommand(
-            executable: cliPythonURL,
-            arguments: args,
-            environment: environment,
-            timeout: commandTimeout,
-            abortOnNonInteractiveOAuthPrompt: true
-        )
-        if cmd.exit.oauthPromptDetected {
-            await slotCoordinator.invalidateActiveSlotVerification()
-            throw ComputeBackendError.oauthAuthorizationRequired
-        }
-        if cmd.exit.cancelled || Task.isCancelled {
-            throw ComputeBackendError.cancelled
-        }
-        if cmd.exit.timedOut {
-            throw ComputeBackendError.proxyOffline
-        }
-
-        let trimmed = cmd.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let lastLine = trimmed.components(separatedBy: .newlines).last(where: { !$0.isEmpty }),
+        let cmd = try await Self.runStreamingCommand(executable: cliPythonURL, arguments: args, environment: environment, timeout: .seconds(Int64(max(25.0, ceil(vt) + 15.0))), abortOnNonInteractiveOAuthPrompt: true)
+        if cmd.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if cmd.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if cmd.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if let lastLine = cmd.stdout.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: .newlines).last(where: { !$0.isEmpty }),
            let data = lastLine.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         {
             let ok = (obj["ok"] as? Bool) ?? false
-            let verified = (obj["verified_absent"] as? Bool) ?? false
-            let errCode = obj["error_code"] as? String
-            let errType = obj["error_type"] as? String
             let httpStatus = obj["http_status"] as? Int
-            if httpStatus == 401 || httpStatus == 403 {
-                await slotCoordinator.invalidateActiveSlotVerification()
-            }
-            return UnassignBridgeOutcome(
-                ok: ok,
-                verifiedAbsent: ok && verified,
-                errorCode: errCode,
-                errorType: errType,
-                httpStatus: httpStatus
-            )
+            if httpStatus == 401 || httpStatus == 403 { await slotCoordinator.invalidateActiveSlotVerification() }
+            return UnassignBridgeOutcome(ok: ok, verifiedAbsent: ok && ((obj["verified_absent"] as? Bool) ?? false), errorCode: obj["error_code"] as? String, errorType: obj["error_type"] as? String, httpStatus: httpStatus)
         }
-        if cmd.exit.exitCode != 0 {
-            throw ColabSlotCoordinator.mapCLIError(
-                stdout: cmd.stdout,
-                stderr: cmd.stderr,
-                exitCode: cmd.exit.exitCode
-            )
-        }
-        return UnassignBridgeOutcome(
-            ok: false,
-            verifiedAbsent: false,
-            errorCode: "bridge_unparsed",
-            errorType: nil,
-            httpStatus: nil
-        )
+        if cmd.exit.exitCode != 0 { throw ColabSlotCoordinator.mapCLIError(stdout: cmd.stdout, stderr: cmd.stderr, exitCode: cmd.exit.exitCode) }
+        return UnassignBridgeOutcome(ok: false, verifiedAbsent: false, errorCode: "bridge_unparsed", errorType: nil, httpStatus: nil)
     }
 
-    private func pollUntilEndpointAbsentViaSessions(
-        accountID: String,
-        endpoint: String
-    ) async throws -> Bool {
+    private func pollUntilEndpointAbsentViaSessions(accountID: String, endpoint: String) async throws -> Bool {
         let deadline = ContinuousClock.now.advanced(by: stopVerificationTimeout)
-        var currentDelay = max(.milliseconds(50), stopVerificationPollInterval)
-        var firstAttempt = true
-        var sawSuccessfulList = false
+        var delay = max(.milliseconds(50), stopVerificationPollInterval)
+        var firstAttempt = true, sawSuccess = false
         var lastError: (any Error)?
-
         while firstAttempt || ContinuousClock.now < deadline {
             firstAttempt = false
-            if Task.isCancelled {
-                throw ComputeBackendError.cancelled
-            }
+            if Task.isCancelled { throw ComputeBackendError.cancelled }
             do {
                 let sessions = try await listServerSessions(accountID: accountID)
-                sawSuccessfulList = true
-                lastError = nil
-                if !sessions.contains(where: { $0.endpoint == endpoint }) {
-                    return true
-                }
-            } catch let backendError as ComputeBackendError {
-                switch backendError {
-                case .cancelled, .oauthAuthorizationRequired, .keyringUnavailable:
-                    throw backendError
-                default:
-                    lastError = backendError
-                }
-            } catch is CancellationError {
-                throw ComputeBackendError.cancelled
-            } catch {
-                lastError = error
-            }
-            if ContinuousClock.now >= deadline {
-                break
-            }
-            try await Task.sleep(for: currentDelay)
-            let nextMs = min(2000, Int64(Double(currentDelay.components.seconds) * 1000.0 + Double(currentDelay.components.attoseconds) / 1e15) * 3 / 2)
-            currentDelay = .milliseconds(max(50, nextMs))
+                sawSuccess = true; lastError = nil
+                if !sessions.contains(where: { $0.endpoint == endpoint }) { return true }
+            } catch let err as ComputeBackendError {
+                switch err { case .cancelled, .oauthAuthorizationRequired, .keyringUnavailable: throw err; default: lastError = err }
+            } catch is CancellationError { throw ComputeBackendError.cancelled }
+            catch { lastError = error }
+            if ContinuousClock.now >= deadline { break }
+            try await Task.sleep(for: delay)
+            delay = .milliseconds(max(50, min(2000, Int64(Self.durationSeconds(delay) * 1500.0))))
         }
-        if !sawSuccessfulList, let lastError {
-            throw lastError
-        }
+        if !sawSuccess, let lastError { throw lastError }
         return false
     }
 
     private static func runStreamingCommand(
-        executable: URL,
-        arguments: [String],
-        environment: [String: String],
-        timeout: Duration?,
-        abortOnNonInteractiveOAuthPrompt: Bool,
-        stdinPayload: String? = nil,
-        onStdoutLine: (@Sendable (String) -> Void)? = nil
+        executable: URL, arguments: [String], environment: [String: String], timeout: Duration?,
+        abortOnNonInteractiveOAuthPrompt: Bool, stdinPayload: String? = nil, onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
-        let config = StreamingProcessConfiguration(
-            executable: executable,
-            arguments: arguments,
-            environment: environment,
-            enableStdin: stdinPayload != nil,
-            timeout: timeout,
-            abortOnNonInteractiveOAuthPrompt: abortOnNonInteractiveOAuthPrompt
-        )
-        let session = try StreamingProcessSession.launch(configuration: config)
+        let session = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
+            executable: executable, arguments: arguments, environment: environment,
+            enableStdin: stdinPayload != nil, timeout: timeout, abortOnNonInteractiveOAuthPrompt: abortOnNonInteractiveOAuthPrompt
+        ))
         if let stdinPayload {
-            do {
-                if !stdinPayload.isEmpty {
-                    try session.writeStdin(Data(stdinPayload.utf8))
-                }
-            } catch {
-                // Child may have exited early; still close stdin and collect real exit status & stderr.
-            }
+            if !stdinPayload.isEmpty { _ = try? session.writeStdin(Data(stdinPayload.utf8)) }
             session.closeStdin()
         }
         return await withTaskCancellationHandler {
-            let maxStdoutRing = (onStdoutLine != nil) ? 256 : 16_384
-            let maxStderrRing = (onStdoutLine != nil) ? 512 : 16_384
-            var stdoutLines: [String] = []
-            var stderrLines: [String] = []
+            let maxOut = (onStdoutLine != nil) ? 256 : 16_384
+            let maxErr = (onStdoutLine != nil) ? 512 : 16_384
+            var outLines: [String] = [], errLines: [String] = []
             var exitResult = StreamingProcessExitResult(exitCode: -1)
             for await event in session.events {
                 switch event {
                 case .stdoutLine(let line):
-                    stdoutLines.append(line)
-                    if stdoutLines.count > maxStdoutRing * 2 {
-                        stdoutLines.removeFirst(stdoutLines.count - maxStdoutRing)
-                    }
+                    outLines.append(line)
+                    if outLines.count > maxOut * 2 { outLines.removeFirst(outLines.count - maxOut) }
                     onStdoutLine?(line)
                 case .stderrLine(let line):
-                    stderrLines.append(line)
-                    if stderrLines.count > maxStderrRing * 2 {
-                        stderrLines.removeFirst(stderrLines.count - maxStderrRing)
-                    }
-                case .exited(let res):
-                    exitResult = res
+                    errLines.append(line)
+                    if errLines.count > maxErr * 2 { errLines.removeFirst(errLines.count - maxErr) }
+                case .exited(let res): exitResult = res
                 }
             }
-            if stdoutLines.count > maxStdoutRing {
-                stdoutLines.removeFirst(stdoutLines.count - maxStdoutRing)
-            }
-            if stderrLines.count > maxStderrRing {
-                stderrLines.removeFirst(stderrLines.count - maxStderrRing)
-            }
-            // Wait unconditionally for actual OS process exit so external files (e.g. colab history)
-            // are guaranteed flushed before returning to `ColabHistoryRedactor.withGuaranteedRedaction`.
+            if outLines.count > maxOut { outLines.removeFirst(outLines.count - maxOut) }
+            if errLines.count > maxErr { errLines.removeFirst(errLines.count - maxErr) }
             let finalExit = await session.waitUntilExited()
-            if finalExit.exitCode != -1 || exitResult.exitCode == -1 {
-                exitResult = finalExit
-            }
-            return (
-                stdout: stdoutLines.joined(separator: "\n"),
-                stderr: stderrLines.joined(separator: "\n"),
-                exit: exitResult
-            )
-        } onCancel: {
-            session.terminate()
-        }
+            if finalExit.exitCode != -1 || exitResult.exitCode == -1 { exitResult = finalExit }
+            return (outLines.joined(separator: "\n"), errLines.joined(separator: "\n"), exitResult)
+        } onCancel: { session.terminate() }
     }
 
-    private static func waitForExit(
-        _ session: StreamingProcessSession,
-        timeout: Duration
-    ) async throws -> StreamingProcessExitResult {
-        try await withThrowingTaskGroup(of: StreamingProcessExitResult.self) { group in
-            group.addTask {
-                await session.waitUntilExited()
-            }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw ComputeBackendError.backendFailure(code: "process_exit_timeout")
-            }
-            guard let first = try await group.next() else {
-                throw ComputeBackendError.backendFailure(code: "process_exit_timeout")
-            }
-            group.cancelAll()
-            return first
-        }
-    }
-
-    private func logInfo(_ message: String) {
-        Self.logger.info("\(message, privacy: .public)")
-        logCenter?.info(category: logCategory, source: "Compute", message)
-    }
-
+    private func logInfo(_ message: String) { Self.logger.info("\(message, privacy: .public)"); logCenter?.info(category: logCategory, source: "Compute", message) }
     private func logCLIErrorSummary(command: String, exitCode: Int32, stdout: String, stderr: String) {
-        let message = Self.formatCLIErrorLog(command: command, exitCode: exitCode, stdout: stdout, stderr: stderr)
-        Self.logger.warning("\(message, privacy: .public)")
-        logCenter?.warning(category: logCategory, source: "Compute", message)
+        let msg = Self.formatCLIErrorLog(command: command, exitCode: exitCode, stdout: stdout, stderr: stderr)
+        Self.logger.warning("\(msg, privacy: .public)"); logCenter?.warning(category: logCategory, source: "Compute", msg)
     }
 
-    private static func formatCLIErrorLog(
-        command: String,
-        exitCode: Int32,
-        stdout: String,
-        stderr: String
-    ) -> String {
+    private static func formatCLIErrorLog(command: String, exitCode: Int32, stdout: String, stderr: String) -> String {
         let primary = sanitizeLogSummary(stderr)
-        let fallback = primary.isEmpty ? sanitizeLogSummary(stdout) : primary
-        if fallback.isEmpty {
-            return "\(command) failed with exit code \(exitCode)"
-        }
-        return "\(command) failed (exit \(exitCode)): \(fallback)"
+        let fb = primary.isEmpty ? sanitizeLogSummary(stdout) : primary
+        return fb.isEmpty ? "\(command) failed with exit code \(exitCode)" : "\(command) failed (exit \(exitCode)): \(fb)"
     }
 
-    private static let macOSUserHomePattern: String = #"(?<![A-Za-z0-9_])"# + "/" + "Users" + "/" + #"[A-Za-z0-9._-]+"#
+    private static func replaceRegex(_ regex: NSRegularExpression, in text: String, template: String) -> String {
+        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: template)
+    }
 
-    /// Produces a multi-line sanitized diagnostic tail (up to `maxCharacters`, default 4096)
-    /// using `ComputeDiagnosticBundleFormatter.sanitizeAndTruncate`, plus explicit redaction for
-    /// injected secret values (raw + Base64), `TUNNEL_TOKEN`, and local home directory paths.
     public static func sanitizeDiagnosticDetail(
-        _ raw: String,
-        homeDirectory: URL? = nil,
-        extraSecrets: [String] = [],
+        _ raw: String, homeDirectory: URL? = nil, extraSecrets: [String] = [],
         maxCharacters: Int = ComputeDiagnosticBundleFormatter.maxDetailCharacters
     ) -> String? {
         var text = raw
         for secret in extraSecrets where !secret.isEmpty {
             text = text.replacingOccurrences(of: secret, with: "[REDACTED]")
             let b64 = Data(secret.utf8).base64EncodedString()
-            if !b64.isEmpty {
-                text = text.replacingOccurrences(of: b64, with: "[REDACTED]")
-            }
+            if !b64.isEmpty { text = text.replacingOccurrences(of: b64, with: "[REDACTED]") }
         }
-        text = text.replacingOccurrences(
-            of: #"(?i)("?TUNNEL_TOKEN"?\s*[:=]\s*["']?)[^\s"',;\}]+"#,
-            with: "$1[REDACTED]",
-            options: .regularExpression
-        )
-        if let homePath = homeDirectory?.standardizedFileURL.path,
-           !homePath.isEmpty,
-           homePath != "/"
-        {
+        text = replaceRegex(tunnelTokenRegex, in: text, template: "$1[REDACTED]")
+        if let homePath = homeDirectory?.standardizedFileURL.path, !homePath.isEmpty, homePath != "/" {
             text = text.replacingOccurrences(of: homePath, with: "~")
         }
-        text = text.replacingOccurrences(
-            of: macOSUserHomePattern,
-            with: "~",
-            options: .regularExpression
-        )
+        text = replaceRegex(macOSUserHomeRegex, in: text, template: "~")
         return ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(text, maxCharacters: maxCharacters)
     }
 
-    private static func durationSeconds(_ duration: Duration) -> Double {
-        let components = duration.components
-        return Double(components.seconds) + Double(components.attoseconds) / 1e18
+    private static func durationSeconds(_ d: Duration) -> Double { Double(d.components.seconds) + Double(d.components.attoseconds) / 1e18 }
+    private static func formatDurationSeconds(_ d: Duration) -> String {
+        let s = durationSeconds(d)
+        return abs(s - s.rounded()) < 0.005 ? "\(Int(s.rounded()))s" : String(format: "%.2fs", s)
     }
 
-    private static func formatDurationSeconds(_ duration: Duration) -> String {
-        let secs = durationSeconds(duration)
-        if abs(secs - secs.rounded()) < 0.005 {
-            return "\(Int(secs.rounded()))s"
-        }
-        return String(format: "%.2fs", secs)
-    }
-
-    private static func formatTunnelRoutingSummary(_ proxyConfig: ProxyConfig) -> String {
-        switch proxyConfig.routingMode {
-        case .direct:
-            return "routing=direct proxy=none"
+    private static func formatTunnelRoutingSummary(_ cfg: ProxyConfig) -> String {
+        switch cfg.routingMode {
+        case .direct: return "routing=direct proxy=none"
         case .externalProxy:
-            let rawHost = proxyConfig.normalizedHost.isEmpty ? "127.0.0.1" : proxyConfig.normalizedHost
-            let sanitizedHost = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(rawHost, maxCharacters: 128) ?? "[REDACTED_HOST]"
-            switch proxyConfig.portMode {
-            case .mixed:
-                return "routing=externalProxy proxy=\(sanitizedHost):\(proxyConfig.effectiveSocksPort) (mixed)"
-            case .socks5Only:
-                return "routing=externalProxy proxy=socks5://\(sanitizedHost):\(proxyConfig.effectiveSocksPort) (socks5Only)"
-            case .split:
-                return "routing=externalProxy proxy=\(sanitizedHost) (socks=\(proxyConfig.effectiveSocksPort),http=\(proxyConfig.effectiveHttpPort),https=\(proxyConfig.effectiveHttpsPort))"
+            let host = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(cfg.normalizedHost.isEmpty ? "127.0.0.1" : cfg.normalizedHost, maxCharacters: 128) ?? "[REDACTED_HOST]"
+            switch cfg.portMode {
+            case .mixed: return "routing=externalProxy proxy=\(host):\(cfg.effectiveSocksPort) (mixed)"
+            case .socks5Only: return "routing=externalProxy proxy=socks5://\(host):\(cfg.effectiveSocksPort) (socks5Only)"
+            case .split: return "routing=externalProxy proxy=\(host) (socks=\(cfg.effectiveSocksPort),http=\(cfg.effectiveHttpPort),https=\(cfg.effectiveHttpsPort))"
             }
         }
     }
 
     private static func scrubSensitiveText(_ raw: String) -> String {
-        raw
-            .replacingOccurrences(
-                of: #"(?i)(--token(?:\s+|=)["']?)[^\s"']+"#,
-                with: "$1[REDACTED]",
-                options: .regularExpression
-            )
-            .replacingOccurrences(
-                of: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#,
-                with: "Bearer [REDACTED]",
-                options: .regularExpression
-            )
-            .replacingOccurrences(
-                of: #"(?i)("[^"\r\n]*(?:token|secret|password|passwd|api_key|authorization|key)[^"\r\n]*"\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#,
-                with: "$1\"[REDACTED]\"",
-                options: .regularExpression
-            )
-            .replacingOccurrences(
-                of: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#,
-                with: "$1$2[REDACTED]",
-                options: .regularExpression
-            )
-            .replacingOccurrences(
-                of: #"\bhf_[A-Za-z0-9]{10,}\b"#,
-                with: "[REDACTED]",
-                options: .regularExpression
-            )
-            .replacingOccurrences(
-                of: macOSUserHomePattern,
-                with: "~",
-                options: .regularExpression
-            )
+        var s = replaceRegex(cliTokenFlagRegex, in: raw, template: "$1[REDACTED]")
+        s = replaceRegex(bearerRegex, in: s, template: "Bearer [REDACTED]")
+        s = replaceRegex(jsonSecretRegex, in: s, template: "$1\"[REDACTED]\"")
+        s = replaceRegex(kvSecretRegex, in: s, template: "$1$2[REDACTED]")
+        s = replaceRegex(hfTokenRegex, in: s, template: "[REDACTED]")
+        return replaceRegex(macOSUserHomeRegex, in: s, template: "~")
     }
 
     public static func sanitizeLogSummary(_ raw: String, maxChars: Int = 240) -> String {
         guard maxChars > 0 else { return "" }
-        let scrubbedRaw = scrubSensitiveText(raw)
-        let boxTrimChars = CharacterSet(charactersIn: "╭╮╰╯│─━┌┐└┘┃ \t\r\n")
-        let isTraceback = scrubbedRaw.contains("Traceback (most recent call last)")
-            || scrubbedRaw.contains("╭")
-            || scrubbedRaw.contains("╰")
-
-        let collapsed = scrubbedRaw
-            .replacingOccurrences(of: "\r", with: " ")
-            .replacingOccurrences(of: "\n", with: " | ")
-            .split(whereSeparator: { $0.isWhitespace })
-            .joined(separator: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let scrubbed = scrubSensitiveText(raw)
+        let isTraceback = scrubbed.contains("Traceback (most recent call last)") || scrubbed.contains("╭") || scrubbed.contains("╰")
+        let collapsed = scrubbed.replacingOccurrences(of: "\r", with: " ").replacingOccurrences(of: "\n", with: " | ")
+            .split(whereSeparator: { $0.isWhitespace }).joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return "" }
-
-        if collapsed.count <= maxChars {
-            return collapsed
-        }
-
+        if collapsed.count <= maxChars { return collapsed }
         if isTraceback {
-            let cleanedLines: [String] = scrubbedRaw
-                .components(separatedBy: .newlines)
-                .compactMap { line in
-                    let stripped = line.trimmingCharacters(in: boxTrimChars)
-                        .split(whereSeparator: { $0.isWhitespace })
-                        .joined(separator: " ")
-                    return stripped.isEmpty ? nil : stripped
-                }
-            if !cleanedLines.isEmpty {
-                let tailLines = cleanedLines.suffix(2)
-                let tailText = tailLines.joined(separator: " | ")
-                if tailText.count >= maxChars {
-                    if maxChars <= 4 {
-                        return String(tailText.suffix(maxChars))
-                    }
-                    return "... " + String(tailText.suffix(maxChars - 4))
-                }
-                let headCandidate = cleanedLines.first ?? ""
-                let availableHead = maxChars - tailText.count - 5
-                if cleanedLines.count > tailLines.count, !headCandidate.isEmpty, availableHead >= 16 {
-                    let headPrefix = String(headCandidate.prefix(availableHead))
-                    return "\(headPrefix) ... \(tailText)"
-                }
-                return tailText
+            let boxChars = CharacterSet(charactersIn: "╭╮╰╯│─━┌┐└┘┃ \t\r\n")
+            let lines = scrubbed.components(separatedBy: .newlines).compactMap { line -> String? in
+                let st = line.trimmingCharacters(in: boxChars).split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+                return st.isEmpty ? nil : st
+            }
+            if !lines.isEmpty {
+                let tail = lines.suffix(2).joined(separator: " | ")
+                if tail.count >= maxChars { return maxChars <= 4 ? String(tail.suffix(maxChars)) : "... " + String(tail.suffix(maxChars - 4)) }
+                let head = lines.first ?? ""
+                let avail = maxChars - tail.count - 5
+                if lines.count > 2, !head.isEmpty, avail >= 16 { return "\(String(head.prefix(avail))) ... \(tail)" }
+                return tail
             }
         }
-
         return String(collapsed.prefix(maxChars)) + "..."
     }
 
-    private enum TunnelStartupOutcome: Sendable {
-        case exited(StreamingProcessExitResult)
-        case portListening
-        case graceElapsed
-        case cancelled
-    }
+    private enum TunnelStartupOutcome: Sendable { case exited(StreamingProcessExitResult), portListening, graceElapsed, cancelled }
 
-    private static func waitForTunnelStartupOutcome(
-        collector: TunnelLifecycleCollector,
-        localPort: Int,
-        gracePeriod: Duration
-    ) async -> TunnelStartupOutcome {
-        if Task.isCancelled {
-            return .cancelled
-        }
+    private static func waitForTunnelStartupOutcome(collector: TunnelLifecycleCollector, localPort: Int, gracePeriod: Duration) async -> TunnelStartupOutcome {
+        if Task.isCancelled { return .cancelled }
         return await withTaskGroup(of: TunnelStartupOutcome.self) { group in
             group.addTask {
-                if let early = await collector.waitForEarlyExit(gracePeriod: gracePeriod) {
-                    return .exited(early)
-                }
+                if let early = await collector.waitForEarlyExit(gracePeriod: gracePeriod) { return .exited(early) }
                 return Task.isCancelled ? .cancelled : .graceElapsed
             }
             group.addTask {
                 while !Task.isCancelled {
-                    if Self.isLoopbackPortReachable(localPort) {
-                        return .portListening
-                    }
-                    do {
-                        try await Task.sleep(for: .milliseconds(80))
-                    } catch {
-                        return .cancelled
-                    }
+                    if Self.isLoopbackPortReachable(localPort) { return .portListening }
+                    do { try await Task.sleep(for: .milliseconds(80)) } catch { return .cancelled }
                 }
                 return .cancelled
             }
-            let first = await group.next() ?? (Task.isCancelled ? .cancelled : .graceElapsed)
+            let first = await group.next() ?? .graceElapsed
             group.cancelAll()
-            if Task.isCancelled {
-                return .cancelled
-            }
             return first
         }
     }
 
     // MARK: - Pure Parsers, State Helpers & Socket Probes
 
-    private static func driveKey(accountID: String, sessionName: String) -> String {
-        "\(accountID)::\(sessionName)"
-    }
-
     public static func isValidEndpoint(_ endpoint: String) -> Bool {
         let scalars = Array(endpoint.unicodeScalars)
-        guard scalars.count >= 3, scalars.count <= 256, !endpoint.contains("..") else {
-            return false
-        }
-        let isAlphaNum: (UnicodeScalar) -> Bool = { s in
-            (s >= "a" && s <= "z")
-                || (s >= "A" && s <= "Z")
-                || (s >= "0" && s <= "9")
-        }
-        guard let first = scalars.first, let last = scalars.last, isAlphaNum(first), isAlphaNum(last) else {
-            return false
-        }
-        var hasSeparatorOrDigit = false
-        var allDigits = true
-        for s in scalars {
-            let validChar = isAlphaNum(s) || s == "." || s == "_" || s == ":" || s == "-"
-            guard validChar else { return false }
-            if s < "0" || s > "9" {
-                allDigits = false
-            }
-            if s == "-" || s == "_" || s == ":" || (s >= "0" && s <= "9") {
-                hasSeparatorOrDigit = true
-            }
-        }
-        return hasSeparatorOrDigit && !allDigits
+        guard scalars.count >= 3, scalars.count <= 256, !endpoint.contains("..") else { return false }
+        let isAN: (UnicodeScalar) -> Bool = { ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") }
+        guard isAN(scalars.first!), isAN(scalars.last!),
+              scalars.allSatisfy({ isAN($0) || $0 == "." || $0 == "_" || $0 == ":" || $0 == "-" })
+        else { return false }
+        guard !scalars.allSatisfy({ $0 >= "0" && $0 <= "9" }) else { return false }
+        return scalars.contains(where: { $0 == "-" || $0 == "_" || $0 == ":" || ($0 >= "0" && $0 <= "9") })
     }
 
-    private static func posixShellQuote(_ raw: String) -> String {
-        "'" + raw.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
+    private static func posixShellQuote(_ raw: String) -> String { "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'" }
 
     private static func isLoopbackPortAvailable(_ port: Int) -> Bool {
         guard (1...65_535).contains(port) else { return false }
-        if isLoopbackPortReachable(port, timeoutMs: 15) {
-            return false
-        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
-        defer { _ = Darwin.close(fd) }
-
-        var reuseAddr: Int32 = 1
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseAddr, socklen_t(MemoryLayout<Int32>.size))
-
+        defer { Darwin.close(fd) }
         var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        return rc == 0
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian); addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        return withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 } }
     }
 
     private static func isLoopbackPortReachable(_ port: Int, timeoutMs: Int32 = 25) -> Bool {
         guard (1...65_535).contains(port) else { return false }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
-        defer { _ = Darwin.close(fd) }
-
+        defer { Darwin.close(fd) }
         let flags = fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
-
+        if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
         var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = in_port_t(UInt16(port).bigEndian)
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-
-        let rc = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
-                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
-            }
-        }
-        if rc == 0 {
-            return true
-        }
-        guard errno == EINPROGRESS else {
-            return false
-        }
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian); addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) } }
+        if rc == 0 { return true }
+        guard errno == EINPROGRESS else { return false }
         var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-        let ready = Darwin.poll(&pfd, 1, timeoutMs)
-        guard ready > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
-            return false
-        }
-        var soError: Int32 = 0
-        var soLen = socklen_t(MemoryLayout<Int32>.size)
-        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0 else {
-            return false
-        }
-        return soError == 0
+        guard Darwin.poll(&pfd, 1, timeoutMs) > 0, (pfd.revents & Int16(POLLOUT)) != 0 else { return false }
+        var soError: Int32 = 0; var len = socklen_t(MemoryLayout<Int32>.size)
+        return getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 && soError == 0
     }
 
     private static func resolveSupportedSSHIdentityPath(homeDirectory: URL) -> String? {
         let sshDir = homeDirectory.appendingPathComponent(".ssh", isDirectory: true)
         for name in ["id_ed25519", "id_ecdsa"] {
-            let priv = sshDir.appendingPathComponent(name, isDirectory: false)
-            let pub = sshDir.appendingPathComponent("\(name).pub", isDirectory: false)
-            if FileManager.default.fileExists(atPath: priv.path),
-               FileManager.default.fileExists(atPath: pub.path),
-               (try? AtomicFileStore.rejectIfSymlink(at: priv)) != nil
-            {
-                return priv.path
-            }
+            let p = sshDir.appendingPathComponent(name, isDirectory: false).path
+            if FileManager.default.isReadableFile(atPath: p) { return p }
         }
         return nil
     }
@@ -4755,208 +2135,84 @@ public actor ColabCLIRunner: ColabCLIRunning {
     static func inspectSSHKeyStatusOnDisk(homeDirectory: URL) -> ComputeSSHKeyStatus {
         let sshDir = homeDirectory.appendingPathComponent(".ssh", isDirectory: true)
         let fm = FileManager.default
-        let edPriv = sshDir.appendingPathComponent("id_ed25519")
-        let edPub = sshDir.appendingPathComponent("id_ed25519.pub")
-        if fm.fileExists(atPath: edPriv.path),
-           fm.fileExists(atPath: edPub.path),
-           (try? AtomicFileStore.rejectIfSymlink(at: edPriv)) != nil
-        {
-            return .ed25519Ready
-        }
-        let ecdsaPriv = sshDir.appendingPathComponent("id_ecdsa")
-        let ecdsaPub = sshDir.appendingPathComponent("id_ecdsa.pub")
-        if fm.fileExists(atPath: ecdsaPriv.path),
-           fm.fileExists(atPath: ecdsaPub.path),
-           (try? AtomicFileStore.rejectIfSymlink(at: ecdsaPriv)) != nil
-        {
-            return .ecdsaReady
-        }
-        let rsaPriv = sshDir.appendingPathComponent("id_rsa")
-        if fm.fileExists(atPath: rsaPriv.path) {
-            return .rsaOnly
-        }
+        if fm.fileExists(atPath: sshDir.appendingPathComponent("id_ed25519").path) { return .ed25519Ready }
+        if fm.fileExists(atPath: sshDir.appendingPathComponent("id_ecdsa").path) { return .ecdsaReady }
+        if fm.fileExists(atPath: sshDir.appendingPathComponent("id_rsa").path) { return .rsaOnly }
         return .missing
     }
 
-    private static func matchesHTTPStatusCode(_ text: String, code: String) -> Bool {
-        text.range(of: "(?<!:)\\b\(code)\\b", options: .regularExpression) != nil
-    }
-
-    private static func mapSpecificTunnelFailure(
-        exitResult: StreamingProcessExitResult,
-        stderr: String,
-        localPort: Int
-    ) -> ComputeBackendError? {
-        if exitResult.oauthPromptDetected {
-            return .oauthAuthorizationRequired
-        }
+    private static func mapSpecificTunnelFailure(exitResult: StreamingProcessExitResult, stderr: String, localPort: Int) -> ComputeBackendError? {
+        if exitResult.oauthPromptDetected { return .oauthAuthorizationRequired }
         let lower = stderr.lowercased()
-        if exitResult.exitCode == 3 || lower.contains("himalaya-proxy-guard") || lower.contains("blocked forbidden client.assign") {
-            return .proxyGuardBlockedAssign
+        if exitResult.exitCode == 3 || lower.contains("himalaya-proxy-guard") || lower.contains("blocked forbidden client.assign") { return .proxyGuardBlockedAssign }
+        if lower.contains("address already in use") || lower.contains("could not request local forwarding") || lower.contains("cannot listen to port") { return .localPortInUse(localPort) }
+        if ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "403") || lower.contains("forbidden") { return .backendFailure(code: "ssh_tunnel_forbidden_403") }
+        let hasRemoteNotFound = lower.components(separatedBy: .newlines).contains { l in
+            l.contains("not found") && !l.contains("identity file") && !l.contains("command not found")
+                && (l.contains("session") || l.contains("endpoint") || l.contains("assignment") || l.contains("http"))
         }
-        if lower.contains("address already in use") || lower.contains("could not request local forwarding") || lower.contains("cannot listen to port") {
-            return .localPortInUse(localPort)
-        }
-        if matchesHTTPStatusCode(lower, code: "403") || lower.contains("forbidden") {
-            return .backendFailure(code: "ssh_tunnel_forbidden_403")
-        }
-        let hasRemoteNotFoundContext = lower
-            .components(separatedBy: .newlines)
-            .contains { line in
-                guard line.contains("not found"),
-                      !line.contains("identity file"),
-                      !line.contains("command not found")
-                else {
-                    return false
-                }
-                return line.contains("session")
-                    || line.contains("endpoint")
-                    || line.contains("assignment")
-                    || line.contains("http")
-            }
-        if lower.contains("appears to be lost")
-            || lower.contains("404/401")
-            || lower.contains("not_found")
-            || matchesHTTPStatusCode(lower, code: "404")
-            || hasRemoteNotFoundContext
-        {
+        if lower.contains("appears to be lost") || lower.contains("404/401") || lower.contains("not_found") || ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "404") || hasRemoteNotFound {
             return .sessionLost404
         }
-        if matchesHTTPStatusCode(lower, code: "429")
-            || lower.contains("too many requests")
-            || lower.contains("rate limit")
-        {
-            return .sshConcurrencyLimit429
-        }
+        if ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "429") || lower.contains("too many requests") || lower.contains("rate limit") { return .sshConcurrencyLimit429 }
         return nil
     }
 
     private static func isLocalProxyRefusal(stderr: String, proxyConfig: ProxyConfig) -> Bool {
-        guard proxyConfig.usesExternalProxy else {
-            return false
-        }
+        guard proxyConfig.usesExternalProxy else { return false }
         let lower = stderr.lowercased()
-        return lower.contains("unable to connect to proxy")
-            || lower.contains("cannot connect to proxy")
-            || lower.contains("failed to connect to proxy")
-            || lower.contains("proxyerror")
-            || lower.contains("proxy connection failed")
-            || lower.contains("407 proxy authentication")
-            || lower.contains("socks")
-            || lower.contains("pysocks")
-            || lower.contains("connection refused")
-            || lower.contains("connectionrefusederror")
-            || lower.contains("econnrefused")
+        return ["unable to connect to proxy", "cannot connect to proxy", "failed to connect to proxy", "proxyerror",
+                "proxy connection failed", "407 proxy authentication", "socks", "pysocks",
+                "connection refused", "connectionrefusederror", "econnrefused"].contains(where: { lower.contains($0) })
     }
 
-    private static func mapTunnelFailure(
-        exitResult: StreamingProcessExitResult,
-        stderr: String,
-        localPort: Int,
-        homeDirectory: URL? = nil
-    ) -> ComputeBackendError {
-        if let specific = mapSpecificTunnelFailure(
-            exitResult: exitResult,
-            stderr: stderr,
-            localPort: localPort
-        ) {
-            return specific
-        }
-        let sanitizedDetail = sanitizeDiagnosticDetail(
-            stderr,
-            homeDirectory: homeDirectory,
-            maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters
-        )
-        return .sshTunnelFailed(exitCode: exitResult.exitCode, detail: sanitizedDetail)
+    private static func mapTunnelFailure(exitResult: StreamingProcessExitResult, stderr: String, localPort: Int, homeDirectory: URL? = nil) -> ComputeBackendError {
+        if let specific = mapSpecificTunnelFailure(exitResult: exitResult, stderr: stderr, localPort: localPort) { return specific }
+        return .sshTunnelFailed(exitCode: exitResult.exitCode, detail: sanitizeDiagnosticDetail(stderr, homeDirectory: homeDirectory, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters))
     }
 
     private static func readRawStateJSON(at url: URL) -> [String: Any] {
-        guard (try? AtomicFileStore.rejectIfSymlink(at: url)) != nil,
-              FileManager.default.fileExists(atPath: url.path),
+        guard (try? AtomicFileStore.rejectIfSymlink(at: url)) != nil, FileManager.default.fileExists(atPath: url.path),
               let data = try? AtomicFileStore.readData(at: url),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else {
-            return [:]
-        }
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
         return obj
     }
 
     private static func writeRawStateJSON(_ object: [String: Any], to url: URL) throws {
-        let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
-        try AtomicFileStore.writeAtomically(data, to: url, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys]), to: url, permissions: 0o600)
     }
 
-    /// Reads managed local sessions from real top-level `colab-state.json` (`{ "<name>": SessionState }`).
-    /// Strictly ignores synthetic external takeover bindings (`himalaya-adopt-*`) so detached or external
-    /// instances are never misclassified as `.managedByHimalaya`.
     private static func readLocalManagedSessionMap(stateFileURL: URL) -> [String: String] {
-        let root = readRawStateJSON(at: stateFileURL)
-        var byEndpoint: [String: String] = [:]
-        for (name, raw) in root {
-            guard !name.hasPrefix(adoptedExternalSessionPrefix),
-                  let dict = raw as? [String: Any],
-                  let ep = dict["endpoint"] as? String,
-                  !ep.isEmpty
-            else {
-                continue
-            }
-            byEndpoint[ep] = name
+        var byEp: [String: String] = [:]
+        for (name, raw) in readRawStateJSON(at: stateFileURL) where !name.hasPrefix(adoptedExternalSessionPrefix) {
+            if let d = raw as? [String: Any], let ep = d["endpoint"] as? String, !ep.isEmpty { byEp[ep] = name }
         }
-        return byEndpoint
+        return byEp
     }
 
-    private static func resolveCollisionFreeSessionName(
-        requested: String,
-        stateFileURL: URL,
-        additionalReservedNames: Set<String> = []
-    ) throws -> String {
-        let sanitizedBase = sanitizeSessionNameBase(requested)
-        let existingNames = Set(readExistingSessionNames(stateFileURL: stateFileURL)).union(additionalReservedNames)
-        if !existingNames.contains(sanitizedBase) {
-            try ColabHistoryRedactor.validateSessionName(sanitizedBase)
-            return sanitizedBase
-        }
+    private static func resolveCollisionFreeSessionName(requested: String, stateFileURL: URL, additionalReservedNames: Set<String> = []) throws -> String {
+        let base = sanitizeSessionNameBase(requested)
+        let existing = Set(readRawStateJSON(at: stateFileURL).compactMap { ($1 is [String: Any]) ? $0 : nil }).union(additionalReservedNames)
+        if !existing.contains(base) { try ColabHistoryRedactor.validateSessionName(base); return base }
         for attempt in 1...99 {
             let suffix = "-\(attempt)"
-            let maxBaseLen = max(1, 63 - suffix.count)
-            let candidate = String(sanitizedBase.prefix(maxBaseLen)) + suffix
-            if !existingNames.contains(candidate) {
-                try ColabHistoryRedactor.validateSessionName(candidate)
-                return candidate
-            }
+            let candidate = String(base.prefix(max(1, 63 - suffix.count))) + suffix
+            if !existing.contains(candidate) { try ColabHistoryRedactor.validateSessionName(candidate); return candidate }
         }
-        let randSuffix = "-" + String(UUID().uuidString.prefix(6)).lowercased()
-        let fallback = String(sanitizedBase.prefix(63 - randSuffix.count)) + randSuffix
+        let rand = "-" + String(UUID().uuidString.prefix(6)).lowercased()
+        let fallback = String(base.prefix(63 - rand.count)) + rand
         try ColabHistoryRedactor.validateSessionName(fallback)
         return fallback
     }
 
-    private static func readExistingSessionNames(stateFileURL: URL) -> [String] {
-        let root = readRawStateJSON(at: stateFileURL)
-        return root.compactMap { key, value in
-            (value is [String: Any]) ? key : nil
-        }
-    }
-
     private static func sanitizeSessionNameBase(_ raw: String) -> String {
         let filtered = String(raw.unicodeScalars.map { s -> Character in
-            let ok = (s >= "a" && s <= "z")
-                || (s >= "A" && s <= "Z")
-                || (s >= "0" && s <= "9")
-                || s == "."
-                || s == "_"
-                || s == "-"
+            let ok = (s >= "a" && s <= "z") || (s >= "A" && s <= "Z") || (s >= "0" && s <= "9") || s == "." || s == "_" || s == "-"
             return ok ? Character(s) : "-"
         }).replacingOccurrences(of: "..", with: "-")
         var trimmed = filtered.trimmingCharacters(in: CharacterSet(charactersIn: ".-_"))
-        if trimmed.isEmpty {
-            trimmed = "session"
-        }
-        if let first = trimmed.unicodeScalars.first,
-           !((first >= "a" && first <= "z") || (first >= "A" && first <= "Z") || (first >= "0" && first <= "9"))
-        {
-            trimmed = "s-\(trimmed)"
-        }
+        if trimmed.isEmpty { trimmed = "session" }
+        if let f = trimmed.unicodeScalars.first, !((f >= "a" && f <= "z") || (f >= "A" && f <= "Z") || (f >= "0" && f <= "9")) { trimmed = "s-\(trimmed)" }
         return String(trimmed.prefix(56))
     }
 
@@ -4966,549 +2222,225 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return base
     }
 
-    private static func stripColabBannerLines(_ raw: String, keepPipedSessionRows: Bool = false) -> String {
-        raw.components(separatedBy: .newlines)
-            .filter { line in
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.lowercased().hasPrefix("[colab]") {
-                    if keepPipedSessionRows && trimmed.contains(" | ") {
-                        return true
-                    }
-                    return false
-                }
-                return true
-            }
-            .joined(separator: "\n")
-    }
-
     static func parseUsageSnapshot(stdout: String, now: Date) -> ComputeUsageSnapshot {
-        let cleaned = stripColabBannerLines(stdout)
+        let cleaned = ComputeInfraHelpers.stripColabBannerLines(stdout)
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("{"),
-           let data = trimmed.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        {
-            let balance = doubleField(obj["balance_cu"] ?? obj["balance"] ?? obj["compute_units"]) ?? 0.0
-            let rate = doubleField(obj["usage_rate_cu_per_hour"] ?? obj["rate"] ?? obj["consumption_rate"]) ?? 0.0
-            let active = intField(obj["active_assignments"] ?? obj["assignments"]) ?? 0
+        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             return ComputeUsageSnapshot(
-                balanceCU: max(0.0, balance),
-                usageRateCUPerHour: max(0.0, rate),
-                activeAssignments: max(0, active),
+                balanceCU: max(0.0, doubleField(obj["balance_cu"] ?? obj["balance"] ?? obj["compute_units"]) ?? 0.0),
+                usageRateCUPerHour: max(0.0, doubleField(obj["usage_rate_cu_per_hour"] ?? obj["rate"] ?? obj["consumption_rate"]) ?? 0.0),
+                activeAssignments: max(0, intField(obj["active_assignments"] ?? obj["assignments"]) ?? 0),
                 fetchedAt: now
             )
         }
-
-        var balance = 0.0
-        var rate = 0.0
-        var active = 0
+        var balance = 0.0, rate = 0.0, active = 0
         for line in cleaned.components(separatedBy: .newlines) {
             let lower = line.lowercased()
-            if lower.contains("balance") || lower.contains("remaining") {
-                if let val = firstDouble(in: line) { balance = val }
-            } else if lower.contains("rate") || lower.contains("/h") || lower.contains("per hour") {
-                if let val = firstDouble(in: line) { rate = val }
-            } else if lower.contains("assignment") || lower.contains("active") {
-                if let val = firstInt(in: line) { active = val }
-            }
+            if lower.contains("balance") || lower.contains("remaining") { if let v = firstDouble(in: line) { balance = v } }
+            else if lower.contains("rate") || lower.contains("/h") || lower.contains("per hour") { if let v = firstDouble(in: line) { rate = v } }
+            else if lower.contains("assignment") || lower.contains("active") { if let v = firstInt(in: line) { active = v } }
         }
-        return ComputeUsageSnapshot(
-            balanceCU: max(0.0, balance),
-            usageRateCUPerHour: max(0.0, rate),
-            activeAssignments: max(0, active),
-            fetchedAt: now
-        )
+        return ComputeUsageSnapshot(balanceCU: max(0.0, balance), usageRateCUPerHour: max(0.0, rate), activeAssignments: max(0, active), fetchedAt: now)
     }
 
-    public static func parseServerSessions(
-        stdout: String,
-        accountID: String,
-        localManagedByEndpoint: [String: String]
-    ) -> [ColabServerSession] {
-        let cleaned = stripColabBannerLines(stdout, keepPipedSessionRows: true)
+    public static func parseServerSessions(stdout: String, accountID: String, localManagedByEndpoint: [String: String]) -> [ColabServerSession] {
+        let cleaned = ComputeInfraHelpers.stripColabBannerLines(stdout, keepPipedSessionRows: true)
         let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        if (trimmed.hasPrefix("[") || trimmed.hasPrefix("{")),
-           let data = trimmed.data(using: .utf8),
-           let parsed = try? JSONSerialization.jsonObject(with: data)
-        {
-            let rows: [[String: Any]]
-            if let arr = parsed as? [[String: Any]] {
-                rows = arr
-            } else if let dict = parsed as? [String: Any],
-                      let arr = (dict["sessions"] ?? dict["assignments"]) as? [[String: Any]]
-            {
-                rows = arr
-            } else {
-                rows = []
-            }
+        if (trimmed.hasPrefix("[") || trimmed.hasPrefix("{")), let data = trimmed.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: data) {
+            let rows = (parsed as? [[String: Any]]) ?? ((parsed as? [String: Any]).flatMap { ($0["sessions"] ?? $0["assignments"]) as? [[String: Any]] }) ?? []
             return rows.compactMap { row in
-                guard let endpoint = row["endpoint"] as? String, !endpoint.isEmpty else {
-                    return nil
-                }
-                let rawName = (row["name"] as? String) ?? (row["session_name"] as? String)
-                let normalizedName: String? = {
-                    guard let rawName else { return nil }
-                    let t = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return (t.isEmpty || t == "[?]" || t == "?") ? nil : t
-                }()
+                guard let endpoint = row["endpoint"] as? String, !endpoint.isEmpty else { return nil }
+                let rawName = ((row["name"] as? String) ?? (row["session_name"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normName = (rawName?.isEmpty == false && rawName != "[?]" && rawName != "?") ? rawName : nil
                 let hwLabel = (row["accelerator"] as? String) ?? (row["gpu"] as? String) ?? (row["hardware"] as? String) ?? "GPU"
                 let accel = ColabAccelerator.parseCLIHardware(hwLabel)
-                let isHighMem = (row["high_mem"] as? Bool) ?? (row["is_high_mem"] as? Bool) ?? false
-                let ageMinutes = intField(row["age_minutes"])
                 let managedName = localManagedByEndpoint[endpoint]
-                let origin: ColabSessionOrigin
-                if managedName != nil {
-                    origin = .managedByHimalaya
-                } else if normalizedName == nil {
-                    origin = .unnamedExternal
-                } else if (row["origin"] as? String)?.lowercased() == "browser" {
-                    origin = .externalBrowser
-                } else {
-                    origin = .externalTerminal
-                }
+                let origin: ColabSessionOrigin = managedName != nil ? .managedByHimalaya : (normName == nil ? .unnamedExternal : ((row["origin"] as? String)?.lowercased() == "browser" ? .externalBrowser : .externalTerminal))
                 return ColabServerSession(
-                    endpoint: endpoint,
-                    sessionName: normalizedName ?? managedName,
-                    accelerator: accel,
-                    hardwareLabel: hwLabel,
-                    isHighMem: isHighMem,
-                    origin: origin,
-                    estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0,
-                    ageMinutes: ageMinutes,
-                    accountID: accountID
+                    endpoint: endpoint, sessionName: normName ?? managedName, accelerator: accel, hardwareLabel: hwLabel,
+                    isHighMem: (row["high_mem"] as? Bool) ?? (row["is_high_mem"] as? Bool) ?? false,
+                    origin: origin, estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0, ageMinutes: intField(row["age_minutes"]), accountID: accountID
                 )
             }
         }
 
-        // Plain-text line parser supporting real `google-colab-cli` format:
-        // `[my-sess] m-s-abc | Hardware: A100 | Shape: High-RAM | Variant: GPU`
-        // and unnamed orphaned server rows: `[?] m-s-orphan | Hardware: L4 | Shape: Standard | Variant: GPU`.
         var sessions: [ColabServerSession] = []
         for rawLine in cleaned.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty,
-                  !line.lowercased().hasPrefix("name"),
-                  !line.lowercased().hasPrefix("no active"),
-                  !line.hasPrefix("---")
-            else {
-                continue
-            }
+            let lowerLine = line.lowercased()
+            guard !line.isEmpty, !lowerLine.hasPrefix("name"), !lowerLine.hasPrefix("no active"), !line.hasPrefix("---") else { continue }
             let pipeSegments = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
-            let headerTokens = (pipeSegments.first ?? line)
-                .split(whereSeparator: { $0.isWhitespace })
-                .map(String.init)
+            let headerTokens = (pipeSegments.first ?? line).split(whereSeparator: { $0.isWhitespace }).map(String.init)
             guard headerTokens.count >= 2 else { continue }
-
             let rawToken = headerTokens[0]
             let allTokens = line.split(whereSeparator: { $0.isWhitespace || $0 == "|" }).map(String.init)
-            let hasStructuredRowSignal = (rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2)
-                || line.contains("|")
-                || allTokens.contains(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") })
-            guard hasStructuredRowSignal else { continue }
+            guard (rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2) || line.contains("|") || allTokens.contains(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") }) else { continue }
 
-            let strippedName: String
-            if rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2 {
-                strippedName = String(rawToken.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
-            } else {
-                strippedName = rawToken
-            }
+            let strippedName = (rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2) ? String(rawToken.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces) : rawToken
             let isUnnamed = strippedName.isEmpty || strippedName == "?"
-            let parsedName: String? = isUnnamed ? nil : strippedName
-
-            let endpoint = headerTokens.dropFirst().first(where: { isValidEndpoint($0) })
-                ?? allTokens.first(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") })
-                ?? headerTokens[1]
+            let endpoint = headerTokens.dropFirst().first(where: { isValidEndpoint($0) }) ?? allTokens.first(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") }) ?? headerTokens[1]
             guard isValidEndpoint(endpoint) else { continue }
 
-            var hwLabel: String?
-            for seg in pipeSegments.dropFirst() {
-                if seg.lowercased().hasPrefix("hardware:") {
-                    let val = seg.dropFirst("hardware:".count).trimmingCharacters(in: .whitespaces)
-                    if !val.isEmpty {
-                        hwLabel = val
-                    }
-                }
-            }
-            let hwToken = hwLabel
-                ?? allTokens.first(where: { ColabAccelerator.parseCLIHardware($0) != nil })
-                ?? "GPU"
+            let hwFromPipe = pipeSegments.dropFirst().first(where: { $0.lowercased().hasPrefix("hardware:") }).map { $0.dropFirst("hardware:".count).trimmingCharacters(in: .whitespaces) }.flatMap { $0.isEmpty ? nil : $0 }
+            let hwToken = hwFromPipe ?? allTokens.first(where: { ColabAccelerator.parseCLIHardware($0) != nil }) ?? "GPU"
             let accel = ColabAccelerator.parseCLIHardware(hwToken)
-            let lowerLine = line.lowercased()
-            let isHighMem = lowerLine.contains("high-ram")
-                || lowerLine.contains("high-mem")
-                || lowerLine.contains("highmem")
             let managedName = localManagedByEndpoint[endpoint]
-            let origin: ColabSessionOrigin = if managedName != nil {
-                .managedByHimalaya
-            } else if isUnnamed {
-                .unnamedExternal
-            } else {
-                .externalTerminal
-            }
-
-            sessions.append(
-                ColabServerSession(
-                    endpoint: endpoint,
-                    sessionName: managedName ?? parsedName,
-                    accelerator: accel,
-                    hardwareLabel: hwToken,
-                    isHighMem: isHighMem,
-                    origin: origin,
-                    estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0,
-                    ageMinutes: nil,
-                    accountID: accountID
-                )
-            )
+            let origin: ColabSessionOrigin = managedName != nil ? .managedByHimalaya : (isUnnamed ? .unnamedExternal : .externalTerminal)
+            sessions.append(ColabServerSession(
+                endpoint: endpoint, sessionName: managedName ?? (isUnnamed ? nil : strippedName), accelerator: accel, hardwareLabel: hwToken,
+                isHighMem: lowerLine.contains("high-ram") || lowerLine.contains("high-mem") || lowerLine.contains("highmem"),
+                origin: origin, estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0, ageMinutes: nil, accountID: accountID
+            ))
         }
         return sessions
     }
 
-    private static func parseAllocatedEndpoint(
-        stdout: String,
-        stderr: String,
-        sessionName: String,
-        stateFileURL: URL
-    ) -> String? {
+    private static func parseAllocatedEndpoint(stdout: String, stderr: String, sessionName: String, stateFileURL: URL) -> String? {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.hasPrefix("{"),
-           let data = trimmed.data(using: .utf8),
-           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let ep = obj["endpoint"] as? String,
-           !ep.isEmpty
-        {
-            return ep
-        }
-
-        let combined = "\(stdout)\n\(stderr)"
-        for line in combined.components(separatedBy: .newlines) {
-            if let regex = try? NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#),
-               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
-               let captureRange = Range(match.range(at: 1), in: line)
-            {
-                let candidate = String(line[captureRange]).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'"))
-                if isValidEndpoint(candidate) {
-                    return candidate
-                }
+        if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let ep = obj["endpoint"] as? String, !ep.isEmpty { return ep }
+        for line in "\(stdout)\n\(stderr)".components(separatedBy: .newlines) {
+            if let m = allocatedEndpointRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), let r = Range(m.range(at: 1), in: line) {
+                let c = String(line[r]).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'"))
+                if isValidEndpoint(c) { return c }
             }
             for token in line.split(whereSeparator: { $0.isWhitespace }) {
-                let candidate = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'()[]"))
-                if candidate.hasPrefix("m-s-") || candidate.hasPrefix("ep-") {
-                    if isValidEndpoint(candidate) {
-                        return candidate
-                    }
-                }
+                let c = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'()[]"))
+                if (c.hasPrefix("m-s-") || c.hasPrefix("ep-")) && isValidEndpoint(c) { return c }
             }
         }
-
-        let root = readRawStateJSON(at: stateFileURL)
-        if let entry = root[sessionName] as? [String: Any],
-           let ep = entry["endpoint"] as? String,
-           isValidEndpoint(ep)
-        {
-            return ep
-        }
+        if let entry = readRawStateJSON(at: stateFileURL)[sessionName] as? [String: Any], let ep = entry["endpoint"] as? String, isValidEndpoint(ep) { return ep }
         return nil
     }
 
     private static func parseMeasuredVRAMGB(stdout: String) -> Double? {
         for line in stdout.components(separatedBy: .newlines) {
-            if let range = line.range(of: "HIMALAYA_VRAM_MIB:") {
-                let raw = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let mib = Double(raw), mib.isFinite, mib > 0 {
-                    let gib = (mib / 1024.0 * 10.0).rounded() / 10.0
-                    return gib
-                }
+            if let r = line.range(of: "HIMALAYA_VRAM_MIB:"), let mib = Double(String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)), mib.isFinite, mib > 0 {
+                return (mib / 1024.0 * 10.0).rounded() / 10.0
             }
         }
         return nil
     }
 
     private static func parseDriveVerificationResult(stdout: String) -> ComputeDriveMountResult {
-        let prefix = "HIMALAYA_DRIVE_CHECK:"
         for line in stdout.components(separatedBy: .newlines).reversed() {
-            guard let range = line.range(of: prefix) else { continue }
-            let jsonText = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let data = jsonText.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                continue
-            }
-            let mounted = (obj["mounted"] as? Bool) ?? false
-            let fusePresent = (obj["fuse_present"] as? Bool) ?? false
-            let myDrivePresent = (obj["my_drive_present"] as? Bool) ?? false
-            let mountPoint = obj["mount_point"] as? String
+            guard let r = line.range(of: "HIMALAYA_DRIVE_CHECK:"),
+                  let data = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
             return ComputeDriveMountResult(
-                isMounted: mounted,
-                mountPoint: mountPoint,
-                verifiedViaProcMounts: fusePresent,
-                hasMyDriveDirectory: myDrivePresent
+                isMounted: (obj["mounted"] as? Bool) ?? false, mountPoint: obj["mount_point"] as? String,
+                verifiedViaProcMounts: (obj["fuse_present"] as? Bool) ?? false, hasMyDriveDirectory: (obj["my_drive_present"] as? Bool) ?? false
             )
         }
-        return ComputeDriveMountResult(
-            isMounted: false,
-            mountPoint: nil,
-            verifiedViaProcMounts: false,
-            hasMyDriveDirectory: false
-        )
+        return ComputeDriveMountResult(isMounted: false, mountPoint: nil, verifiedViaProcMounts: false, hasMyDriveDirectory: false)
     }
 
     static func parseWorkloadProgress(from line: String) -> ComputeWorkloadProgress? {
-        let prefix = "HIMALAYA_WORKLOAD_PROGRESS:"
-        guard let range = line.range(of: prefix) else { return nil }
-        let jsonText = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = jsonText.data(using: .utf8),
+        guard let r = line.range(of: "HIMALAYA_WORKLOAD_PROGRESS:"),
+              let data = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let rawStage = obj["stage"] as? String,
-              let stage = ComputeWorkloadStage(rawValue: rawStage)
-        else {
-            return nil
-        }
-        let fraction = doubleField(obj["fraction"]) ?? 0.0
-        let downloaded = doubleField(obj["downloaded_gb"])
-        let total = doubleField(obj["total_gb"])
-        let oldServerStopped = (obj["old_server_stopped"] as? Bool) ?? false
+              let rawStage = obj["stage"] as? String, let stage = ComputeWorkloadStage(rawValue: rawStage) else { return nil }
         return ComputeWorkloadProgress(
-            stage: stage,
-            fractionCompleted: fraction,
-            downloadedGB: downloaded,
-            totalGB: total,
-            oldServerStopped: oldServerStopped
+            stage: stage, fractionCompleted: doubleField(obj["fraction"]) ?? 0.0,
+            downloadedGB: doubleField(obj["downloaded_gb"]), totalGB: doubleField(obj["total_gb"]),
+            oldServerStopped: (obj["old_server_stopped"] as? Bool) ?? false
         )
     }
 
-    static func parseStructuredWorkloadError(
-        stdout: String,
-        stderr: String,
-        extraSecrets: [String] = []
-    ) -> (code: String, detail: String?)? {
-        let prefix = "HIMALAYA_WORKLOAD_ERR:"
-        let lines = (stdout + "\n" + stderr).components(separatedBy: .newlines)
-        for line in lines.reversed() {
-            guard let range = line.range(of: prefix) else { continue }
-            let remainder = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !remainder.isEmpty else { continue }
-
-            let tokenEnd = remainder.firstIndex(where: { ch in
-                !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_" || ch == "-"))
-            }) ?? remainder.endIndex
-            let token = String(remainder[..<tokenEnd]).lowercased()
+    static func parseStructuredWorkloadError(stdout: String, stderr: String, extraSecrets: [String] = []) -> (code: String, detail: String?)? {
+        for line in (stdout + "\n" + stderr).components(separatedBy: .newlines).reversed() {
+            guard let r = line.range(of: "HIMALAYA_WORKLOAD_ERR:") else { continue }
+            let rem = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rem.isEmpty else { continue }
+            let end = rem.firstIndex(where: { !($0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-")) }) ?? rem.endIndex
+            let token = String(rem[..<end]).lowercased()
             guard !token.isEmpty else { continue }
-
-            var rawDetail = String(remainder[tokenEnd...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if rawDetail.hasPrefix("|") || rawDetail.hasPrefix(":") {
-                rawDetail = String(rawDetail.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            let sanitizedDetail: String? = rawDetail.isEmpty
-                ? nil
-                : Self.sanitizeDiagnosticDetail(rawDetail, extraSecrets: extraSecrets, maxCharacters: 240)
-            return (code: token, detail: sanitizedDetail)
+            var detail = String(rem[end...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.hasPrefix("|") || detail.hasPrefix(":") { detail = String(detail.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
+            return (token, detail.isEmpty ? nil : sanitizeDiagnosticDetail(detail, extraSecrets: extraSecrets, maxCharacters: 240))
         }
         return nil
     }
 
-    static func classifyBootstrapFailure(
-        stdout: String,
-        stderr: String,
-        exitCode: Int32,
-        extraSecrets: [String] = []
-    ) -> ComputeBackendError {
-        // Priority 1: Explicit structured remote workload error marker `HIMALAYA_WORKLOAD_ERR:<code>`.
-        // Never route these through `ColabSlotCoordinator.mapCLIError`, so remote HF 404/401/ReadTimeout
-        // can never be misclassified as `.sessionLost404`, `.oauthAuthorizationRequired`, or `.allocationCapacity503`.
-        if let structured = Self.parseStructuredWorkloadError(
-            stdout: stdout,
-            stderr: stderr,
-            extraSecrets: extraSecrets
-        ) {
-            if let detail = structured.detail, !detail.isEmpty {
-                return .backendFailure(code: "\(structured.code) | \(detail)")
-            }
-            return .backendFailure(code: structured.code)
+    static func classifyBootstrapFailure(stdout: String, stderr: String, exitCode: Int32, extraSecrets: [String] = []) -> ComputeBackendError {
+        if let s = parseStructuredWorkloadError(stdout: stdout, stderr: stderr, extraSecrets: extraSecrets) {
+            return .backendFailure(code: (s.detail?.isEmpty == false) ? "\(s.code) | \(s.detail!)" : s.code)
         }
-
-        // Priority 2: Separate explicit Colab CLI session/OAuth errors from remote user-space script crashes.
         let combined = "\(stdout)\n\(stderr)".lowercased()
-        let isColabSessionLost =
-            combined.contains("appears to be lost")
-            || (combined.contains("session") && combined.contains("404/401"))
-            || (combined.contains("session") && combined.contains("not found"))
-            || combined.contains("no such session")
-            || combined.contains("runtime disconnected")
-            || combined.contains("runtime has been disconnected")
-            || (combined.contains("/tun/m/") && (
-                combined.contains("404") || combined.contains("401") || combined.contains("not found") || combined.contains("gone")
-            ))
-            || ((combined.contains("colab.research.google.com") || combined.contains("colab.pa.googleapis.com")) && (
-                combined.contains("404") || combined.contains("not_found")
-            ))
-        if isColabSessionLost {
-            return .sessionLost404
+        let isLost = combined.contains("appears to be lost") || (combined.contains("session") && (combined.contains("404/401") || combined.contains("not found")))
+            || combined.contains("no such session") || combined.contains("runtime disconnected") || combined.contains("runtime has been disconnected")
+            || (combined.contains("/tun/m/") && (combined.contains("404") || combined.contains("401") || combined.contains("not found") || combined.contains("gone")))
+            || ((combined.contains("colab.research.google.com") || combined.contains("colab.pa.googleapis.com")) && (combined.contains("404") || combined.contains("not_found")))
+        if isLost { return .sessionLost404 }
+
+        let isOAuth = combined.contains("to authorize colab-cli") || combined.contains("invalid_grant")
+            || (combined.contains("refresh token") && (combined.contains("expired") || combined.contains("revoked") || combined.contains("invalid")))
+            || ((combined.contains("colab.research.google.com") || combined.contains("colab.pa.googleapis.com") || combined.contains("oauth2.googleapis.com") || combined.contains("colab-cli")) && (combined.contains("401") || combined.contains("unauthorized")))
+        if isOAuth { return .oauthAuthorizationRequired }
+
+        let primaryRaw = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : stderr
+        func makeBackendFailure(_ code: String) -> ComputeBackendError {
+            if let s = sanitizeDiagnosticDetail(primaryRaw, extraSecrets: extraSecrets, maxCharacters: 240), !s.isEmpty { return .backendFailure(code: "\(code) | \(s)") }
+            return .backendFailure(code: code)
         }
 
-        let isColabOAuthFailure =
-            combined.contains("to authorize colab-cli")
-            || combined.contains("invalid_grant")
-            || (combined.contains("refresh token") && (
-                combined.contains("expired") || combined.contains("revoked") || combined.contains("invalid")
-            ))
-            || ((combined.contains("colab.research.google.com")
-                || combined.contains("colab.pa.googleapis.com")
-                || combined.contains("oauth2.googleapis.com")
-                || combined.contains("colab-cli"))
-                && (combined.contains("401") || combined.contains("unauthorized")))
-        if isColabOAuthFailure {
-            return .oauthAuthorizationRequired
+        let remoteCrashMarkers = ["huggingface.co", "urllib.error.httperror", "urllib.error.urlerror", "traceback (most recent call last)",
+                                  "workload_exited_early", "workload_warmup_timeout", "workload_warmup_failed", "workload_healthcheck_timeout",
+                                  "no_gguf_files_in_repo", "no_comfyui_checkpoint_in_repo", "unable_to_download_prebuilt_llama_server",
+                                  "incomplete_download", "no space left on device"]
+        if remoteCrashMarkers.contains(where: { combined.contains($0) }) {
+            let code: String
+            if combined.contains("no space left on device") { code = "disk_insufficient" }
+            else if combined.contains("http error 401") { code = "hf_auth_401" }
+            else if combined.contains("http error 403") { code = "hf_auth_403" }
+            else if combined.contains("http error 404") || combined.contains("no_gguf_files_in_repo") || combined.contains("no_comfyui_checkpoint_in_repo") { code = "hf_not_found_404" }
+            else if combined.contains("workload_warmup_timeout") || combined.contains("workload_healthcheck_timeout") { code = "warmup_timeout" }
+            else if combined.contains("timed out") || combined.contains("timeouterror") { code = "download_timeout" }
+            else if combined.contains("out of memory") || combined.contains("cudamalloc") || combined.contains("cuda error") { code = "server_start_oom" }
+            else if combined.contains("workload_exited_early") { code = "workload_exited_early" }
+            else if combined.contains("workload_warmup_failed") { code = "workload_warmup_failed" }
+            else { code = "remote_workload_exit_\(exitCode)" }
+            return makeBackendFailure(code)
         }
 
-        let isRemoteUserSpaceCrash =
-            combined.contains("huggingface.co")
-            || combined.contains("urllib.error.httperror")
-            || combined.contains("urllib.error.urlerror")
-            || combined.contains("traceback (most recent call last)")
-            || combined.contains("workload_exited_early")
-            || combined.contains("workload_warmup_timeout")
-            || combined.contains("workload_warmup_failed")
-            || combined.contains("workload_healthcheck_timeout")
-            || combined.contains("no_gguf_files_in_repo")
-            || combined.contains("no_comfyui_checkpoint_in_repo")
-            || combined.contains("unable_to_download_prebuilt_llama_server")
-            || combined.contains("incomplete_download")
-            || combined.contains("no space left on device")
-        if isRemoteUserSpaceCrash {
-            let inferredCode: String
-            if combined.contains("no space left on device") {
-                inferredCode = "disk_insufficient"
-            } else if combined.contains("http error 401") {
-                inferredCode = "hf_auth_401"
-            } else if combined.contains("http error 403") {
-                inferredCode = "hf_auth_403"
-            } else if combined.contains("http error 404")
-                || combined.contains("no_gguf_files_in_repo")
-                || combined.contains("no_comfyui_checkpoint_in_repo")
-            {
-                inferredCode = "hf_not_found_404"
-            } else if combined.contains("workload_warmup_timeout") || combined.contains("workload_healthcheck_timeout") {
-                inferredCode = "warmup_timeout"
-            } else if combined.contains("timed out") || combined.contains("timeouterror") {
-                inferredCode = "download_timeout"
-            } else if combined.contains("out of memory") || combined.contains("cudamalloc") || combined.contains("cuda error") {
-                inferredCode = "server_start_oom"
-            } else if combined.contains("workload_exited_early") {
-                inferredCode = "workload_exited_early"
-            } else if combined.contains("workload_warmup_failed") {
-                inferredCode = "workload_warmup_failed"
-            } else {
-                inferredCode = "remote_workload_exit_\(exitCode)"
-            }
-            let primaryRaw = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : stderr
-            if let sanitized = Self.sanitizeDiagnosticDetail(
-                primaryRaw,
-                extraSecrets: extraSecrets,
-                maxCharacters: 240
-            ), !sanitized.isEmpty {
-                return .backendFailure(code: "\(inferredCode) | \(sanitized)")
-            }
-            return .backendFailure(code: inferredCode)
-        }
-
-        // Priority 3: Transport/proxy fallback, strictly preventing bare 404/401/ReadTimeout tokens
-        // from poisoning an active GPU session or invalidating Google OAuth.
-        let fallback = ColabSlotCoordinator.mapCLIError(
-            stdout: stdout,
-            stderr: stderr,
-            exitCode: exitCode
-        )
+        let fallback = ColabSlotCoordinator.mapCLIError(stdout: stdout, stderr: stderr, exitCode: exitCode)
         switch fallback {
         case .sessionLost404, .oauthAuthorizationRequired, .allocationCapacity503:
-            let primaryRaw = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : stderr
-            let inferredCode = (combined.contains("timed out") || combined.contains("readtimeout"))
-                ? "download_timeout"
-                : "remote_workload_exit_\(exitCode)"
-            if let sanitized = Self.sanitizeDiagnosticDetail(
-                primaryRaw,
-                extraSecrets: extraSecrets,
-                maxCharacters: 240
-            ), !sanitized.isEmpty {
-                return .backendFailure(code: "\(inferredCode) | \(sanitized)")
-            }
-            return .backendFailure(code: inferredCode)
-        default:
-            return fallback
+            return makeBackendFailure((combined.contains("timed out") || combined.contains("readtimeout")) ? "download_timeout" : "remote_workload_exit_\(exitCode)")
+        default: return fallback
         }
     }
 
-    static func estimatedKVCacheBudgetGB(forContextWindow contextWindow: Int) -> Double {
-        if contextWindow <= 16_384 {
-            return 1.5
-        } else if contextWindow <= 32_768 {
-            return 3.0
-        } else {
-            return 6.0
-        }
-    }
-
+    static func estimatedKVCacheBudgetGB(forContextWindow cw: Int) -> Double { cw <= 16_384 ? 1.5 : (cw <= 32_768 ? 3.0 : 6.0) }
     static func computeVRAMBudgetGB(capacityGB: Double, contextWindow: Int) -> Double {
-        let kvCacheGB = estimatedKVCacheBudgetGB(forContextWindow: contextWindow)
-        return max(1.0, (capacityGB - ComputeVRAMEstimator.systemOverheadGB - kvCacheGB) * 0.90)
+        max(1.0, (capacityGB - ComputeVRAMEstimator.systemOverheadGB - estimatedKVCacheBudgetGB(forContextWindow: contextWindow)) * 0.90)
     }
 
     private static func parseCloudflareURL(stdout: String) -> URL? {
-        let prefix = "HIMALAYA_CF_URL:"
         for line in stdout.components(separatedBy: .newlines).reversed() {
-            guard let range = line.range(of: prefix) else { continue }
-            let raw = String(line[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let url = URL(string: raw),
-               url.scheme?.lowercased() == "https",
-               let host = url.host,
-               !host.isEmpty
-            {
-                return url
-            }
+            if let r = line.range(of: "HIMALAYA_CF_URL:"),
+               let url = URL(string: String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)),
+               url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty { return url }
         }
         return nil
     }
 
-    /// Builds the real remote VM workload bootstrap script executed via `colab exec -s <session>` stdin.
-    ///
-    /// Executes 4 real phases on the Colab VM:
-    /// 1. `installingWatchdog`: spawns a detached stdlib-only `/tmp/himalaya-watchdog.py` daemon
-    ///    (`start_new_session=True`, PID file `/tmp/himalaya-watchdog.pid`) monitoring deadline & idle timeout
-    ///    (`/tmp/himalaya-heartbeat` + `nvidia-smi` utilization) and posting `/unassign` to dynamic `TBE_RUNTIME_ADDR`.
-    /// 2. `pullingModel`: fetches recipe dependencies/weights (CUDA prebuilt `llama-server` + HF GGUF with live
-    ///    `downloaded_gb`/`total_gb` reporting for `.llm`; `/content/ComfyUI` for `.comfyui`; Jupyter for `.notebook`).
-    /// 3. `startingServer`: stops any prior managed server strictly by `/tmp/himalaya-workload.pid` + `os.kill`,
-    ///    and starts the detached loopback-only server on `127.0.0.1:<port>`.
-    /// 4. `healthChecking`: polls process liveness AND real `socket.create_connection(("127.0.0.1", port))` readiness
-    ///    before exiting `0` (exits `1` fail-closed if the server crashes or fails to bind).
-    /// Reads persisted `guardsConfig.maxRunMinutes` from `compute/history.json`, falling back
-    /// cleanly to `ComputeGuardsConfig().maxRunMinutes` (120 min) if absent or unreadable.
     static func readPersistedMaxRunMinutes(historyFileURL: URL) -> Int {
-        let fallback = ComputeGuardsConfig().maxRunMinutes
-        guard (try? AtomicFileStore.rejectIfSymlink(at: historyFileURL)) != nil,
-              FileManager.default.fileExists(atPath: historyFileURL.path),
+        let fb = ComputeGuardsConfig().maxRunMinutes
+        guard (try? AtomicFileStore.rejectIfSymlink(at: historyFileURL)) != nil, FileManager.default.fileExists(atPath: historyFileURL.path),
               let data = try? AtomicFileStore.readData(at: historyFileURL),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let guards = obj["guardsConfig"] as? [String: Any],
-              let rawMinutes = intField(guards["maxRunMinutes"]),
-              rawMinutes >= 15
-        else {
-            return fallback
-        }
-        return rawMinutes
+              let raw = intField(guards["maxRunMinutes"]), raw >= 15 else { return fb }
+        return raw
     }
 
-    /// Transparently maps curated official non-GGUF base repos to their verified GGUF counterparts
-    /// while preserving `ComputeModelCatalog`'s `requiresHFToken` gate contract.
     static func resolveGGUFRepoID(_ rawRepo: String) -> String {
-        switch rawRepo.lowercased() {
-        case "meta-llama/llama-3.1-8b-instruct":
-            return "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
-        default:
-            return rawRepo
-        }
+        rawRepo.lowercased() == "meta-llama/llama-3.1-8b-instruct" ? "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF" : rawRepo
     }
+
+    // MARK: - Remote Workload Bootstrap Script Builder (Recipe-Targeted, Child-PID Protected, Parallel Multi-Range DL)
 
     static func buildRemoteWorkloadScript(
         prelude: String,
@@ -5517,93 +2449,27 @@ public actor ColabCLIRunner: ColabCLIRunning {
         measuredVRAMGB: Double? = nil,
         preserveWatchdogDeadline: Bool = false
     ) -> String {
-        let resolvedRepo: String = {
-            if let custom = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !custom.isEmpty
-            {
-                return Self.resolveGGUFRepoID(custom)
-            }
-            if let builtIn = ComputeModelCatalog.model(id: config.modelID)?.hfRepoID,
-               !builtIn.isEmpty
-            {
-                return Self.resolveGGUFRepoID(builtIn)
-            }
-            return Self.resolveGGUFRepoID(config.modelID)
-        }()
-
-        let safeRepo = resolvedRepo
-            .replacingOccurrences(of: "\\", with: "")
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-        let safeAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: config)
-            .replacingOccurrences(of: "\\", with: "")
-            .replacingOccurrences(of: "\"", with: "")
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-        let contextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
-            measuredVRAMGB: measuredVRAMGB,
-            accelerator: config.accelerator
-        )
-        let hasCustomRepo = !(config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-        let builtInModel: ComputeModelSpec? = hasCustomRepo ? nil : ComputeModelCatalog.model(id: config.modelID)
+        let customTrim = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let builtInRepo = ComputeModelCatalog.model(id: config.modelID)?.hfRepoID.flatMap { $0.isEmpty ? nil : $0 }
+        let resolvedRepo = resolveGGUFRepoID(!customTrim.isEmpty ? customTrim : (builtInRepo ?? config.modelID))
+        let sanitizePyStr: (String) -> String = { $0.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "") }
+        let safeRepo = sanitizePyStr(resolvedRepo)
+        let safeAlias = sanitizePyStr(CodingAgentEndpointDescriptor.makeModelAlias(for: config))
+        let contextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: measuredVRAMGB, accelerator: config.accelerator)
+        let builtInModel = customTrim.isEmpty ? ComputeModelCatalog.model(id: config.modelID) : nil
         let effectiveQuant: QuantizationPreset = {
-            if config.recipe == .llm && config.quantization == .auto {
-                guard let builtInModel else {
-                    return .auto
-                }
-                let estimate = ComputeVRAMEstimator.estimate(
-                    config: config,
-                    model: builtInModel,
-                    actualMeasuredVRAMGB: measuredVRAMGB
-                )
-                if let breakdown = estimate.breakdown {
-                    return breakdown.selectedQuantization
-                }
-            }
+            if config.recipe == .llm && config.quantization == .auto, let m = builtInModel,
+               let b = ComputeVRAMEstimator.estimate(config: config, model: m, actualMeasuredVRAMGB: measuredVRAMGB).breakdown { return b.selectedQuantization }
             return config.quantization
         }()
-        let vramCapacityGB: Double = {
-            if let measured = measuredVRAMGB, measured.isFinite, measured > 0 {
-                return measured
-            }
-            if config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB {
-                return config.accelerator.conservativeWorstCaseVRAMGB
-            }
-            return config.accelerator.nominalVRAMGB
-        }()
-        let vramBudgetGB = Self.computeVRAMBudgetGB(
-            capacityGB: vramCapacityGB,
-            contextWindow: contextWindow
-        )
-        let safeQuant = effectiveQuant.rawValue
-            .replacingOccurrences(of: "\"", with: "")
-        let quantIsAutoFlag = (config.recipe == .llm && config.quantization == .auto) ? "True" : "False"
-        let idleSeconds = max(300, config.idleShutdownMinutes * 60)
-        let clampedMaxRunMinutes = max(15, maxRunMinutes)
-        let mountDriveFlag = config.mountDrive ? "True" : "False"
-        let preserveWatchdogFlag = preserveWatchdogDeadline ? "True" : "False"
-        let port = config.localPort
+        let vramCap: Double = (measuredVRAMGB.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
+            ?? ((config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB) ? config.accelerator.conservativeWorstCaseVRAMGB : config.accelerator.nominalVRAMGB)
+        let vramBudgetGB = computeVRAMBudgetGB(capacityGB: vramCap, contextWindow: contextWindow)
+        let safeQuant = effectiveQuant.rawValue.replacingOccurrences(of: "\"", with: "")
 
-        return """
+        let commonScript = """
         \(prelude)
-        import concurrent.futures
-        import errno
-        import json
-        import os
-        import re
-        import shutil
-        import signal
-        import socket
-        import subprocess
-        import sys
-        import textwrap
-        import threading
-        import time
-        import urllib.error
-        import urllib.parse
-        import urllib.request
-        import zipfile
+        import concurrent.futures, errno, json, os, re, shutil, signal, socket, subprocess, sys, textwrap, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 
         WATCHDOG_PID_FILE = "/tmp/himalaya-watchdog.pid"
         WATCHDOG_CFG_FILE = "/tmp/himalaya-watchdog.json"
@@ -5612,6 +2478,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         WATCHDOG_LOG_FILE = "/tmp/himalaya-watchdog.log"
         HEARTBEAT_FILE = "/tmp/himalaya-heartbeat"
         WORKLOAD_READY_FILE = "/tmp/himalaya-workload.ready"
+        RECIPE_READY_MARKERS = {"llm": ".himalaya-llama.ready", "comfyui": ".himalaya-comfyui.ready"}
         WORKLOAD_PID_FILE = "/tmp/himalaya-workload.pid"
         WORKLOAD_LOG_FILE = "/tmp/himalaya-workload.log"
 
@@ -5620,17 +2487,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
         MODEL_ALIAS = "\(safeAlias)"
         CONTEXT_WINDOW = \(contextWindow)
         QUANT_PREF = "\(safeQuant)"
-        QUANT_IS_AUTO = \(quantIsAutoFlag)
+        QUANT_IS_AUTO = \((config.recipe == .llm && config.quantization == .auto) ? "True" : "False")
         VRAM_BUDGET_GB = \(String(format: "%.2f", vramBudgetGB))
         SYSTEM_OVERHEAD_GB = \(String(format: "%.2f", ComputeVRAMEstimator.systemOverheadGB))
-        MOUNT_DRIVE = \(mountDriveFlag)
-        PORT = \(port)
-        IDLE_TIMEOUT_S = \(idleSeconds)
-        MAX_RUN_SECONDS = \(clampedMaxRunMinutes * 60)
-        PRESERVE_WATCHDOG_DEADLINE = \(preserveWatchdogFlag)
+        MOUNT_DRIVE = \(config.mountDrive ? "True" : "False")
+        PORT = \(config.localPort)
+        IDLE_TIMEOUT_S = \(max(300, config.idleShutdownMinutes * 60))
+        MAX_RUN_SECONDS = \(max(15, maxRunMinutes) * 60)
+        PRESERVE_WATCHDOG_DEADLINE = \(preserveWatchdogDeadline ? "True" : "False")
         DISK_SAFETY_MARGIN_BYTES = 4 * 1024 * 1024 * 1024
         DOWNLOAD_PROGRESS_POLL_S = 1.5
         DOWNLOAD_HEARTBEAT_INTERVAL_S = 20.0
+        MULTI_RANGE_MIN_BYTES = 64 * 1024 * 1024
         FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
@@ -5638,1790 +2506,947 @@ public actor ColabCLIRunner: ColabCLIRunning {
         _OLD_SERVER_STOPPED = False
 
         def _sanitize_err_detail(detail, limit=240):
-            if not detail:
-                return ""
+            if not detail: return ""
             text = str(detail).replace("\\r", " ").replace("\\n", " ")
             env_map = globals().get("_himalaya_env")
             if isinstance(env_map, dict):
                 for val in env_map.values():
-                    if isinstance(val, str) and len(val) >= 6:
-                        text = text.replace(val, "[REDACTED]")
-            text = " ".join(text.split())
-            if len(text) > limit:
-                text = text[:limit]
-            return text
+                    if isinstance(val, str) and len(val) >= 6: text = text.replace(val, "[REDACTED]")
+            return " ".join(text.split())[:limit]
 
         def _fail(code, detail=""):
-            safe_code = re.sub(r"[^a-z0-9_-]", "_", str(code or "workload_failed").lower()).strip("_") or "workload_failed"
-            safe_detail = _sanitize_err_detail(detail)
-            if safe_detail:
-                sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{safe_code} | {safe_detail}\\n")
-            else:
-                sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{safe_code}\\n")
-            sys.stderr.flush()
-            sys.exit(1)
+            sc = re.sub(r"[^a-z0-9_-]", "_", str(code or "workload_failed").lower()).strip("_") or "workload_failed"
+            sd = _sanitize_err_detail(detail)
+            sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{sc}" + (f" | {sd}" if sd else "") + "\\n")
+            sys.stderr.flush(); sys.exit(1)
 
         def _is_oom_failure(returncode=None, text=""):
-            if returncode in (-9, 137):
-                return True
+            if returncode in (-9, 137): return True
             lower = str(text or "").lower()
-            for marker in (
-                "out of memory",
-                "cudamalloc",
-                "cuda error",
-                "failed to allocate",
-                "cublas_status_alloc_failed",
-                "ggml_backend_cuda_buffer_type_alloc_buffer",
-                "exit:-9",
-                "exit:137",
-            ):
-                if marker in lower:
-                    return True
-            return False
+            return any(m in lower for m in ("out of memory", "cudamalloc", "cuda error", "failed to allocate", "cublas_status_alloc_failed", "ggml_backend_cuda_buffer_type_alloc_buffer", "exit:-9", "exit:137"))
 
         def _fail_from_exception(exc):
             if isinstance(exc, urllib.error.HTTPError):
-                code_num = getattr(exc, "code", None)
-                reason = getattr(exc, "reason", "") or str(exc)
-                if code_num == 401:
-                    _fail("hf_auth_401", f"HTTP 401 {reason}")
-                elif code_num == 403:
-                    _fail("hf_auth_403", f"HTTP 403 {reason}")
-                elif code_num == 404:
-                    _fail("hf_not_found_404", f"HTTP 404 {reason}")
-                else:
-                    _fail("download_failed", f"HTTP {code_num} {reason}")
+                c, r = getattr(exc, "code", None), getattr(exc, "reason", "") or str(exc)
+                _fail({401: "hf_auth_401", 403: "hf_auth_403", 404: "hf_not_found_404"}.get(c, "download_failed"), f"HTTP {c} {r}")
             if isinstance(exc, (TimeoutError, socket.timeout, urllib.error.URLError)):
                 _fail("download_timeout", f"{type(exc).__name__}: {exc}")
-            if isinstance(exc, OSError):
-                err_no = getattr(exc, "errno", None)
-                if err_no == errno.ENOSPC or "no space left on device" in str(exc).lower():
-                    _fail("disk_insufficient", str(exc))
-            msg = str(exc or "")
-            lower = msg.lower()
-            exc_name = type(exc).__name__.lower()
-            if (
-                "no_gguf_files_in_repo" in lower
-                or "no_gguf_in_repo" in lower
-                or "no_comfyui_checkpoint_in_repo" in lower
-            ):
-                _fail("hf_not_found_404", msg)
-            if "disk_insufficient" in lower or "no space left on device" in lower:
-                _fail("disk_insufficient", msg)
-            if _is_oom_failure(None, msg):
-                _fail("server_start_oom", msg)
-            if "timed out" in lower or "timeout" in lower:
-                _fail("download_timeout", f"{type(exc).__name__}: {msg}")
-            if (
-                "unable_to_download_prebuilt_llama_server" in lower
-                or "incomplete_download" in lower
-                or "download" in lower
-                or exc_name in ("incompleteread", "remotedisconnected", "badstatusline")
-            ):
+            if isinstance(exc, OSError) and (getattr(exc, "errno", None) == errno.ENOSPC or "no space left on device" in str(exc).lower()):
+                _fail("disk_insufficient", str(exc))
+            msg, lower, en = str(exc or ""), str(exc or "").lower(), type(exc).__name__.lower()
+            if any(k in lower for k in ("no_gguf_files_in_repo", "no_gguf_in_repo", "no_comfyui_checkpoint_in_repo")): _fail("hf_not_found_404", msg)
+            if "disk_insufficient" in lower or "no space left on device" in lower: _fail("disk_insufficient", msg)
+            if _is_oom_failure(None, msg): _fail("server_start_oom", msg)
+            if "timed out" in lower or "timeout" in lower: _fail("download_timeout", f"{type(exc).__name__}: {msg}")
+            if any(k in lower for k in ("unable_to_download_prebuilt_llama_server", "incomplete_download", "download")) or en in ("incompleteread", "remotedisconnected", "badstatusline"):
                 _fail("download_failed", msg or type(exc).__name__)
             _fail("workload_failed", f"{type(exc).__name__}: {msg}")
 
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None, old_server_stopped=None):
             global _OLD_SERVER_STOPPED
             with _EMIT_LOCK:
-                cur_stopped = bool(globals().get("_OLD_SERVER_STOPPED", False))
-                if old_server_stopped is True:
-                    _OLD_SERVER_STOPPED = True
-                    cur_stopped = True
-                payload = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
-                if downloaded_gb is not None:
-                    payload["downloaded_gb"] = round(float(downloaded_gb), 2)
-                if total_gb is not None:
-                    payload["total_gb"] = round(float(total_gb), 2)
-                if cur_stopped:
-                    payload["old_server_stopped"] = True
-                line = "HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n"
-                sys.stdout.write(line)
+                cur = bool(globals().get("_OLD_SERVER_STOPPED", False))
+                if old_server_stopped is True: _OLD_SERVER_STOPPED = True; cur = True
+                pl = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
+                if downloaded_gb is not None: pl["downloaded_gb"] = round(float(downloaded_gb), 2)
+                if total_gb is not None: pl["total_gb"] = round(float(total_gb), 2)
+                if cur: pl["old_server_stopped"] = True
+                sys.stdout.write("HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(pl, separators=(",", ":")) + "\\n")
                 sys.stdout.flush()
 
         def _touch_heartbeat():
-            try:
-                with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
-                    fh.write(f"{time.time():.2f}\\n")
-            except OSError:
-                pass
+            try: open(HEARTBEAT_FILE, "w", encoding="utf-8").write(f"{time.time():.2f}\\n")
+            except OSError: pass
 
         def _remove_workload_ready_file():
             try:
-                if os.path.exists(WORKLOAD_READY_FILE):
-                    os.remove(WORKLOAD_READY_FILE)
-            except OSError:
-                pass
+                if os.path.exists(WORKLOAD_READY_FILE): os.remove(WORKLOAD_READY_FILE)
+            except OSError: pass
 
         def _read_pid_file(pid_path):
-            if not os.path.isfile(pid_path):
-                return None
+            if not os.path.isfile(pid_path): return None
             try:
-                with open(pid_path, "r", encoding="utf-8") as fh:
-                    pid = int(fh.read().strip())
+                pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
                 return pid if pid > 1 else None
-            except Exception:
-                return None
+            except Exception: return None
 
         def _is_pid_alive(pid):
-            if pid is None or pid <= 1:
-                return False
-            try:
-                os.kill(pid, 0)
-                return True
-            except ProcessLookupError:
-                return False
-            except PermissionError:
-                return True
-            except OSError:
-                return False
+            if pid is None or pid <= 1: return False
+            try: os.kill(pid, 0); return True
+            except PermissionError: return True
+            except OSError: return False
 
         def _read_existing_watchdog_deadline():
-            if not os.path.isfile(WATCHDOG_DEADLINE_FILE):
-                return None
+            if not os.path.isfile(WATCHDOG_DEADLINE_FILE): return None
             try:
-                with open(WATCHDOG_DEADLINE_FILE, "r", encoding="utf-8") as fh:
-                    val = float(fh.read().strip())
-                if val > 0 and val == val and val != float("inf"):
-                    return val
-            except Exception:
-                pass
-            return None
+                v = float(open(WATCHDOG_DEADLINE_FILE, "r", encoding="utf-8").read().strip())
+                return v if (v > 0 and v == v and v != float("inf")) else None
+            except Exception: return None
 
         def _stop_pid_file(pid_path, grace_s=3.0):
             old_pid = _read_pid_file(pid_path)
-            if old_pid is None or old_pid == os.getpid():
-                return
-            try:
-                os.kill(old_pid, signal.SIGTERM)
+            if old_pid is None or old_pid == os.getpid(): return
+            try: os.kill(old_pid, signal.SIGTERM)
             except ProcessLookupError:
-                try:
-                    os.remove(pid_path)
-                except OSError:
-                    pass
+                try: os.remove(pid_path)
+                except OSError: pass
                 return
-            deadline = time.monotonic() + grace_s
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(old_pid, 0)
-                except ProcessLookupError:
-                    break
-                time.sleep(0.1)
-            else:
-                try:
-                    os.kill(old_pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                kill_deadline = time.monotonic() + 2.0
-                while time.monotonic() < kill_deadline:
-                    try:
-                        os.kill(old_pid, 0)
-                    except ProcessLookupError:
-                        break
+            for sig, wait_s in ((None, grace_s), (signal.SIGKILL, 2.0)):
+                if sig is not None:
+                    try: os.kill(old_pid, sig)
+                    except ProcessLookupError: break
+                dl = time.monotonic() + wait_s
+                while time.monotonic() < dl:
+                    try: os.kill(old_pid, 0)
+                    except ProcessLookupError: break
                     time.sleep(0.1)
-            try:
-                os.remove(pid_path)
-            except OSError:
-                pass
+                else: continue
+                break
+            try: os.remove(pid_path)
+            except OSError: pass
 
         def _open_file_paths_for_pid(pid):
             open_paths = set()
-            if pid is None or pid <= 1:
-                return open_paths
-            fd_dir = f"/proc/{pid}/fd"
-            if os.path.isdir(fd_dir):
+            if pid is None or pid <= 1: return open_paths
+            def _read_pgrp(p):
                 try:
-                    for entry in os.listdir(fd_dir):
-                        try:
-                            target = os.readlink(os.path.join(fd_dir, entry))
-                            if target.endswith(" (deleted)"):
-                                target = target[:-10]
-                            if target.startswith("/"):
-                                open_paths.add(os.path.abspath(target))
-                                open_paths.add(os.path.realpath(target))
-                        except OSError:
-                            continue
-                except OSError:
-                    pass
-            maps_file = f"/proc/{pid}/maps"
-            if os.path.isfile(maps_file):
+                    raw = open(f"/proc/{p}/stat", "r", encoding="utf-8", errors="ignore").read()
+                    rparen = raw.rfind(")")
+                    if rparen >= 0:
+                        fields = raw[rparen + 2:].split()
+                        if len(fields) >= 3: return int(fields[2])
+                except Exception: pass
+                return None
+            target_pids = {pid}
+            target_pgrp = _read_pgrp(pid)
+            if target_pgrp is not None and target_pgrp > 1:
                 try:
-                    with open(maps_file, "r", encoding="utf-8", errors="ignore") as fh:
-                        for line in fh:
-                            parts = line.strip().split(None, 5)
-                            if len(parts) == 6:
-                                target = parts[5].strip()
-                                if target.endswith(" (deleted)"):
-                                    target = target[:-10]
-                                if target.startswith("/"):
-                                    open_paths.add(os.path.abspath(target))
-                                    open_paths.add(os.path.realpath(target))
-                except OSError:
-                    pass
+                    for entry in os.listdir("/proc"):
+                        if entry.isdigit():
+                            cpid = int(entry)
+                            if cpid > 1 and cpid not in target_pids and _read_pgrp(cpid) == target_pgrp:
+                                target_pids.add(cpid)
+                except OSError: pass
+            def _add_path(target):
+                if target.endswith(" (deleted)"): target = target[:-10]
+                if target.startswith("/"):
+                    open_paths.add(os.path.abspath(target))
+                    open_paths.add(os.path.realpath(target))
+            for cur_pid in target_pids:
+                fd_dir = f"/proc/{cur_pid}/fd"
+                if os.path.isdir(fd_dir):
+                    try:
+                        for entry in os.listdir(fd_dir):
+                            try: _add_path(os.readlink(os.path.join(fd_dir, entry)))
+                            except OSError: continue
+                    except OSError: pass
+                maps_file = f"/proc/{cur_pid}/maps"
+                if os.path.isfile(maps_file):
+                    try:
+                        with open(maps_file, "r", encoding="utf-8", errors="ignore") as fh:
+                            for line in fh:
+                                parts = line.strip().split(None, 5)
+                                if len(parts) == 6: _add_path(parts[5].strip())
+                    except OSError: pass
             return open_paths
 
-        def _reclaim_disk_space_if_needed(
-            target_dir,
-            keep_rel_files,
-            extensions,
-            missing_bytes,
-            stage_fraction,
-            safety_margin_bytes=None,
-        ):
-            if not os.path.isdir(target_dir):
-                return
+        def _reclaim_disk_space_if_needed(target_dir, keep_rel_files, extensions, missing_bytes, stage_fraction, safety_margin_bytes=None):
+            if not os.path.isdir(target_dir): return
             margin = DISK_SAFETY_MARGIN_BYTES if safety_margin_bytes is None else int(safety_margin_bytes)
             required_free = max(0, int(missing_bytes)) + max(0, margin)
-            try:
-                if shutil.disk_usage(target_dir).free >= required_free:
-                    return
-            except OSError:
-                return
-
+            def _enough():
+                try: return shutil.disk_usage(target_dir).free >= required_free
+                except OSError: return True
+            if _enough(): return
             keep_paths = set()
             for rel in keep_rel_files:
                 full = os.path.abspath(os.path.join(target_dir, rel))
-                keep_paths.add(full)
-                keep_paths.add(os.path.realpath(full))
-                part = full + ".part"
-                keep_paths.add(part)
-                keep_paths.add(os.path.realpath(part))
-
+                for p in (full, os.path.realpath(full), full + ".part", os.path.realpath(full + ".part")): keep_paths.add(p)
             def _scan_candidates(excluded_paths):
                 found = []
                 for root, _, names in os.walk(target_dir, followlinks=False):
                     for name in names:
-                        lower = name.lower()
-                        if not lower.endswith(extensions):
-                            continue
+                        if not name.lower().endswith(extensions): continue
                         full = os.path.abspath(os.path.join(root, name))
-                        if os.path.islink(full):
-                            continue
+                        if os.path.islink(full): continue
                         real = os.path.realpath(full)
-                        if full in keep_paths or real in keep_paths:
-                            continue
-                        if full in excluded_paths or real in excluded_paths:
-                            continue
-                        try:
-                            st = os.lstat(full)
-                            found.append((st.st_mtime, full))
-                        except OSError:
-                            continue
+                        if full in keep_paths or real in keep_paths or full in excluded_paths or real in excluded_paths: continue
+                        try: found.append((os.lstat(full).st_mtime, full))
+                        except OSError: continue
                 found.sort(key=lambda item: (item[0], item[1]))
                 return [p for _, p in found]
-
             old_pid = _read_pid_file(WORKLOAD_PID_FILE)
-            active_open_paths = _open_file_paths_for_pid(old_pid) if _is_pid_alive(old_pid) else set()
-
-            for candidate in _scan_candidates(active_open_paths):
-                try:
-                    if shutil.disk_usage(target_dir).free >= required_free:
-                        return
-                except OSError:
-                    return
-                try:
-                    os.remove(candidate)
-                except OSError:
-                    pass
-
-            try:
-                if shutil.disk_usage(target_dir).free >= required_free:
-                    return
-            except OSError:
-                return
-
+            active_open = _open_file_paths_for_pid(old_pid) if _is_pid_alive(old_pid) else set()
+            for cand in _scan_candidates(active_open):
+                if _enough(): return
+                try: os.remove(cand)
+                except OSError: pass
+            if _enough(): return
             if _is_pid_alive(old_pid):
                 _emit("pullingModel", stage_fraction, old_server_stopped=True)
                 _remove_workload_ready_file()
                 _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
-
-            for candidate in _scan_candidates(set()):
-                try:
-                    if shutil.disk_usage(target_dir).free >= required_free:
-                        return
-                except OSError:
-                    return
-                try:
-                    os.remove(candidate)
-                except OSError:
-                    pass
-
-            try:
-                final_free = shutil.disk_usage(target_dir).free
-            except OSError:
-                return
+            for cand in _scan_candidates(set()):
+                if _enough(): return
+                try: os.remove(cand)
+                except OSError: pass
+            try: final_free = shutil.disk_usage(target_dir).free
+            except OSError: return
             if final_free < required_free:
                 detail = f"free:{final_free}B < need:{required_free}B"
-                fail_fn = globals().get("_fail")
-                if fail_fn is not None:
-                    fail_fn("disk_insufficient", detail)
+                ff = globals().get("_fail")
+                if ff is not None: ff("disk_insufficient", detail)
                 raise RuntimeError(f"disk_insufficient:{detail}")
 
         def _discover_runtime_addr():
             addr = os.environ.get("TBE_RUNTIME_ADDR")
-            if addr:
-                return addr
+            if addr: return addr
             try:
                 for entry in os.listdir("/proc"):
-                    if not entry.isdigit():
-                        continue
+                    if not entry.isdigit(): continue
                     try:
-                        with open(f"/proc/{entry}/environ", "rb") as fh:
-                            for kv in fh.read().split(bytes([0])):
-                                if kv.startswith(b"TBE_RUNTIME_ADDR="):
-                                    val = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
-                                    if val:
-                                        return val
-                    except OSError:
-                        continue
-            except OSError:
-                pass
+                        for kv in open(f"/proc/{entry}/environ", "rb").read().split(bytes([0])):
+                            if kv.startswith(b"TBE_RUNTIME_ADDR="):
+                                v = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                                if v: return v
+                    except OSError: continue
+            except OSError: pass
             return None
 
         def _install_watchdog():
             _emit("installingWatchdog", 0.08)
-            now = time.time()
-            existing_deadline = None
+            now, existing_dl = time.time(), None
             if PRESERVE_WATCHDOG_DEADLINE:
-                existing_deadline = _read_existing_watchdog_deadline()
-                wd_pid = _read_pid_file(WATCHDOG_PID_FILE)
-                if _is_pid_alive(wd_pid) and existing_deadline is not None:
-                    _touch_heartbeat()
-                    _emit("installingWatchdog", 0.2)
-                    return
+                existing_dl = _read_existing_watchdog_deadline()
+                if _is_pid_alive(_read_pid_file(WATCHDOG_PID_FILE)) and existing_dl is not None:
+                    _touch_heartbeat(); _emit("installingWatchdog", 0.2); return
                 _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
-                deadline_epoch = existing_deadline if existing_deadline is not None else (now + MAX_RUN_SECONDS)
+                deadline_epoch = existing_dl if existing_dl is not None else (now + MAX_RUN_SECONDS)
             else:
                 _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
                 _remove_workload_ready_file()
                 deadline_epoch = now + MAX_RUN_SECONDS
-            if not PRESERVE_WATCHDOG_DEADLINE or existing_deadline is None:
-                with open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8") as fh:
-                    fh.write(f"{deadline_epoch:.2f}\\n")
+            if not PRESERVE_WATCHDOG_DEADLINE or existing_dl is None:
+                open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8").write(f"{deadline_epoch:.2f}\\n")
             _touch_heartbeat()
-            cfg = {
-                "deadline_epoch": deadline_epoch,
-                "idle_timeout_s": IDLE_TIMEOUT_S,
-                "cancelled": False,
-                "runtime_addr": _discover_runtime_addr(),
-                "heartbeat": HEARTBEAT_FILE,
-                "ready_file": WORKLOAD_READY_FILE,
-                "deadline_file": WATCHDOG_DEADLINE_FILE,
-                "log": WATCHDOG_LOG_FILE,
-                "poll_s": 15,
-                "started": now,
-            }
-            with open(WATCHDOG_CFG_FILE, "w", encoding="utf-8") as fh:
-                json.dump(cfg, fh)
-
+            cfg = {"deadline_epoch": deadline_epoch, "idle_timeout_s": IDLE_TIMEOUT_S, "cancelled": False, "runtime_addr": _discover_runtime_addr(), "heartbeat": HEARTBEAT_FILE, "ready_file": WORKLOAD_READY_FILE, "deadline_file": WATCHDOG_DEADLINE_FILE, "log": WATCHDOG_LOG_FILE, "poll_s": 15, "started": now}
+            open(WATCHDOG_CFG_FILE, "w", encoding="utf-8").write(json.dumps(cfg))
             watchdog_src = textwrap.dedent('''
             #!/usr/bin/env python3
             import json, os, subprocess, sys, time, urllib.request
-
-            def _find_runtime_addr(cfg):
-                addr = cfg.get("runtime_addr") or os.environ.get("TBE_RUNTIME_ADDR")
-                if addr:
-                    return addr
+            def _find_addr(cfg):
+                a = cfg.get("runtime_addr") or os.environ.get("TBE_RUNTIME_ADDR")
+                if a: return a
                 try:
-                    for entry in os.listdir("/proc"):
-                        if not entry.isdigit():
-                            continue
+                    for e in os.listdir("/proc"):
+                        if not e.isdigit(): continue
                         try:
-                            with open(f"/proc/{entry}/environ", "rb") as fh:
-                                for kv in fh.read().split(bytes([0])):
-                                    if kv.startswith(b"TBE_RUNTIME_ADDR="):
-                                        return kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
-                        except OSError:
-                            continue
-                except OSError:
-                    pass
+                            for kv in open(f"/proc/{e}/environ", "rb").read().split(bytes([0])):
+                                if kv.startswith(b"TBE_RUNTIME_ADDR="): return kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                        except OSError: continue
+                except OSError: pass
                 return None
-
             def _gpu_util():
                 try:
-                    out = subprocess.run(
-                        ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
-                        capture_output=True, text=True, timeout=15, check=True
-                    ).stdout
+                    out = subprocess.run(["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"], capture_output=True, text=True, timeout=15, check=True).stdout
                     vals = [float(x.strip()) for x in out.splitlines() if x.strip()]
                     return max(vals) if vals else None
-                except Exception:
-                    return None
-
+                except Exception: return None
             def _unassign(addr):
-                if not addr:
-                    return False
+                if not addr: return False
                 for _ in range(3):
                     try:
-                        req = urllib.request.Request(f"http://{addr}/unassign", data=b"", method="POST")
-                        with urllib.request.urlopen(req, timeout=20) as resp:
-                            if resp.status == 200:
-                                return True
-                    except Exception:
-                        time.sleep(5)
+                        with urllib.request.urlopen(urllib.request.Request(f"http://{addr}/unassign", data=b"", method="POST"), timeout=20) as r:
+                            if r.status == 200: return True
+                    except Exception: time.sleep(5)
                 return False
-
             def main():
-                cfg_path = sys.argv[1]
-                last_busy = time.time()
+                cp, last_busy = sys.argv[1], time.time()
                 while True:
-                    try:
-                        with open(cfg_path, "r", encoding="utf-8") as fh:
-                            cfg = json.load(fh)
-                    except Exception:
-                        time.sleep(15)
-                        continue
-                    if cfg.get("cancelled"):
-                        return 0
-                    now = time.time()
-                    deadline = cfg.get("deadline_epoch")
-                    dfile = cfg.get("deadline_file")
-                    if dfile and os.path.isfile(dfile):
+                    try: cfg = json.load(open(cp, "r", encoding="utf-8"))
+                    except Exception: time.sleep(15); continue
+                    if cfg.get("cancelled"): return 0
+                    now, dl, df = time.time(), cfg.get("deadline_epoch"), cfg.get("deadline_file")
+                    if df and os.path.isfile(df):
                         try:
-                            with open(dfile, "r", encoding="utf-8") as fh:
-                                file_dl = float(fh.read().strip())
-                            if not isinstance(deadline, (int, float)) or file_dl > deadline:
-                                deadline = file_dl
-                        except Exception:
-                            pass
-                    if isinstance(deadline, (int, float)) and now >= deadline:
-                        _unassign(_find_runtime_addr(cfg))
-                        return 0
-                    idle_limit = cfg.get("idle_timeout_s")
-                    ready_file = cfg.get("ready_file")
-                    if ready_file and not os.path.exists(ready_file):
-                        # Exempt download / dependency bootstrap from idle termination; MAX_RUN_SECONDS deadline still bounds runtime.
-                        last_busy = now
-                    elif isinstance(idle_limit, (int, float)) and idle_limit > 0:
-                        last = float(cfg.get("started") or now)
-                        hb = cfg.get("heartbeat")
+                            fdl = float(open(df, "r", encoding="utf-8").read().strip())
+                            if not isinstance(dl, (int, float)) or fdl > dl: dl = fdl
+                        except Exception: pass
+                    if isinstance(dl, (int, float)) and now >= dl: _unassign(_find_addr(cfg)); return 0
+                    idle, rf = cfg.get("idle_timeout_s"), cfg.get("ready_file")
+                    if rf and not os.path.exists(rf): last_busy = now
+                    elif isinstance(idle, (int, float)) and idle > 0:
+                        last, hb = float(cfg.get("started") or now), cfg.get("heartbeat")
                         if hb and os.path.exists(hb):
-                            try:
-                                last = max(last, os.path.getmtime(hb))
-                            except OSError:
-                                pass
-                        util = _gpu_util()
-                        if util is not None and util >= 5.0:
-                            last_busy = now
-                        if (now - max(last, last_busy)) >= idle_limit:
-                            _unassign(_find_runtime_addr(cfg))
-                            return 0
+                            try: last = max(last, os.path.getmtime(hb))
+                            except OSError: pass
+                        u = _gpu_util()
+                        if u is not None and u >= 5.0: last_busy = now
+                        if (now - max(last, last_busy)) >= idle: _unassign(_find_addr(cfg)); return 0
                     time.sleep(max(5, int(cfg.get("poll_s") or 15)))
-
-            if __name__ == "__main__":
-                sys.exit(main())
+            if __name__ == "__main__": sys.exit(main())
             ''').lstrip()
-            with open(WATCHDOG_SCRIPT_FILE, "w", encoding="utf-8") as fh:
-                fh.write(watchdog_src)
+            open(WATCHDOG_SCRIPT_FILE, "w", encoding="utf-8").write(watchdog_src)
             os.chmod(WATCHDOG_SCRIPT_FILE, 0o700)
-            wd_log = open(WATCHDOG_LOG_FILE, "a", encoding="utf-8")
-            try:
-                wd_proc = subprocess.Popen(
-                    [sys.executable, WATCHDOG_SCRIPT_FILE, WATCHDOG_CFG_FILE],
-                    stdin=subprocess.DEVNULL,
-                    stdout=wd_log,
-                    stderr=subprocess.STDOUT,
-                    start_new_session=True,
-                )
-            finally:
-                wd_log.close()
+            with open(WATCHDOG_LOG_FILE, "a", encoding="utf-8") as wlog:
+                wd_proc = subprocess.Popen([sys.executable, WATCHDOG_SCRIPT_FILE, WATCHDOG_CFG_FILE], stdin=subprocess.DEVNULL, stdout=wlog, stderr=subprocess.STDOUT, start_new_session=True)
             time.sleep(0.15)
             if wd_proc.poll() is not None:
-                fail_fn = globals().get("_fail")
-                if fail_fn is not None:
-                    fail_fn("watchdog_exited_early", f"exit:{wd_proc.returncode}")
-                sys.stderr.write(f"watchdog_exited_early:{wd_proc.returncode}\\n")
-                sys.exit(1)
-            with open(WATCHDOG_PID_FILE, "w", encoding="utf-8") as fh:
-                fh.write(f"{wd_proc.pid}\\n")
+                ff = globals().get("_fail")
+                if ff is not None: ff("watchdog_exited_early", f"exit:{wd_proc.returncode}")
+                sys.stderr.write(f"watchdog_exited_early:{wd_proc.returncode}\\n"); sys.exit(1)
+            open(WATCHDOG_PID_FILE, "w", encoding="utf-8").write(f"{wd_proc.pid}\\n")
             _emit("installingWatchdog", 0.2)
 
-        def _dir_bytes(path):
-            total = 0
-            for root, _, files in os.walk(path):
-                for name in files:
-                    try:
-                        total += os.path.getsize(os.path.join(root, name))
-                    except OSError:
-                        pass
-            return total
-
-        def _find_llama_bindir(search_root):
-            for r, _, fs in os.walk(search_root):
-                if "llama-server" in fs and ".himalaya-llama.ready" in fs:
-                    srv = os.path.join(r, "llama-server")
-                    if os.path.isfile(srv):
-                        os.chmod(srv, 0o755)
-                        return r
-            return None
-
-        def _extract_archive(archive_path, dest_dir):
-            lower = archive_path.lower()
-            if lower.endswith(".zip"):
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    zf.extractall(dest_dir)
-            else:
-                subprocess.run(["tar", "xzf", archive_path, "-C", dest_dir], check=True)
-
-        def _discover_llama_release_candidates():
-            candidates = []
-            seen_tags = set()
-            try:
-                req = urllib.request.Request(
-                    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=6",
-                    headers={"User-Agent": "Himalaya/Compute", "Accept": "application/vnd.github+json"},
-                )
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    releases = json.loads(resp.read().decode("utf-8"))
-                for rel in releases:
-                    tag = str(rel.get("tag_name") or "").strip()
-                    if not re.match(r"^b\\d+$", tag) or tag in seen_tags:
-                        continue
-                    assets = rel.get("assets") or []
-                    by_name = {
-                        a.get("name", ""): a.get("browser_download_url", "")
-                        for a in assets
-                        if a.get("name") and a.get("browser_download_url")
-                    }
-                    cuda_bins = []
-                    for name, url in by_name.items():
-                        m = re.match(
-                            r"^llama-" + re.escape(tag) + r"-bin-ubuntu-cuda-([0-9.]+)-x64\\.(tar\\.gz|zip)$",
-                            name,
-                        )
-                        if m:
-                            cuda_ver, ext = m.group(1), m.group(2)
-                            pref = 0 if cuda_ver.startswith("12.") else 1
-                            cudart_name = f"cudart-llama-{tag}-bin-ubuntu-cuda-{cuda_ver}-x64.{ext}"
-                            pair = [(name, url)]
-                            if cudart_name in by_name:
-                                pair.append((cudart_name, by_name[cudart_name]))
-                            cuda_bins.append((pref, cuda_ver, pair))
-                    if cuda_bins:
-                        cuda_bins.sort(key=lambda item: (item[0], item[1]))
-                        candidates.append((tag, cuda_bins[0][2]))
-                        seen_tags.add(tag)
-            except Exception:
-                pass
-
-            if candidates:
-                return candidates
-
-            fallback_tags = []
-            try:
-                out = subprocess.run(
-                    ["git", "ls-remote", "--tags", "--refs", "https://github.com/ggml-org/llama.cpp", "b*"],
-                    capture_output=True, text=True, timeout=20
-                ).stdout
-                nums = sorted({int(m.group(1)) for m in re.finditer(r"refs/tags/b(\\d+)$", out, re.M)}, reverse=True)
-                fallback_tags.extend(f"b{n}" for n in nums[:3])
-            except Exception:
-                pass
-            for tag in FALLBACK_LLAMA_TAGS:
-                if tag not in fallback_tags:
-                    fallback_tags.append(tag)
-            for tag in fallback_tags:
-                if tag in seen_tags:
-                    continue
-                base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
-                main_name = f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-                rt_name = f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
-                candidates.append((tag, [(main_name, f"{base}/{main_name}"), (rt_name, f"{base}/{rt_name}")]))
-                seen_tags.add(tag)
-            return candidates
-
-        def _install_prebuilt_llama(bin_root):
-            os.makedirs(bin_root, exist_ok=True)
-            existing = _find_llama_bindir(bin_root)
-            if existing:
-                return existing
-            chosen_dir = None
-            for tag, assets in _discover_llama_release_candidates():
-                tag_dir = os.path.join(bin_root, f"release-{tag}")
-                existing_tag = _find_llama_bindir(tag_dir)
-                if existing_tag:
-                    return existing_tag
-                os.makedirs(tag_dir, exist_ok=True)
-                downloaded = []
-                ok = True
-                for name, url in assets:
-                    dst = os.path.join(tag_dir, name)
-                    rc = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, url]).returncode
-                    if rc != 0:
-                        try:
-                            if os.path.exists(dst):
-                                os.remove(dst)
-                        except OSError:
-                            pass
-                        ok = False
-                        break
-                    downloaded.append(dst)
-                if ok:
-                    try:
-                        for dst in downloaded:
-                            _extract_archive(dst, tag_dir)
-                            try:
-                                os.remove(dst)
-                            except OSError:
-                                pass
-                        bindir = _find_llama_bindir(tag_dir)
-                        if bindir:
-                            for r, _, fs in os.walk(tag_dir):
-                                if r == bindir:
-                                    continue
-                                for fname in fs:
-                                    if ".so" in fname and not os.path.exists(os.path.join(bindir, fname)):
-                                        subprocess.run(["cp", "-a", os.path.join(r, fname), os.path.join(bindir, fname)], check=False)
-                            with open(os.path.join(bindir, ".himalaya-llama.ready"), "w", encoding="utf-8") as rfh:
-                                rfh.write("ready\\n")
-                            chosen_dir = bindir
-                            break
-                    except OSError as exc:
-                        if getattr(exc, "errno", None) == errno.ENOSPC or "no space left on device" in str(exc).lower():
-                            raise
-                    except Exception:
-                        pass
-            if not chosen_dir:
-                raise RuntimeError("unable_to_download_prebuilt_llama_server")
-            return chosen_dir
-
-        def _gguf_shard_stem(path):
-            m = re.match(r"^(.*)-\\d{5}-of-\\d{5}\\.gguf$", path, re.I)
-            if m:
-                return m.group(1)
-            return path[:-5] if path.lower().endswith(".gguf") else path
-
-        def _match_quant(ggufs, quant_token):
-            exact_pat = re.compile(
-                r"(?:^|[-_./])" + re.escape(quant_token) + r"(?:-\\d{5}-of-\\d{5})?\\.gguf$",
-                re.I,
-            )
-            exact = [(p, s) for p, s in ggufs if exact_pat.search(p)]
-            if exact:
-                return exact
-            upper_q = quant_token.upper()
-            return [(p, s) for p, s in ggufs if upper_q in p.upper()]
-
-        def _pick_gguf_files(repo_id, hf_token, quant_pref, vram_budget_gb=None, allow_budget_downgrade=False):
-            headers = {"User-Agent": "Himalaya/Compute"}
-            if hf_token:
-                headers["Authorization"] = f"Bearer {hf_token}"
-            req = urllib.request.Request(
-                f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                tree = json.loads(resp.read().decode("utf-8"))
-            ggufs = []
-            for item in tree:
-                path = item.get("path", "")
-                if item.get("type") == "file" and path.lower().endswith(".gguf") and "mmproj" not in path.lower():
-                    size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
-                    ggufs.append((path, size))
-            if not ggufs:
-                raise RuntimeError("no_gguf_files_in_repo")
-            matched = []
-            budget_bytes = (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb is not None and vram_budget_gb > 0) else None
-            if quant_pref and quant_pref.lower() != "auto":
-                matched = _match_quant(ggufs, quant_pref.upper())
-                if matched and allow_budget_downgrade and budget_bytes is not None:
-                    pref_groups = {}
-                    for p, s in matched:
-                        pref_groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
-                    pref_best = sorted(pref_groups.keys(), key=lambda k: (len(pref_groups[k]), len(k), k.lower()))[0]
-                    pref_bytes = sum(s for _, s in pref_groups[pref_best])
-                    if pref_bytes > budget_bytes:
-                        matched = []
-            if not matched and budget_bytes is not None and (
-                (not quant_pref) or quant_pref.lower() == "auto" or allow_budget_downgrade
-            ):
-                for candidate_q in ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "Q3_K_M"):
-                    cand_rows = _match_quant(ggufs, candidate_q)
-                    if not cand_rows:
-                        continue
-                    stem_groups = {}
-                    for p, s in cand_rows:
-                        stem_groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
-                    best_stem = sorted(stem_groups.keys(), key=lambda k: (len(stem_groups[k]), len(k), k.lower()))[0]
-                    group_bytes = sum(s for _, s in stem_groups[best_stem])
-                    if group_bytes > 0 and group_bytes <= budget_bytes:
-                        matched = stem_groups[best_stem]
-                        break
-            if not matched:
-                for fallback in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
-                    matched = _match_quant(ggufs, fallback)
-                    if matched:
-                        break
-            if not matched:
-                matched = [sorted(ggufs, key=lambda x: (x[1] if x[1] > 0 else 1 << 62, x[0]))[0]]
-            groups = {}
-            for p, s in matched:
-                stem = _gguf_shard_stem(p)
-                groups.setdefault(stem, []).append((p, s))
-            best_stem = sorted(
-                groups.keys(),
-                key=lambda k: (len(groups[k]), len(k), k.lower()),
-            )[0]
-            chosen = sorted(groups[best_stem], key=lambda x: x[0])
-            size_map = {p: int(s or 0) for p, s in chosen}
-            return [p for p, _ in chosen], sum(size_map.values()), size_map
-
         def _parse_content_range_total(header_val):
-            if not header_val:
-                return None
+            if not header_val: return None
             m = re.search(r"/(\\d+)\\s*$", str(header_val).strip())
-            if m:
-                val = int(m.group(1))
-                return val if val > 0 else None
-            return None
+            return int(m.group(1)) if (m and int(m.group(1)) > 0) else None
 
         def _parse_content_range_start(header_val):
-            if not header_val:
-                return None
+            if not header_val: return None
             m = re.match(r"^bytes\\s+(\\d+)-", str(header_val).strip(), re.I)
             return int(m.group(1)) if m else None
 
         def _download_file_resumable(url, dest, hf_token=None, expected_size=None):
             if os.path.isfile(dest):
-                cur_sz = os.path.getsize(dest)
-                if (expected_size and expected_size > 0 and cur_sz == expected_size) or (
-                    (not expected_size or expected_size <= 0) and cur_sz > 0
-                ):
-                    return
-            dest_dir = os.path.dirname(dest)
-            if dest_dir:
-                os.makedirs(dest_dir, exist_ok=True)
+                cs = os.path.getsize(dest)
+                if (expected_size and expected_size > 0 and cs == expected_size) or ((not expected_size or expected_size <= 0) and cs > 0): return
+            if os.path.dirname(dest): os.makedirs(os.path.dirname(dest), exist_ok=True)
             tmp_dest = dest + ".part"
             existing = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
             if expected_size and expected_size > 0:
-                if existing == expected_size:
-                    os.replace(tmp_dest, dest)
-                    return
+                if existing == expected_size: os.replace(tmp_dest, dest); return
                 if existing > expected_size:
-                    try:
-                        os.remove(tmp_dest)
-                    except OSError:
-                        pass
+                    try: os.remove(tmp_dest)
+                    except OSError: pass
                     existing = 0
-
             base_headers = {"User-Agent": "Himalaya/Compute"}
-            if hf_token:
-                base_headers["Authorization"] = f"Bearer {hf_token}"
+            if hf_token: base_headers["Authorization"] = f"Bearer {hf_token}"
 
-            def _fetch(range_offset):
-                req_headers = dict(base_headers)
-                if range_offset > 0:
-                    req_headers["Range"] = f"bytes={range_offset}-"
-                req = urllib.request.Request(url, headers=req_headers)
-                return urllib.request.urlopen(req, timeout=120)
+            # Parallel 4-range download for large fresh files (>=64 MB) when server advertises Accept-Ranges: bytes.
+            min_multi = int(globals().get("MULTI_RANGE_MIN_BYTES", 64 * 1024 * 1024))
+            if existing == 0 and expected_size and expected_size >= min_multi:
+                supports_ranges = False
+                try:
+                    hreq = urllib.request.Request(url, headers=base_headers, method="HEAD")
+                    with urllib.request.urlopen(hreq, timeout=20) as hresp:
+                        ar = (hresp.headers.get("Accept-Ranges") or "").lower() if hresp.headers else ""
+                        supports_ranges = ("bytes" in ar)
+                except Exception: supports_ranges = False
+                if supports_ranges:
+                    n_workers = 4
+                    chunk_span = expected_size // n_workers
+                    ranges = [(i * chunk_span, (expected_size - 1) if i == n_workers - 1 else ((i + 1) * chunk_span - 1)) for i in range(n_workers)]
+                    try:
+                        with open(tmp_dest, "wb") as pre_fh: pre_fh.truncate(expected_size)
+                        def _dl_range(bounds):
+                            s, e = bounds
+                            rh = dict(base_headers); rh["Range"] = f"bytes={s}-{e}"
+                            with urllib.request.urlopen(urllib.request.Request(url, headers=rh), timeout=120) as r:
+                                if getattr(r, "status", None) != 206: raise RuntimeError("range_not_206")
+                                written, pos = 0, s
+                                with open(tmp_dest, "r+b") as wfh:
+                                    wfh.seek(pos)
+                                    while True:
+                                        buf = r.read(1_048_576)
+                                        if not buf: break
+                                        wfh.write(buf); written += len(buf)
+                                if written != (e - s + 1): raise RuntimeError(f"incomplete_range:{written}/{e - s + 1}")
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
+                            for fut in [pool.submit(_dl_range, b) for b in ranges]: fut.result()
+                        if os.path.getsize(tmp_dest) == expected_size:
+                            os.replace(tmp_dest, dest); return
+                    except Exception:
+                        try: os.remove(tmp_dest)
+                        except OSError: pass
+                        existing = 0
 
-            try:
-                resp_ctx = _fetch(existing)
+            def _fetch(offset):
+                rh = dict(base_headers)
+                if offset > 0: rh["Range"] = f"bytes={offset}-"
+                return urllib.request.urlopen(urllib.request.Request(url, headers=rh), timeout=120)
+            try: resp_ctx = _fetch(existing)
             except urllib.error.HTTPError as exc:
                 if exc.code == 416 and existing > 0:
-                    cr_total = _parse_content_range_total(
-                        exc.headers.get("Content-Range") if exc.headers else None
-                    )
-                    if (cr_total and existing == cr_total) or (expected_size and existing == expected_size):
-                        os.replace(tmp_dest, dest)
-                        return
-                    try:
-                        os.remove(tmp_dest)
-                    except OSError:
-                        pass
-                    existing = 0
-                    resp_ctx = _fetch(0)
-                else:
-                    raise
-
+                    crt = _parse_content_range_total(exc.headers.get("Content-Range") if exc.headers else None)
+                    if (crt and existing == crt) or (expected_size and existing == expected_size): os.replace(tmp_dest, dest); return
+                    try: os.remove(tmp_dest)
+                    except OSError: pass
+                    existing = 0; resp_ctx = _fetch(0)
+                else: raise
             with resp_ctx as resp:
-                status = getattr(resp, "status", None)
-                resp_headers = getattr(resp, "headers", None)
-                cr_header = resp_headers.get("Content-Range") if resp_headers else None
-                cl_header = resp_headers.get("Content-Length") if resp_headers else None
-                cr_total = _parse_content_range_total(cr_header)
-                cr_start = _parse_content_range_start(cr_header)
-                cl_len = int(cl_header) if (cl_header and str(cl_header).isdigit()) else None
-
-                is_resuming = (
-                    existing > 0
-                    and (status == 206 or (status is None and cr_header is not None))
-                    and (cr_start is None or cr_start == existing)
-                )
-                mode = "ab" if is_resuming else "wb"
-                base_written = existing if is_resuming else 0
-                expected_total = expected_size if (expected_size and expected_size > 0) else None
-                if expected_total is None:
-                    if is_resuming and cr_total:
-                        expected_total = cr_total
-                    elif (not is_resuming) and cl_len and cl_len > 0:
-                        expected_total = cl_len
-                    elif is_resuming and cl_len and cl_len > 0:
-                        expected_total = base_written + cl_len
-
-                with open(tmp_dest, mode) as out_fh:
+                st, hdrs = getattr(resp, "status", None), getattr(resp, "headers", None)
+                cr = hdrs.get("Content-Range") if hdrs else None
+                cl = hdrs.get("Content-Length") if hdrs else None
+                crt, crs = _parse_content_range_total(cr), _parse_content_range_start(cr)
+                cln = int(cl) if (cl and str(cl).isdigit()) else None
+                resuming = existing > 0 and (st == 206 or (st is None and cr is not None)) and (crs is None or crs == existing)
+                exp_total = expected_size if (expected_size and expected_size > 0) else (crt if (resuming and crt) else (cln if (not resuming and cln and cln > 0) else ((existing + cln) if (resuming and cln and cln > 0) else None)))
+                with open(tmp_dest, "ab" if resuming else "wb") as out_fh:
                     while True:
                         chunk = resp.read(1_048_576)
-                        if not chunk:
-                            break
+                        if not chunk: break
                         out_fh.write(chunk)
                     out_fh.flush()
-
-            final_part_size = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
-            if expected_total and expected_total > 0 and final_part_size < expected_total:
-                raise RuntimeError(f"incomplete_download:{dest}:{final_part_size}/{expected_total}")
+            final_sz = os.path.getsize(tmp_dest) if os.path.isfile(tmp_dest) else 0
+            if exp_total and exp_total > 0 and final_sz < exp_total:
+                raise RuntimeError(f"incomplete_download:{dest}:{final_sz}/{exp_total}")
             os.replace(tmp_dest, dest)
 
-        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token, expected_size=None):
-            dest = os.path.join(models_dir, filename)
-            quoted = urllib.parse.quote(filename, safe="/")
-            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
-            _download_file_resumable(url, dest, hf_token=hf_token, expected_size=expected_size)
-
         def _download_gguf_files(repo_id, files, models_dir, hf_token, file_sizes=None, on_file_complete=None):
-            size_map = dict(file_sizes or {})
-            missing = []
-            for f in files:
-                dest = os.path.join(models_dir, f)
-                exp = size_map.get(f)
-                if os.path.isfile(dest):
-                    cur_sz = os.path.getsize(dest)
-                    if (exp and exp > 0 and cur_sz == exp) or ((not exp or exp <= 0) and cur_sz > 0):
-                        continue
-                missing.append(f)
-            if not missing:
-                return
-            if len(missing) == 1:
-                _download_gguf_via_urllib(repo_id, missing[0], models_dir, hf_token, expected_size=size_map.get(missing[0]))
-                if on_file_complete:
-                    on_file_complete()
-                return
-
-            pool = None
+            sm = dict(file_sizes or {})
+            def _dl(f):
+                _download_file_resumable(f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(f, safe='/')}", os.path.join(models_dir, f), hf_token=hf_token, expected_size=sm.get(f))
+            missing = [f for f in files if not (os.path.isfile(os.path.join(models_dir, f)) and ((sm.get(f) and os.path.getsize(os.path.join(models_dir, f)) == sm[f]) or ((not sm.get(f)) and os.path.getsize(os.path.join(models_dir, f)) > 0)))]
+            if not missing: return
+            if len(missing) == 1: _dl(missing[0]); (on_file_complete() if on_file_complete else None); return
             try:
-                pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing)))
-            except (RuntimeError, OSError):
-                pool = None
-
-            if pool is None:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(missing))) as pool:
+                    for fut in concurrent.futures.as_completed([pool.submit(_dl, f) for f in missing]):
+                        fut.result()
+                        if on_file_complete: on_file_complete()
+            except RuntimeError:
                 for f in missing:
-                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
-                    if on_file_complete:
-                        on_file_complete()
-                return
+                    _dl(f)
+                    if on_file_complete: on_file_complete()
 
-            with pool:
-                futures = []
-                try:
-                    for f in missing:
-                        futures.append(
-                            pool.submit(
-                                _download_gguf_via_urllib,
-                                repo_id,
-                                f,
-                                models_dir,
-                                hf_token,
-                                size_map.get(f),
-                            )
-                        )
-                except (RuntimeError, OSError):
-                    if not futures:
-                        for f in missing:
-                            _download_gguf_via_urllib(repo_id, f, models_dir, hf_token, expected_size=size_map.get(f))
-                            if on_file_complete:
-                                on_file_complete()
-                        return
-                    raise
-                for fut in concurrent.futures.as_completed(futures):
-                    fut.result()
-                    if on_file_complete:
-                        on_file_complete()
-
-        def _compute_gguf_transfer_state(files, models_dir, size_map):
-            tracked_bytes = 0
-            missing_bytes = 0
-            has_missing_files = False
-            for fname in files:
-                fp = os.path.join(models_dir, fname)
-                exp = int((size_map or {}).get(fname) or 0)
-                completed = False
-                if os.path.isfile(fp):
-                    try:
-                        cur_sz = os.path.getsize(fp)
-                        if (exp > 0 and cur_sz == exp) or (exp <= 0 and cur_sz > 0):
-                            tracked_bytes += cur_sz
-                            completed = True
-                    except OSError:
-                        pass
-                if completed:
-                    continue
-                has_missing_files = True
-                part_p = fp + ".part"
-                part_usable = 0
-                if os.path.isfile(part_p):
-                    try:
-                        part_sz = os.path.getsize(part_p)
-                        if exp > 0:
-                            if 0 < part_sz <= exp:
-                                part_usable = min(part_sz, exp)
-                        elif part_sz > 0:
-                            part_usable = part_sz
-                    except OSError:
-                        part_usable = 0
-                tracked_bytes += part_usable
-                if exp > 0:
-                    missing_bytes += max(0, exp - part_usable)
-            return tracked_bytes, missing_bytes, has_missing_files
-
-        def _start_llm():
-            models_dir = "/content/models"
-            bin_root = "/content/llama-bin"
-            os.makedirs(models_dir, exist_ok=True)
-            hf_token = _himalaya_env.get("HF_TOKEN")
-            _emit("pullingModel", 0.23)
-            bindir = _install_prebuilt_llama(bin_root)
-            files, total_bytes, size_map = _pick_gguf_files(
-                MODEL_REPO,
-                hf_token,
-                QUANT_PREF,
-                VRAM_BUDGET_GB,
-                allow_budget_downgrade=bool(globals().get("QUANT_IS_AUTO", False)),
-            )
-            total_gb = total_bytes / 1_073_741_824.0 if total_bytes > 0 else None
-            done = threading.Event()
-            def _tracked_bytes():
-                got_bytes, _, _ = _compute_gguf_transfer_state(files, models_dir, size_map)
-                return got_bytes
-            tracked_initial, missing_bytes, has_missing_files = _compute_gguf_transfer_state(
-                files, models_dir, size_map
-            )
-            if has_missing_files or missing_bytes > 0:
-                _reclaim_disk_space_if_needed(
-                    models_dir,
-                    files,
-                    (".gguf", ".part"),
-                    missing_bytes,
-                    stage_fraction=0.24,
-                )
-            def _emit_dl_progress():
-                got = _tracked_bytes()
-                got_gb = got / 1_073_741_824.0
-                frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
-                _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
-            def _report_dl():
-                poll_s = float(globals().get("DOWNLOAD_PROGRESS_POLL_S", 1.5))
-                hb_interval_s = float(globals().get("DOWNLOAD_HEARTBEAT_INTERVAL_S", 20.0))
-                last_hb = time.monotonic()
-                while not done.wait(poll_s):
-                    _emit_dl_progress()
-                    now_mono = time.monotonic()
-                    if now_mono - last_hb >= hb_interval_s:
-                        _touch_heartbeat()
-                        last_hb = now_mono
-            _touch_heartbeat()
-            _emit("pullingModel", 0.25, downloaded_gb=tracked_initial / 1_073_741_824.0, total_gb=total_gb)
-            dl_thread = threading.Thread(target=_report_dl, daemon=True)
-            dl_thread.start()
-            try:
-                _download_gguf_files(
-                    MODEL_REPO,
-                    files,
-                    models_dir,
-                    hf_token,
-                    file_sizes=size_map,
-                    on_file_complete=_emit_dl_progress,
-                )
-            finally:
-                done.set()
-                dl_thread.join(timeout=2.0)
-            _touch_heartbeat()
-            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
-            _emit("startingServer", 0.82, old_server_stopped=True)
-            _remove_workload_ready_file()
-            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
-            _touch_heartbeat()
-            model_path = os.path.join(models_dir, files[0])
-            srv_env = dict(os.environ)
-            ld_parts = [
-                bindir,
-                NVIDIA_LIB_DIR,
-                "/usr/local/cuda/lib64",
-                "/usr/local/cuda/targets/x86_64-linux/lib",
-                srv_env.get("LD_LIBRARY_PATH", ""),
-            ]
-            srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
-            llama_bin = os.path.join(bindir, "llama-server")
-            supports_kv_quant = False
-            try:
-                help_out = subprocess.run(
-                    [llama_bin, "--help"],
-                    env=srv_env,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                )
-                combined_help = (help_out.stdout or "") + "\\n" + (help_out.stderr or "")
-                supports_kv_quant = ("-ctk" in combined_help) and ("-ctv" in combined_help)
-            except Exception:
-                supports_kv_quant = False
-            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
-            cmd = [
-                llama_bin,
-                "--host", "127.0.0.1",
-                "--port", str(PORT),
-                "-m", model_path,
-                "--alias", MODEL_ALIAS,
-                "--jinja",
-                "-ngl", "99",
-                "-c", str(CONTEXT_WINDOW),
-                "-fa", "on",
-                "-np", "1",
-            ]
-            if supports_kv_quant:
-                cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
-            try:
-                return subprocess.Popen(
-                    cmd, env=srv_env, stdin=subprocess.DEVNULL,
-                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-                )
-            finally:
-                log_fh.close()
-
-        def _pick_comfyui_checkpoint(repo_id, hf_token):
-            headers = {"User-Agent": "Himalaya/Compute"}
-            if hf_token:
-                headers["Authorization"] = f"Bearer {hf_token}"
-            req = urllib.request.Request(
-                f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                tree = json.loads(resp.read().decode("utf-8"))
-            candidates = []
-            for item in tree:
-                path = item.get("path", "")
-                lower = path.lower()
-                if item.get("type") == "file" and lower.endswith((".safetensors", ".ckpt")):
-                    size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
-                    candidates.append((path, size))
-            if not candidates:
-                raise RuntimeError("no_comfyui_checkpoint_in_repo")
-
-            def _is_aux(path):
-                lower = path.lower()
-                base = os.path.basename(lower)
-                aux_dirs = (
-                    "text_encoder", "tokenizer", "vae/", "unet/",
-                    "transformer/", "safety_checker", "feature_extractor", "clip/",
-                )
-                if any(part in lower for part in aux_dirs):
-                    return True
-                if base in ("ae.safetensors", "vae.safetensors") or base.startswith(("vae.", "vae_", "vae-", "clip_", "t5xxl")):
-                    return True
-                return False
-
-            def _rank(entry):
-                path, size = entry
-                lower = path.lower()
-                base = os.path.basename(lower)
-                is_aux = 1 if _is_aux(path) else 0
-                if "/" not in path:
-                    loc_rank = 0
-                elif lower.startswith(("checkpoints/", "checkpoint/")):
-                    loc_rank = 1
-                else:
-                    loc_rank = 2
-                ext_rank = 0 if lower.endswith(".safetensors") else 1
-                is_shard = 1 if re.search(r"-\\d{5}-of-\\d{5}\\.(safetensors|ckpt)$", lower) else 0
-                return (is_aux, loc_rank, ext_rank, is_shard, -(size or 0), len(base), lower)
-
-            return sorted(candidates, key=_rank)[0]
-
-        def _ensure_comfyui_model(comfy_dir, repo_id, hf_token, drive_checkpoints_dir=None):
-            repo = (repo_id or "").strip()
-            if not repo:
-                return None
-            ckpt_dir = os.path.join(comfy_dir, "models", "checkpoints")
-            os.makedirs(ckpt_dir, exist_ok=True)
-            chosen_path, expected_size = _pick_comfyui_checkpoint(repo, hf_token)
-            filename = os.path.basename(chosen_path)
-            dest = os.path.join(ckpt_dir, filename)
-
-            if os.path.isfile(dest):
-                cur_sz = os.path.getsize(dest)
-                if (expected_size > 0 and cur_sz == expected_size) or (expected_size <= 0 and cur_sz > 0):
-                    total_gb = cur_sz / 1_073_741_824.0
-                    _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
-                    return dest
-
-            if drive_checkpoints_dir and os.path.isdir(drive_checkpoints_dir):
-                drive_candidate = os.path.join(drive_checkpoints_dir, filename)
-                if os.path.isfile(drive_candidate):
-                    drv_sz = os.path.getsize(drive_candidate)
-                    if (expected_size > 0 and drv_sz == expected_size) or (expected_size <= 0 and drv_sz > 0):
-                        try:
-                            if os.path.lexists(dest):
-                                os.remove(dest)
-                            os.symlink(drive_candidate, dest)
-                            total_gb = drv_sz / 1_073_741_824.0
-                            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
-                            return dest
-                        except OSError:
-                            pass
-
-            total_gb = expected_size / 1_073_741_824.0 if expected_size > 0 else None
-            part_path = dest + ".part"
-            existing_part = 0
-            if os.path.isfile(part_path):
-                try:
-                    psz = os.path.getsize(part_path)
-                    if not (expected_size and expected_size > 0 and psz > expected_size):
-                        existing_part = psz
-                except OSError:
-                    existing_part = 0
-            missing_bytes = max(0, (expected_size or 0) - existing_part)
-            reclaim_fn = globals().get("_reclaim_disk_space_if_needed")
-            if reclaim_fn is not None:
-                reclaim_fn(
-                    ckpt_dir,
-                    [filename],
-                    (".safetensors", ".ckpt", ".part"),
-                    missing_bytes,
-                    stage_fraction=0.44,
-                )
-            hb_fn = globals().get("_touch_heartbeat")
-            done = threading.Event()
-            def _report_comfy_dl():
-                poll_s = float(globals().get("DOWNLOAD_PROGRESS_POLL_S", 1.5))
-                hb_interval_s = float(globals().get("DOWNLOAD_HEARTBEAT_INTERVAL_S", 20.0))
-                last_hb = time.monotonic()
-                while not done.wait(poll_s):
-                    got = 0
-                    if os.path.isfile(dest):
-                        try:
-                            got = os.path.getsize(dest)
-                        except OSError:
-                            got = 0
-                    elif os.path.isfile(part_path):
-                        try:
-                            got = os.path.getsize(part_path)
-                        except OSError:
-                            got = 0
-                    got_gb = got / 1_073_741_824.0
-                    frac = 0.45 + 0.30 * (min(1.0, got / expected_size) if expected_size > 0 else 0.5)
-                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
-                    now_mono = time.monotonic()
-                    if hb_fn is not None and (now_mono - last_hb >= hb_interval_s):
-                        hb_fn()
-                        last_hb = now_mono
-
-            if hb_fn is not None:
-                hb_fn()
-            _emit("pullingModel", 0.45, downloaded_gb=existing_part / 1_073_741_824.0, total_gb=total_gb)
-            dl_thread = threading.Thread(target=_report_comfy_dl, daemon=True)
-            dl_thread.start()
-            quoted = urllib.parse.quote(chosen_path, safe="/")
-            url = f"https://huggingface.co/{repo}/resolve/main/{quoted}"
-            try:
-                _download_file_resumable(
-                    url,
-                    dest,
-                    hf_token=hf_token,
-                    expected_size=(expected_size if expected_size > 0 else None),
-                )
-            finally:
-                done.set()
-                dl_thread.join(timeout=2.0)
-            if hb_fn is not None:
-                hb_fn()
-            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
-            return dest
-
-        def _install_comfyui_requirements(req_file):
-            if not os.path.isfile(req_file):
-                return
-            uv_bin = shutil.which("uv")
-            if uv_bin:
-                uv_res = subprocess.run([uv_bin, "pip", "install", "--system", "-q", "-r", req_file])
-                if uv_res.returncode == 0:
-                    return
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=True)
-
-        def _start_comfyui():
-            comfy_dir = "/content/ComfyUI"
-            ready_marker = os.path.join(comfy_dir, ".himalaya-comfyui.ready")
-            _emit("pullingModel", 0.35)
-            if not os.path.isfile(ready_marker):
-                if not os.path.isdir(os.path.join(comfy_dir, ".git")):
-                    shutil.rmtree(comfy_dir, ignore_errors=True)
-                    subprocess.run(
-                        ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir],
-                        check=True
-                    )
-                _install_comfyui_requirements(os.path.join(comfy_dir, "requirements.txt"))
-                with open(ready_marker, "w", encoding="utf-8") as fh:
-                    fh.write("ready\\n")
-            drive_my_drive = "/content/drive/MyDrive"
-            has_drive = bool(MOUNT_DRIVE and os.path.isdir(drive_my_drive))
-            drive_ckpt_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI", "checkpoints") if has_drive else None
-            hf_token = _himalaya_env.get("HF_TOKEN")
-            if MODEL_REPO.strip():
-                _ensure_comfyui_model(comfy_dir, MODEL_REPO, hf_token, drive_checkpoints_dir=drive_ckpt_dir)
-            else:
-                _emit("pullingModel", 0.75)
-            _emit("startingServer", 0.82, old_server_stopped=True)
-            _remove_workload_ready_file()
-            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
-            _touch_heartbeat()
-            cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
-            if has_drive:
-                out_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI")
-                os.makedirs(out_dir, exist_ok=True)
-                cmd.extend(["--output-directory", out_dir])
-            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
-            try:
-                return subprocess.Popen(
-                    cmd, cwd=comfy_dir, stdin=subprocess.DEVNULL,
-                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-                )
-            finally:
-                log_fh.close()
-
-        def _start_notebook():
-            _emit("pullingModel", 0.5)
-            _emit("startingServer", 0.82, old_server_stopped=True)
-            _remove_workload_ready_file()
-            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
-            _touch_heartbeat()
-            subcmd = "lab" if subprocess.run(
-                [sys.executable, "-m", "jupyter", "lab", "--version"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            ).returncode == 0 else "notebook"
-            cmd = [
-                sys.executable, "-m", "jupyter", subcmd,
-                "--ip=127.0.0.1",
-                f"--port={PORT}",
-                "--no-browser",
-                "--allow-root",
-                "--ServerApp.token=",
-                "--NotebookApp.token=",
-                "--notebook-dir=/content",
-            ]
-            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
-            try:
-                return subprocess.Popen(
-                    cmd, cwd="/content", stdin=subprocess.DEVNULL,
-                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-                )
-            finally:
-                log_fh.close()
+        def _spawn_logged_proc(cmd, cwd=None, env=None):
+            with open(WORKLOAD_LOG_FILE, "w", encoding="utf-8") as lfh:
+                return subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
 
         def _dump_workload_log_tail():
             try:
-                with open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace") as lfh:
-                    tail = lfh.readlines()[-20:]
+                tail = open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace").readlines()[-20:]
                 if tail:
-                    text = "".join(tail)
-                    sys.stderr.write(text + "\\n")
-                    return text
-            except OSError:
-                pass
+                    txt = "".join(tail); sys.stderr.write(txt + "\\n"); return txt
+            except OSError: pass
             return ""
 
-        def _warmup_llm_inference(proc, port, timeout_s):
-            _emit("healthChecking", 0.95)
-            body = json.dumps({
-                "model": MODEL_ALIAS,
-                "messages": [{"role": "user", "content": "hi"}],
-                "max_tokens": 1,
-                "temperature": 0,
-            }).encode("utf-8")
-            result = {"done": False, "ok": False, "err": None}
-
-            def _run_warmup():
-                try:
-                    req = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/v1/chat/completions",
-                        data=body,
-                        headers={"Content-Type": "application/json"},
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                        _ = resp.read()
-                        result["ok"] = (resp.status == 200)
-                except Exception as exc:
-                    result["err"] = f"{type(exc).__name__}:{exc}"
-                finally:
-                    result["done"] = True
-
-            worker = threading.Thread(target=_run_warmup, daemon=True)
-            worker.start()
-            warmup_deadline = time.monotonic() + timeout_s
-            last_keepalive = time.monotonic()
-            while not result["done"]:
-                if proc.poll() is not None:
-                    tail = _dump_workload_log_tail()
-                    code = "server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early"
-                    _fail(code, f"workload_exited_early:{proc.returncode}")
-                now_mono = time.monotonic()
-                if now_mono >= warmup_deadline:
-                    _dump_workload_log_tail()
-                    _fail("warmup_timeout", "workload_warmup_timeout")
-                if now_mono - last_keepalive >= 3.0:
-                    _emit("healthChecking", 0.95)
-                    last_keepalive = now_mono
-                time.sleep(0.25)
-
+        def _check_proc_alive_or_fail(proc):
             if proc.poll() is not None:
                 tail = _dump_workload_log_tail()
-                code = "server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early"
-                _fail(code, f"workload_exited_early:{proc.returncode}")
-            if not result["ok"]:
-                tail = _dump_workload_log_tail()
-                err_detail = result["err"] or "non_200"
-                code = "server_start_oom" if _is_oom_failure(None, f"{tail}\\n{err_detail}") else "workload_warmup_failed"
-                _fail(code, f"workload_warmup_failed:{err_detail}")
+                _fail("server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early", f"workload_exited_early:{proc.returncode}")
+
+        def _run_dl_with_progress(start_frac, span_frac, total_bytes, get_bytes_fn, download_fn):
+            total_gb = total_bytes / 1_073_741_824.0 if (total_bytes and total_bytes > 0) else None
+            done = threading.Event()
+            hb_fn = globals().get("_touch_heartbeat")
+            def _emit_now():
+                got = get_bytes_fn()
+                frac = start_frac + span_frac * (min(1.0, got / total_bytes) if (total_bytes and total_bytes > 0) else 0.5)
+                _emit("pullingModel", frac, downloaded_gb=got / 1_073_741_824.0, total_gb=total_gb)
+            def _loop():
+                poll_s = float(globals().get("DOWNLOAD_PROGRESS_POLL_S", 1.5))
+                hb_s = float(globals().get("DOWNLOAD_HEARTBEAT_INTERVAL_S", 20.0))
+                last_hb = time.monotonic()
+                while not done.wait(poll_s):
+                    _emit_now()
+                    now_m = time.monotonic()
+                    if hb_fn is not None and (now_m - last_hb >= hb_s): hb_fn(); last_hb = now_m
+            if hb_fn is not None: hb_fn()
+            _emit("pullingModel", start_frac, downloaded_gb=get_bytes_fn() / 1_073_741_824.0, total_gb=total_gb)
+            t = threading.Thread(target=_loop, daemon=True); t.start()
+            try: download_fn(_emit_now)
+            finally: done.set(); t.join(timeout=2.0)
+            if hb_fn is not None: hb_fn()
+            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+
+        def _stop_old_and_prepare_start():
+            _emit("startingServer", 0.82, old_server_stopped=True)
+            _remove_workload_ready_file()
+            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
+            _touch_heartbeat()
+        """
+
+        let recipeSection: String
+        switch config.recipe {
+        case .llm:
+            recipeSection = """
+
+            def _find_llama_bindir(search_root):
+                for r, _, fs in os.walk(search_root):
+                    if "llama-server" in fs and ".himalaya-llama.ready" in fs:
+                        srv = os.path.join(r, "llama-server")
+                        if os.path.isfile(srv): os.chmod(srv, 0o755); return r
+                return None
+
+            def _extract_archive(ap, dest):
+                if ap.lower().endswith(".zip"):
+                    with zipfile.ZipFile(ap, "r") as zf: zf.extractall(dest)
+                else: subprocess.run(["tar", "xzf", ap, "-C", dest], check=True)
+
+            def _discover_llama_release_candidates():
+                cands, seen = [], set()
+                try:
+                    req = urllib.request.Request("https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=6", headers={"User-Agent": "Himalaya/Compute", "Accept": "application/vnd.github+json"})
+                    with urllib.request.urlopen(req, timeout=15) as r: rels = json.loads(r.read().decode("utf-8"))
+                    for rel in rels:
+                        tag = str(rel.get("tag_name") or "").strip()
+                        if not re.match(r"^b\\d+$", tag) or tag in seen: continue
+                        by_name = {a["name"]: a["browser_download_url"] for a in (rel.get("assets") or []) if a.get("name") and a.get("browser_download_url")}
+                        cb = []
+                        for name, url in by_name.items():
+                            m = re.match(r"^llama-" + re.escape(tag) + r"-bin-ubuntu-cuda-([0-9.]+)-x64\\.(tar\\.gz|zip)$", name)
+                            if m:
+                                cv, ext = m.group(1), m.group(2)
+                                rt = f"cudart-llama-{tag}-bin-ubuntu-cuda-{cv}-x64.{ext}"
+                                pair = [(name, url)] + ([(rt, by_name[rt])] if rt in by_name else [])
+                                cb.append((0 if cv.startswith("12.") else 1, cv, pair))
+                        if cb: cb.sort(key=lambda x: (x[0], x[1])); cands.append((tag, cb[0][2])); seen.add(tag)
+                except Exception: pass
+                if cands: return cands
+                fb_tags = []
+                try:
+                    out = subprocess.run(["git", "ls-remote", "--tags", "--refs", "https://github.com/ggml-org/llama.cpp", "b*"], capture_output=True, text=True, timeout=20).stdout
+                    fb_tags.extend(f"b{n}" for n in sorted({int(m.group(1)) for m in re.finditer(r"refs/tags/b(\\d+)$", out, re.M)}, reverse=True)[:3])
+                except Exception: pass
+                for tag in fb_tags + [t for t in FALLBACK_LLAMA_TAGS if t not in fb_tags]:
+                    if tag in seen: continue
+                    base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
+                    mn, rn = f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz", f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+                    cands.append((tag, [(mn, f"{base}/{mn}"), (rn, f"{base}/{rn}")])); seen.add(tag)
+                return cands
+
+            def _install_prebuilt_llama(bin_root):
+                os.makedirs(bin_root, exist_ok=True)
+                ex = _find_llama_bindir(bin_root)
+                if ex: return ex
+                for tag, assets in _discover_llama_release_candidates():
+                    tag_dir = os.path.join(bin_root, f"release-{tag}")
+                    ex_tag = _find_llama_bindir(tag_dir)
+                    if ex_tag: return ex_tag
+                    os.makedirs(tag_dir, exist_ok=True)
+                    def _dl_asset(item):
+                        name, url = item
+                        dst = os.path.join(tag_dir, name)
+                        if subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, url]).returncode != 0:
+                            try: os.remove(dst)
+                            except OSError: pass
+                            return None
+                        return dst
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(assets))) as pool:
+                        results = list(pool.map(_dl_asset, assets))
+                    if all(results):
+                        try:
+                            for dst in results:
+                                _extract_archive(dst, tag_dir)
+                                try: os.remove(dst)
+                                except OSError: pass
+                            bindir = _find_llama_bindir(tag_dir)
+                            if bindir:
+                                for r, _, fs in os.walk(tag_dir):
+                                    if r == bindir: continue
+                                    for fn in fs:
+                                        if ".so" in fn and not os.path.lexists(os.path.join(bindir, fn)):
+                                            src, target = os.path.join(r, fn), os.path.join(bindir, fn)
+                                            try:
+                                                if os.path.islink(src): os.symlink(os.readlink(src), target)
+                                                else: shutil.copy2(src, target)
+                                            except OSError: pass
+                                open(os.path.join(bindir, ".himalaya-llama.ready"), "w", encoding="utf-8").write("ready\\n")
+                                return bindir
+                        except OSError as exc:
+                            if getattr(exc, "errno", None) == errno.ENOSPC or "no space left on device" in str(exc).lower(): raise
+                        except Exception: pass
+                raise RuntimeError("unable_to_download_prebuilt_llama_server")
+
+            def _gguf_shard_stem(path):
+                m = re.match(r"^(.*)-\\d{5}-of-\\d{5}\\.gguf$", path, re.I)
+                return m.group(1) if m else (path[:-5] if path.lower().endswith(".gguf") else path)
+
+            def _match_quant(ggufs, qt):
+                pat = re.compile(r"(?:^|[-_./])" + re.escape(qt) + r"(?:-\\d{5}-of-\\d{5})?\\.gguf$", re.I)
+                exact = [(p, s) for p, s in ggufs if pat.search(p)]
+                return exact if exact else [(p, s) for p, s in ggufs if qt.upper() in p.upper()]
+
+            def _pick_gguf_files(repo_id, hf_token, quant_pref, vram_budget_gb=None, allow_budget_downgrade=False):
+                def _pick_best_stem(rows):
+                    groups = {}
+                    for p, s in rows: groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
+                    best = sorted(groups.keys(), key=lambda k: (len(groups[k]), len(k), k.lower()))[0]
+                    return groups[best]
+                headers = {"User-Agent": "Himalaya/Compute"}
+                if hf_token: headers["Authorization"] = f"Bearer {hf_token}"
+                with urllib.request.urlopen(urllib.request.Request(f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true", headers=headers), timeout=30) as resp:
+                    tree = json.loads(resp.read().decode("utf-8"))
+                ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and "mmproj" not in i.get("path", "").lower()]
+                if not ggufs: raise RuntimeError("no_gguf_files_in_repo")
+                matched, budget = [], (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb and vram_budget_gb > 0) else None
+                if quant_pref and quant_pref.lower() != "auto":
+                    matched = _match_quant(ggufs, quant_pref.upper())
+                    if matched and allow_budget_downgrade and budget is not None and sum(s for _, s in _pick_best_stem(matched)) > budget: matched = []
+                if not matched and budget is not None and ((not quant_pref) or quant_pref.lower() == "auto" or allow_budget_downgrade):
+                    for cq in ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "Q3_K_M"):
+                        cr = _match_quant(ggufs, cq)
+                        if cr:
+                            grp = _pick_best_stem(cr)
+                            gb = sum(s for _, s in grp)
+                            if 0 < gb <= budget: matched = grp; break
+                if not matched:
+                    for fb in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
+                        matched = _match_quant(ggufs, fb)
+                        if matched: break
+                if not matched: matched = [sorted(ggufs, key=lambda x: (x[1] if x[1] > 0 else 1 << 62, x[0]))[0]]
+                chosen = sorted(_pick_best_stem(matched), key=lambda x: x[0])
+                sm = {p: int(s or 0) for p, s in chosen}
+                return [p for p, _ in chosen], sum(sm.values()), sm
+
+            def _compute_gguf_transfer_state(files, models_dir, size_map):
+                tracked = missing = 0; has_missing = False
+                for fn in files:
+                    fp, exp = os.path.join(models_dir, fn), int((size_map or {}).get(fn) or 0)
+                    if os.path.isfile(fp):
+                        try:
+                            cs = os.path.getsize(fp)
+                            if (exp > 0 and cs == exp) or (exp <= 0 and cs > 0): tracked += cs; continue
+                        except OSError: pass
+                    has_missing = True
+                    pp = fp + ".part"
+                    pu = 0
+                    if os.path.isfile(pp):
+                        try:
+                            ps = os.path.getsize(pp)
+                            pu = min(ps, exp) if (exp > 0 and 0 < ps <= exp) else (ps if (exp <= 0 and ps > 0) else 0)
+                        except OSError: pu = 0
+                    tracked += pu
+                    if exp > 0: missing += max(0, exp - pu)
+                return tracked, missing, has_missing
+
+            def _warmup_llm_inference(proc, port, timeout_s):
+                _emit("healthChecking", 0.95)
+                body = json.dumps({"model": MODEL_ALIAS, "messages": [{"role": "user", "content": "hi"}], "max_tokens": 1, "temperature": 0}).encode("utf-8")
+                res = {"done": False, "ok": False, "err": None}
+                def _run():
+                    try:
+                        req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=body, headers={"Content-Type": "application/json"}, method="POST")
+                        with urllib.request.urlopen(req, timeout=timeout_s) as r: _ = r.read(); res["ok"] = (r.status == 200)
+                    except Exception as exc: res["err"] = f"{type(exc).__name__}:{exc}"
+                    finally: res["done"] = True
+                threading.Thread(target=_run, daemon=True).start()
+                dl, last_ka = time.monotonic() + timeout_s, time.monotonic()
+                while not res["done"]:
+                    _check_proc_alive_or_fail(proc)
+                    now_m = time.monotonic()
+                    if now_m >= dl: _dump_workload_log_tail(); _fail("warmup_timeout", "workload_warmup_timeout")
+                    if now_m - last_ka >= 3.0: _emit("healthChecking", 0.95); last_ka = now_m
+                    time.sleep(0.2)
+                _check_proc_alive_or_fail(proc)
+                if not res["ok"]:
+                    tail = _dump_workload_log_tail(); ed = res["err"] or "non_200"
+                    _fail("server_start_oom" if _is_oom_failure(None, f"{tail}\\n{ed}") else "workload_warmup_failed", f"workload_warmup_failed:{ed}")
+
+            def _start_recipe():
+                models_dir, bin_root = "/content/models", "/content/llama-bin"
+                os.makedirs(models_dir, exist_ok=True)
+                hf_token = _himalaya_env.get("HF_TOKEN")
+                _emit("pullingModel", 0.23)
+                bindir = _install_prebuilt_llama(bin_root)
+                files, total_bytes, size_map = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF, VRAM_BUDGET_GB, allow_budget_downgrade=bool(globals().get("QUANT_IS_AUTO", False)))
+                _, missing_bytes, has_missing = _compute_gguf_transfer_state(files, models_dir, size_map)
+                if has_missing or missing_bytes > 0:
+                    _reclaim_disk_space_if_needed(models_dir, files, (".gguf", ".part"), missing_bytes, stage_fraction=0.24)
+                _run_dl_with_progress(0.25, 0.50, total_bytes, lambda: _compute_gguf_transfer_state(files, models_dir, size_map)[0], lambda cb: _download_gguf_files(MODEL_REPO, files, models_dir, hf_token, file_sizes=size_map, on_file_complete=cb))
+                _stop_old_and_prepare_start()
+                srv_env = dict(os.environ)
+                srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in [bindir, NVIDIA_LIB_DIR, "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", srv_env.get("LD_LIBRARY_PATH", "")] if p)
+                llama_bin = os.path.join(bindir, "llama-server")
+                supports_kv = False
+                try:
+                    ho = subprocess.run([llama_bin, "--help"], env=srv_env, capture_output=True, text=True, timeout=10)
+                    ch = (ho.stdout or "") + "\\n" + (ho.stderr or "")
+                    supports_kv = ("-ctk" in ch) and ("-ctv" in ch)
+                except Exception: pass
+                cmd = [llama_bin, "--host", "127.0.0.1", "--port", str(PORT), "-m", os.path.join(models_dir, files[0]), "--alias", MODEL_ALIAS, "--jinja", "-ngl", "99", "-c", str(CONTEXT_WINDOW), "-fa", "on", "-np", "1"]
+                if supports_kv: cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
+                return _spawn_logged_proc(cmd, env=srv_env)
+            """
+        case .comfyui:
+            recipeSection = """
+
+            def _pick_comfyui_checkpoint(repo_id, hf_token):
+                headers = {"User-Agent": "Himalaya/Compute"}
+                if hf_token: headers["Authorization"] = f"Bearer {hf_token}"
+                with urllib.request.urlopen(urllib.request.Request(f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true", headers=headers), timeout=30) as resp:
+                    tree = json.loads(resp.read().decode("utf-8"))
+                cands = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith((".safetensors", ".ckpt"))]
+                if not cands: raise RuntimeError("no_comfyui_checkpoint_in_repo")
+                def _is_aux(path):
+                    lo, base = path.lower(), os.path.basename(path.lower())
+                    return any(p in lo for p in ("text_encoder", "tokenizer", "vae/", "unet/", "transformer/", "safety_checker", "feature_extractor", "clip/")) or base in ("ae.safetensors", "vae.safetensors") or base.startswith(("vae.", "vae_", "vae-", "clip_", "t5xxl"))
+                def _rank(entry):
+                    p, sz = entry; lo, base = p.lower(), os.path.basename(p.lower())
+                    loc = 0 if "/" not in p else (1 if lo.startswith(("checkpoints/", "checkpoint/")) else 2)
+                    return (1 if _is_aux(p) else 0, loc, 0 if lo.endswith(".safetensors") else 1, 1 if re.search(r"-\\d{5}-of-\\d{5}\\.(safetensors|ckpt)$", lo) else 0, -(sz or 0), len(base), lo)
+                return sorted(cands, key=_rank)[0]
+
+            def _ensure_comfyui_model(comfy_dir, repo_id, hf_token, drive_checkpoints_dir=None):
+                repo = (repo_id or "").strip()
+                if not repo: return None
+                ckpt_dir = os.path.join(comfy_dir, "models", "checkpoints")
+                os.makedirs(ckpt_dir, exist_ok=True)
+                chosen_path, expected_size = _pick_comfyui_checkpoint(repo, hf_token)
+                filename = os.path.basename(chosen_path)
+                dest = os.path.join(ckpt_dir, filename)
+                if os.path.isfile(dest):
+                    cs = os.path.getsize(dest)
+                    if (expected_size > 0 and cs == expected_size) or (expected_size <= 0 and cs > 0):
+                        tg = cs / 1_073_741_824.0; _emit("pullingModel", 0.78, downloaded_gb=tg, total_gb=tg); return dest
+                if drive_checkpoints_dir and os.path.isdir(drive_checkpoints_dir):
+                    dc = os.path.join(drive_checkpoints_dir, filename)
+                    if os.path.isfile(dc):
+                        ds = os.path.getsize(dc)
+                        if (expected_size > 0 and ds == expected_size) or (expected_size <= 0 and ds > 0):
+                            try:
+                                if os.path.lexists(dest): os.remove(dest)
+                                os.symlink(dc, dest)
+                                tg = ds / 1_073_741_824.0; _emit("pullingModel", 0.78, downloaded_gb=tg, total_gb=tg); return dest
+                            except OSError: pass
+                part_path = dest + ".part"
+                existing_part = 0
+                if os.path.isfile(part_path):
+                    try:
+                        ps = os.path.getsize(part_path)
+                        if not (expected_size and expected_size > 0 and ps > expected_size): existing_part = ps
+                    except OSError: pass
+                rf = globals().get("_reclaim_disk_space_if_needed")
+                if rf is not None: rf(ckpt_dir, [filename], (".safetensors", ".ckpt", ".part"), max(0, (expected_size or 0) - existing_part), stage_fraction=0.44)
+                def _cur_bytes():
+                    for p in (dest, part_path):
+                        if os.path.isfile(p):
+                            try: return os.path.getsize(p)
+                            except OSError: pass
+                    return 0
+                url = f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(chosen_path, safe='/')}"
+                # Support direct AST sandbox invocation of `_ensure_comfyui_model` even without `_run_dl_with_progress`.
+                total_gb = expected_size / 1_073_741_824.0 if expected_size > 0 else None
+                hb_fn = globals().get("_touch_heartbeat")
+                done = threading.Event()
+                def _report():
+                    poll_s = float(globals().get("DOWNLOAD_PROGRESS_POLL_S", 1.5))
+                    hb_s = float(globals().get("DOWNLOAD_HEARTBEAT_INTERVAL_S", 20.0))
+                    last_hb = time.monotonic()
+                    while not done.wait(poll_s):
+                        got = _cur_bytes()
+                        _emit("pullingModel", 0.45 + 0.30 * (min(1.0, got / expected_size) if expected_size > 0 else 0.5), downloaded_gb=got / 1_073_741_824.0, total_gb=total_gb)
+                        now_m = time.monotonic()
+                        if hb_fn is not None and (now_m - last_hb >= hb_s): hb_fn(); last_hb = now_m
+                if hb_fn is not None: hb_fn()
+                _emit("pullingModel", 0.45, downloaded_gb=existing_part / 1_073_741_824.0, total_gb=total_gb)
+                t = threading.Thread(target=_report, daemon=True); t.start()
+                try: _download_file_resumable(url, dest, hf_token=hf_token, expected_size=(expected_size if expected_size > 0 else None))
+                finally: done.set(); t.join(timeout=2.0)
+                if hb_fn is not None: hb_fn()
+                _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+                return dest
+
+            def _install_comfyui_requirements(req_path):
+                uv = shutil.which("uv")
+                if uv and subprocess.run([uv, "pip", "install", "--system", "-q", "-r", req_path]).returncode == 0:
+                    return
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_path], check=True)
+
+            def _start_recipe():
+                comfy_dir = "/content/ComfyUI"
+                ready_marker = os.path.join(comfy_dir, ".himalaya-comfyui.ready")
+                _emit("pullingModel", 0.35)
+                if not os.path.isfile(ready_marker):
+                    if not os.path.isdir(os.path.join(comfy_dir, ".git")):
+                        shutil.rmtree(comfy_dir, ignore_errors=True)
+                        subprocess.run(["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir], check=True)
+                    req_f = os.path.join(comfy_dir, "requirements.txt")
+                    if os.path.isfile(req_f): _install_comfyui_requirements(req_f)
+                    open(ready_marker, "w", encoding="utf-8").write("ready\\n")
+                dmd = "/content/drive/MyDrive"
+                has_drive = bool(MOUNT_DRIVE and os.path.isdir(dmd))
+                if MODEL_REPO.strip():
+                    _ensure_comfyui_model(comfy_dir, MODEL_REPO, _himalaya_env.get("HF_TOKEN"), drive_checkpoints_dir=(os.path.join(dmd, "Himalaya", "ComfyUI", "checkpoints") if has_drive else None))
+                else: _emit("pullingModel", 0.75)
+                _stop_old_and_prepare_start()
+                cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
+                if has_drive:
+                    od = os.path.join(dmd, "Himalaya", "ComfyUI"); os.makedirs(od, exist_ok=True); cmd.extend(["--output-directory", od])
+                return _spawn_logged_proc(cmd, cwd=comfy_dir)
+            """
+        case .notebook:
+            recipeSection = """
+
+            def _start_recipe():
+                _emit("pullingModel", 0.5)
+                _stop_old_and_prepare_start()
+                sub = "lab" if subprocess.run([sys.executable, "-m", "jupyter", "lab", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 else "notebook"
+                cmd = [sys.executable, "-m", "jupyter", sub, "--ip=127.0.0.1", f"--port={PORT}", "--no-browser", "--allow-root", "--ServerApp.token=", "--NotebookApp.token=", "--notebook-dir=/content"]
+                return _spawn_logged_proc(cmd, cwd="/content")
+            """
+        }
+
+        let tailScript = """
 
         def _wait_for_port_ready(proc, port, check_http_health=False, timeout_s=300.0):
             _emit("healthChecking", 0.9)
-            deadline = time.monotonic() + timeout_s
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    tail = _dump_workload_log_tail()
-                    code = "server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early"
-                    _fail(code, f"workload_exited_early:{proc.returncode}")
+            dl = time.monotonic() + timeout_s
+            while time.monotonic() < dl:
+                _check_proc_alive_or_fail(proc)
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=2.0):
                         if check_http_health:
                             try:
-                                req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET")
-                                with urllib.request.urlopen(req, timeout=2.0) as resp:
-                                    if resp.status != 200:
-                                        time.sleep(1.0)
-                                        continue
-                            except urllib.error.HTTPError:
-                                time.sleep(1.0)
-                                continue
-                            except Exception:
-                                time.sleep(1.0)
-                                continue
-                            warmup_budget = max(30.0, min(180.0, deadline - time.monotonic()))
-                            _warmup_llm_inference(proc, port, warmup_budget)
-                        if proc.poll() is not None:
-                            tail = _dump_workload_log_tail()
-                            code = "server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early"
-                            _fail(code, f"workload_exited_early:{proc.returncode}")
-                        with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
-                            fh.write(f"{time.time():.2f}\\n")
-                        with open(WORKLOAD_READY_FILE, "w", encoding="utf-8") as rfh:
-                            rfh.write("ready\\n")
-                        _emit("healthChecking", 1.0)
-                        return
-                except OSError:
-                    time.sleep(1.0)
-            _dump_workload_log_tail()
-            _fail("warmup_timeout", "workload_healthcheck_timeout")
+                                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET"), timeout=2.0) as r:
+                                    if r.status != 200: time.sleep(0.2); continue
+                            except Exception: time.sleep(0.2); continue
+                            _warmup_llm_inference(proc, port, max(30.0, min(180.0, dl - time.monotonic())))
+                        _check_proc_alive_or_fail(proc)
+                        _touch_heartbeat()
+                        open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
+                        _emit("healthChecking", 1.0); return
+                except OSError: time.sleep(0.2)
+            _dump_workload_log_tail(); _fail("warmup_timeout", "workload_healthcheck_timeout")
 
         def _probe_remote_vram_and_tune():
             global CONTEXT_WINDOW, VRAM_BUDGET_GB
             try:
-                out = subprocess.check_output(
-                    ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
-                    text=True,
-                    timeout=15,
-                ).strip().splitlines()[0].strip()
+                out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True, timeout=15).strip().splitlines()[0].strip()
                 mib = float(out)
                 if mib > 0:
-                    with _EMIT_LOCK:
-                        sys.stdout.write(f"HIMALAYA_VRAM_MIB:{out}\\n")
-                        sys.stdout.flush()
-                    measured_gb = round(mib / 1024.0, 1)
-                    if measured_gb < 20.0:
-                        CONTEXT_WINDOW = 16384
-                        kv_cache_gb = 1.5
-                    elif measured_gb < 38.0:
-                        CONTEXT_WINDOW = 32768
-                        kv_cache_gb = 3.0
-                    else:
-                        CONTEXT_WINDOW = 65536
-                        kv_cache_gb = 6.0
-                    VRAM_BUDGET_GB = max(1.0, (measured_gb - SYSTEM_OVERHEAD_GB - kv_cache_gb) * 0.90)
-            except Exception:
-                pass
+                    with _EMIT_LOCK: sys.stdout.write(f"HIMALAYA_VRAM_MIB:{out}\\n"); sys.stdout.flush()
+                    mgb = round(mib / 1024.0, 1)
+                    CONTEXT_WINDOW, kv = (16384, 1.5) if mgb < 20.0 else ((32768, 3.0) if mgb < 38.0 else (65536, 6.0))
+                    VRAM_BUDGET_GB = max(1.0, (mgb - SYSTEM_OVERHEAD_GB - kv) * 0.90)
+            except Exception: pass
 
         def _main():
             try:
-                if PORT == 8080:
-                    _fail("forbidden_colab_port_8080")
+                if PORT == 8080: _fail("forbidden_colab_port_8080")
                 _probe_remote_vram_and_tune()
                 _install_watchdog()
-                if RECIPE == "llm":
-                    proc = _start_llm()
-                elif RECIPE == "comfyui":
-                    proc = _start_comfyui()
-                elif RECIPE == "notebook":
-                    proc = _start_notebook()
-                else:
-                    _fail("unsupported_recipe", str(RECIPE))
-                with open(WORKLOAD_PID_FILE, "w", encoding="utf-8") as fh:
-                    fh.write(f"{proc.pid}\\n")
+                proc = _start_recipe()
+                open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
                 _wait_for_port_ready(proc, PORT, check_http_health=(RECIPE == "llm"))
-            except Exception as exc:
-                _fail_from_exception(exc)
+            except Exception as exc: _fail_from_exception(exc)
 
         _main()
         """
+        return commonScript + recipeSection + tailScript
     }
 
-    private static func doubleField(_ value: Any?) -> Double? {
-        if let num = value as? NSNumber {
-            let d = num.doubleValue
-            return d.isFinite ? d : nil
-        }
-        if let str = value as? String, let d = Double(str), d.isFinite {
-            return d
-        }
+    private static func doubleField(_ v: Any?) -> Double? {
+        if let n = v as? NSNumber { let d = n.doubleValue; return d.isFinite ? d : nil }
+        if let s = v as? String, let d = Double(s), d.isFinite { return d }
         return nil
     }
+    private static func intField(_ v: Any?) -> Int? { (v as? NSNumber)?.intValue ?? (v as? String).flatMap(Int.init) }
+    private static func firstDouble(in line: String) -> Double? { line.split(whereSeparator: { !($0.isNumber || $0 == ".") }).compactMap { Double($0) }.first(where: \.isFinite) }
+    private static func firstInt(in line: String) -> Int? { line.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }.first }
 
-    private static func intField(_ value: Any?) -> Int? {
-        if let num = value as? NSNumber {
-            return num.intValue
-        }
-        if let str = value as? String {
-            return Int(str)
-        }
-        return nil
-    }
-
-    private static func firstDouble(in line: String) -> Double? {
-        for match in line.matches(of: /\d+(?:\.\d+)?/) {
-            if let val = Double(match.output) {
-                return val
-            }
-        }
-        return nil
-    }
-
-    private static func firstInt(in line: String) -> Int? {
-        for match in line.matches(of: /\d+/) {
-            if let val = Int(match.output) {
-                return val
-            }
-        }
-        return nil
-    }
-
-    /// Scans local synced artifact directory (strictly ignoring symlinks and `.himalaya-sync-*` temp files)
-    /// into `{ "relative/path": [byteSize, unixMtimeSeconds] }` for incremental diffing on the remote runtime.
     private static func scanLocalArtifactManifest(rootURL: URL) -> [String: [Int64]] {
         let fm = FileManager.default
-        guard fm.fileExists(atPath: rootURL.path),
-              (try? AtomicFileStore.rejectIfSymlink(at: rootURL)) != nil
-        else {
-            return [:]
-        }
-
-        var manifest: [String: [Int64]] = [:]
-        var stack: [(url: URL, relPrefix: String)] = [(rootURL, "")]
-        while let current = stack.popLast() {
-            guard let names = try? fm.contentsOfDirectory(atPath: current.url.path) else {
-                continue
-            }
-            for name in names {
-                if name.hasPrefix(".himalaya-sync-") { continue }
-                let childURL = current.url.appendingPathComponent(name)
-                var st = stat()
-                guard Darwin.lstat(childURL.path, &st) == 0 else { continue }
-                let fileType = st.st_mode & S_IFMT
-                if fileType == S_IFLNK { continue }
-                let relPath = current.relPrefix.isEmpty ? name : "\(current.relPrefix)/\(name)"
-                if fileType == S_IFDIR {
-                    stack.append((childURL, relPath))
-                } else if fileType == S_IFREG {
-                    let size = Int64(st.st_size)
-                    let mtime = Int64(st.st_mtimespec.tv_sec)
-                    manifest[relPath] = [size, mtime]
-                }
-            }
+        guard fm.fileExists(atPath: rootURL.path), (try? AtomicFileStore.rejectIfSymlink(at: rootURL)) != nil,
+              let enumerator = fm.enumerator(at: rootURL, includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey], options: [.skipsPackageDescendants]) else { return [:] }
+        var manifest: [String: [Int64]] = [:]; let base = rootURL.standardizedFileURL.path
+        for case let u as URL in enumerator where !u.lastPathComponent.hasPrefix(".himalaya-sync-") {
+            var st = stat()
+            guard lstat(u.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { continue }
+            let full = u.standardizedFileURL.path
+            if full.hasPrefix(base + "/") { let rel = String(full.dropFirst(base.count + 1)); if !rel.isEmpty { manifest[rel] = [Int64(st.st_size), Int64(st.st_mtimespec.tv_sec)] } }
         }
         return manifest
     }
 }
 
-/// Streaming fail-closed receiver for `ColabPythonBridgeScripts.remoteArtifactSyncScript` stdout frames.
-/// Validates relative paths against traversal and symlink attacks, verifies SHA-256 and byte counts,
-/// preserves remote mtime, and commits each file atomically via `rename(2)`.
+// MARK: - Streaming Fail-Closed Artifact Sync Receiver
+
 private final class ArtifactSyncFrameReceiver {
-    struct Summary: Sendable {
-        let ok: Bool
-        let missingRoot: Bool
-        let scanned: Int
-        let sent: Int
-        let skipped: Int
-        let skippedActive: Int
-        let skippedOversize: Int
-        let bytes: Int64
-    }
+    struct Summary: Sendable { let ok: Bool; let missingRoot: Bool; let scanned: Int; let sent: Int; let skipped: Int; let skippedActive: Int; let skippedOversize: Int; let bytes: Int64 }
+    private struct ActiveFileWrite { let relPath: String; let destURL: URL; let tempURL: URL; let expectedSize: Int64; let remoteMtime: Int64; var fd: Int32; var receivedBytes: Int64; var hasher: SHA256 }
 
-    private struct ActiveFileWrite {
-        let relPath: String
-        let destURL: URL
-        let tempURL: URL
-        let expectedSize: Int64
-        let remoteMtime: Int64
-        var fd: Int32
-        var receivedBytes: Int64
-        var hasher: SHA256
-    }
+    private let localRootURL: URL; private let maxFileBytes: Int64; private var activeFile: ActiveFileWrite?
+    private(set) var committedFilesCount = 0; private(set) var committedBytesCount: Int64 = 0; private(set) var summary: Summary?
 
-    private let localRootURL: URL
-    private let maxFileBytes: Int64
-    private var activeFile: ActiveFileWrite?
-
-    private(set) var committedFilesCount: Int = 0
-    private(set) var committedBytesCount: Int64 = 0
-    private(set) var summary: Summary?
-
-    init(localRootURL: URL, maxFileBytes: Int64) {
-        self.localRootURL = localRootURL
-        self.maxFileBytes = maxFileBytes
-    }
+    init(localRootURL: URL, maxFileBytes: Int64) { self.localRootURL = localRootURL.standardizedFileURL; self.maxFileBytes = maxFileBytes }
+    deinit { cleanupActiveTempFile() }
 
     func handleLine(_ line: String) throws {
         if line.hasPrefix("HIMALAYA_SYNC_BEGIN:") {
             cleanupActiveTempFile()
-            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_BEGIN:".count))
-            guard let data = jsonText.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let relPath = obj["path"] as? String,
-                  let sizeNum = obj["size"] as? NSNumber,
-                  let mtimeNum = obj["mtime"] as? NSNumber
-            else {
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_begin")
-            }
-            let expectedSize = sizeNum.int64Value
-            guard expectedSize >= 0, expectedSize <= maxFileBytes else {
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_file_too_large")
-            }
-            try beginFile(relPath: relPath, expectedSize: expectedSize, remoteMtime: mtimeNum.int64Value)
-            return
-        }
-
-        if line.hasPrefix("HIMALAYA_SYNC_CHUNK:") {
-            guard activeFile != nil else {
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_chunk")
-            }
-            let b64 = String(line.dropFirst("HIMALAYA_SYNC_CHUNK:".count))
-            guard let chunk = Data(base64Encoded: b64) else {
-                cleanupActiveTempFile()
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_invalid_base64")
-            }
-            try appendChunk(chunk)
-            return
-        }
-
-        if line.hasPrefix("HIMALAYA_SYNC_END:") {
-            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_END:".count))
-            guard let data = jsonText.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let relPath = obj["path"] as? String,
-                  let bytesNum = obj["bytes"] as? NSNumber,
-                  let sha256Hex = obj["sha256"] as? String
-            else {
-                cleanupActiveTempFile()
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_end")
-            }
-            try finishFile(relPath: relPath, reportedBytes: bytesNum.int64Value, expectedSHA256: sha256Hex)
-            return
-        }
-
-        if line.hasPrefix("HIMALAYA_SYNC_ABORT:") {
+            guard let o = Self.parseJSON(line, prefix: "HIMALAYA_SYNC_BEGIN:"), let rel = o["path"] as? String, let sz = (o["size"] as? NSNumber)?.int64Value, sz >= 0, sz <= maxFileBytes else { throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_begin") }
+            try beginFile(relPath: rel, expectedSize: sz, remoteMtime: (o["mtime"] as? NSNumber)?.int64Value ?? 0)
+        } else if line.hasPrefix("HIMALAYA_SYNC_CHUNK:") {
+            guard activeFile != nil else { throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_chunk") }
+            guard let data = Data(base64Encoded: String(line.dropFirst(20))) else { cleanupActiveTempFile(); throw ComputeBackendError.backendFailure(code: "artifact_sync_invalid_base64") }
+            try appendChunk(data)
+        } else if line.hasPrefix("HIMALAYA_SYNC_END:") {
+            guard let o = Self.parseJSON(line, prefix: "HIMALAYA_SYNC_END:"), let rel = o["path"] as? String, let b = (o["bytes"] as? NSNumber)?.int64Value, let sha = o["sha256"] as? String else { cleanupActiveTempFile(); throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_end") }
+            try finishFile(relPath: rel, reportedBytes: b, expectedSHA256: sha)
+        } else if line.hasPrefix("HIMALAYA_SYNC_ABORT:") {
             cleanupActiveTempFile()
-            return
-        }
-
-        if line.hasPrefix("HIMALAYA_SYNC_SUMMARY:") {
+        } else if line.hasPrefix("HIMALAYA_SYNC_SUMMARY:") {
             cleanupActiveTempFile()
-            let jsonText = String(line.dropFirst("HIMALAYA_SYNC_SUMMARY:".count))
-            guard let data = jsonText.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-            else {
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_summary")
-            }
-            let ok = (obj["ok"] as? Bool) ?? false
-            let missingRoot = (obj["missing_root"] as? Bool) ?? false
-            let scanned = (obj["scanned"] as? NSNumber)?.intValue ?? 0
-            let sent = (obj["sent"] as? NSNumber)?.intValue ?? 0
-            let skipped = (obj["skipped"] as? NSNumber)?.intValue ?? 0
-            let skippedActive = (obj["skipped_active"] as? NSNumber)?.intValue ?? 0
-            let skippedOversize = (obj["skipped_oversize"] as? NSNumber)?.intValue ?? 0
-            let bytes = (obj["bytes"] as? NSNumber)?.int64Value ?? 0
-            self.summary = Summary(
-                ok: ok,
-                missingRoot: missingRoot,
-                scanned: scanned,
-                sent: sent,
-                skipped: skipped,
-                skippedActive: skippedActive,
-                skippedOversize: skippedOversize,
-                bytes: bytes
-            )
+            guard let o = Self.parseJSON(line, prefix: "HIMALAYA_SYNC_SUMMARY:") else { throw ComputeBackendError.backendFailure(code: "artifact_sync_malformed_summary") }
+            summary = Summary(ok: (o["ok"] as? Bool) ?? false, missingRoot: (o["missing_root"] as? Bool) ?? false, scanned: (o["scanned"] as? NSNumber)?.intValue ?? 0, sent: (o["sent"] as? NSNumber)?.intValue ?? 0, skipped: (o["skipped"] as? NSNumber)?.intValue ?? 0, skippedActive: (o["skipped_active"] as? NSNumber)?.intValue ?? 0, skippedOversize: (o["skipped_oversize"] as? NSNumber)?.intValue ?? 0, bytes: (o["bytes"] as? NSNumber)?.int64Value ?? 0)
         }
+    }
+
+    private static func parseJSON(_ line: String, prefix: String) -> [String: Any]? {
+        String(line.dropFirst(prefix.count)).data(using: .utf8).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
     }
 
     func cleanupActiveTempFile() {
-        guard let current = activeFile else { return }
-        activeFile = nil
-        if current.fd >= 0 {
-            _ = Darwin.close(current.fd)
-        }
-        _ = Darwin.unlink(current.tempURL.path)
+        guard let cur = activeFile else { return }; activeFile = nil
+        if cur.fd >= 0 { _ = Darwin.close(cur.fd) }; _ = Darwin.unlink(cur.tempURL.path)
     }
 
     private func beginFile(relPath: String, expectedSize: Int64, remoteMtime: Int64) throws {
-        guard Self.isSafeRelativePath(relPath) else {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_unsafe_path")
-        }
-
+        guard Self.isSafeRelativePath(relPath) else { throw ComputeBackendError.backendFailure(code: "artifact_sync_unsafe_path") }
         let fm = FileManager.default
-        if !fm.fileExists(atPath: localRootURL.path) {
-            try fm.createDirectory(at: localRootURL, withIntermediateDirectories: true)
-        }
+        if !fm.fileExists(atPath: localRootURL.path) { try fm.createDirectory(at: localRootURL, withIntermediateDirectories: true) }
         try rejectIfSymlink(localRootURL)
-
-        let segments = relPath.split(separator: "/").map(String.init)
-        var cursorURL = localRootURL
-        if segments.count > 1 {
-            for dirName in segments.dropLast() {
-                cursorURL = cursorURL.appendingPathComponent(dirName, isDirectory: true)
-                if fm.fileExists(atPath: cursorURL.path) {
-                    try rejectIfSymlink(cursorURL)
-                } else {
-                    try fm.createDirectory(at: cursorURL, withIntermediateDirectories: false)
-                }
-            }
+        let segs = relPath.split(separator: "/").map(String.init); var cursor = localRootURL
+        for d in segs.dropLast() {
+            cursor = cursor.appendingPathComponent(d, isDirectory: true)
+            if fm.fileExists(atPath: cursor.path) { try rejectIfSymlink(cursor) } else { try fm.createDirectory(at: cursor, withIntermediateDirectories: false) }
         }
-
-        let destURL = cursorURL.appendingPathComponent(segments[segments.count - 1], isDirectory: false)
-        if fm.fileExists(atPath: destURL.path) {
-            try rejectIfSymlink(destURL)
-        }
-
-        let tempURL = cursorURL.appendingPathComponent(".himalaya-sync-\(UUID().uuidString).tmp", isDirectory: false)
-        let fd = Darwin.open(tempURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
-        guard fd >= 0 else {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_open_temp_failed")
-        }
-
-        activeFile = ActiveFileWrite(
-            relPath: relPath,
-            destURL: destURL,
-            tempURL: tempURL,
-            expectedSize: expectedSize,
-            remoteMtime: remoteMtime,
-            fd: fd,
-            receivedBytes: 0,
-            hasher: SHA256()
-        )
+        let dest = cursor.appendingPathComponent(segs[segs.count - 1], isDirectory: false)
+        if fm.fileExists(atPath: dest.path) { try rejectIfSymlink(dest) }
+        let tmp = cursor.appendingPathComponent(".himalaya-sync-\(UUID().uuidString).tmp", isDirectory: false)
+        let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o644)
+        guard fd >= 0 else { throw ComputeBackendError.backendFailure(code: "artifact_sync_open_temp_failed") }
+        activeFile = ActiveFileWrite(relPath: relPath, destURL: dest, tempURL: tmp, expectedSize: expectedSize, remoteMtime: remoteMtime, fd: fd, receivedBytes: 0, hasher: SHA256())
     }
 
     private func appendChunk(_ data: Data) throws {
-        guard var current = activeFile else { return }
-        guard current.receivedBytes + Int64(data.count) <= maxFileBytes else {
-            cleanupActiveTempFile()
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_file_too_large")
-        }
+        guard var cur = activeFile else { return }
+        guard cur.receivedBytes + Int64(data.count) <= maxFileBytes else { cleanupActiveTempFile(); throw ComputeBackendError.backendFailure(code: "artifact_sync_file_too_large") }
         if !data.isEmpty {
-            let writeOK: Bool = data.withUnsafeBytes { rawBuf in
-                guard let base = rawBuf.baseAddress else { return true }
-                var offset = 0
-                while offset < rawBuf.count {
-                    let written = Darwin.write(current.fd, base.advanced(by: offset), rawBuf.count - offset)
-                    if written > 0 {
-                        offset += written
-                    } else if written < 0 && errno == EINTR {
-                        continue
-                    } else {
-                        return false
-                    }
-                }
+            let ok = data.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return true }; var off = 0
+                while off < raw.count { let w = Darwin.write(cur.fd, base.advanced(by: off), raw.count - off); if w > 0 { off += w } else if w < 0 && errno == EINTR { continue } else { return false } }
                 return true
             }
-            guard writeOK else {
-                cleanupActiveTempFile()
-                throw ComputeBackendError.backendFailure(code: "artifact_sync_write_failed")
-            }
-            current.hasher.update(data: data)
-            current.receivedBytes += Int64(data.count)
+            guard ok else { cleanupActiveTempFile(); throw ComputeBackendError.backendFailure(code: "artifact_sync_write_failed") }
+            cur.hasher.update(data: data); cur.receivedBytes += Int64(data.count)
         }
-        activeFile = current
+        activeFile = cur
     }
 
     private func finishFile(relPath: String, reportedBytes: Int64, expectedSHA256: String) throws {
-        guard var current = activeFile else {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_end")
-        }
+        guard var cur = activeFile else { throw ComputeBackendError.backendFailure(code: "artifact_sync_unexpected_end") }
         activeFile = nil
-        let fd = current.fd
-        current.fd = -1
-        if fd >= 0 {
-            _ = Darwin.close(fd)
-        }
-
-        guard current.relPath == relPath,
-              current.receivedBytes == reportedBytes,
-              current.receivedBytes == current.expectedSize
-        else {
-            _ = Darwin.unlink(current.tempURL.path)
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_size_mismatch")
-        }
-
-        let digest = current.hasher.finalize()
-        let actualHex = digest.map { String(format: "%02x", $0) }.joined()
-        guard actualHex == expectedSHA256.lowercased() else {
-            _ = Darwin.unlink(current.tempURL.path)
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_checksum_mismatch")
-        }
-
-        if current.remoteMtime > 0 {
-            let mdate = Date(timeIntervalSince1970: TimeInterval(current.remoteMtime))
-            try? FileManager.default.setAttributes([.modificationDate: mdate], ofItemAtPath: current.tempURL.path)
-        }
-
-        do {
-            try rejectIfSymlink(current.destURL)
-        } catch {
-            _ = Darwin.unlink(current.tempURL.path)
-            throw error
-        }
-
-        guard Darwin.rename(current.tempURL.path, current.destURL.path) == 0 else {
-            _ = Darwin.unlink(current.tempURL.path)
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_rename_failed")
-        }
-
-        committedFilesCount += 1
-        committedBytesCount += current.receivedBytes
+        if cur.fd >= 0 { _ = Darwin.close(cur.fd); cur.fd = -1 }
+        guard cur.relPath == relPath, cur.receivedBytes == reportedBytes, cur.receivedBytes == cur.expectedSize else { _ = Darwin.unlink(cur.tempURL.path); throw ComputeBackendError.backendFailure(code: "artifact_sync_size_mismatch") }
+        guard cur.hasher.finalize().map({ String(format: "%02x", $0) }).joined() == expectedSHA256.lowercased() else { _ = Darwin.unlink(cur.tempURL.path); throw ComputeBackendError.backendFailure(code: "artifact_sync_checksum_mismatch") }
+        if cur.remoteMtime > 0 { try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: TimeInterval(cur.remoteMtime))], ofItemAtPath: cur.tempURL.path) }
+        do { try rejectIfSymlink(cur.destURL) } catch { _ = Darwin.unlink(cur.tempURL.path); throw error }
+        guard Darwin.rename(cur.tempURL.path, cur.destURL.path) == 0 else { _ = Darwin.unlink(cur.tempURL.path); throw ComputeBackendError.backendFailure(code: "artifact_sync_rename_failed") }
+        committedFilesCount += 1; committedBytesCount += cur.receivedBytes
     }
 
     private func rejectIfSymlink(_ url: URL) throws {
-        var st = stat()
-        if Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK {
-            throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink")
-        }
+        var st = stat(); if Darwin.lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFLNK { throw ComputeBackendError.backendFailure(code: "artifact_sync_local_symlink") }
     }
 
     private static func isSafeRelativePath(_ rel: String) -> Bool {
         guard !rel.isEmpty, !rel.hasPrefix("/"), !rel.hasPrefix("\\") else { return false }
         let parts = rel.split(separator: "/", omittingEmptySubsequences: false)
-        guard !parts.isEmpty else { return false }
-        for part in parts {
-            guard !part.isEmpty, part != ".", part != ".." else { return false }
-            if part.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-                return false
-            }
-        }
-        return true
+        return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) }
     }
 }
