@@ -3744,9 +3744,9 @@ struct ComputeViewModelTests {
         // Part B: newly appeared unnamed orphan endpoint not in pre-allocation snapshot MUST be stopped & verified.
         let backendB = MockComputeBackendService(simulatedDelayMs: 120)
         let unnamedOrphan = ColabServerSession(
-            endpoint: "m-s-unnamed-late-ce3", sessionName: nil, accelerator: .t4,
-            hardwareLabel: "T4", isHighMem: false, origin: .unnamedExternal,
-            estimatedCUPerHour: 1.9, ageMinutes: 0, accountID: "preview-acct-1"
+            endpoint: "m-s-unnamed-late-ce3", sessionName: nil, accelerator: .a100,
+            hardwareLabel: "A100", isHighMem: false, origin: .unnamedExternal,
+            estimatedCUPerHour: 11.8, ageMinutes: 0, accountID: "preview-acct-1"
         )
         await backendB.setCustomOrphanSessionOnAllocateStart(unnamedOrphan)
         let (vmB, _) = makeFixture(backend: backendB)

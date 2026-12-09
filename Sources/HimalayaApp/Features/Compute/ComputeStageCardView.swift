@@ -1007,11 +1007,18 @@ private struct ComputeSniperCadenceMenu: View {
         let label = l10n.computeSniperEveryCadence(current)
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
+        let options: [(cadence: SniperCadence, title: String, isSelected: Bool)] = SniperCadence.allCases.map {
+            ($0, l10n.computeSniperEveryCadence($0), current == $0)
+        }
+        let onSelect: @MainActor @Sendable (SniperCadence) -> Void = { [viewModel] cadence in
+            HimalayaHaptics.snap()
+            viewModel.updateSniperCadence(cadence)
+        }
+
         Menu {
-            ForEach(SniperCadence.allCases, id: \.self) { cadence in
-                let title = l10n.computeSniperEveryCadence(cadence)
-                Button { HimalayaHaptics.snap(); viewModel.updateSniperCadence(cadence) } label: {
-                    if current == cadence { Label(title, systemImage: "checkmark") } else { Text(title) }
+            ForEach(options, id: \.cadence) { @Sendable option in
+                Button { onSelect(option.cadence) } label: {
+                    if option.isSelected { Label(option.title, systemImage: "checkmark") } else { Text(option.title) }
                 }
             }
         } label: {

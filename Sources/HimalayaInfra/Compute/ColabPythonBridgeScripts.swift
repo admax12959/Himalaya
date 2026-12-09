@@ -109,8 +109,9 @@ def _unassign_and_verify_endpoint(client, store, ep, skip_unassign=False, do_ver
             else: raise
     if callable(post_unassign_hook): post_unassign_hook()
     pruned = 0
-    for name, sess in list((store.list() or {}).items()):
-        if getattr(sess, "endpoint", None) == ep: store.remove(name); pruned += 1
+    if store is not None:
+        for name, sess in list((store.list() or {}).items()):
+            if getattr(sess, "endpoint", None) == ep: store.remove(name); pruned += 1
     verified_absent, attempts = False, 0
     if do_verify:
         budget, delay = max(0.0, float(verify_timeout)), max(0.05, float(verify_poll_interval))
@@ -500,7 +501,7 @@ def main():
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("--config", required=True); p.add_argument("--endpoint", required=True); p.add_argument("--account-id", default=None)
     p.add_argument("--timeout", type=float, default=10.0); p.add_argument("--skip-verify", action="store_true")
-    p.add_argument("--skip-unassign", action="store_true"); p.add_argument("--verify-timeout", type=float, default=0.0); p.add_argument("--verify-poll-interval", type=float, default=0.25)
+    p.add_argument("--skip-unassign", action="store_true"); p.add_argument("--skip-state-remove", action="store_true"); p.add_argument("--verify-timeout", type=float, default=0.0); p.add_argument("--verify-poll-interval", type=float, default=0.25)
     try: args = p.parse_args(sys.argv[1:])
     except SystemExit: _emit({"ok": False, "error_code": "invalid_arguments", "error_type": "ArgumentError", "http_status": None}, 2)
     if not _is_valid_endpoint(args.endpoint): _emit({"ok": False, "error_code": "invalid_endpoint", "error_type": "ValueError", "http_status": None}, 2)
@@ -508,7 +509,7 @@ def main():
         import colab_cli.common as common
         common.state.config_path = args.config
         client, _ = _build_slot_client_and_creds(args.account_id, args.timeout, args.config)
-        ag, pr, va, att = _unassign_and_verify_endpoint(client, common.state.store, args.endpoint, args.skip_unassign, not args.skip_verify, args.verify_timeout, args.verify_poll_interval)
+        ag, pr, va, att = _unassign_and_verify_endpoint(client, None if args.skip_state_remove else common.state.store, args.endpoint, args.skip_unassign, not args.skip_verify, args.verify_timeout, args.verify_poll_interval)
         _emit({"ok": True, "endpoint": args.endpoint, "already_gone": ag, "pruned_local": pr, "verified_absent": va, "attempts": att, "http_status": 404 if ag else None}, 0)
     except TimeoutError: _emit({"ok": False, "endpoint": args.endpoint, "verified_absent": False, "error_code": "keyring_timeout", "error_type": "TimeoutError", "http_status": None}, 1)
     except Exception as exc:
@@ -833,7 +834,7 @@ def main():
                 if not ep: raise ValueError("missing_endpoint")
                 if not _is_valid_endpoint(ep): raise ValueError("invalid_endpoint")
                 ag, pr, va, att = _unassign_and_verify_endpoint(
-                    client, store, ep, bool(req.get("skip_unassign", False)),
+                    client, None if bool(req.get("skip_state_remove", False)) else store, ep, bool(req.get("skip_unassign", False)),
                     (cmd == "unassign_and_verify") and not bool(req.get("skip_verify", False)),
                     req.get("verify_timeout_sec") or 0.0, req.get("verify_poll_interval_sec") or 0.25,
                     post_unassign_hook=lambda: _sync_creds(args.account_id, creds, tok_box, args.timeout),

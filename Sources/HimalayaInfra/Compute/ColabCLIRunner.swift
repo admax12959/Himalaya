@@ -130,7 +130,12 @@ private final class TunnelLifecycleCollector: @unchecked Sendable {
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let exitWaiter = OneShotTimedEventWaiter<StreamingProcessExitResult>()
 
-    func appendStderr(_ line: String) { state.withLock { $0.stderrLines.append(line) } }
+    func appendStderr(_ line: String) {
+        state.withLock {
+            if $0.stderrLines.count >= 128 { $0.stderrLines.removeFirst($0.stderrLines.count - 127) }
+            $0.stderrLines.append(line)
+        }
+    }
     func markIntentionalClose() { state.withLock { $0.intentionalClose = true } }
     func isIntentionalClose() -> Bool { state.withLock { $0.intentionalClose } }
     func markExited(_ result: StreamingProcessExitResult) { exitWaiter.succeed(result) }
@@ -208,15 +213,16 @@ private enum AssignWorkerCommand: Sendable {
             if let claim { obj["claim_session_name"] = claim }
             if let acc { obj["expected_accelerator"] = acc }
             if let nbh { obj["notebook_hash"] = nbh }
-        case .unassign(let ep): obj["cmd"] = "unassign"; obj["endpoint"] = ep
+        case .unassign(let ep): obj["cmd"] = "unassign"; obj["endpoint"] = ep; obj["skip_state_remove"] = true
         case .unassignAndVerify(let ep, let su, let sv, let vt, let vp):
-            obj["cmd"] = "unassign_and_verify"; obj["endpoint"] = ep; obj["skip_unassign"] = su; obj["skip_verify"] = sv; obj["verify_timeout_sec"] = vt; obj["verify_poll_interval_sec"] = vp
+            obj["cmd"] = "unassign_and_verify"; obj["endpoint"] = ep; obj["skip_unassign"] = su; obj["skip_verify"] = sv; obj["skip_state_remove"] = true; obj["verify_timeout_sec"] = vt; obj["verify_poll_interval_sec"] = vp
         }
         return String(decoding: try JSONSerialization.data(withJSONObject: obj, options: []), as: UTF8.self)
     }
 }
 
 private struct AssignWorkerTimeoutError: Error, Sendable {}
+private struct AssignWorkerImportUnavailableError: Error, Sendable {}
 
 private actor AssignWorkerProcess {
     enum StartupOutcome: Sendable { case ready, importUnavailable }
@@ -377,14 +383,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     // Precompiled regexes (zero per-call NSRegularExpression compilation).
     private static let macOSUserHomePattern = #"(?<![A-Za-z0-9_])"# + "/" + "Users" + "/" + #"[A-Za-z0-9._-]+"#
-    private static let tunnelTokenRegex = try! NSRegularExpression(pattern: #"(?i)("?TUNNEL_TOKEN"?\s*[:=]\s*["']?)[^\s"',;\}]+"#)
-    private static let macOSUserHomeRegex = try! NSRegularExpression(pattern: macOSUserHomePattern)
-    private static let cliTokenFlagRegex = try! NSRegularExpression(pattern: #"(?i)(--token(?:\s+|=)["']?)[^\s"']+"#)
-    private static let bearerRegex = try! NSRegularExpression(pattern: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#)
-    private static let jsonSecretRegex = try! NSRegularExpression(pattern: #"(?i)("[^"\r\n]*(?:token|secret|password|passwd|api_key|authorization|key)[^"\r\n]*"\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#)
-    private static let kvSecretRegex = try! NSRegularExpression(pattern: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#)
-    private static let hfTokenRegex = try! NSRegularExpression(pattern: #"\bhf_[A-Za-z0-9]{10,}\b"#)
-    private static let allocatedEndpointRegex = try! NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#)
+    private static let tunnelTokenRegex = try? NSRegularExpression(pattern: #"(?i)("?TUNNEL_TOKEN"?\s*[:=]\s*["']?)[^\s"',;\}]+"#)
+    private static let macOSUserHomeRegex = try? NSRegularExpression(pattern: macOSUserHomePattern)
+    private static let cliTokenFlagRegex = try? NSRegularExpression(pattern: #"(?i)(--token(?:\s+|=)["']?)[^\s"']+"#)
+    private static let bearerRegex = try? NSRegularExpression(pattern: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#)
+    private static let jsonSecretRegex = try? NSRegularExpression(pattern: #"(?i)("[^"\r\n]*(?:token|secret|password|passwd|api_key|authorization|key)[^"\r\n]*"\s*:\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,}\]]+)"#)
+    private static let kvSecretRegex = try? NSRegularExpression(pattern: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#)
+    private static let hfTokenRegex = try? NSRegularExpression(pattern: #"\bhf_[A-Za-z0-9]{10,}\b"#)
+    private static let allocatedEndpointRegex = try? NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#)
 
     private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String? }
     private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
@@ -420,6 +426,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var measuredVRAMGBBySession: [String: Double] = [:]
     private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
     private var activeAssignWorker: (key: AssignWorkerKey, worker: AssignWorkerProcess)?
+    private var inFlightAssignWorkerStart: (key: AssignWorkerKey, task: Task<AssignWorkerProcess, any Error>)?
+    private var assignWorkerGeneration: UInt64 = 0
     private var assignWorkerImportUnsupportedKeys: Set<AssignWorkerKey> = []
     private var knownServerEndpointsByAccount: [String: Set<String>] = [:]
     private var cachedProxyGuard: ProxyGuardDiskCache?
@@ -657,24 +665,77 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private func ensureAssignWorkerIfSupported(key: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async throws -> AssignWorkerProcess? {
         if let existing = activeAssignWorker, existing.key != key {
             activeAssignWorker = nil
+            assignWorkerGeneration &+= 1
             await existing.worker.shutdown()
         }
+        if let inflight = inFlightAssignWorkerStart, inflight.key != key {
+            inFlightAssignWorkerStart = nil
+            assignWorkerGeneration &+= 1
+            inflight.task.cancel()
+        }
         if assignWorkerImportUnsupportedKeys.contains(key) { return nil }
-        if let existing = activeAssignWorker, existing.key == key, await existing.worker.isAlive { return existing.worker }
-        activeAssignWorker = nil
+        if let existing = activeAssignWorker, existing.key == key, await existing.worker.isAlive {
+            if activeAssignWorker?.key == key, activeAssignWorker?.worker === existing.worker { return existing.worker }
+        }
+        if activeAssignWorker?.key == key { activeAssignWorker = nil }
 
-        let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
-        do {
-            switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
-            case .ready: activeAssignWorker = (key, worker); return worker
-            case .importUnavailable: assignWorkerImportUnsupportedKeys.insert(key); return nil
+        let startGen: UInt64
+        let startTask: Task<AssignWorkerProcess, any Error>
+        let isCreator: Bool
+        if let inflight = inFlightAssignWorkerStart, inflight.key == key {
+            startGen = assignWorkerGeneration
+            startTask = inflight.task
+            isCreator = false
+        } else {
+            assignWorkerGeneration &+= 1
+            startGen = assignWorkerGeneration
+            let task = Task<AssignWorkerProcess, any Error> {
+                let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
+                do {
+                    switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
+                    case .ready: return worker
+                    case .importUnavailable:
+                        await worker.terminateNow()
+                        throw AssignWorkerImportUnavailableError()
+                    }
+                } catch {
+                    await worker.terminateNow()
+                    throw error
+                }
             }
+            inFlightAssignWorkerStart = (key, task)
+            startTask = task
+            isCreator = true
+        }
+
+        do {
+            let worker = try await startTask.value
+            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
+            guard assignWorkerGeneration == startGen else {
+                if isCreator { await worker.shutdown() }
+                return nil
+            }
+            if let existing = activeAssignWorker, existing.worker !== worker {
+                if isCreator { activeAssignWorker = (key, worker); await existing.worker.shutdown() }
+                else { return existing.worker }
+            } else {
+                activeAssignWorker = (key, worker)
+            }
+            return worker
+        } catch is AssignWorkerImportUnavailableError {
+            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
+            assignWorkerImportUnsupportedKeys.insert(key)
+            return nil
+        } catch is AssignWorkerTimeoutError {
+            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
+            return nil
         } catch let err as ComputeBackendError {
+            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
             if err == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
             throw err
-        } catch is AssignWorkerTimeoutError {
-            await worker.terminateNow()
-            return nil
+        } catch {
+            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
+            throw error
         }
     }
 
@@ -931,8 +992,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
             {
                 let cmdTimeout = Duration.seconds(Int64(max(25.0, ceil(verifySec) + 15.0)))
                 if let resp = try? await worker.send(.unassignAndVerify(endpoint: endpoint, skipUnassign: false, skipVerify: false, verifyTimeoutSeconds: verifySec, verifyPollIntervalSeconds: pollSec), timeout: cmdTimeout) {
-                    await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
                     if resp.ok {
+                        await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
                         if resp.verifiedAbsent { logInfo("Verified remote endpoint stopped via persistent control-plane worker") }
                         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: resp.verifiedAbsent)
                     }
@@ -950,8 +1011,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 environment: env, skipUnassign: false, skipVerify: false,
                 verifyTimeout: stopVerificationTimeout, verifyPollInterval: stopVerificationPollInterval
             )
-            await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
             if !bridgeResult.ok { throw Self.mapUnassignBridgeError(bridgeResult) }
+            await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
             if bridgeResult.verifiedAbsent { logInfo("Verified remote endpoint stopped via isolated single-process unassign bridge") }
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: bridgeResult.verifiedAbsent)
         } else if let sessionName {
@@ -965,9 +1026,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
             let combined = "\(stopOutcome.stdout)\n\(stopOutcome.stderr)".lowercased()
             let stopOK = stopOutcome.exit.exitCode == 0 || combined.contains("404") || combined.contains("not found")
-            await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
-
-            if !stopOK {
+            if stopOK {
+                await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
+            } else {
                 let mappedCLI = ColabSlotCoordinator.mapCLIError(stdout: stopOutcome.stdout, stderr: stopOutcome.stderr, exitCode: stopOutcome.exit.exitCode)
                 if mappedCLI == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mappedCLI }
                 if let fb = try? await runUnassignEndpointBridge(
@@ -975,6 +1036,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     environment: env, skipUnassign: false, skipVerify: false,
                     verifyTimeout: stopVerificationTimeout, verifyPollInterval: stopVerificationPollInterval
                 ), fb.ok {
+                    await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
                     return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: fb.verifiedAbsent)
                 }
                 if stopOutcome.exit.timedOut { throw ComputeBackendError.proxyOffline }
@@ -1334,19 +1396,29 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return cp
         }()
 
-        // Attempt multiplexed sync over the live SSH ControlMaster socket first (~40-100ms),
-        // falling back gracefully to direct compressed SSH if the control socket fails.
+        // Attempt multiplexed sync over the live SSH ControlMaster socket first (~40-100ms, capped at 8s),
+        // falling back gracefully to direct compressed SSH on exit_255, timeout, or .proxyOffline.
+        var directTimeoutSeconds = request.timeoutSeconds
         if let ctrlPath = liveControlPath {
+            let muxStart = ContinuousClock.now
+            let muxTimeout = max(1, min(request.timeoutSeconds, 8))
             do {
                 return try await executeArtifactSyncSSH(
                     request: request, remoteDir: remoteDir, localRootURL: localRootURL,
                     rawProxyCommand: rawProxyCommand, remoteCommand: remoteCommand,
                     identityFilePath: identityFilePath, env: env, manifestData: manifestData,
-                    controlMaster: "no", controlPath: ctrlPath
+                    controlMaster: "no", controlPath: ctrlPath, timeoutSecondsOverride: muxTimeout
                 )
             } catch let err as ComputeBackendError {
-                if case .backendFailure(let code) = err, code == "artifact_sync_exit_255" {
-                    /* ControlMaster socket unavailable/closed; retry direct below */
+                let isMuxFailure: Bool = {
+                    if err == .proxyOffline { return true }
+                    if case .backendFailure(let code) = err, code == "artifact_sync_exit_255" { return true }
+                    return false
+                }()
+                if isMuxFailure {
+                    _ = Darwin.unlink(ctrlPath)
+                    let elapsed = Int(Self.durationSeconds(ContinuousClock.now - muxStart).rounded(.down))
+                    directTimeoutSeconds = max(1, request.timeoutSeconds - elapsed)
                 } else { throw err }
             }
         }
@@ -1354,14 +1426,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
             request: request, remoteDir: remoteDir, localRootURL: localRootURL,
             rawProxyCommand: rawProxyCommand, remoteCommand: remoteCommand,
             identityFilePath: identityFilePath, env: env, manifestData: manifestData,
-            controlMaster: nil, controlPath: nil
+            controlMaster: nil, controlPath: nil, timeoutSecondsOverride: directTimeoutSeconds
         )
     }
 
     private func executeArtifactSyncSSH(
         request: ComputeArtifactSyncRequest, remoteDir: String, localRootURL: URL,
         rawProxyCommand: String, remoteCommand: String, identityFilePath: String?,
-        env: [String: String], manifestData: Data, controlMaster: String?, controlPath: String?
+        env: [String: String], manifestData: Data, controlMaster: String?, controlPath: String?,
+        timeoutSecondsOverride: Int? = nil
     ) async throws -> ComputeArtifactSyncResult {
         let sshArgs: [String]
         do {
@@ -1376,7 +1449,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         do {
             session = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
                 executable: sshExecutableURL, arguments: sshArgs, environment: env, enableStdin: true,
-                timeout: .seconds(request.timeoutSeconds), abortOnNonInteractiveOAuthPrompt: true
+                timeout: .seconds(timeoutSecondsOverride ?? request.timeoutSeconds), abortOnNonInteractiveOAuthPrompt: true
             ), inspector: processInspector)
         } catch { throw ComputeBackendError.toolchainMissing }
 
@@ -1436,9 +1509,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     // MARK: - Hardened Local SSH Tunnel (FD-3 Guard + ControlMaster + `proxy_guard.py`)
 
-    private static func makeControlSocketPath(homeDirectory: URL, endpoint: String) -> String {
+    internal static func makeControlSocketPath(homeDirectory: URL, endpoint: String, baseDirectory: String = "/tmp") -> String? {
+        let uid = Darwin.getuid()
+        let dirPath = "\(baseDirectory)/hm-\(uid)"
+        if Darwin.mkdir(dirPath, 0o700) != 0, errno != EEXIST { return nil }
+        var st = stat()
+        guard Darwin.lstat(dirPath, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFDIR,
+              st.st_uid == uid else { return nil }
+        if (st.st_mode & 0o777) != 0o700, Darwin.chmod(dirPath, 0o700) != 0 { return nil }
         let hash = SHA256.hash(data: Data("\(homeDirectory.path)|\(endpoint)".utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
-        return "/tmp/hc-\(hash).sock"
+        let path = "\(dirPath)/hc-\(hash).sock"
+        return path.utf8.count < 95 ? path : nil
     }
 
     private static func buildProxyGuardCommand(cliPythonURL: URL, proxyGuardURL: URL, accountID: String, stateFileURL: URL, targetSessionArg: String, identityFilePath: String?) -> String {
@@ -1516,6 +1598,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel stderr: \(summary)")
                     }
                 case .exited(let result):
+                    if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
                     lifecycleCollector.markExited(result)
                     if !result.cancelled && !lifecycleCollector.isIntentionalClose() && result.exitCode != 0 {
                         let s = Self.sanitizeDiagnosticDetail(lifecycleCollector.joinedStderr(), homeDirectory: home, maxCharacters: 1_024) ?? ""
@@ -1822,6 +1905,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             entry.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
             await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: .milliseconds(500))
         }
+        assignWorkerGeneration &+= 1
+        if let inflight = inFlightAssignWorkerStart {
+            inFlightAssignWorkerStart = nil
+            inflight.task.cancel()
+            if let w = try? await inflight.task.value { await w.shutdown() }
+        }
         if let active = activeAssignWorker { activeAssignWorker = nil; await active.worker.shutdown() }
         await slotCoordinator.shutdownLocalSubprocessesOnly()
     }
@@ -1886,7 +1975,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     ) async throws -> UnassignBridgeOutcome {
         let vt = max(0.0, Self.durationSeconds(verifyTimeout))
         let pi = max(0.05, Self.durationSeconds(verifyPollInterval))
-        var args = ["-c", ColabPythonBridgeScripts.unassignEndpointBridge, "--config", stateFileURL.path, "--endpoint", endpoint, "--account-id", accountID, "--timeout", "10", "--verify-timeout", String(format: "%.3f", vt), "--verify-poll-interval", String(format: "%.3f", pi)]
+        var args = ["-c", ColabPythonBridgeScripts.unassignEndpointBridge, "--config", stateFileURL.path, "--endpoint", endpoint, "--account-id", accountID, "--timeout", "10", "--skip-state-remove", "--verify-timeout", String(format: "%.3f", vt), "--verify-poll-interval", String(format: "%.3f", pi)]
         if skipUnassign { args.append("--skip-unassign") }
         if skipVerify { args.append("--skip-verify") }
 
@@ -1980,8 +2069,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return fb.isEmpty ? "\(command) failed with exit code \(exitCode)" : "\(command) failed (exit \(exitCode)): \(fb)"
     }
 
-    private static func replaceRegex(_ regex: NSRegularExpression, in text: String, template: String) -> String {
-        regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: template)
+    private static func replaceRegex(_ regex: NSRegularExpression?, in text: String, template: String) -> String {
+        guard let regex else { return text }
+        return regex.stringByReplacingMatches(in: text, range: NSRange(text.startIndex..<text.endIndex, in: text), withTemplate: template)
     }
 
     public static func sanitizeDiagnosticDetail(
@@ -2301,7 +2391,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"), let data = trimmed.data(using: .utf8), let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let ep = obj["endpoint"] as? String, !ep.isEmpty { return ep }
         for line in "\(stdout)\n\(stderr)".components(separatedBy: .newlines) {
-            if let m = allocatedEndpointRegex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), let r = Range(m.range(at: 1), in: line) {
+            if let m = allocatedEndpointRegex?.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)), let r = Range(m.range(at: 1), in: line) {
                 let c = String(line[r]).trimmingCharacters(in: CharacterSet(charactersIn: ",;\"'"))
                 if isValidEndpoint(c) { return c }
             }
@@ -2824,7 +2914,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             base_headers = {"User-Agent": "Himalaya/Compute"}
             if hf_token: base_headers["Authorization"] = f"Bearer {hf_token}"
 
-            # Parallel 4-range download for large fresh files (>=64 MB) when server advertises Accept-Ranges: bytes.
+            # Parallel 4-range download for large fresh files (>=64 MB) using distinct per-chunk files (zero sparse truncate).
             min_multi = int(globals().get("MULTI_RANGE_MIN_BYTES", 64 * 1024 * 1024))
             if existing == 0 and expected_size and expected_size >= min_multi:
                 supports_ranges = False
@@ -2838,28 +2928,49 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     n_workers = 4
                     chunk_span = expected_size // n_workers
                     ranges = [(i * chunk_span, (expected_size - 1) if i == n_workers - 1 else ((i + 1) * chunk_span - 1)) for i in range(n_workers)]
+                    chunk_paths = [f"{dest}.mchunk.{i}" for i in range(n_workers)]
+                    assembled = dest + ".assembled"
+                    for p in chunk_paths + [assembled]:
+                        try: os.remove(p)
+                        except OSError: pass
                     try:
-                        with open(tmp_dest, "wb") as pre_fh: pre_fh.truncate(expected_size)
-                        def _dl_range(bounds):
-                            s, e = bounds
+                        def _dl_range(idx, s, e):
+                            cpath, exp_len = chunk_paths[idx], e - s + 1
                             rh = dict(base_headers); rh["Range"] = f"bytes={s}-{e}"
                             with urllib.request.urlopen(urllib.request.Request(url, headers=rh), timeout=120) as r:
                                 if getattr(r, "status", None) != 206: raise RuntimeError("range_not_206")
-                                written, pos = 0, s
-                                with open(tmp_dest, "r+b") as wfh:
-                                    wfh.seek(pos)
+                                cr = r.headers.get("Content-Range") if getattr(r, "headers", None) else None
+                                if _parse_content_range_start(cr) != s: raise RuntimeError(f"range_start_mismatch:{cr}")
+                                written = 0
+                                with open(cpath, "wb") as wfh:
                                     while True:
                                         buf = r.read(1_048_576)
                                         if not buf: break
                                         wfh.write(buf); written += len(buf)
-                                if written != (e - s + 1): raise RuntimeError(f"incomplete_range:{written}/{e - s + 1}")
+                                    wfh.flush()
+                                if written != exp_len: raise RuntimeError(f"incomplete_range:{written}/{exp_len}")
                         with concurrent.futures.ThreadPoolExecutor(max_workers=n_workers) as pool:
-                            for fut in [pool.submit(_dl_range, b) for b in ranges]: fut.result()
-                        if os.path.getsize(tmp_dest) == expected_size:
-                            os.replace(tmp_dest, dest); return
+                            for fut in [pool.submit(_dl_range, i, s, e) for i, (s, e) in enumerate(ranges)]: fut.result()
+                        total_written = 0
+                        with open(assembled, "wb") as out_fh:
+                            for i, (s, e) in enumerate(ranges):
+                                cpath, exp_len = chunk_paths[i], e - s + 1
+                                if not os.path.isfile(cpath) or os.path.getsize(cpath) != exp_len:
+                                    raise RuntimeError(f"chunk_size_mismatch:{i}")
+                                with open(cpath, "rb") as in_fh: shutil.copyfileobj(in_fh, out_fh, 1_048_576)
+                                total_written += exp_len
+                            out_fh.flush()
+                            os.fsync(out_fh.fileno())
+                        if total_written != expected_size or os.path.getsize(assembled) != expected_size:
+                            raise RuntimeError(f"assembled_size_mismatch:{total_written}/{expected_size}")
+                        for p in chunk_paths:
+                            try: os.remove(p)
+                            except OSError: pass
+                        os.replace(assembled, dest); return
                     except Exception:
-                        try: os.remove(tmp_dest)
-                        except OSError: pass
+                        for p in chunk_paths + [assembled]:
+                            try: os.remove(p)
+                            except OSError: pass
                         existing = 0
 
             def _fetch(offset):
@@ -2964,9 +3075,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         case .llm:
             recipeSection = """
 
-            def _find_llama_bindir(search_root):
+            def _find_llama_bindir(search_root, require_ready=True):
                 for r, _, fs in os.walk(search_root):
-                    if "llama-server" in fs and ".himalaya-llama.ready" in fs:
+                    if "llama-server" in fs and (not require_ready or ".himalaya-llama.ready" in fs):
                         srv = os.path.join(r, "llama-server")
                         if os.path.isfile(srv): os.chmod(srv, 0o755); return r
                 return None
@@ -3033,7 +3144,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                                 _extract_archive(dst, tag_dir)
                                 try: os.remove(dst)
                                 except OSError: pass
-                            bindir = _find_llama_bindir(tag_dir)
+                            bindir = _find_llama_bindir(tag_dir, require_ready=False)
                             if bindir:
                                 for r, _, fs in os.walk(tag_dir):
                                     if r == bindir: continue
@@ -3109,6 +3220,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             ps = os.path.getsize(pp)
                             pu = min(ps, exp) if (exp > 0 and 0 < ps <= exp) else (ps if (exp <= 0 and ps > 0) else 0)
                         except OSError: pu = 0
+                    mchunk_prefix = os.path.basename(fp) + ".mchunk."
+                    try:
+                        fdir = os.path.dirname(fp) or "."
+                        for entry in os.listdir(fdir):
+                            if entry.startswith(mchunk_prefix):
+                                cp = os.path.join(fdir, entry)
+                                if os.path.isfile(cp):
+                                    try: pu += os.path.getsize(cp)
+                                    except OSError: pass
+                    except OSError: pass
+                    if exp > 0 and pu > exp: pu = exp
                     tracked += pu
                     if exp > 0: missing += max(0, exp - pu)
                 return tracked, missing, has_missing
@@ -3212,11 +3334,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 rf = globals().get("_reclaim_disk_space_if_needed")
                 if rf is not None: rf(ckpt_dir, [filename], (".safetensors", ".ckpt", ".part"), max(0, (expected_size or 0) - existing_part), stage_fraction=0.44)
                 def _cur_bytes():
-                    for p in (dest, part_path):
-                        if os.path.isfile(p):
-                            try: return os.path.getsize(p)
-                            except OSError: pass
-                    return 0
+                    if os.path.isfile(dest):
+                        try: return os.path.getsize(dest)
+                        except OSError: pass
+                    total = 0
+                    if os.path.isfile(part_path):
+                        try: total += os.path.getsize(part_path)
+                        except OSError: pass
+                    mchunk_prefix = os.path.basename(dest) + ".mchunk."
+                    try:
+                        for entry in os.listdir(ckpt_dir):
+                            if entry.startswith(mchunk_prefix):
+                                cp = os.path.join(ckpt_dir, entry)
+                                if os.path.isfile(cp):
+                                    try: total += os.path.getsize(cp)
+                                    except OSError: pass
+                    except OSError: pass
+                    return min(total, expected_size) if (expected_size and expected_size > 0) else total
                 url = f"https://huggingface.co/{repo}/resolve/main/{urllib.parse.quote(chosen_path, safe='/')}"
                 # Support direct AST sandbox invocation of `_ensure_comfyui_model` even without `_run_dl_with_progress`.
                 total_gb = expected_size / 1_073_741_824.0 if expected_size > 0 else None

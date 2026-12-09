@@ -287,6 +287,9 @@ public final class ComputeViewModel {
     @ObservationIgnored private var cachedSniperBestHoursSummary: [SniperHourWinRateSummary]?
     @ObservationIgnored private var cachedArtifactBaseDisplayPath: String?
     @ObservationIgnored private var preAllocationKnownEndpoints: Set<String> = []
+    @ObservationIgnored private var hasCompletedInitialSessionScan: Bool = false
+    @ObservationIgnored private var preAllocationHadBaselineSessionScan: Bool = false
+    @ObservationIgnored private var pendingAllocationAccelerator: ColabAccelerator?
     @ObservationIgnored private var meterTimerGeneration: UInt64 = 0
     @ObservationIgnored private var kernelHeartbeatGeneration: UInt64 = 0
     @ObservationIgnored private var kernelHeartbeatRunID: UInt64 = 0
@@ -686,7 +689,7 @@ public final class ComputeViewModel {
             applyCheckEffects(preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken)))
             if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
             if let active = activeAccount { await refreshUsageAndSessions(for: active.id) }
-            else { applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut)) }
+            else { hasCompletedInitialSessionScan = false; applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut)) }
         } catch { logCompute(.warning, "Failed to refresh compute environment: \(error)") }
     }
 
@@ -721,6 +724,7 @@ public final class ComputeViewModel {
         do {
             let sessions = try await backend.listServerSessions(accountID: accountID)
             guard !Task.isCancelled, usageRefreshGeneration == gen, activeAccount?.id == accountID else { return }
+            hasCompletedInitialSessionScan = true
             for session in sessions where session.origin == .managedByHimalaya {
                 managedSessionCacheByEndpoint[session.endpoint] = session
             }
@@ -1530,6 +1534,7 @@ public final class ComputeViewModel {
         }) { [weak self] refreshed in
             guard let self else { return }
             if let refreshed { self.accounts = refreshed }
+            self.hasCompletedInitialSessionScan = false
             self.invalidateCheckItem(.account); await self.refreshUsageAndSessions(for: account.id)
         }
     }
@@ -1545,7 +1550,7 @@ public final class ComputeViewModel {
             try await backendRef.removeAccount(accountID: account.id); return (try? await backendRef.listAccounts()) ?? []
         }) { [weak self] refreshed in
             guard let self else { return }
-            self.accounts = refreshed; self.invalidateCheckItem(.account)
+            self.accounts = refreshed; self.hasCompletedInitialSessionScan = false; self.invalidateCheckItem(.account)
             if let active = self.activeAccount { await self.refreshUsageAndSessions(for: active.id) }
             else { self.usageSnapshot = nil; self.applyOrphanEffects(self.orphanBannerMachine.transition(.accountSignedOut)) }
         }
@@ -2025,7 +2030,7 @@ public final class ComputeViewModel {
                 handleSessionLostCodingAgents()
             }
         }
-        reconcileSniperWithPipelineState(); reconcileModelSwapWithPipelineState()
+        reconcileSniperWithPipelineState(); reconcileModelSwapWithPipelineState(); reconcileActivePopoverWithState()
     }
 
     // MARK: - In-Place Model Hot-Swap (Preserve GPU & Dual Channels)
@@ -2060,11 +2065,29 @@ public final class ComputeViewModel {
     private func reconcileModelSwapWithPipelineState() { if !pipelineMachine.isRunning { abortModelSwapForPipelineExit() } }
 
     private func abortModelSwapForPipelineExit() {
-        if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
+        reconcileActivePopoverWithState()
         if modelSwapMachine.state != .idle { applyModelSwapEffects(modelSwapMachine.transition(.abortForPipelineExit)) }
         tasks.cancel(.activeModelSwap); tasks.cancel(.modelSwapHitstop)
         if modelSwapMachine.state != .idle { _ = modelSwapMachine.transition(.abortForPipelineExit) }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil
+    }
+
+    private func reconcileActivePopoverWithState() {
+        guard let token = stageUXMachine.popoverPhase.activeToken else { return }
+        let pipelineIsReadyOrRecovering: Bool = switch pipelineMachine.state {
+        case .ready, .recoveringTunnel: true
+        default: false
+        }
+        switch token {
+        case .connectionHealth, .codingAgents:
+            if !pipelineIsReadyOrRecovering { sendUXEvent(.closePopover) }
+        case .hotSwapModel:
+            if !pipelineMachine.isRunning { sendUXEvent(.closePopover) }
+        case .sniperSchedule:
+            let sniperState = _sniperMachine.state
+            if pipelineMachine.state != .idle || sniperState.isWaiting || sniperState.isProbing { sendUXEvent(.closePopover) }
+        default: break
+        }
     }
 
     private func applyModelSwapEffects(_ effects: [ColabModelSwapMachine.Effect]) {
@@ -2213,7 +2236,7 @@ public final class ComputeViewModel {
         let effects = _sniperMachine.transition(event)
         let newRemaining = _sniperMachine.state.remainingSeconds
         if telemetry.sniperRemainingSeconds != newRemaining { telemetry.sniperRemainingSeconds = newRemaining }
-        if oldPhase != SniperCoarsePhase(_sniperMachine.state) { sniperPhaseRevision &+= 1 }
+        if oldPhase != SniperCoarsePhase(_sniperMachine.state) { sniperPhaseRevision &+= 1; reconcileActivePopoverWithState() }
         if beforeArmed != currentPersistedArmedSniperState() { schedulePersistState() }
         return effects
     }
@@ -2353,10 +2376,12 @@ public final class ComputeViewModel {
         let execConfig = effectiveExecutionConfig
         let sessionName = "himalaya-\(execConfig.recipe.rawValue)-\(runID)"
         pendingAllocationSessionName = sessionName
-        // CE #3: Snapshot known live session endpoints BEFORE allocateSession so cancel can detect unnamed / collision-suffixed orphans.
+        // CE #3: Snapshot known live session endpoints, baseline scan flag, and requested accelerator BEFORE allocateSession.
         preAllocationKnownEndpoints = Set(externalSessionsByEndpoint.keys)
             .union(managedSessionCacheByEndpoint.keys)
             .union(orphanBannerMachine.endpoints)
+        preAllocationHadBaselineSessionScan = hasCompletedInitialSessionScan
+        pendingAllocationAccelerator = execConfig.accelerator
         let request = ComputeAllocationRequest(
             accountID: accountID, sessionName: sessionName, accelerator: execConfig.accelerator,
             requestHighMem: execConfig.requestHighMem, require80GB: execConfig.effectiveRequire80GB
@@ -2365,7 +2390,7 @@ public final class ComputeViewModel {
             guard let self else { return }
             do {
                 let result = try await self.backend.allocateSession(request: request)
-                if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil }
+                if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil; self.pendingAllocationAccelerator = nil }
                 if self.pipelineMachine.activeRunID != runID {
                     self.applyPipelineEffects(self.pipelineMachine.transition(.allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false, deferDriveMountAfterBootstrap: false)))
                     return
@@ -2387,7 +2412,7 @@ public final class ComputeViewModel {
                     deferDriveMountAfterBootstrap: execConfig.recipe != .comfyui
                 )))
             } catch {
-                if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil }
+                if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil; self.pendingAllocationAccelerator = nil }
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 let backendError = error as? ComputeBackendError
                 self.lastAllocationError = backendError
@@ -2518,7 +2543,8 @@ public final class ComputeViewModel {
             failCancel(localizedBackendError(ComputeBackendError.activeAccountNotAdopted), event: .cancelUnverified(runID: runID)); return
         }
         let pendingName = pendingAllocationSessionName, knownBefore = preAllocationKnownEndpoints
-        pendingAllocationSessionName = nil
+        let hadBaselineScan = preAllocationHadBaselineSessionScan, expectedAccelerator = pendingAllocationAccelerator
+        pendingAllocationSessionName = nil; pendingAllocationAccelerator = nil; preAllocationHadBaselineSessionScan = false
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self else { return }
             let liveSessions: [ColabServerSession]
@@ -2527,9 +2553,23 @@ public final class ComputeViewModel {
                 failCancel(self.localizedBackendError(error), event: .cancelUnverified(runID: runID)); return
             }
             guard self.pipelineMachine.activeRunID == runID else { return }
-            let orphans = liveSessions.filter { s in
-                if let pendingName, s.sessionName == pendingName || (s.sessionName?.hasPrefix("\(pendingName)-") == true) { return true }
-                return !knownBefore.contains(s.endpoint)
+            let isPrefixMatch: (ColabServerSession) -> Bool = { s in
+                guard let pendingName else { return false }
+                return s.sessionName == pendingName || (s.sessionName?.hasPrefix("\(pendingName)-") == true)
+            }
+            let prefixOrphans = liveSessions.filter(isPrefixMatch)
+            let nonPrefixSessions = liveSessions.filter { !isPrefixMatch($0) }
+            let orphans: [ColabServerSession]
+            let unexplainedWithoutBaseline: [ColabServerSession]
+            if hadBaselineScan {
+                let extraOrphans = nonPrefixSessions.filter { s in
+                    !knownBefore.contains(s.endpoint) && (s.accelerator == nil || expectedAccelerator == nil || s.accelerator == expectedAccelerator)
+                }
+                orphans = prefixOrphans + extraOrphans
+                unexplainedWithoutBaseline = []
+            } else {
+                orphans = prefixOrphans
+                unexplainedWithoutBaseline = nonPrefixSessions.filter { !knownBefore.contains($0.endpoint) }
             }
             for orphan in orphans {
                 do {
@@ -2542,6 +2582,13 @@ public final class ComputeViewModel {
                     guard self.pipelineMachine.activeRunID == runID else { return }
                     failCancel(self.localizedBackendError(error), event: .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))); return
                 }
+            }
+            if !unexplainedWithoutBaseline.isEmpty {
+                self.hasCompletedInitialSessionScan = true
+                for s in nonPrefixSessions { self.externalSessionsByEndpoint[s.endpoint] = s }
+                self.applyOrphanEffects(self.orphanBannerMachine.transition(.sessionsRefreshed(endpoints: nonPrefixSessions.map(\.endpoint))))
+                failCancel(self.l10nProvider().computeStopUnverifiedSummary, event: .cancelUnverified(runID: runID))
+                return
             }
             await self.refreshUsageAndSessions(for: accountID)
             guard self.pipelineMachine.activeRunID == runID else { return }

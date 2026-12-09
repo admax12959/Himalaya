@@ -750,7 +750,13 @@ internal struct MenuBarPopoverContainerView: View {
         case .failed:
             if compute.sniperMachine.state.isActive {
                 let retryState = compute.sniperMachine.state
-                let retryDetail = "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying) (\(retryState.currentAttempt)/\(retryState.maxAttempts))"
+                let retryDetail: String = if case .armed = retryState {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
+                } else if retryState.currentAttempt > 0 {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying) (\(retryState.currentAttempt)/\(retryState.maxAttempts))"
+                } else {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
+                }
                 return StatusBarModulePulseItem(
                     moduleID: .compute,
                     title: title,
@@ -789,6 +795,27 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         case .idle, .receipt:
+            if compute.sniperMachine.state.isActive {
+                let retryState = compute.sniperMachine.state
+                let sniperDetail: String = if case .armed = retryState {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
+                } else if retryState.currentAttempt > 0 {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying) (\(retryState.currentAttempt)/\(retryState.maxAttempts))"
+                } else {
+                    "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
+                }
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: sniperDetail,
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
             let extCount = compute.externalSessionsOrdered.count
             if extCount > 0 {
                 return StatusBarModulePulseItem(

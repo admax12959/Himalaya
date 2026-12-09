@@ -645,6 +645,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
                         i += 1
                     }
                     guard closed else { throw CodingAgentConfigError.invalidJSONRoot }
+                    out.append(0x20)
                     continue
                 }
             }

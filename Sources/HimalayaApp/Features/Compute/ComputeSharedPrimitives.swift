@@ -203,6 +203,15 @@ struct ComputeTokenPopoverTrigger<Label: View>: View {
                     else if !isClickOpened { viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor) }
                 }
         }
+        .onAppear {
+            if isActive && !isPopoverShown {
+                isClickOpened = true
+                isPopoverShown = true
+            }
+        }
+        .onDisappear {
+            if isPopoverShown { isPopoverShown = false }
+        }
         .onChange(of: isActive) { _, active in
             if active { isClickOpened = true }
             if isPopoverShown != active { isPopoverShown = active }
