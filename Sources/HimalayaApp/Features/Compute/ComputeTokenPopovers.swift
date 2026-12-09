@@ -146,22 +146,10 @@ private struct ComputeModelPopoverView: View {
         let queryAlreadySaved = isValidCustomQuery && viewModel.customModelEntry(repoID: query, recipe: recipe) != nil
         let blankName = l10n.computeBlankNotebookName, tokenBadgeLabel = l10n.computePopRequiresTokenBadge
 
-        let matches: (String, String?) -> Bool = { t, sub in
-            query.isEmpty || t.localizedCaseInsensitiveContains(query) || (sub?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-        let builtInItems: [ComputeModelPopoverRowItem] = ComputeModelCatalog.models(for: recipe).compactMap { model in
-            let title = model.id == "nb-blank" ? blankName : model.displayName
-            guard matches(title, model.hfRepoID) else { return nil }
-            return ComputeModelPopoverRowItem(id: "builtin:\(model.id)", kind: .builtIn(model), title: title, subtitle: nil, tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil, isSelected: !hasCustomRepo && activeModelID == model.id, isFavorite: viewModel.isFavoriteBuiltInModel(model.id))
-        }
-        let customItems: [ComputeModelPopoverRowItem] = savedCustoms.compactMap { entry in
-            guard matches(entry.displayName, entry.repoID) else { return nil }
-            return ComputeModelPopoverRowItem(id: "custom:\(entry.id)", kind: .custom(entry), title: entry.displayName, subtitle: entry.displayName == entry.repoID ? nil : entry.repoID, tokenBadge: nil, isSelected: hasCustomRepo && activeCustomRepo == entry.repoID, isFavorite: viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe))
-        }
-
-        let favoriteItems = customItems.filter(\.isFavorite) + builtInItems.filter(\.isFavorite)
-        let nonFavCustom = customItems.filter { !$0.isFavorite }
-        let nonFavBuiltIn = builtInItems.filter { !$0.isFavorite }
+        let partitioned = buildModelSections(recipe: recipe, savedCustoms: savedCustoms, query: query, activeModelID: activeModelID, activeCustomRepo: activeCustomRepo, hasCustomRepo: hasCustomRepo, blankName: blankName, tokenBadgeLabel: tokenBadgeLabel)
+        let favoriteItems = partitioned.favorites
+        let nonFavCustom = partitioned.nonFavCustom
+        let nonFavBuiltIn = partitioned.nonFavBuiltIn
         let hasAnyLocal = !favoriteItems.isEmpty || !nonFavCustom.isEmpty || !nonFavBuiltIn.isEmpty
 
         let onSelect: @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void = { [viewModel] item in
@@ -359,6 +347,30 @@ private struct ComputeModelPopoverView: View {
         }
     }
 
+    private func buildModelSections(
+        recipe: ComputeRecipe, savedCustoms: [ComputeCustomModelEntry], query: String,
+        activeModelID: String, activeCustomRepo: String?, hasCustomRepo: Bool,
+        blankName: String, tokenBadgeLabel: String
+    ) -> (favorites: [ComputeModelPopoverRowItem], nonFavCustom: [ComputeModelPopoverRowItem], nonFavBuiltIn: [ComputeModelPopoverRowItem]) {
+        var favoriteItems: [ComputeModelPopoverRowItem] = []
+        var nonFavCustom: [ComputeModelPopoverRowItem] = []
+        var nonFavBuiltIn: [ComputeModelPopoverRowItem] = []
+        for entry in savedCustoms {
+            guard query.isEmpty || entry.displayName.localizedCaseInsensitiveContains(query) || entry.repoID.localizedCaseInsensitiveContains(query) else { continue }
+            let isFav = viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe)
+            let item = ComputeModelPopoverRowItem(id: "custom:\(entry.id)", kind: .custom(entry), title: entry.displayName, subtitle: entry.displayName == entry.repoID ? nil : entry.repoID, tokenBadge: nil, isSelected: hasCustomRepo && activeCustomRepo == entry.repoID, isFavorite: isFav)
+            if isFav { favoriteItems.append(item) } else { nonFavCustom.append(item) }
+        }
+        for model in ComputeModelCatalog.models(for: recipe) {
+            let title = model.id == "nb-blank" ? blankName : model.displayName
+            guard query.isEmpty || title.localizedCaseInsensitiveContains(query) || (model.hfRepoID?.localizedCaseInsensitiveContains(query) ?? false) else { continue }
+            let isFav = viewModel.isFavoriteBuiltInModel(model.id)
+            let item = ComputeModelPopoverRowItem(id: "builtin:\(model.id)", kind: .builtIn(model), title: title, subtitle: nil, tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil, isSelected: !hasCustomRepo && activeModelID == model.id, isFavorite: isFav)
+            if isFav { favoriteItems.append(item) } else { nonFavBuiltIn.append(item) }
+        }
+        return (favoriteItems, nonFavCustom, nonFavBuiltIn)
+    }
+
     private func modelSection(
         title: String?, items: [ComputeModelPopoverRowItem], isDark: Bool, accent: Color,
         onSelect: @escaping @MainActor @Sendable (ComputeModelPopoverRowItem) -> Void,
@@ -509,7 +521,7 @@ private struct ComputeIdlePopoverView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark, accent = theme.accent, selected = viewModel.draftConfig.idleShutdownMinutes
-        let options = [15, 30, 60].map { ComputeIdleChoiceItem(minutes: $0, label: l10n.computeTokenIdleMinutes($0)) }
+        let options = buildIdleOptions()
         let onSelect: @MainActor @Sendable (Int) -> Void = { [viewModel] m in viewModel.setIdleShutdownMinutes(m); viewModel.sendUXEvent(.closePopover) }
 
         ComputePopoverContainer(width: 280) {
@@ -527,6 +539,14 @@ private struct ComputeIdlePopoverView: View {
                 }
             }
         }
+    }
+
+    private func buildIdleOptions() -> [ComputeIdleChoiceItem] {
+        var options: [ComputeIdleChoiceItem] = []
+        for minutes in [15, 30, 60] {
+            options.append(ComputeIdleChoiceItem(minutes: minutes, label: l10n.computeTokenIdleMinutes(minutes)))
+        }
+        return options
     }
 }
 
@@ -660,12 +680,7 @@ private struct ComputeCodingAgentsPopoverView: View {
         let isDark = colorScheme == .dark, accent = theme.accent
         let isBusy = viewModel.codingAgentActionPhase == .importing || viewModel.codingAgentActionPhase == .cleaning
         let isCodexCopied = viewModel.codingAgentActionPhase == .copiedCodexCommand
-        let rows = CodingAgentKind.allCases.map { agent -> ComputeCodingAgentRowModel in
-            let state = viewModel.codingAgentStatuses[agent]
-            let isInstalled = state?.isInstalled == true
-            let phase = state?.phase ?? (isInstalled ? .readyToImport : .notInstalled)
-            return ComputeCodingAgentRowModel(agent: agent, isInstalled: isInstalled, isEnabled: viewModel.agentPreferences.enabledAgents.contains(agent), phase: phase, statusLabel: statusText(for: phase, isInstalled: isInstalled))
-        }
+        let rows = buildAgentRows()
         let onToggle: @MainActor @Sendable (CodingAgentKind) -> Void = { [viewModel] in viewModel.toggleCodingAgentEnabled($0) }
         let canImport = !isBusy && !viewModel.installedCodingAgents.isEmpty && viewModel.activeCodingAgentDescriptor != nil
         let canCleanup = !isBusy && (!viewModel.importedCodingAgents.isEmpty || !viewModel.staleCodingAgents.isEmpty)
@@ -716,6 +731,17 @@ private struct ComputeCodingAgentsPopoverView: View {
                 HimalayaSecondaryButton(l10n.computeAgentsCleanupAction, isDisabled: !canCleanup, fullWidth: true) { viewModel.cleanupCodingAgents(agents: nil) }
             }
         }
+    }
+
+    private func buildAgentRows() -> [ComputeCodingAgentRowModel] {
+        var rows: [ComputeCodingAgentRowModel] = []
+        for agent in CodingAgentKind.allCases {
+            let state = viewModel.codingAgentStatuses[agent]
+            let isInstalled = state?.isInstalled == true
+            let phase = state?.phase ?? (isInstalled ? .readyToImport : .notInstalled)
+            rows.append(ComputeCodingAgentRowModel(agent: agent, isInstalled: isInstalled, isEnabled: viewModel.agentPreferences.enabledAgents.contains(agent), phase: phase, statusLabel: statusText(for: phase, isInstalled: isInstalled)))
+        }
+        return rows
     }
 
     private func statusText(for phase: CodingAgentBindingPhase, isInstalled: Bool) -> String {

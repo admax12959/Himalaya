@@ -32,10 +32,7 @@ struct ComputeConfigCenterView: View {
                     activePaneCard(isDark: isDark)
                 }
             } else {
-                let selectedPane = viewModel.selectedConfigPane
-                let navModels = ComputeConfigPane.allCases.map { pane in
-                    ComputeConfigPaneNavModel(pane: pane, title: paneTitle(for: pane), systemImage: paneIcon(for: pane), isSelected: selectedPane == pane, hasProblem: paneHasProblem(pane))
-                }
+                let navModels = buildNavModels(selectedPane: viewModel.selectedConfigPane)
                 let onSelectPane: @MainActor @Sendable (ComputeConfigPane) -> Void = { [viewModel] pane in
                     HimalayaHaptics.snap(); viewModel.selectedConfigPane = pane
                 }
@@ -126,7 +123,7 @@ struct ComputeConfigCenterView: View {
                     }
                 } else {
                     let currentL10n = l10n, isBusy = viewModel.pipelineMachine.isBusy
-                    let rows = viewModel.accounts.enumerated().map { ComputeAccountRowModel(account: $1, showLeadingDivider: $0 > 0, checkStatus: $1.isActive ? status : nil) }
+                    let rows = buildAccountRows(status: status)
                     let onReauth: @MainActor @Sendable (String) -> Void = { [viewModel] in viewModel.beginOAuthAccountFlow(reauthorizingAccountID: $0) }
                     let onSwitch: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.switchAccount($0)) }
                     let onRemove: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.removeAccount($0)) }
@@ -140,6 +137,22 @@ struct ComputeConfigCenterView: View {
                 }
             }
         }
+    }
+
+    private func buildNavModels(selectedPane: ComputeConfigPane) -> [ComputeConfigPaneNavModel] {
+        var navModels: [ComputeConfigPaneNavModel] = []
+        for pane in ComputeConfigPane.allCases {
+            navModels.append(ComputeConfigPaneNavModel(pane: pane, title: paneTitle(for: pane), systemImage: paneIcon(for: pane), isSelected: selectedPane == pane, hasProblem: paneHasProblem(pane)))
+        }
+        return navModels
+    }
+
+    private func buildAccountRows(status: ComputeCheckStatus) -> [ComputeAccountRowModel] {
+        var rows: [ComputeAccountRowModel] = []
+        for (idx, account) in viewModel.accounts.enumerated() {
+            rows.append(ComputeAccountRowModel(account: account, showLeadingDivider: idx > 0, checkStatus: account.isActive ? status : nil))
+        }
+        return rows
     }
 
     private func keysAndPublicPane(isDark: Bool) -> some View {
@@ -199,9 +212,10 @@ struct ComputeConfigCenterView: View {
         let accent = theme.accent
         let installedLabel = l10n.computeAgentsInstalledLabel, notInstalledLabel = l10n.computeAgentsNotInstalledLabel
         let statuses = viewModel.codingAgentStatuses, enabled = viewModel.agentPreferences.enabledAgents
-        let chipModels = CodingAgentKind.allCases.map { agent in
+        var chipModels: [ComputeCodingAgentChipModel] = []
+        for agent in CodingAgentKind.allCases {
             let installed = statuses[agent]?.isInstalled == true
-            return ComputeCodingAgentChipModel(agent: agent, isInstalled: installed, isEnabled: enabled.contains(agent), helpText: "\(agent.displayName) · \(installed ? installedLabel : notInstalledLabel)")
+            chipModels.append(ComputeCodingAgentChipModel(agent: agent, isInstalled: installed, isEnabled: enabled.contains(agent), helpText: "\(agent.displayName) · \(installed ? installedLabel : notInstalledLabel)"))
         }
         let onToggle: @MainActor @Sendable (CodingAgentKind) -> Void = { [viewModel] in viewModel.toggleCodingAgentEnabled($0) }
 

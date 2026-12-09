@@ -15,9 +15,7 @@ struct ComputeExternalBillingStrip: View {
         let sessions = viewModel.externalSessionsOrdered
         let anyAttaching = viewModel.orphanBannerMachine.isAnyRowAttaching
         let pipelineBusy = viewModel.pipelineMachine.isBusy
-        let rowModels = sessions.map { s in
-            ComputeExternalRowModel(session: s, rowPhase: viewModel.orphanBannerMachine.rowPhase(for: s.endpoint) ?? .idle, originLabel: originText(for: s.origin))
-        }
+        let rowModels = buildRowModels(sessions: sessions)
         let currentL10n = l10n
         let onTakeover: @MainActor @Sendable (String) -> Void = { [viewModel] ep in viewModel.requestTakeoverExternalSession(endpoint: ep) }
         let onStop: @MainActor @Sendable (String) -> Void = { [viewModel] ep in viewModel.handleExternalStopButton(endpoint: ep) }
@@ -52,6 +50,14 @@ struct ComputeExternalBillingStrip: View {
             }
             .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: phase)
         }
+    }
+
+    private func buildRowModels(sessions: [ColabServerSession]) -> [ComputeExternalRowModel] {
+        var rowModels: [ComputeExternalRowModel] = []
+        for s in sessions {
+            rowModels.append(ComputeExternalRowModel(session: s, rowPhase: viewModel.orphanBannerMachine.rowPhase(for: s.endpoint) ?? .idle, originLabel: originText(for: s.origin)))
+        }
+        return rowModels
     }
 
     @ViewBuilder

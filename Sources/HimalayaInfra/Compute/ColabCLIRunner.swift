@@ -391,6 +391,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private static let kvSecretRegex = try? NSRegularExpression(pattern: #"(?i)\b([A-Za-z0-9_]*(?:token|secret|password|passwd|api_key|authorization|key))\s*([=:])\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&]+)"#)
     private static let hfTokenRegex = try? NSRegularExpression(pattern: #"\bhf_[A-Za-z0-9]{10,}\b"#)
     private static let allocatedEndpointRegex = try? NSRegularExpression(pattern: #"(?i)\bendpoint\s*[:=]\s*["']?([A-Za-z0-9._:-]+)"#)
+    private static let teardownSignalBareRegex = try? NSRegularExpression(pattern: #"^(?:Terminated|Killed|Hangup)(?::\s*\d+)?$"#)
+    private static let teardownSignalPrefixedRegex = try? NSRegularExpression(pattern: #"^.+:\s*line\s+\d+:\s*\d+\s+(?:Terminated|Killed|Hangup)(?::\s*\d+)?(?:\s+.*)?$"#)
+
+    public static func isIntentionalTeardownSignalLine(_ line: String) -> Bool {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        if teardownSignalBareRegex?.firstMatch(in: trimmed, range: range) != nil { return true }
+        return teardownSignalPrefixedRegex?.firstMatch(in: trimmed, range: range) != nil
+    }
 
     private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String? }
     private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
@@ -1593,6 +1603,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             for await event in session.events {
                 switch event {
                 case .stderrLine(let line):
+                    if lifecycleCollector.isIntentionalClose(), Self.isIntentionalTeardownSignalLine(line) { break }
                     lifecycleCollector.appendStderr(line)
                     if let summary = Self.sanitizeDiagnosticDetail(line, homeDirectory: home, maxCharacters: 1_024) {
                         lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel stderr: \(summary)")

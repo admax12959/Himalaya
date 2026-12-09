@@ -1007,9 +1007,7 @@ private struct ComputeSniperCadenceMenu: View {
         let label = l10n.computeSniperEveryCadence(current)
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
 
-        let options: [(cadence: SniperCadence, title: String, isSelected: Bool)] = SniperCadence.allCases.map {
-            ($0, l10n.computeSniperEveryCadence($0), current == $0)
-        }
+        let options = buildOptions(current: current)
         let onSelect: @MainActor @Sendable (SniperCadence) -> Void = { [viewModel] cadence in
             HimalayaHaptics.snap()
             viewModel.updateSniperCadence(cadence)
@@ -1034,6 +1032,14 @@ private struct ComputeSniperCadenceMenu: View {
         .menuStyle(.button).menuIndicator(.hidden).buttonStyle(HimalayaPressButtonStyle())
         .help(l10n.computeAutoRetryIntervalMenuHelp).accessibilityLabel("\(label), \(l10n.computeAutoRetryIntervalMenuHelp)")
         .onHover { isHovered = $0 }
+    }
+
+    private func buildOptions(current: SniperCadence) -> [(cadence: SniperCadence, title: String, isSelected: Bool)] {
+        var options: [(cadence: SniperCadence, title: String, isSelected: Bool)] = []
+        for cadence in SniperCadence.allCases {
+            options.append((cadence, l10n.computeSniperEveryCadence(cadence), current == cadence))
+        }
+        return options
     }
 }
 
@@ -1239,10 +1245,22 @@ struct ComputeVRAMSpectrumView: View {
         guard !rawEntries.isEmpty, totalTrackWidth.isFinite, totalTrackWidth > 0 else { return [] }
         let usable = max(0, totalTrackWidth - CGFloat(max(0, rawEntries.count - 1)) * 2)
         guard usable > 0 else { return [] }
-        var widths = rawEntries.map { max(min(usable, 3), usable * min(1.0, $0.1)) }
-        let sum = widths.reduce(0, +)
-        if sum > usable, sum > 0 { widths = widths.map { max(0, $0 * (usable / sum)) } }
-        return zip(rawEntries, widths).map { ResolvedSegment(id: $0.0, width: $1, color: $0.2) }
+        var widths: [CGFloat] = []
+        var sum: CGFloat = 0
+        for entry in rawEntries {
+            let w = max(min(usable, 3), usable * min(1.0, entry.1))
+            widths.append(w)
+            sum += w
+        }
+        if sum > usable, sum > 0 {
+            let scale = usable / sum
+            for idx in widths.indices { widths[idx] = max(0, widths[idx] * scale) }
+        }
+        var segments: [ResolvedSegment] = []
+        for idx in rawEntries.indices {
+            segments.append(ResolvedSegment(id: rawEntries[idx].0, width: widths[idx], color: rawEntries[idx].2))
+        }
+        return segments
     }
 
     private func legendChip(color: Color, text: String, isDark: Bool) -> some View {

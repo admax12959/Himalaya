@@ -38,15 +38,17 @@ struct ComputeRecentRunsView: View {
     }
 
     private func buildVisibleRows() -> [ComputeRecentRunRowModel] {
-        viewModel.recentRuns.prefix(3).enumerated().map { index, entry in
+        var rows: [ComputeRecentRunRowModel] = []
+        for (index, entry) in viewModel.recentRuns.prefix(3).enumerated() {
             let subtitle = "\(ComputeViewModel.formatClockHHMM(entry.startedAt)) · \(ComputeViewModel.formatDuration(entry.durationSeconds)) · \(String(format: "%.2f CU", entry.estimatedCostCU)) · \(l10n.computeOutcomeLabel(entry.outcome))"
             let tone: ComputeRecentOutcomeTone = switch entry.outcome {
             case .stoppedAndSaved, .stoppedWithoutSaving, .idleAutoStoppedAndSaved, .idleAutoStoppedWithoutSaving: .success
             case .sessionLost: .failed
             case .balanceFloorStopped, .maxRunLimitStopped, .cancelled: .neutral
             }
-            return ComputeRecentRunRowModel(entry: entry, subtitle: subtitle, outcomeTone: tone, showLeadingDivider: index > 0)
+            rows.append(ComputeRecentRunRowModel(entry: entry, subtitle: subtitle, outcomeTone: tone, showLeadingDivider: index > 0))
         }
+        return rows
     }
 }
 

@@ -42,39 +42,19 @@ struct ComputeHotSwapModelPopover: View {
         let savedCustoms = viewModel.savedCustomModels(for: recipe)
         let effectiveQuant: QuantizationPreset = (recipe == .llm) ? selectedQuantization : activeConfig.quantization
 
-        let matchesQuery: (String, String?) -> Bool = { title, subtitle in
-            query.isEmpty || title.localizedCaseInsensitiveContains(query) || (subtitle?.localizedCaseInsensitiveContains(query) ?? false)
-        }
-        let makeRow: (String, ComputeHotSwapSelection, String, String?, ComputeModelSwapTarget, Bool) -> ComputeHotSwapRowItem = { id, choice, title, sub, target, isCurrent in
-            let verdict = viewModel.evaluateModelSwap(target, confirmedUnknownVRAM: false)
-            let (badge, tone, overflow) = Self.resolveBadge(verdict: verdict, isCurrentModel: isCurrent, isSameExact: target.matches(activeConfig), l10n: l10n)
-            return ComputeHotSwapRowItem(id: id, title: title, subtitle: sub, badgeText: badge, badgeTone: tone, isCurrentRunning: isCurrent, isSelectedCandidate: selectedChoice == choice, isOverflow: overflow, target: target)
-        }
-
-        let builtInRows: [(isFav: Bool, item: ComputeHotSwapRowItem)] = ComputeModelCatalog.models(for: recipe).compactMap { spec in
-            guard matchesQuery(spec.displayName, spec.hfRepoID) else { return nil }
-            let target = ComputeModelSwapTarget(recipe: recipe, modelID: spec.id, customModelRepoID: nil, quantization: effectiveQuant, displayName: spec.displayName)
-            return (viewModel.isFavoriteBuiltInModel(spec.id), makeRow("builtin:\(spec.id)", .builtIn(modelID: spec.id, displayName: spec.displayName), spec.displayName, nil, target, !hasActiveCustom && activeConfig.modelID == spec.id))
-        }
-        let customRows: [(isFav: Bool, item: ComputeHotSwapRowItem)] = savedCustoms.compactMap { entry in
-            guard matchesQuery(entry.displayName, entry.repoID) else { return nil }
-            let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: entry.repoID, quantization: effectiveQuant, displayName: entry.displayName)
-            return (viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe), makeRow("custom:\(entry.id)", .custom(repoID: entry.repoID, displayName: entry.displayName), entry.displayName, entry.displayName == entry.repoID ? nil : entry.repoID, target, hasActiveCustom && activeCustomRepo == entry.repoID))
-        }
-        let adHocCustomRow: ComputeHotSwapRowItem? = normalizedCustomQuery.flatMap { repoID in
-            guard viewModel.customModelEntry(repoID: repoID, recipe: recipe) == nil else { return nil }
-            let displayName = ComputeCustomModelEntry.defaultDisplayName(for: repoID)
-            let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: repoID, quantization: effectiveQuant, displayName: displayName)
-            return makeRow("adhoc:\(repoID)", .custom(repoID: repoID, displayName: displayName), "\(l10n.computeHotSwapUseCustomRepoPrefix): \(displayName)", repoID, target, hasActiveCustom && activeCustomRepo == repoID)
-        }
-
-        let favoriteItems = customRows.filter(\.isFav).map(\.item) + builtInRows.filter(\.isFav).map(\.item)
-        let nonFavCustom = customRows.filter { !$0.isFav }.map(\.item)
-        let nonFavBuiltIn = builtInRows.filter { !$0.isFav }.map(\.item)
+        let built = buildSwapCatalogRows(
+            recipe: recipe, activeConfig: activeConfig, activeCustomRepo: activeCustomRepo,
+            hasActiveCustom: hasActiveCustom, savedCustoms: savedCustoms, query: query,
+            normalizedCustomQuery: normalizedCustomQuery, effectiveQuant: effectiveQuant
+        )
+        let favoriteItems = built.favorites
+        let nonFavCustom = built.nonFavCustom
+        let nonFavBuiltIn = built.nonFavBuiltIn
+        let adHocCustomRow = built.adHoc
 
         let pendingTarget = resolvedPendingTarget(activeConfig: activeConfig, effectiveQuant: effectiveQuant, currentModelDisplayName: currentModelName)
-        let pendingVerdict = pendingTarget.map { viewModel.evaluateModelSwap($0, confirmedUnknownVRAM: confirmedUnknownVRAM) }
-        let rawPendingVerdict = pendingTarget.map { viewModel.evaluateModelSwap($0, confirmedUnknownVRAM: false) }
+        let pendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: confirmedUnknownVRAM) : nil
+        let rawPendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: false) : nil
         let subtitleText: String = if viewModel.pipelineMachine.isChannelUnavailable { l10n.computeHotSwapSubtitleChannelUnavailable }
             else if case .failed(_, _, _, _, false, _) = viewModel.modelSwapMachine.state { l10n.computeHotSwapSubtitleOldStopped }
             else { l10n.computeHotSwapSubtitleOnline }
@@ -175,6 +155,44 @@ struct ComputeHotSwapModelPopover: View {
                     .foregroundStyle(badgeColor).lineLimit(1).fixedSize()
             }
         }
+    }
+
+    private func buildSwapCatalogRows(
+        recipe: ComputeRecipe, activeConfig: ComputeDraftConfig, activeCustomRepo: String?,
+        hasActiveCustom: Bool, savedCustoms: [ComputeCustomModelEntry], query: String,
+        normalizedCustomQuery: String?, effectiveQuant: QuantizationPreset
+    ) -> (favorites: [ComputeHotSwapRowItem], nonFavCustom: [ComputeHotSwapRowItem], nonFavBuiltIn: [ComputeHotSwapRowItem], adHoc: ComputeHotSwapRowItem?) {
+        var favoriteItems: [ComputeHotSwapRowItem] = []
+        var nonFavCustom: [ComputeHotSwapRowItem] = []
+        var nonFavBuiltIn: [ComputeHotSwapRowItem] = []
+        for entry in savedCustoms {
+            guard query.isEmpty || entry.displayName.localizedCaseInsensitiveContains(query) || entry.repoID.localizedCaseInsensitiveContains(query) else { continue }
+            let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: entry.repoID, quantization: effectiveQuant, displayName: entry.displayName)
+            let row = makeHotSwapRow(id: "custom:\(entry.id)", choice: .custom(repoID: entry.repoID, displayName: entry.displayName), title: entry.displayName, sub: entry.displayName == entry.repoID ? nil : entry.repoID, target: target, isCurrent: hasActiveCustom && activeCustomRepo == entry.repoID, activeConfig: activeConfig)
+            if viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe) { favoriteItems.append(row) } else { nonFavCustom.append(row) }
+        }
+        for spec in ComputeModelCatalog.models(for: recipe) {
+            guard query.isEmpty || spec.displayName.localizedCaseInsensitiveContains(query) || (spec.hfRepoID?.localizedCaseInsensitiveContains(query) ?? false) else { continue }
+            let target = ComputeModelSwapTarget(recipe: recipe, modelID: spec.id, customModelRepoID: nil, quantization: effectiveQuant, displayName: spec.displayName)
+            let row = makeHotSwapRow(id: "builtin:\(spec.id)", choice: .builtIn(modelID: spec.id, displayName: spec.displayName), title: spec.displayName, sub: nil, target: target, isCurrent: !hasActiveCustom && activeConfig.modelID == spec.id, activeConfig: activeConfig)
+            if viewModel.isFavoriteBuiltInModel(spec.id) { favoriteItems.append(row) } else { nonFavBuiltIn.append(row) }
+        }
+        var adHoc: ComputeHotSwapRowItem? = nil
+        if let repoID = normalizedCustomQuery, viewModel.customModelEntry(repoID: repoID, recipe: recipe) == nil {
+            let displayName = ComputeCustomModelEntry.defaultDisplayName(for: repoID)
+            let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: repoID, quantization: effectiveQuant, displayName: displayName)
+            adHoc = makeHotSwapRow(id: "adhoc:\(repoID)", choice: .custom(repoID: repoID, displayName: displayName), title: "\(l10n.computeHotSwapUseCustomRepoPrefix): \(displayName)", sub: repoID, target: target, isCurrent: hasActiveCustom && activeCustomRepo == repoID, activeConfig: activeConfig)
+        }
+        return (favoriteItems, nonFavCustom, nonFavBuiltIn, adHoc)
+    }
+
+    private func makeHotSwapRow(
+        id: String, choice: ComputeHotSwapSelection, title: String, sub: String?,
+        target: ComputeModelSwapTarget, isCurrent: Bool, activeConfig: ComputeDraftConfig
+    ) -> ComputeHotSwapRowItem {
+        let verdict = viewModel.evaluateModelSwap(target, confirmedUnknownVRAM: false)
+        let (badge, tone, overflow) = Self.resolveBadge(verdict: verdict, isCurrentModel: isCurrent, isSameExact: target.matches(activeConfig), l10n: l10n)
+        return ComputeHotSwapRowItem(id: id, title: title, subtitle: sub, badgeText: badge, badgeTone: tone, isCurrentRunning: isCurrent, isSelectedCandidate: selectedChoice == choice, isOverflow: overflow, target: target)
     }
 
     @ViewBuilder

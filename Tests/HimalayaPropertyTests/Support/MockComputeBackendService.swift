@@ -56,6 +56,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var hfSearchErrorToThrow: ComputeBackendError?
     private var saveSecretErrorToThrow: ComputeBackendError?
     private var removeSecretDelayMs: Int?
+    private var allocateDelayMs: Int?
     private var switchAccountErrorToThrow: ComputeBackendError?
     private var removeAccountErrorToThrow: ComputeBackendError?
     private var fetchUsageErrorToThrow: ComputeBackendError?
@@ -157,6 +158,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func setHFSearchError(_ error: ComputeBackendError?) { hfSearchErrorToThrow = error }
     public func setSaveSecretError(_ error: ComputeBackendError?) { saveSecretErrorToThrow = error }
     public func setRemoveSecretDelayMs(_ delayMs: Int?) { removeSecretDelayMs = delayMs.map { max(0, $0) } }
+    public func setAllocateDelayMs(_ delayMs: Int?) { allocateDelayMs = delayMs.map { max(0, $0) } }
     public func setSwitchAccountError(_ error: ComputeBackendError?) { switchAccountErrorToThrow = error }
     public func setRemoveAccountError(_ error: ComputeBackendError?) { removeAccountErrorToThrow = error }
     public func setFetchUsageError(_ error: ComputeBackendError?) { fetchUsageErrorToThrow = error }
@@ -282,7 +284,11 @@ public actor MockComputeBackendService: ComputeBackendService {
                 estimatedCUPerHour: request.accelerator.estimatedCUPerHour, ageMinutes: 0, accountID: request.accountID
             ))
         }
-        try await pace()
+        if let delay = allocateDelayMs {
+            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+        } else {
+            try await pace()
+        }
         if !allocateErrorQueue.isEmpty, let nextError = allocateErrorQueue.removeFirst() { throw nextError }
         let vram = simulatedAllocationVRAMGBByAccelerator[request.accelerator]
             ?? (request.require80GB ? 80.0 : (request.requiresBlockingVRAMProbe ? request.accelerator.nominalVRAMGB : request.accelerator.conservativeWorstCaseVRAMGB))
