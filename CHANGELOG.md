@@ -2,6 +2,14 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.15.3] - 2026-12-10
+
+### 修复与优化 / Fixed & Improved
+- **根治应用升级重启后同账号令牌轮换导致的 `activeAccountNotAdopted` 锁死与接管中断**：
+  - `ColabSlotCoordinator` 在 `switch-slot` 命中 `activeAccountNotAdopted` 时自动执行只读 `colab whoami` 邮箱核验：确认当前钥匙串令牌属于同一托管账号时自动归档同步至该账号隔离槽并无缝放行重启接管；异账号或未知外部令牌仍严格 Fail-Closed 保护。
+  - 为 `ComputeCheckFailureKind` 新增独立 `.notAdopted`（「未纳管」）状态，不再与钥匙串加锁（`.locked`）混用误报。
+  - 在配置中心「账号」页已有账号且命中 `.notAdopted` 时直接展示 **「纳管本机已登录账号」** 一键恢复按钮，并补齐同账号轮换自动对账与异账号 Fail-Closed 回归测试。
+
 ## [v0.15.2] - 2026-12-10
 
 ### 修复与优化 / Fixed & Improved
