@@ -211,6 +211,7 @@ public struct HimalayaHelpPopoverTrigger<PopoverContent: View>: View {
                         )
                         HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                     }
+                    .allowsHitTesting(false)
                 )
                 .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
@@ -378,6 +379,7 @@ private struct FeatureDemoPopoverCard: View {
                 .overlay(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
+                        .allowsHitTesting(false)
                 )
 
             Text(subtitle)

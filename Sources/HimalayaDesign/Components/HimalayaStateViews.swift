@@ -52,6 +52,7 @@ public struct HimalayaEmptyStateView<Icon: View>: View {
                             HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                             lineWidth: 1
                         )
+                        .allowsHitTesting(false)
                     )
                 icon
                     .foregroundStyle(HimalayaColor.textSecondary(isDark))
@@ -321,6 +322,7 @@ public struct HimalayaErrorCardView: View {
                         HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                         lineWidth: 1
                     )
+                    .allowsHitTesting(false)
                 )
             }
         }
@@ -333,6 +335,7 @@ public struct HimalayaErrorCardView: View {
                 red.opacity(increasedContrast ? 0.55 : (isDark ? 0.34 : 0.24)),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
         .onDisappear {
             copyResetTask?.cancel()
@@ -593,6 +596,7 @@ public struct HimalayaPermissionGuideView: View {
                 amber.opacity(increasedContrast ? 0.50 : (isDark ? 0.30 : 0.24)),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
     }
 

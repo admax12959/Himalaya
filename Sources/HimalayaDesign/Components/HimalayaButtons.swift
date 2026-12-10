@@ -91,6 +91,7 @@ public struct HimalayaPrimaryButton: View {
                     shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1)
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused, isSolidSurface: true)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -200,6 +201,7 @@ public struct HimalayaSecondaryButton: View {
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -318,6 +320,7 @@ public struct QuickFillPillButton: View {
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -417,6 +420,7 @@ public struct HimalayaIconButton: View {
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -512,6 +516,7 @@ public struct HimalayaMenuButton<MenuContent: View>: View {
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -592,6 +597,7 @@ public struct HimalayaIconMenuButton<MenuContent: View>: View {
                         )
                         HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                     }
+                    .allowsHitTesting(false)
                 )
                 .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
@@ -711,6 +717,7 @@ public struct HimalayaDestructiveButton: View {
                         isSolidSurface: prominence == .solid
                     )
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())

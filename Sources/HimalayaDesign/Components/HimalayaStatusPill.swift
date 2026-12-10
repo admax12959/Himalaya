@@ -154,6 +154,7 @@ private struct StatusPillContent: View {
                 )
                 HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
             }
+            .allowsHitTesting(false)
         )
         .frame(minHeight: HimalayaHitTarget.minimum)
         .contentShape(Rectangle())
@@ -200,6 +201,7 @@ public struct ProtocolBadge: View {
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
     }
 }

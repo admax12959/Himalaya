@@ -96,6 +96,7 @@ private struct HimalayaSwitchToggleBody: View {
                     isVisible: isKeyboardFocused,
                     isSolidSurface: configuration.isOn
                 )
+                .allowsHitTesting(false)
             )
             .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -237,6 +238,7 @@ public struct HimalayaInputChromeModifier: ViewModifier {
                     shape.strokeBorder(border, lineWidth: 1)
                     HimalayaFocusRing(shape: shape, isVisible: isFocused)
                 }
+                .allowsHitTesting(false)
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())

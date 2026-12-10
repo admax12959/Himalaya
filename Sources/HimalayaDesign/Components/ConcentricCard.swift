@@ -29,6 +29,7 @@ public struct ConcentricCard<Content: View>: View {
                     HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                     lineWidth: 1
                 )
+                .allowsHitTesting(false)
         )
         .overlay(alignment: .top) {
             Rectangle()

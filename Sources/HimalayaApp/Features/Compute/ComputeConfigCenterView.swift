@@ -460,7 +460,7 @@ private struct ComputeCodingAgentToggleChip: View {
                     .foregroundStyle(isEnabled ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)).lineLimit(1)
             }
             .padding(.horizontal, 9).frame(height: 28).background(bg, in: shape)
-            .overlay(shape.strokeBorder(isEnabled ? accent.opacity(0.45) : HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+            .overlay(shape.strokeBorder(isEnabled ? accent.opacity(0.45) : HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).help(helpText).accessibilityLabel(helpText).onHover { isHovered = $0 }

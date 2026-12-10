@@ -4063,4 +4063,348 @@ struct ComputeViewModelTests {
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
+
+    @Test("Manual triggerSniperNow immediately launches probe in both immediate (3/30) and windowed (106/180) sniper modes")
+    @MainActor
+    func sniperManualTriggerNowImmediateAndWindowedModes() async throws {
+        // 1. Immediate mode: initial 503 + attempt 1/30 + attempt 2/30 -> waiting 3/30 -> triggerSniperNow() acquires immediately
+        let dir1 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-sniper-imm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir1) }
+        let paths1 = AppSupportPaths(rootURL: dir1)
+        let logCenter1 = AppLogCenter(paths: paths1, capacity: 128, enableDiskPersistence: false)
+        let backend1 = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend1.setAllocateErrorQueue([
+            .allocationCapacity503,
+            .allocationCapacity503,
+            .allocationCapacity503
+        ])
+        let proxyHub1 = ProxyHubViewModel(
+            paths: paths1, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm1 = ComputeViewModel(
+            proxyHub: proxyHub1, backend: backend1, paths: paths1, logCenter: logCenter1,
+            enableIO: true, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+        )
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        vm1.clockProvider = { fixedNow }
+        vm1.jitterUnitProvider = { 0.9 } // balanced 30s -> 36s (> baseSeconds)
+        vm1.sniperTickDuration = .seconds(60) // never auto-fires during test
+        await vm1.bootstrapIfNeeded()
+        vm1.setMountDrive(false)
+        vm1.setImmediateAutoRetryEnabled(true)
+
+        vm1.requestStartRun()
+        for _ in 0..<120 {
+            if vm1.sniperMachine.state.isWaiting && vm1.sniperMachine.state.currentAttempt == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm1.sniperMachine.state.isWaiting)
+        #expect(vm1.sniperMachine.state.currentAttempt == 1)
+        #expect(vm1.sniperWaitTotalSeconds == 36)
+
+        vm1.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm1.sniperMachine.state.isWaiting && vm1.sniperMachine.state.currentAttempt == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm1.sniperMachine.state.currentAttempt == 2)
+
+        vm1.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm1.sniperMachine.state.isWaiting && vm1.sniperMachine.state.currentAttempt == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm1.sniperMachine.state.currentAttempt == 3)
+        #expect(vm1.sniperMachine.state.maxAttempts == ComputeSniperMachine.defaultImmediateMaxAttempts)
+        #expect(vm1.sniperRemainingSeconds == 36)
+        #expect(vm1.sniperWaitTotalSeconds == 36)
+
+        let callsBeforeThirdManual = await backend1.recordedAllocateRequests().count
+        vm1.triggerSniperNow()
+        for _ in 0..<200 {
+            if vm1.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm1.pipelineMachine.isRunning)
+        #expect(vm1.wasAcquiredBySniper)
+        #expect(vm1.sniperWaitTotalSeconds == 0)
+        #expect(await backend1.recordedAllocateRequests().count == callsBeforeThirdManual + 1)
+        #expect(logCenter1.snapshot().entries.contains { $0.message.contains("Manual sniper probe requested (attempt=3/30, remaining=36s)") })
+        await vm1.shutdownLocalSubprocessesOnAppTerminate()
+
+        // 2. Windowed mode (106/180 FSM verification + end-to-end ViewModel windowed triggerSniperNow)
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let schedule = try #require(SniperWindowSchedule(startMinute: 60, endMinute: 1080, recurrence: .once))
+        let inWindowNow = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 10, minute: 0))!
+        let windowEnd = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 18, minute: 0))!
+        let g4Candidate = SniperCandidate(accelerator: .g4, requestHighMem: false, require80GB: false)
+
+        var machine106 = ComputeSniperMachine(
+            state: .waiting(
+                generation: 210,
+                mode: .windowed(schedule),
+                cadence: .balanced,
+                candidates: [g4Candidate],
+                candidateIndex: 0,
+                attempt: 106,
+                maxAttempts: 180,
+                consecutive429: 0,
+                consecutive412: 0,
+                consecutiveProxyErr: 0,
+                keepMacAwake: true,
+                nextProbeAt: inWindowNow.addingTimeInterval(29),
+                windowEndAt: windowEnd,
+                remainingSeconds: 29,
+                backoff: .capacity503
+            ),
+            nextGeneration: 211
+        )
+        let fx106 = machine106.transition(.triggerNow(now: inWindowNow, pipelineBusy: false, calendar: utcCal))
+        #expect(machine106.state.isProbing)
+        #expect(machine106.state.currentAttempt == 106)
+        #expect(fx106.contains(.launchProbe(generation: 211, candidate: g4Candidate, attempt: 106)))
+
+        let dir2 = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-sniper-win-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir2) }
+        let paths2 = AppSupportPaths(rootURL: dir2)
+        let logCenter2 = AppLogCenter(paths: paths2, capacity: 128, enableDiskPersistence: false)
+        let backend2 = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend2.setAllocateErrorQueue([.allocationCapacity503, .allocationCapacity503])
+        let proxyHub2 = ProxyHubViewModel(
+            paths: paths2, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm2 = ComputeViewModel(
+            proxyHub: proxyHub2, backend: backend2, paths: paths2, logCenter: logCenter2,
+            enableIO: true, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+        )
+        vm2.calendar = utcCal
+        vm2.clockProvider = { inWindowNow }
+        vm2.jitterUnitProvider = { 0.5 }
+        vm2.sniperTickDuration = .seconds(60)
+        await vm2.bootstrapIfNeeded()
+        vm2.setMountDrive(false)
+        vm2.updateSniperScheduleConfig(SniperScheduleConfig(
+            enabled: true, schedule: schedule, cadence: .balanced, maxWindowAttempts: 180
+        ))
+        vm2.startWindowedSniper()
+        for _ in 0..<120 {
+            if vm2.sniperMachine.state.isWaiting && vm2.sniperMachine.state.currentAttempt == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm2.sniperMachine.state.isWaiting)
+        #expect(vm2.sniperMachine.state.currentAttempt == 2)
+        #expect(vm2.sniperMachine.state.maxAttempts == 180)
+
+        vm2.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm2.sniperMachine.state.isWaiting && vm2.sniperMachine.state.currentAttempt == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm2.sniperMachine.state.currentAttempt == 3)
+
+        vm2.triggerSniperNow()
+        for _ in 0..<200 {
+            if vm2.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm2.pipelineMachine.isRunning)
+        #expect(vm2.wasAcquiredBySniper)
+        #expect(logCenter2.snapshot().entries.contains { $0.message.contains("Manual sniper probe requested (attempt=3/180") })
+        await vm2.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("handleCommandReturn triggers triggerSniperNow during sniper waiting instead of canceling sniper, and preserves armed windows")
+    @MainActor
+    func handleCommandReturnTriggersSniperNowWithoutCanceling() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-cmd-return-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let logCenter = AppLogCenter(paths: paths, capacity: 128, enableDiskPersistence: false)
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend.setAllocateErrorQueue([.allocationCapacity503])
+        let proxyHub = ProxyHubViewModel(
+            paths: paths, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub, backend: backend, paths: paths, logCenter: logCenter,
+            enableIO: true, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+        )
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        vm.calendar = utcCal
+        let tArmed = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 0, minute: 30))!
+        vm.clockProvider = { tArmed }
+        vm.jitterUnitProvider = { 0.5 }
+        vm.sniperTickDuration = .seconds(60)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+
+        // 1. While .armed, Cmd+Return must NOT cancel scheduled sniper
+        let futureSchedule = try #require(SniperWindowSchedule(startMinute: 120, endMinute: 240, recurrence: .once))
+        vm.updateSniperScheduleConfig(SniperScheduleConfig(enabled: true, schedule: futureSchedule))
+        vm.startWindowedSniper()
+        #expect(vm.sniperMachine.state.isArmed)
+        #expect(vm.handleCommandReturn() == false)
+        #expect(vm.sniperMachine.state.isArmed)
+        #expect(await backend.recordedAllocateRequests().isEmpty)
+
+        // 2. While .waiting, Cmd+Return triggers immediate probe (NEVER cancels sniper)
+        vm.cancelSniper()
+        vm.setImmediateAutoRetryEnabled(true)
+        vm.requestStartRun()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperMachine.state.isWaiting)
+        let callsBeforeCmdReturn = await backend.recordedAllocateRequests().count
+
+        #expect(vm.handleCommandReturn() == true)
+        for _ in 0..<200 {
+            if vm.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.wasAcquiredBySniper, "Cmd+Return during sniper waiting must keep sniper lineage rather than canceling it")
+        #expect(await backend.recordedAllocateRequests().count == callsBeforeCmdReturn + 1)
+        #expect(logCenter.snapshot().entries.contains { $0.message.contains("Manual sniper probe requested (attempt=1/30") })
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("triggerSniperNow is a strict non-destructive no-op outside waiting state (.idle, .armed, .probing / busy)")
+    @MainActor
+    func triggerSniperNowIsSafeNoOpOutsideWaitingState() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 120)
+        let (vm, _) = makeFixture(backend: backend)
+        var utcCal = Calendar(identifier: .gregorian)
+        utcCal.timeZone = TimeZone(secondsFromGMT: 0)!
+        vm.calendar = utcCal
+        let tBefore = utcCal.date(from: DateComponents(year: 2026, month: 12, day: 9, hour: 0, minute: 30))!
+        vm.clockProvider = { tBefore }
+        vm.sniperTickDuration = .seconds(60)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+
+        // 1. .idle -> no-op
+        vm.triggerSniperNow()
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.sniperMachine.state == .idle)
+        #expect(await backend.recordedAllocateRequests().isEmpty)
+
+        // 2. .armed -> no-op (must NOT cancel or call rerunAfterSessionLost)
+        let futureSchedule = try #require(SniperWindowSchedule(startMinute: 120, endMinute: 240, recurrence: .once))
+        vm.updateSniperScheduleConfig(SniperScheduleConfig(enabled: true, schedule: futureSchedule))
+        vm.startWindowedSniper()
+        #expect(vm.sniperMachine.state.isArmed)
+        vm.triggerSniperNow()
+        #expect(vm.sniperMachine.state.isArmed)
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(await backend.recordedAllocateRequests().isEmpty)
+
+        // 3. .probing / pipelineBusy -> no-op (must NOT cancel active probe or spawn duplicate run)
+        vm.cancelSniper()
+        await backend.setAllocateErrorQueue([.allocationCapacity503])
+        vm.startImmediateSniper()
+        #expect(vm.sniperMachine.state.isWaiting)
+        vm.triggerSniperNow()
+        #expect(vm.sniperMachine.state.isProbing)
+        #expect(vm.pipelineMachine.isBusy)
+        let activeRunID = vm.pipelineMachine.activeRunID
+        let probingGen = vm.sniperMachine.state.activeGeneration
+
+        // Re-invoking triggerSniperNow while probing must do nothing
+        vm.triggerSniperNow()
+        #expect(vm.sniperMachine.state.isProbing)
+        #expect(vm.sniperMachine.state.activeGeneration == probingGen)
+        #expect(vm.pipelineMachine.activeRunID == activeRunID)
+
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await backend.recordedAllocateRequests().count == 1)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("sniperWaitTotalSeconds reflects actual jitter (23s/38s) and backoff durations (60s/150s/180s) and resets on cancel")
+    @MainActor
+    func sniperWaitTotalSecondsTracksJitterAndBackoffAccurately() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend.setAllocateErrorQueue([
+            .allocationCapacity503,
+            .assignRateLimit429(retryAfterSeconds: 150),
+            .precondition412(activeAssignments: 1),
+            .proxyOffline
+        ])
+        let (vm, _) = makeFixture(backend: backend)
+        let fixedNow = Date(timeIntervalSince1970: 1_700_000_000)
+        let jitterLock = OSAllocatedUnfairLock(initialState: 0.0)
+        vm.clockProvider = { fixedNow }
+        vm.jitterUnitProvider = { jitterLock.withLock { $0 } }
+        vm.sniperTickDuration = .seconds(60)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+
+        // Short jitter (0.0 on balanced 30s -> 23s)
+        vm.startImmediateSniper()
+        #expect(vm.sniperRemainingSeconds == 23)
+        #expect(vm.sniperWaitTotalSeconds == 23)
+
+        // Max jitter (1.0 on balanced 30s -> 38s > baseSeconds 30)
+        jitterLock.withLock { $0 = 1.0 }
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperRemainingSeconds == 38)
+        #expect(vm.sniperWaitTotalSeconds == 38)
+
+        // 429 Retry-After 150s backoff (must reflect 150s, not 30s)
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 3 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperRemainingSeconds == 150)
+        #expect(vm.sniperWaitTotalSeconds == 150)
+
+        // Updating cadence during 429 backoff keeps 150s denominator intact
+        vm.updateSniperCadence(.steady)
+        #expect(vm.sniperWaitTotalSeconds == 150)
+
+        // 412 precondition backoff -> 180s
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 4 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperRemainingSeconds == 180)
+        #expect(vm.sniperWaitTotalSeconds == 180)
+
+        // Proxy transient backoff -> 60s
+        vm.triggerSniperNow()
+        for _ in 0..<120 {
+            if vm.sniperMachine.state.isWaiting && vm.sniperMachine.state.currentAttempt == 5 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(vm.sniperRemainingSeconds == 60)
+        #expect(vm.sniperWaitTotalSeconds == 60)
+
+        // Cancel clears wait total cleanly
+        vm.cancelSniper()
+        #expect(vm.sniperWaitTotalSeconds == 0)
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }

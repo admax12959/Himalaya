@@ -175,6 +175,7 @@ public final class ComputeViewModel {
     public private(set) var modelSwapMachine = ColabModelSwapMachine()
     @ObservationIgnored private var _sniperMachine = ComputeSniperMachine()
     private var sniperPhaseRevision: UInt64 = 0
+    public private(set) var sniperWaitTotalSeconds: Int = 0
     public var sniperMachine: ComputeSniperMachine { _ = sniperPhaseRevision; return _sniperMachine }
     public var driveConsentMachine: ColabDriveConsentMachine { _ = driveConsentPhaseRevision; return _driveConsentMachine }
     public let telemetry = ComputeLiveTelemetryModel()
@@ -1264,14 +1265,15 @@ public final class ComputeViewModel {
     }
 
     public func triggerSniperNow() {
-        guard _sniperMachine.state.isWaiting else { rerunAfterSessionLost(); return }
-        HimalayaHaptics.tap()
+        guard _sniperMachine.state.isWaiting, !pipelineMachine.isBusy else { return }
+        logCompute(.info, "Manual sniper probe requested (attempt=\(_sniperMachine.state.currentAttempt)/\(_sniperMachine.state.maxAttempts), remaining=\(_sniperMachine.state.remainingSeconds)s)")
         applySniperEffects(transitionSniper(.triggerNow(now: clockProvider(), pipelineBusy: pipelineMachine.isBusy, calendar: calendar)))
     }
 
     public func cancelSniper() {
         tasks.cancel(.sniperTick)
         telemetry.sniperRemainingSeconds = 0
+        if sniperWaitTotalSeconds != 0 { sniperWaitTotalSeconds = 0 }
         guard _sniperMachine.state != .idle else { return }
         let wasArmed = _sniperMachine.state.isArmed
         applySniperEffects(transitionSniper(.cancel))
@@ -1937,6 +1939,12 @@ public final class ComputeViewModel {
     @discardableResult
     public func handleCommandReturn() -> Bool {
         guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), activeRoute == .stage, activeSheet == nil, !pipelineMachine.isBusy else { return false }
+        if _sniperMachine.state.isWaiting {
+            HimalayaHaptics.tap()
+            triggerSniperNow()
+            return true
+        }
+        if _sniperMachine.state.isActive { return false }
         requestStartRun(); return true
     }
 
@@ -2300,9 +2308,26 @@ public final class ComputeViewModel {
         let beforeArmed = currentPersistedArmedSniperState()
         let oldPhase = SniperCoarsePhase(_sniperMachine.state)
         let effects = _sniperMachine.transition(event)
+        let newPhase = SniperCoarsePhase(_sniperMachine.state)
         let newRemaining = _sniperMachine.state.remainingSeconds
         if telemetry.sniperRemainingSeconds != newRemaining { telemetry.sniperRemainingSeconds = newRemaining }
-        if oldPhase != SniperCoarsePhase(_sniperMachine.state) { sniperPhaseRevision &+= 1; reconcileActivePopoverWithState() }
+        if oldPhase != newPhase {
+            if case .waiting(_, _, _, _, _, let attempt, _, _, _, _, _, _, _, let rem, let backoff) = _sniperMachine.state {
+                let isSameWaitRound: Bool = if case .waiting(_, _, let oldAttempt, _, _, let oldBackoff) = oldPhase,
+                    oldAttempt == attempt, oldBackoff == backoff, sniperWaitTotalSeconds > 0 { true } else { false }
+                if isSameWaitRound && backoff != .capacity503 && backoff != .acceleratorFallback400 {
+                    sniperWaitTotalSeconds = max(sniperWaitTotalSeconds, rem)
+                } else {
+                    sniperWaitTotalSeconds = max(1, rem)
+                }
+            } else if sniperWaitTotalSeconds != 0 {
+                sniperWaitTotalSeconds = 0
+            }
+            sniperPhaseRevision &+= 1
+            reconcileActivePopoverWithState()
+        } else if _sniperMachine.state.isWaiting && newRemaining > sniperWaitTotalSeconds {
+            sniperWaitTotalSeconds = newRemaining
+        }
         if beforeArmed != currentPersistedArmedSniperState() { schedulePersistState() }
         return effects
     }

@@ -110,7 +110,7 @@ public struct ComputeModuleView: View {
             }
             .padding(.leading, 4).padding(.trailing, 9)
             .frame(height: HimalayaControlHeight.badge)
-            .overlay(Capsule(style: .circular).strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+            .overlay(Capsule(style: .circular).strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
             .contentShape(Capsule())
         }
         .buttonStyle(HimalayaPressButtonStyle())
@@ -188,12 +188,12 @@ private struct ComputeConfigHeaderButton: View {
             Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
                 .padding(.horizontal, 12).frame(height: HimalayaControlHeight.standard)
                 .background(isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark), in: shape)
-                .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark, increasedContrast: colorSchemeContrast == .increased), lineWidth: 1))
+                .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark, increasedContrast: colorSchemeContrast == .increased), lineWidth: 1).allowsHitTesting(false))
                 .overlay(alignment: .topLeading) {
                     if hasProblems {
                         Circle().fill(HimalayaColor.statusRed(isDark)).frame(width: 7, height: 7)
-                            .overlay(Circle().stroke(HimalayaColor.canvas(isDark), lineWidth: 1.5))
-                            .offset(x: -2, y: -2).accessibilityHidden(true)
+                            .overlay(Circle().stroke(HimalayaColor.canvas(isDark), lineWidth: 1.5).allowsHitTesting(false))
+                            .offset(x: -2, y: -2).accessibilityHidden(true).allowsHitTesting(false)
                     }
                 }
                 .frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())

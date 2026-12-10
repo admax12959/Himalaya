@@ -11,7 +11,7 @@ private struct ComputeKeyboardFocusRingModifier<S: InsettableShape>: ViewModifie
 
     func body(content: Content) -> some View {
         content
-            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused).allowsHitTesting(false))
             .focusEffectDisabled()
             .focused($isFocused)
             .onChange(of: isFocused) { _, focused in
@@ -79,8 +79,8 @@ struct ComputeSelectableRow<Label: View, Trailing: View>: View {
         }
         .padding(.trailing, Trailing.self == EmptyView.self ? 0 : 4)
         .background(bg, in: shape)
-        .overlay(shape.strokeBorder(borderColor ?? .clear, lineWidth: borderColor == nil ? 0 : 1))
-        .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+        .overlay(shape.strokeBorder(borderColor ?? .clear, lineWidth: borderColor == nil ? 0 : 1).allowsHitTesting(false))
+        .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused).allowsHitTesting(false))
         .opacity(opacity)
         .onHover { isHovered = $0 }
     }
@@ -309,7 +309,7 @@ struct ComputeTintedCallout<Content: View>: View {
             .padding(.horizontal, horizontalPadding).padding(.vertical, verticalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(tint.opacity(isDark ? fillOpacityDark : fillOpacityLight), in: shape)
-            .overlay(shape.strokeBorder(tint.opacity(borderOpacity), lineWidth: 1))
+            .overlay(shape.strokeBorder(tint.opacity(borderOpacity), lineWidth: 1).allowsHitTesting(false))
     }
 }
 
@@ -363,7 +363,7 @@ struct ComputeStatusPill: View {
         }
         .fixedSize(horizontal: true, vertical: false).padding(.horizontal, 8).padding(.vertical, 3)
         .background(tint.opacity(isDark ? 0.14 : 0.10), in: pillShape)
-        .overlay(pillShape.strokeBorder(tint.opacity(0.28), lineWidth: 1))
+        .overlay(pillShape.strokeBorder(tint.opacity(0.28), lineWidth: 1).allowsHitTesting(false))
     }
 }
 

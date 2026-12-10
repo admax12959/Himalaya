@@ -376,7 +376,7 @@ private final class ToastPanelController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
-        panel.ignoresMouseEvents = false
+        panel.ignoresMouseEvents = true
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
 
         self.containerView = ToastTrackingContainerView(frame: .zero)
@@ -409,6 +409,10 @@ private final class ToastPanelController {
 
     func presentOrUpdate() {
         guard let center else { return }
+        guard !center.visibleItems.isEmpty else {
+            hide()
+            return
+        }
         hostingView.rootView = Self.makeRootView(center: center)
         hostingView.layoutSubtreeIfNeeded()
         let fittingSize = hostingView.fittingSize
@@ -423,6 +427,7 @@ private final class ToastPanelController {
         let originX = anchorRect.maxX - width - 20
         let originY = anchorRect.minY + 20
         panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
+        panel.ignoresMouseEvents = false
         panel.orderFront(nil)
         containerView.reconcilePointerHoverState()
     }
@@ -433,6 +438,10 @@ private final class ToastPanelController {
 
     func hide() {
         containerView.resetPointerHoverState()
+        panel.ignoresMouseEvents = true
+        if let center {
+            hostingView.rootView = Self.makeRootView(center: center)
+        }
         panel.orderOut(nil)
     }
 }
@@ -547,6 +556,7 @@ private struct ToastRowView: View {
                 HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
         .shadow(
             color: Color.black.opacity(isDark ? 0.36 : 0.12),
@@ -628,6 +638,7 @@ private struct ToastDismissButton: View {
                         )
                         HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                     }
+                    .allowsHitTesting(false)
                 )
                 .frame(minWidth: 32, minHeight: 32)
                 .contentShape(Rectangle())

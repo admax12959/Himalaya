@@ -32,6 +32,7 @@ struct ComputeStageCardView: View {
             stageBody(isDark: isDark, idleEstimate: idleEstimate)
                 .padding(.top, 20)
                 .padding(.bottom, 22)
+                .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)
 
             Spacer(minLength: 8)
 
@@ -45,11 +46,10 @@ struct ComputeStageCardView: View {
         .padding(cardPadding)
         .frame(maxWidth: .infinity, minHeight: isCompact ? 360 : 400, alignment: .topLeading)
         .background(HimalayaColor.cardSurface(isDark), in: stageShape)
-        .overlay(stageShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast), lineWidth: 1))
+        .overlay(stageShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast), lineWidth: 1).allowsHitTesting(false))
         .overlay(alignment: .top) {
             Rectangle().fill(HimalayaColor.topSpecular(isDark)).frame(height: 1).padding(.horizontal, 24).allowsHitTesting(false)
         }
-        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)
     }
 
     // MARK: - Stage Header
@@ -391,7 +391,9 @@ struct ComputeStageCardView: View {
     @ViewBuilder
     private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
         let sniperState = viewModel.sniperMachine.state
-        if sniperState.isActive {
+        if sniperState.isArmed {
+            armedSniperBody(sniperState: sniperState, isDark: isDark)
+        } else if sniperState.isWaiting || sniperState.isProbing {
             activeSniperBody(reason: reason, sniperState: sniperState, isDark: isDark)
         } else {
             let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
@@ -443,7 +445,8 @@ struct ComputeStageCardView: View {
                     ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
                 }
             }
-            ComputeSniperProgressBlock(telemetry: viewModel.telemetry, mode: mode, totalSeconds: viewModel.sniperScheduleConfig.cadence.baseSeconds, l10n: l10n, isDark: isDark, accent: theme.accent, reduceMotion: reduceMotion)
+            let waitTotalSeconds = max(1, viewModel.sniperWaitTotalSeconds > 0 ? viewModel.sniperWaitTotalSeconds : viewModel.sniperScheduleConfig.cadence.baseSeconds)
+            ComputeSniperProgressBlock(telemetry: viewModel.telemetry, mode: mode, totalSeconds: waitTotalSeconds, l10n: l10n, isDark: isDark, accent: theme.accent, reduceMotion: reduceMotion)
         }
     }
 
@@ -508,8 +511,13 @@ struct ComputeStageCardView: View {
         case .channelUnavailable:
             channelUnavailableFooter(isDark: isDark)
         case .sessionLost, .failed:
-            if viewModel.sniperMachine.state.isActive {
-                activeSniperFooter(isAttempting: viewModel.sniperMachine.state.isProbing)
+            let sniperState = viewModel.sniperMachine.state
+            if sniperState.isArmed {
+                sniperScheduleEditFooter(leadingTitle: l10n.computeAutoRetryStopShort) {
+                    if case .failed = viewModel.pipelineMachine.state { viewModel.resetFromTerminalState() } else { viewModel.cancelSniper() }
+                }
+            } else if sniperState.isWaiting || sniperState.isProbing {
+                activeSniperFooter(isAttempting: sniperState.isProbing)
             } else if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
                     HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero, fullWidth: true) { viewModel.rerunAfterSessionLost() }
@@ -542,9 +550,15 @@ struct ComputeStageCardView: View {
         return HStack(spacing: isCompact ? 8 : 10) {
             HimalayaSecondaryButton(l10n.computeAutoRetryStopShort, fullWidth: isCompact, action: stopAction).help("Esc")
             if !isCompact { Spacer() }
-            HimalayaSecondaryButton(l10n.computeAutoRetryApplyNowButton, isDisabled: isAttempting || viewModel.pipelineMachine.isBusy, fullWidth: isCompact) {
+            HimalayaSecondaryButton(
+                l10n.computeAutoRetryApplyNowButton,
+                isLoading: isAttempting,
+                isDisabled: isAttempting || viewModel.pipelineMachine.isBusy,
+                fullWidth: isCompact
+            ) {
                 viewModel.triggerSniperNow()
             }
+            .help(isCompact ? "" : "⌘↩")
         }
     }
 
@@ -835,7 +849,7 @@ private struct ComputeDualChannelPanelView: View {
             .padding(.horizontal, 12).padding(.vertical, 7)
         }
         .background(HimalayaColor.inputSurface(isDark), in: shape)
-        .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+        .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
     }
 
     private func channelLeading(isInFlight: Bool, dotColor: Color, label: String, urlText: String?, statusText: String, isErrorText: Bool) -> some View {
@@ -1171,7 +1185,7 @@ private struct ComputeRunningMeterStripView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(phase == .confirmed ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textSecondary(isDark))
                 .padding(.horizontal, 7).frame(height: 22)
-                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1).allowsHitTesting(false))
                 .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
         }
@@ -1252,6 +1266,7 @@ struct ComputeVRAMSpectrumView: View {
                         }
                         .frame(maxWidth: max(0, barWidth), alignment: .leading).clipShape(barShape)
                         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: b)
+                        .allowsHitTesting(false)
                     }
                 SentenceFlowLayout(horizontalSpacing: 12, lineSpacing: 4) {
                     legendChip(color: theme.accent, text: "\(l10n.computeVRAMWeights) \(String(format: "%.1f", b.weightsGB)) GB", isDark: isDark)

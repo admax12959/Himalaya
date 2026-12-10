@@ -460,7 +460,7 @@ private struct ComputeCompactHeaderPillButton: View {
             .foregroundStyle(isActive ? accent : HimalayaColor.textSecondary(isDark))
             .padding(.horizontal, 8).frame(height: 24)
             .background(isActive ? accent.opacity(isDark ? 0.18 : 0.12) : (isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear), in: shape)
-            .overlay(shape.strokeBorder(isActive ? accent.opacity(0.35) : HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+            .overlay(shape.strokeBorder(isActive ? accent.opacity(0.35) : HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

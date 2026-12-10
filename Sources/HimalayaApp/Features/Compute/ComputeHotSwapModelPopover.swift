@@ -252,7 +252,7 @@ struct ComputeHotSwapModelPopover: View {
             }
             .padding(12)
             .background(HimalayaColor.segmentedTrack(isDark).opacity(isDark ? 0.52 : 0.44), in: shape)
-            .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+            .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
         } else {
             Text(l10n.computeHotSwapSelectHint).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4).padding(.vertical, 2)

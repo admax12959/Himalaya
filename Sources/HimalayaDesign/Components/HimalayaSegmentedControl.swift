@@ -131,6 +131,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
                 )
                 .overlay(
                     HimalayaFocusRing(shape: thumbShape, isVisible: isKeyboardFocused)
+                        .allowsHitTesting(false)
                 )
                 .padding(.horizontal, 1)
                 .frame(minHeight: HimalayaHitTarget.minimum)
@@ -181,6 +182,7 @@ private struct SegmentThumbBackground: View {
                             HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                             lineWidth: 1
                         )
+                        .allowsHitTesting(false)
                     )
                     .shadow(
                         color: Color.black.opacity(isDark ? 0.28 : 0.08),

@@ -117,6 +117,7 @@ public struct HimalayaSheetChrome<
                         .overlay(
                             RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
                                 .strokeBorder(badgeTint.opacity(isDark ? 0.34 : 0.24), lineWidth: 1)
+                                .allowsHitTesting(false)
                         )
                     HimalayaIcon(systemImage, size: 13.5)
                         .foregroundStyle(badgeTint)

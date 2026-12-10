@@ -326,7 +326,7 @@ private struct ComputeSentenceTokenPill: View {
             }
             .padding(.horizontal, 7).frame(height: 26)
             .background(tint.opacity(isDark ? 0.14 : 0.10), in: shape)
-            .overlay(shape.strokeBorder(tint.opacity(isConfirmed ? 0.28 : 0.24), lineWidth: 1))
+            .overlay(shape.strokeBorder(tint.opacity(isConfirmed ? 0.28 : 0.24), lineWidth: 1).allowsHitTesting(false))
             .help(helpText)
 
         case .pending, .skipped:
@@ -360,7 +360,7 @@ private struct ComputeSentenceTokenPill: View {
             }
             .padding(.horizontal, hPad).frame(height: height)
             .background(bg, in: shape)
-            .overlay(shape.strokeBorder(border ?? .clear, lineWidth: border == nil ? 0 : 1))
+            .overlay(shape.strokeBorder(border ?? .clear, lineWidth: border == nil ? 0 : 1).allowsHitTesting(false))
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())

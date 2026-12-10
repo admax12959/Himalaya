@@ -83,7 +83,7 @@ public struct HimalayaBadge: View {
         .padding(.horizontal, 9)
         .frame(height: HimalayaControlHeight.badge)
         .background(bgColor, in: shape)
-        .overlay(shape.strokeBorder(strokeColor, lineWidth: 1))
+        .overlay(shape.strokeBorder(strokeColor, lineWidth: 1).allowsHitTesting(false))
     }
 
     private func resolvedIdleContent(isDark: Bool, foreground: Color) -> LeadingIndicatorIdleContent {
@@ -225,6 +225,7 @@ public struct HimalayaLatencyCapsule: View, Equatable, Sendable {
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
         .fixedSize(horizontal: true, vertical: false)
         .opacity(isDimmed ? HimalayaOpacity.disabled : 1.0)

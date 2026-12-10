@@ -2312,4 +2312,110 @@ struct DesignSystemContractTests {
         #expect(releaseNotesSheetSource.contains("LeadingIndicatorSlot("), "ReleaseNotesSheet must use 150ms-gated LeadingIndicatorSlot")
         #expect(releaseNotesSheetSource.contains("{ @Sendable "), "ReleaseNotesSheet must use @Sendable ForEach closures")
     }
+
+    @Test("Compute & Design decorative overlays disable hit-testing, ComputeStageCardView isolates footer transitions, and hidden toast panel ignores mouse events")
+    func verifyDecorativeOverlaysHitTestingAndComputeStageCardContracts() throws {
+        // 1. Anti-false-green scan: every decorative .overlay(...) in Compute views and HimalayaDesign components disables hit-testing
+        let scanDirs = [
+            repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute"),
+            repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components")
+        ]
+        var scannedFileCount = 0
+        var verifiedOverlayCount = 0
+        var violations: [String] = []
+
+        for dir in scanDirs {
+            let files = try swiftFiles(in: dir)
+            scannedFileCount += files.count
+            for file in files {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let lines = source.components(separatedBy: .newlines)
+                for index in lines.indices {
+                    let line = lines[index]
+                    let trimmed = line.trimmingCharacters(in: .whitespaces)
+                    if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") {
+                        continue
+                    }
+                    let isOverlayModifier = line.contains(".overlay(")
+                        || trimmed.hasPrefix(".overlay {")
+                        || line.contains(/[\)\]\w]\.overlay\s*\{/)
+                    guard isOverlayModifier else { continue }
+                    verifiedOverlayCount += 1
+                    let end = min(lines.count, index + 14)
+                    let window = lines[index..<end].joined(separator: "\n")
+                    if !window.contains("allowsHitTesting(false)") {
+                        violations.append("\(file.lastPathComponent):\(index + 1): \(trimmed)")
+                    }
+                }
+            }
+        }
+        #expect(scannedFileCount >= 15, "Anti-false-green: expected >= 15 Compute & Design Swift files, scanned \(scannedFileCount)")
+        #expect(verifiedOverlayCount >= 25, "Anti-false-green: expected >= 25 decorative .overlay sites, found \(verifiedOverlayCount)")
+        #expect(violations.isEmpty, "Decorative .overlay modifiers must disable hit-testing to prevent transparent hit-test interception: \(violations.joined(separator: "; "))")
+
+        // 2. ComputeStageCardView specific contracts: border hit-test off, body-scoped animation (never cross-fading stageFooter buttons), real waitTotalSeconds, isLoading + ⌘↩ scent
+        let stageCardSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute/ComputeStageCardView.swift"),
+            encoding: .utf8
+        )
+        #expect(
+            stageCardSource.contains(".overlay(stageShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast), lineWidth: 1).allowsHitTesting(false))"),
+            "ComputeStageCardView card border overlay must explicitly disable hit-testing"
+        )
+        let cardBodyBlock = try #require(
+            structBlock(named: "var body: some View", in: stageCardSource),
+            "Anti-false-green: ComputeStageCardView.body must exist"
+        )
+        let footerRange = try #require(cardBodyBlock.range(of: "stageFooter("))
+        let animationRange = try #require(cardBodyBlock.range(of: ".animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)"))
+        #expect(
+            animationRange.upperBound < footerRange.lowerBound,
+            "Pipeline state animation must be scoped to stageBody (before stageFooter) so exiting Cancel and entering Apply Now buttons never overlap"
+        )
+        #expect(
+            stageCardSource.contains("viewModel.sniperWaitTotalSeconds"),
+            "ComputeSniperProgressBlock must consume actual sniperWaitTotalSeconds instead of hardcoded cadence.baseSeconds"
+        )
+        let activeFooterBlock = try #require(
+            structBlock(named: "private func activeSniperFooter(isAttempting: Bool) -> some View", in: stageCardSource),
+            "Anti-false-green: activeSniperFooter must exist"
+        )
+        #expect(activeFooterBlock.contains("isLoading: isAttempting"), "Apply Now button must forward isLoading: isAttempting for immediate probing feedback")
+        #expect(activeFooterBlock.contains(".help(isCompact ? \"\" : \"⌘↩\")"), "Apply Now button must surface ⌘↩ keyboard shortcut hint")
+
+        // 2b. M1 regression: failedBody and case .sessionLost, .failed footer must route .armed to armedSniperBody / sniperScheduleEditFooter before .waiting/.probing
+        let failedBodyBlock = try #require(
+            structBlock(named: "private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View", in: stageCardSource),
+            "Anti-false-green: failedBody must exist"
+        )
+        let failedArmedRange = try #require(failedBodyBlock.range(of: "if sniperState.isArmed"))
+        let failedWaitingRange = try #require(failedBodyBlock.range(of: "else if sniperState.isWaiting || sniperState.isProbing"))
+        #expect(failedArmedRange.upperBound < failedWaitingRange.lowerBound, "failedBody must handle .armed before .waiting/.probing")
+        #expect(failedBodyBlock.contains("armedSniperBody("), "failedBody must render armedSniperBody when daily/scheduled sniper is armed")
+        #expect(!failedBodyBlock.contains("if sniperState.isActive"), "failedBody must not lump .armed into activeSniperBody via isActive")
+
+        let stageFooterBlock = try #require(
+            structBlock(named: "private func stageFooter(isDark: Bool, idleVerdict: ComputeLaunchGateVerdict?) -> some View", in: stageCardSource),
+            "Anti-false-green: stageFooter must exist"
+        )
+        let failedFooterAnchor = try #require(stageFooterBlock.range(of: "case .sessionLost, .failed:"))
+        let failedFooterSlice = String(stageFooterBlock[failedFooterAnchor.lowerBound...])
+        let footerArmedRange = try #require(failedFooterSlice.range(of: "if sniperState.isArmed"))
+        let footerWaitingRange = try #require(failedFooterSlice.range(of: "else if sniperState.isWaiting || sniperState.isProbing"))
+        #expect(footerArmedRange.upperBound < footerWaitingRange.lowerBound, "failed/sessionLost footer must handle .armed before .waiting/.probing")
+        #expect(failedFooterSlice.contains("sniperScheduleEditFooter("), "failed/sessionLost footer must render sniperScheduleEditFooter when armed")
+        #expect(!failedFooterSlice.contains("isActive"), "failed/sessionLost footer must not lump .armed into activeSniperFooter via isActive")
+
+        // 3. HimalayaToast hidden panel fail-closed mouse pass-through
+        let toastSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaToast.swift"),
+            encoding: .utf8
+        )
+        let toastHideBlock = try #require(
+            structBlock(named: "func hide()", in: toastSource),
+            "Anti-false-green: ToastPanelController.hide() must exist"
+        )
+        #expect(toastHideBlock.contains("panel.ignoresMouseEvents = true"), "Hidden toast panel must disable mouse events so bottom-right workspace buttons can never be blocked")
+        #expect(toastSource.contains("guard !center.visibleItems.isEmpty else"), "ToastPanelController.presentOrUpdate() must fail-closed to hide() when visibleItems is empty")
+    }
 }
