@@ -2,6 +2,15 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.15.1] - 2026-12-09
+
+### 修复与优化 / Fixed & Improved
+- **根治抢算力「立即申请」按钮点击失效、死按钮与过渡重叠**：
+  - 为 `ComputeStageCardView`、`Compute/` 与 `HimalayaDesign/Components/` 全量 17 个视图的装饰性边框/高光/焦点环 `.overlay` 补齐 `.allowsHitTesting(false)`，彻底移除压在 `[停止]`/`[立即申请]` 上方的整卡 `_NSShapeHitTestingView`，并让 `HimalayaToast` 在隐藏/空队列时 Fail-Closed 置 `ignoresMouseEvents = true` 杜绝右下角透明层拦截。
+  - 修复 `pipeline == .failed` 且 `sniper == .armed`（每日定时窗口跨天顺延或失败页开启未来窗口）时 `ComputeStageCardView` 误渲染 `activeSniperBody` 与启用态死按钮 `[立即申请]` 的问题，统一优先路由至 `armedSniperBody` 与 `sniperScheduleEditFooter`。
+  - 修复抢算力等待期间按 `⌘↩` 误取消抢算力的问题（现直接触发 `triggerSniperNow()`），收紧 `triggerSniperNow()` 非等待态为安全 no-op、补齐手动探测日志与按钮 `isLoading` 即时反馈，以真实本轮抖动/退避总秒数驱动倒计时进度条，并将状态动画收窄至 `stageBody` 消除右下角 `[取消]`/`[立即申请]` 切换重影。
+  - 新增 5 组行为回归测试与静态 `.overlay` 反空真契约门禁（覆盖立即抢卡与定时窗口抢卡），经 Carbon Review 与 `arm64 + x86_64` 双架构 DisplayLink 门禁全量验证通过。
+
 ## [v0.15.0] - 2026-12-09
 
 ### 新增 / Added
