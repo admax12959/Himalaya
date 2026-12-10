@@ -5361,6 +5361,7 @@ public struct L10n: Sendable, Equatable {
     public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo", zhHans: "搜索模型或输入 org/repo", zhHant: "搜尋模型或輸入 org/repo", ja: "モデル検索または org/repo を入力", de: "Modelle suchen oder org/repo eingeben") }
     public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to save and use any Hugging Face model.", zhHans: "未匹配到模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车，将自动保存并使用。", zhHant: "未匹配到模型。直接輸入「組織/儲存庫名」（如 Qwen/Qwen3-32B-GGUF）並按 Enter，將自動儲存並使用。", ja: "一致するモデルがありません。「組織/リポジトリ名」を入力して Enter で保存・適用できます。", de: "Kein Treffer. Geben Sie org/repo ein und drücken Sie Enter zum Speichern und Verwenden.") }
     public var computePopModelSearchOnHF: String { t(en: "Browse GGUF Models on Hugging Face", zhHans: "去 Hugging Face 搜索 GGUF 模型", zhHant: "前往 Hugging Face 搜尋 GGUF 模型", ja: "Hugging Face で GGUF モデルを探す", de: "GGUF-Modelle auf Hugging Face suchen") }
+    public var computePopModelSearchOnHFGeneral: String { t(en: "Browse Models on Hugging Face", zhHans: "去 Hugging Face 搜索模型", zhHant: "前往 Hugging Face 搜尋模型", ja: "Hugging Face でモデルを探す", de: "Modelle auf Hugging Face suchen") }
     public var computePopModelCurrentCustom: String { t(en: "Custom Repo", zhHans: "自定义仓库", zhHant: "自訂儲存庫", ja: "カスタムリポジトリ", de: "Eigenes Repo") }
     public var computePopModelLiveHFSectionTitle: String { t(en: "Hugging Face GGUF", zhHans: "Hugging Face 实时搜索", zhHant: "Hugging Face 即時搜尋", ja: "Hugging Face GGUF 検索", de: "Hugging Face GGUF") }
     public var computePopModelSearchingHF: String { t(en: "Searching Hugging Face…", zhHans: "正在搜索 Hugging Face…", zhHant: "正在搜尋 Hugging Face…", ja: "Hugging Face を検索中…", de: "Durchsuche Hugging Face…") }
@@ -6231,6 +6232,15 @@ public struct L10n: Sendable, Equatable {
             zhHant: "原地熱切換",
             ja: "ホットスワップ開始",
             de: "Jetzt wechseln"
+        )
+    }
+    public var computeHotSwapReloadCurrentButton: String {
+        t(
+            en: "Reload Current Model",
+            zhHans: "重新加载当前模型",
+            zhHant: "重新載入目前模型",
+            ja: "現在のモデルを再読み込み",
+            de: "Aktuelles Modell neu laden"
         )
     }
     public var computeHotSwapConfirmUnknownToggle: String {

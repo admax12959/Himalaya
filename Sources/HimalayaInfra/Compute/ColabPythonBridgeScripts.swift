@@ -377,7 +377,7 @@ def main():
         return orig_open(f, *a, **kw)
     builtins.open, sys.stdin = _no_tty, _CommandStdin(orig_stdin)
 
-    orig_rt = auto = common_ref = remote_err = inline_check = None
+    orig_rt = auto = common_ref = remote_err = inline_check = hook_exc = None
     cancelled_emitted = prop_failed = False
     cap_ids = {"kernel_id": None, "session_id": None}
     try:
@@ -417,7 +417,7 @@ def main():
             def colab_request_hook(self, raw_hook):
                 if raw_hook is None: self._himalaya_wrapped_hook = None; return
                 def _mon(dmsg, wsc):
-                    nonlocal cancelled_emitted, prop_failed
+                    nonlocal cancelled_emitted, prop_failed, hook_exc
                     content = dmsg.get("content", {}) if isinstance(dmsg, dict) else {}
                     is_dr = (content.get("request", {}) if isinstance(content, dict) else {}).get("authType") == "dfs_ephemeral"
                     mid = (dmsg.get("metadata", {}) if isinstance(dmsg, dict) else {}).get("colab_msg_id") if isinstance(dmsg, dict) else None
@@ -442,7 +442,9 @@ def main():
                         _send_err()
                         if not cancelled_emitted: cancelled_emitted = True; _emit_event({"event": "cancelled"})
                         return True
-                    except BaseException: _send_err(); raise
+                    except BaseException as exc:
+                        if hook_exc is None: hook_exc = exc
+                        _send_err(); raise
                     finally:
                         if sch is not None and callable(osend): sch.send = osend
                 self._himalaya_wrapped_hook = _mon
@@ -463,10 +465,14 @@ def main():
         auto.ColabRuntime = _GuardedColabRuntime
         auto.open_url_in_browser = lambda _u: False
         auto.show_drive_auth_url = lambda u: (_emit_event({"event": "auth_url", "url": str(u)}), False)[1]
-"""# + "\n        inline_verify_src = '''\n" + driveFuseCheckLines(mountExpr: "{MOUNT_EXPR}", exitOnComplete: false) + "\n'''\n" + #"""
+"""# + "\n        inline_verify_src = r'''\n" + driveFuseCheckLines(mountExpr: "{MOUNT_EXPR}", exitOnComplete: false) + "\n'''\n" + #"""
         code = f"from google.colab import drive\ndrive.mount({args.mount_path!r})\n" + inline_verify_src.replace("{MOUNT_EXPR}", repr(args.mount_path))
         auto.run_automation(args.session, "drivemount", code, allow_stdin=True, path=args.mount_path, timeout=auto.INTERACTIVE_AUTOMATION_TIMEOUT_SEC)
         if cancelled_emitted: sys.exit(4)
+        if hook_exc is not None:
+            ep = {"event": "error", "error_type": type(hook_exc).__name__, "http_status": _extract_http_status(hook_exc)}
+            if str(hook_exc) in ("slot_not_found", "keyring_unavailable"): ep["error_code"] = str(hook_exc)
+            _emit_event(ep); sys.exit(1)
         if prop_failed: _emit_event({"event": "error", "error_code": "drive_propagation_failed", "error_type": "RuntimeError", "http_status": None}); sys.exit(1)
         if remote_err: _emit_event({"event": "error", "error_code": "remote_mount_error", "error_type": remote_err, "http_status": None}); sys.exit(1)
         pl = {"event": "completed", "mount_path": args.mount_path}
@@ -536,23 +542,37 @@ if __name__ == "__main__": main()
         import json, os, signal, sys, time
         pid_path = "\(esc)"
         def _out(d, rc=0): sys.stdout.write("HIMALAYA_PID_STOP:" + json.dumps(d) + "\\n"); sys.stdout.flush(); sys.exit(rc)
+        def _is_zombie(p):
+            try:
+                wp, _ = os.waitpid(p, os.WNOHANG)
+                if wp == p: return True
+            except (ChildProcessError, OSError): pass
+            try:
+                raw = open(f"/proc/{p}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                return rp >= 0 and raw[rp + 2:].lstrip().startswith("Z")
+            except OSError: return False
         if not os.path.isfile(pid_path): _out({"stopped": True, "reason": "pid_file_absent"}, 0)
         try: pid = int(open(pid_path, "r", encoding="utf-8").read().strip())
         except Exception as exc: _out({"stopped": False, "error_type": type(exc).__name__}, 1)
-        if pid <= 1: _out({"stopped": False, "error_type": "ValueError"}, 1)
-        try: os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            try: os.remove(pid_path)
-            except OSError: pass
-            _out({"stopped": True, "reason": "already_exited"}, 0)
-        dl = time.monotonic() + \(g)
-        while time.monotonic() < dl:
-            try: os.kill(pid, 0)
-            except ProcessLookupError: break
-            time.sleep(0.1)
-        else:
-            try: os.kill(pid, signal.SIGKILL)
-            except ProcessLookupError: pass
+        if pid <= 1 or pid == os.getpid(): _out({"stopped": False, "error_type": "ValueError"}, 1)
+        if not _is_zombie(pid):
+            try: os.kill(pid, signal.SIGTERM)
+            except ProcessLookupError:
+                try: os.remove(pid_path)
+                except OSError: pass
+                _out({"stopped": True, "reason": "already_exited"}, 0)
+            except PermissionError: _out({"stopped": False, "error_type": "PermissionError"}, 1)
+            dl = time.monotonic() + \(g)
+            while time.monotonic() < dl:
+                if _is_zombie(pid): break
+                try: os.kill(pid, 0)
+                except (ProcessLookupError, PermissionError): break
+                time.sleep(0.1)
+            else:
+                if not _is_zombie(pid):
+                    try: os.kill(pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError): pass
         try: os.remove(pid_path)
         except OSError: pass
         _out({"stopped": True, "pid": pid}, 0)

@@ -830,6 +830,16 @@ struct ComputeViewModelTests {
         #expect(vm.hfSearchError == nil)
         #expect(!vm.hfSearchResults.isEmpty)
         #expect(vm.hfSearchResults.allSatisfy { $0.repoID.localizedCaseInsensitiveContains("llama") })
+
+        // Hot-swap popover passes explicit recipe: .llm even when draftConfig has another recipe
+        vm.selectRecipe(.comfyui)
+        vm.updateHFModelSearchQuery("qwen", recipe: .llm, debounceMs: 5)
+        for _ in 0..<150 {
+            if !vm.isSearchingHFModels && !vm.hfSearchResults.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!vm.isSearchingHFModels)
+        #expect(vm.hfSearchResults.allSatisfy { $0.repoID.localizedCaseInsensitiveContains("qwen") })
     }
 
     @Test("Pessimistic Config Center sheets keep sheet open on failure with progressive disclosure code and close on success")

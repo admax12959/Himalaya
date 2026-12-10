@@ -403,7 +403,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String? }
-    private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
+    private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let stderrTail: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
     private struct ProxyGuardDiskCache { let url: URL; let dev: dev_t; let ino: ino_t; let size: off_t; let mtimeSec: Int; let mtimeNsec: Int }
 
     public nonisolated let paths: AppSupportPaths
@@ -1084,7 +1084,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
             session.terminate()
             _ = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
         }
-        drainTask?.cancel()
+        if let drainTask {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await drainTask.value }
+                group.addTask { try? await Task.sleep(for: .milliseconds(250)) }
+                _ = await group.next()
+                drainTask.cancel()
+                group.cancelAll()
+            }
+        }
     }
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
@@ -1113,11 +1121,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
         defer { if inFlightDriveSessions[key]?.pid == process.pid { inFlightDriveSessions.removeValue(forKey: key) } }
 
         let collector = DriveMountEventCollector()
+        let stderrTail = TunnelLifecycleCollector()
         let drainTask = Task {
             for await event in process.events {
                 switch event {
                 case .stdoutLine(let line): collector.handleStdoutLine(line)
-                case .stderrLine: break
+                case .stderrLine(let line): stderrTail.appendStderr(line)
                 case .exited(let res): collector.markExited(res)
                 }
             }
@@ -1129,6 +1138,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
         } catch {
             await Self.gracefulCancelDriveSession(process, drainTask: drainTask)
             if driveMountGenerationByKey[key] != generation || Task.isCancelled { throw ComputeBackendError.cancelled }
+            let snap = collector.snapshot()
+            let errDetail = Self.sanitizeDiagnosticDetail(stderrTail.joinedStderr(), homeDirectory: homeDirectoryURL, maxCharacters: 400)
+            let codeSummary = snap.errorCode ?? snap.errorType ?? "challenge_timeout"
+            let statusPart = snap.httpStatus.map { " http=\($0)" } ?? ""
+            let stderrPart = errDetail.map { " | \($0)" } ?? ""
+            logCenter?.warning(category: logCategory, source: "Compute", "Drive mount auth request failed (session=\(sessionName), code=\(codeSummary), type=\(snap.errorType ?? "none")\(statusPart))\(stderrPart)")
             if let backendErr = error as? ComputeBackendError {
                 if backendErr == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
                 throw backendErr
@@ -1142,10 +1157,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         switch outcome {
         case .authURL(let url):
-            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, drainTask: drainTask, completedImmediately: false, driveCheck: nil)
+            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, stderrTail: stderrTail, drainTask: drainTask, completedImmediately: false, driveCheck: nil)
             return ComputeDriveMountChallenge(authorizationURL: url, expiresAt: Date().addingTimeInterval(120))
         case .completedImmediately(let inlineCheck):
-            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, drainTask: drainTask, completedImmediately: true, driveCheck: inlineCheck)
+            pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, stderrTail: stderrTail, drainTask: drainTask, completedImmediately: true, driveCheck: inlineCheck)
             guard let fallbackURL = URL(string: "https://accounts.google.com/o/oauth2/auth") else { throw ComputeBackendError.driveMountUnverified }
             return ComputeDriveMountChallenge(authorizationURL: fallbackURL, expiresAt: Date().addingTimeInterval(120))
         }
@@ -1175,6 +1190,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if exitResult.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
             if snap.cancelled || exitResult.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
             if snap.errorCode != nil || snap.httpStatus != nil || snap.errorType != nil || !snap.completed || exitResult.exitCode != 0 {
+                let codeSummary = snap.errorCode ?? snap.errorType ?? "exit_\(exitResult.exitCode)"
+                let statusPart = snap.httpStatus.map { " http=\($0)" } ?? ""
+                let errDetail = Self.sanitizeDiagnosticDetail(pending.stderrTail.joinedStderr(), homeDirectory: homeDirectoryURL, maxCharacters: 400)
+                let stderrPart = errDetail.map { " | \($0)" } ?? ""
+                logCenter?.warning(category: logCategory, source: "Compute", "Drive mount verification failed (session=\(sessionName), code=\(codeSummary), type=\(snap.errorType ?? "none"), exit=\(exitResult.exitCode)\(statusPart))\(stderrPart)")
                 let mapped = DriveMountEventCollector.mapDriveError(code: snap.errorCode, type: snap.errorType, httpStatus: snap.httpStatus)
                 switch mapped {
                 case .oauthAuthorizationRequired: await slotCoordinator.invalidateActiveSlotVerification(); throw mapped
@@ -1264,7 +1284,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 if out.exit.oauthPromptDetected { await coord.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
                 if out.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
                 if out.exit.timedOut { throw ComputeBackendError.backendFailure(code: "workload_bootstrap_timeout") }
-                guard out.exit.exitCode == 0 else {
+                let hasRemoteErr = Self.parseStructuredWorkloadError(stdout: out.stdout, stderr: out.stderr, extraSecrets: secretValues) != nil
+                    || Self.hasRemoteExecutionErrorOutput(stdout: out.stdout, stderr: out.stderr)
+                guard out.exit.exitCode == 0 && !hasRemoteErr else {
                     lc?.warning(category: cat, source: "Compute", Self.formatCLIErrorLog(command: "colab exec (bootstrap)", exitCode: out.exit.exitCode, stdout: out.stdout, stderr: out.stderr))
                     let mapped = Self.classifyBootstrapFailure(stdout: out.stdout, stderr: out.stderr, exitCode: out.exit.exitCode, extraSecrets: secretValues)
                     if mapped == .oauthAuthorizationRequired { await coord.invalidateActiveSlotVerification() }
@@ -1297,7 +1319,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
         let script = """
         import json, os, time
-        dp, hp, cp = "/tmp/himalaya-watchdog.deadline", "/tmp/himalaya-watchdog.heartbeat", "/tmp/himalaya-watchdog.json"
+        dp, hp, cp = "/tmp/himalaya-watchdog.deadline", "/tmp/himalaya-heartbeat", "/tmp/himalaya-watchdog.json"
         now = time.time()
         try: wcfg = json.load(open(cp, "r", encoding="utf-8")) if os.path.isfile(cp) else None
         except Exception: wcfg = None
@@ -1319,10 +1341,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
             except Exception: pass
             print(f"HIMALAYA_WATCHDOG_DEADLINE:{upd:.2f}")
         """
-        _ = try await runColabCLI(
+        let res = try await runColabCLI(
             accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
             environment: env, commandLabel: "colab exec (watchdog)", stdinPayload: script
         )
+        if Self.hasRemoteExecutionErrorOutput(stdout: res.stdout, stderr: res.stderr) {
+            throw Self.classifyBootstrapFailure(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+        }
     }
 
     public func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult {
@@ -1748,40 +1773,57 @@ public actor ColabCLIRunner: ColabCLIRunning {
         PID_FILE = "/tmp/himalaya-cloudflared.pid"
         LOG_FILE = "/tmp/himalaya-cloudflared.log"
         BIN_FALLBACK = "/tmp/cloudflared"
+        def _is_zombie(pid):
+            try:
+                wp, _ = os.waitpid(pid, os.WNOHANG)
+                if wp == pid: return True
+            except (ChildProcessError, OSError): pass
+            try:
+                raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                return rp >= 0 and raw[rp + 2:].lstrip().startswith("Z")
+            except OSError: return False
         def _stop_old_pid(p, g=3.0):
             if not os.path.isfile(p): return
             try: pid = int(open(p, "r", encoding="utf-8").read().strip())
             except Exception: return
             if pid <= 1 or pid == os.getpid(): return
-            try: os.kill(pid, signal.SIGTERM)
-            except ProcessLookupError:
-                try: os.remove(p)
-                except OSError: pass
-                return
-            dl = time.monotonic() + g
-            while time.monotonic() < dl:
-                try: os.kill(pid, 0)
-                except ProcessLookupError: break
-                time.sleep(0.1)
-            else:
-                try: os.kill(pid, signal.SIGKILL)
-                except ProcessLookupError: pass
+            if not _is_zombie(pid):
+                try: os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    try: os.remove(p)
+                    except OSError: pass
+                    return
+                dl = time.monotonic() + g
+                while time.monotonic() < dl:
+                    if _is_zombie(pid): break
+                    try: os.kill(pid, 0)
+                    except (ProcessLookupError, PermissionError): break
+                    time.sleep(0.1)
+                else:
+                    if not _is_zombie(pid):
+                        try: os.kill(pid, signal.SIGKILL)
+                        except (ProcessLookupError, PermissionError): pass
             try: os.remove(p)
             except OSError: pass
         def _ensure_cf():
             found = shutil.which("cloudflared")
             if found: return found
             if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK): return BIN_FALLBACK
-            subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
+            subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "25", "--retry", "2", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
             os.chmod(BIN_FALLBACK, 0o755); return BIN_FALLBACK
-        def _emit_cloudflared_failure(reason, tok=None):
+        def _emit_cloudflared_failure(reason, tok=None, prior_tail=""):
             sys.stderr.write(f"HIMALAYA_CF_ERROR: {reason}\\n")
+            parts = []
+            if prior_tail and prior_tail.strip(): parts.append("[attempt 1]\\n" + prior_tail.strip())
             try:
                 if os.path.isfile(LOG_FILE):
-                    tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-8192:]
-                    if tok: tail = tail.replace(tok, "[REDACTED]")
-                    if tail.strip(): sys.stderr.write(tail + ("" if tail.endswith("\\n") else "\\n"))
+                    tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-4096:]
+                    if tail.strip(): parts.append(("[attempt 2]\\n" if parts else "") + tail.strip())
             except OSError: pass
+            combined = "\\n".join(parts)[-8192:]
+            if tok: combined = combined.replace(tok, "[REDACTED]")
+            if combined.strip(): sys.stderr.write(combined + ("" if combined.endswith("\\n") else "\\n"))
             sys.stderr.flush()
         def _extract_public_url(txt, named):
             if not named:
@@ -1797,31 +1839,57 @@ public actor ColabCLIRunner: ColabCLIRunning {
         _stop_old_pid(PID_FILE)
         token = _himalaya_env.get("CF_TUNNEL_TOKEN")
         is_named = bool(token)
+        print("HIMALAYA_CF_PROGRESS:ensure_bin", flush=True)
         try: cf_bin = _ensure_cf()
         except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}", token); sys.exit(1)
-        cmd, cf_env = [cf_bin, "tunnel", "--no-autoupdate"], dict(os.environ)
+        cf_env = dict(os.environ)
         cf_env.pop("CF_TUNNEL_TOKEN", None)
-        if is_named: cf_env["TUNNEL_TOKEN"] = token; cmd.append("run")
-        else: cmd.extend(["--url", "http://127.0.0.1:\(remotePort)"])
-        try:
-            with open(LOG_FILE, "w", encoding="utf-8") as lfh:
-                proc = subprocess.Popen(cmd, env=cf_env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
-        except Exception as exc: _emit_cloudflared_failure(f"failed to launch cloudflared: {exc}", token); sys.exit(1)
-        open(PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
-        dl, found_url, reg_since, emitted_fail = time.monotonic() + 25.0, None, None, False
-        while time.monotonic() < dl:
-            if proc.poll() is not None: _emit_cloudflared_failure(f"cloudflared exited with code {proc.returncode}", token); _stop_old_pid(PID_FILE, 0.5); sys.exit(1)
+        if is_named:
+            cf_env["TUNNEL_TOKEN"] = token
+            attempts = [([cf_bin, "tunnel", "--no-autoupdate", "run"], 25.0)]
+        else:
+            attempts = [
+                ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], 15.0),
+                ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], 20.0),
+            ]
+        proc, found_url, last_reason, prior_tail = None, None, "timed out waiting for cloudflared public URL", ""
+        for idx, (cmd, wait_s) in enumerate(attempts):
+            if idx > 0:
+                _stop_old_pid(PID_FILE, 1.0)
+                time.sleep(1.5)
+            print(f"HIMALAYA_CF_PROGRESS:attempt_{idx + 1}", flush=True)
             try:
-                txt = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()
-                found_url = _extract_public_url(txt, is_named)
-                if found_url: break
-                if is_named and "Registered tunnel connection" in txt:
-                    if reg_since is None: reg_since = time.monotonic()
-                    elif time.monotonic() - reg_since >= 5.0: _emit_cloudflared_failure("named_tunnel_hostname_not_logged", token); emitted_fail = True; break
-            except OSError: pass
-            time.sleep(0.2)
+                with open(LOG_FILE, "w", encoding="utf-8") as lfh:
+                    proc = subprocess.Popen(cmd, env=cf_env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+            except Exception as exc:
+                last_reason = f"failed to launch cloudflared: {exc}"
+                _emit_cloudflared_failure(last_reason, token, prior_tail); sys.exit(1)
+            open(PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
+            dl, reg_since, exited_early = time.monotonic() + wait_s, None, False
+            while time.monotonic() < dl:
+                if proc.poll() is not None:
+                    last_reason = f"cloudflared exited with code {proc.returncode}"
+                    exited_early = True
+                    break
+                try:
+                    txt = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()
+                    found_url = _extract_public_url(txt, is_named)
+                    if found_url: break
+                    if is_named and "Registered tunnel connection" in txt:
+                        if reg_since is None: reg_since = time.monotonic()
+                        elif time.monotonic() - reg_since >= 5.0: last_reason = "named_tunnel_hostname_not_logged"; break
+                except OSError: pass
+                time.sleep(0.2)
+            if found_url: break
+            if not exited_early and not (is_named and reg_since is not None): last_reason = "timed out waiting for cloudflared public URL"
+            try: cur_tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-4096:]
+            except OSError: cur_tail = ""
+            low_tail = cur_tail.lower()
+            if idx + 1 < len(attempts) and any(m in low_tail for m in ("429 too many requests", "too many requests", "rate limit", "exec format error", "permission denied")):
+                break
+            if idx + 1 < len(attempts): prior_tail = cur_tail
         if not found_url:
-            if not emitted_fail: _emit_cloudflared_failure("timed out waiting for cloudflared public URL", token)
+            _emit_cloudflared_failure(last_reason, token, prior_tail)
             _stop_old_pid(PID_FILE, 1.0); sys.exit(1)
         \(expiryTimerSection)
         print("HIMALAYA_CF_URL:" + found_url)
@@ -1831,8 +1899,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let execOutcome = try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: injectedSecrets) {
             let stateFileURL = try await coord.prepareAccountSlot(accountID: accountID)
             return try await Self.runStreamingCommand(
-                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-                environment: env, timeout: .seconds(35), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
+                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
+                environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
             )
         }
         if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2463,6 +2531,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         )
     }
 
+    static func hasRemoteExecutionErrorOutput(stdout: String, stderr: String) -> Bool {
+        if stdout.contains("HIMALAYA_WORKLOAD_ERR:") || stderr.contains("HIMALAYA_WORKLOAD_ERR:") { return true }
+        if stdout.contains("HIMALAYA_WORKLOAD_READY") { return false }
+        let errLower = stderr.lowercased()
+        let markers = ["traceback (most recent call last):", "syntaxerror:", "indentationerror:", "systemexit:", "an exception has occurred, use %tb"]
+        return markers.contains { errLower.contains($0) }
+    }
+
     static func parseStructuredWorkloadError(stdout: String, stderr: String, extraSecrets: [String] = []) -> (code: String, detail: String?)? {
         for line in (stdout + "\n" + stderr).components(separatedBy: .newlines).reversed() {
             guard let r = line.range(of: "HIMALAYA_WORKLOAD_ERR:") else { continue }
@@ -2687,6 +2763,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         def _is_pid_alive(pid):
             if pid is None or pid <= 1: return False
+            try:
+                wp, _ = os.waitpid(pid, os.WNOHANG)
+                if wp == pid: return False
+            except (ChildProcessError, OSError): pass
+            try:
+                raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                if rp >= 0 and raw[rp + 2:].lstrip().startswith("Z"): return False
+            except OSError: pass
             try: os.kill(pid, 0); return True
             except PermissionError: return True
             except OSError: return False
@@ -2701,22 +2786,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
         def _stop_pid_file(pid_path, grace_s=3.0):
             old_pid = _read_pid_file(pid_path)
             if old_pid is None or old_pid == os.getpid(): return
-            try: os.kill(old_pid, signal.SIGTERM)
-            except ProcessLookupError:
-                try: os.remove(pid_path)
-                except OSError: pass
-                return
-            for sig, wait_s in ((None, grace_s), (signal.SIGKILL, 2.0)):
-                if sig is not None:
-                    try: os.kill(old_pid, sig)
-                    except ProcessLookupError: break
-                dl = time.monotonic() + wait_s
-                while time.monotonic() < dl:
-                    try: os.kill(old_pid, 0)
-                    except ProcessLookupError: break
-                    time.sleep(0.1)
-                else: continue
-                break
+            if _is_pid_alive(old_pid):
+                try: os.kill(old_pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    try: os.remove(pid_path)
+                    except OSError: pass
+                    return
+                for sig, wait_s in ((None, grace_s), (signal.SIGKILL, 2.0)):
+                    if sig is not None:
+                        if not _is_pid_alive(old_pid): break
+                        try: os.kill(old_pid, sig)
+                        except (ProcessLookupError, PermissionError): break
+                    dl = time.monotonic() + wait_s
+                    while time.monotonic() < dl:
+                        if not _is_pid_alive(old_pid): break
+                        time.sleep(0.1)
+                    else: continue
+                    break
             try: os.remove(pid_path)
             except OSError: pass
 
@@ -3199,19 +3285,37 @@ public actor ColabCLIRunner: ColabCLIRunning {
             def _match_quant(ggufs, qt):
                 pat = re.compile(r"(?:^|[-_./])" + re.escape(qt) + r"(?:-\\d{5}-of-\\d{5})?\\.gguf$", re.I)
                 exact = [(p, s) for p, s in ggufs if pat.search(p)]
-                return exact if exact else [(p, s) for p, s in ggufs if qt.upper() in p.upper()]
+                if exact: return exact
+                tok = re.compile(r"(?:^|[-_./])" + re.escape(qt) + r"(?:$|[-_./])", re.I)
+                return [(p, s) for p, s in ggufs if tok.search(p)]
 
             def _pick_gguf_files(repo_id, hf_token, quant_pref, vram_budget_gb=None, allow_budget_downgrade=False):
+                def _is_aux_gguf(path):
+                    lo = path.lower().replace("\\\\", "/")
+                    if "mmproj" in lo: return True
+                    parts = [seg for seg in lo.split("/") if seg]
+                    if any(seg in ("mtp", "draft", "eagle", "eagle3", "dflash", "speculative", "medusa", "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer") for seg in parts[:-1]): return True
+                    base = parts[-1] if parts else lo
+                    if base == "imatrix.gguf" or base.endswith(".imatrix.gguf"): return True
+                    stem = base[:-5] if base.endswith(".gguf") else base
+                    if stem.startswith(("mmproj", "ggml-vocab", "vocab-", "vocab_", "tokenizer-", "tokenizer_")): return True
+                    toks = [t for t in re.split(r"[-_.]", stem) if t]
+                    if any(t in ("mmproj", "mtp", "dflash", "draft", "eagle3", "medusa", "lora", "adapter", "projector", "speculative") for t in toks): return True
+                    return ("eagle-head" in stem) or ("eagle_head" in stem)
                 def _pick_best_stem(rows):
                     groups = {}
                     for p, s in rows: groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
-                    best = sorted(groups.keys(), key=lambda k: (len(groups[k]), len(k), k.lower()))[0]
+                    totals = {k: sum(int(sz or 0) for _, sz in v) for k, v in groups.items()}
+                    max_tot = max(totals.values()) if totals else 0
+                    pool = [k for k in groups.keys() if totals[k] >= max_tot * 0.25] if max_tot > 0 else list(groups.keys())
+                    if not pool: pool = list(groups.keys())
+                    best = sorted(pool, key=lambda k: (len(groups[k]), len(k), k.lower()))[0]
                     return groups[best]
                 headers = {"User-Agent": "Himalaya/Compute"}
                 if hf_token: headers["Authorization"] = f"Bearer {hf_token}"
                 with urllib.request.urlopen(urllib.request.Request(f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true", headers=headers), timeout=30) as resp:
                     tree = json.loads(resp.read().decode("utf-8"))
-                ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and "mmproj" not in i.get("path", "").lower()]
+                ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and not _is_aux_gguf(i.get("path", ""))]
                 if not ggufs: raise RuntimeError("no_gguf_files_in_repo")
                 matched, budget = [], (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb and vram_budget_gb > 0) else None
                 if quant_pref and quant_pref.lower() != "auto":
@@ -3228,7 +3332,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     for fb in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
                         matched = _match_quant(ggufs, fb)
                         if matched: break
-                if not matched: matched = [sorted(ggufs, key=lambda x: (x[1] if x[1] > 0 else 1 << 62, x[0]))[0]]
+                if not matched:
+                    by_stem = {}
+                    for p, s in ggufs: by_stem.setdefault(_gguf_shard_stem(p), []).append((p, s))
+                    best_fb = sorted(by_stem.keys(), key=lambda k: (sum(int(sz or 0) for _, sz in by_stem[k]) or (1 << 62), len(by_stem[k]), k.lower()))[0]
+                    matched = by_stem[best_fb]
                 chosen = sorted(_pick_best_stem(matched), key=lambda x: x[0])
                 sm = {p: int(s or 0) for p, s in chosen}
                 return [p for p, _ in chosen], sum(sm.values()), sm
@@ -3462,7 +3570,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         _check_proc_alive_or_fail(proc)
                         _touch_heartbeat()
                         open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
-                        _emit("healthChecking", 1.0); return
+                        _emit("healthChecking", 1.0)
+                        with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
+                        return
                 except OSError: time.sleep(0.2)
             _dump_workload_log_tail(); _fail("warmup_timeout", "workload_healthcheck_timeout")
 

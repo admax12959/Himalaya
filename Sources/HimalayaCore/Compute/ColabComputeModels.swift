@@ -819,11 +819,12 @@ public enum ComputeModelSwapPlanner: Sendable {
 
     public static func evaluate(
         target: ComputeModelSwapTarget, activeConfig: ComputeDraftConfig, activeMeasuredVRAMGB: Double?,
-        hasHFToken: Bool, confirmedUnknownVRAM: Bool = false, targetModelSpec: ComputeModelSpec? = nil, activeAccelerator: ColabAccelerator? = nil
+        hasHFToken: Bool, confirmedUnknownVRAM: Bool = false, targetModelSpec: ComputeModelSpec? = nil, activeAccelerator: ColabAccelerator? = nil,
+        allowReloadCurrent: Bool = false
     ) -> ComputeModelSwapVRAMVerdict {
         guard activeConfig.recipe.supportsModelHotSwap else { return .unsupportedRecipe(activeConfig.recipe) }
         guard target.recipe == activeConfig.recipe else { return .recipeMismatch(active: activeConfig.recipe, target: target.recipe) }
-        if target.matches(activeConfig) { return .sameAsCurrent }
+        if !allowReloadCurrent && target.matches(activeConfig) { return .sameAsCurrent }
 
         let resolvedSpec: ComputeModelSpec? = (targetModelSpec?.recipe == target.recipe ? targetModelSpec : nil)
             ?? (target.customModelRepoID == nil ? ComputeModelCatalog.model(id: target.modelID).flatMap { $0.recipe == target.recipe ? $0 : nil } : nil)
@@ -1201,10 +1202,10 @@ public enum ComputeDiagnosticBundleFormatter: Sendable {
         (#"(?i)(Bearer\s+|Basic\s+)[A-Za-z0-9._~+/=-]{8,}"#, "$1[REDACTED]", nil, false),
         (#"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"#, "[REDACTED_TOKEN]", "eyJ", false),
         (#"eyJ[A-Za-z0-9+/=_-]{20,}"#, "[REDACTED_TOKEN]", "eyJ", false),
-        (#"(?i)("?(?:set-)?cookie"?\s*[:=]\s*["']?)[^\r\n"']++"#, "$1[REDACTED]", "cookie", true),
-        (#"(?i)("?authorization"?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)[^\s"',;\}]++"#, "$1[REDACTED]", "authorization", true),
-        (#"(?i)("?(?:CF_TUNNEL_TOKEN|TUNNEL_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|access_token|refresh_token|id_token|client_secret|api_key|apikey|x-api-key|x-himalaya-key|password|passwd)"?\s*[:=]\s*["']?)[^\s"',;\}]++"#, "$1[REDACTED]", nil, false),
-        (#"(?i)([?&](?:token|access_token|refresh_token|api_key|key|code|secret|password)=)[^&\s#"']++"#, "$1[REDACTED]", "=", false),
+        (#"(?i)(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^\r\n"']++"#, "$1[REDACTED]", "cookie", true),
+        (#"(?i)(["']?authorization["']?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)[^\s"',;\}]++"#, "$1[REDACTED]", "authorization", true),
+        (#"(?i)(["']?(?:CF_TUNNEL_TOKEN|TUNNEL_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|access_token|refresh_token|id_token|client_secret|api_key|apikey|x-api-key|x-himalaya-key|x-colab-runtime-proxy-token|x-goog-colab-token|colab-runtime-proxy-token|password|passwd)["']?\s*[:=]\s*["']?)[^\s"',;\}]++"#, "$1[REDACTED]", nil, false),
+        (#"(?i)([?&](?:token|access_token|refresh_token|api_key|key|code|secret|password|state|login_hint|colab-runtime-proxy-token)=)[^&\s#"']++"#, "$1[REDACTED]", "=", false),
         (#"([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\s:@]++:[^/\s@]++)@"#, "$1[REDACTED]@", "://", false),
         (#"(?i)\b[a-z0-9][a-z0-9-]*+\.trycloudflare\.com\b"#, "<redacted>.trycloudflare.com", "trycloudflare.com", true),
         ("(?<![A-Za-z0-9._-])/" + "Users" + "/[A-Za-z0-9._-]++", "~", "/" + "Users" + "/", false)

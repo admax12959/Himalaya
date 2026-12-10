@@ -2569,4 +2569,85 @@ print("P01_P02_OK")
         let parsed = try JSONSerialization.jsonObject(with: Data(jsonTrailing.utf8)) as? [String: Any]
         #expect((parsed?["a"] as? Int) == 1)
     }
+
+    @Test("Carbon Audit Round 2: Pre-v2 partial-poisoned cache eviction, allowReloadCurrent & knownGated fail-closed, single-quote/Colab redaction, and reasoning detection")
+    @MainActor
+    func carbonAuditRound2CacheReloadGatedRedactionReasoning() async throws {
+        // 1. P0-3: Pre-v2 partially-poisoned cache (tiny q8_0 + real q6_K) and inverted cache MUST be evicted, while healthy legacy cache survives
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-carbon-r2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = AppSupportPaths(rootURL: root)
+        try paths.ensureBaseDirectories()
+
+        let enc = JSONEncoder()
+        let partialPoisonRepo = "unsloth/Qwen4-35B-A3B-GGUF"
+        let invertedPoisonRepo = "org/Inverted-35B-GGUF"
+        let healthyLegacyRepo = "org/Healthy-32B-GGUF"
+        let metaDict: [String: Any] = [
+            partialPoisonRepo: try JSONSerialization.jsonObject(with: enc.encode(ComputeModelSpec(
+                id: partialPoisonRepo, recipe: .llm, displayName: "Qwen4", hfRepoID: partialPoisonRepo,
+                requiresHFToken: false, weightsGBByQuant: [.q8_0: 1.9, .q6_K: 47.0], kvCacheGB: 3.0
+            ))),
+            invertedPoisonRepo: try JSONSerialization.jsonObject(with: enc.encode(ComputeModelSpec(
+                id: invertedPoisonRepo, recipe: .llm, displayName: "Inverted", hfRepoID: invertedPoisonRepo,
+                requiresHFToken: false, weightsGBByQuant: [.q8_0: 4.0, .q6_K: 47.0], kvCacheGB: 3.0
+            ))),
+            healthyLegacyRepo: try JSONSerialization.jsonObject(with: enc.encode(ComputeModelSpec(
+                id: healthyLegacyRepo, recipe: .llm, displayName: "Healthy", hfRepoID: healthyLegacyRepo,
+                requiresHFToken: false, weightsGBByQuant: [.q4_K_M: 12.5, .q8_0: 22.0], kvCacheGB: 4.0
+            )))
+        ]
+        let legacyPayload: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: enc.encode(ComputeDraftConfig.defaultConfig(for: .llm))),
+            "guardsConfig": try JSONSerialization.jsonObject(with: enc.encode(ComputeGuardsConfig())),
+            "customModelMetadataCache": metaDict
+        ]
+        try JSONSerialization.data(withJSONObject: legacyPayload, options: []).write(to: paths.computeHistoryFileURL)
+
+        let backend = MockComputeBackendService(hasHFToken: false, simulatedDelayMs: 1)
+        let (vm, _, _) = makeVM(backend: backend, enableIO: true, paths: paths)
+        await vm.bootstrapIfNeeded()
+        #expect(vm.customModelsByID[partialPoisonRepo] == nil, "P0-3: partially poisoned pre-v2 cache must be evicted")
+        #expect(vm.customModelsByID[invertedPoisonRepo] == nil, "P0-3: inverted quant pre-v2 cache must be evicted")
+        #expect(vm.customModelsByID[healthyLegacyRepo]?.weightsGBByQuant?[.q8_0] == 22.0, "Healthy legacy cache must survive")
+
+        // 2. P0-4 & P1-2: allowReloadCurrent & knownGated fail-closed
+        let currentTarget = ComputeModelSwapTarget(
+            recipe: vm.effectiveExecutionConfig.recipe, modelID: vm.effectiveExecutionConfig.modelID,
+            customModelRepoID: vm.effectiveExecutionConfig.customModelRepoID,
+            quantization: vm.effectiveExecutionConfig.quantization, displayName: "Current"
+        )
+        #expect(vm.evaluateModelSwap(currentTarget) == .sameAsCurrent)
+        #expect(vm.evaluateModelSwap(currentTarget, confirmedUnknownVRAM: true, allowReloadCurrent: true).isAllowed)
+
+        let gatedTarget = ComputeModelSwapTarget(
+            recipe: .llm, modelID: vm.effectiveExecutionConfig.modelID,
+            customModelRepoID: "meta-llama/Gated-35B-GGUF", quantization: .q4_K_M, displayName: "Gated-35B-GGUF"
+        )
+        let gatedVerdict = vm.evaluateModelSwap(gatedTarget, confirmedUnknownVRAM: true, knownGated: true)
+        guard case .missingHFToken = gatedVerdict else {
+            Issue.record("P1-2: knownGated HF search result without HF token must fail closed as .missingHFToken, got \(gatedVerdict)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+            return
+        }
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+
+        // 3. P2-1: Single-quoted Python dict secrets, Colab proxy tokens & OAuth params redaction
+        let rawLeak = "{'cookie': 'SID=topsecret123', 'refresh_token': 'rt_plain_secret'} X-Colab-Runtime-Proxy-Token: cpr_abc123 https://x.test/auth?state=st999&login_hint=alice@example.com&colab-runtime-proxy-token=tok999"
+        let redacted = ComputeDiagnosticBundleFormatter.redactSecrets(rawLeak)
+        #expect(!redacted.contains("topsecret123"))
+        #expect(!redacted.contains("rt_plain_secret"))
+        #expect(!redacted.contains("cpr_abc123"))
+        #expect(!redacted.contains("st999"))
+        #expect(!redacted.contains("alice@example.com"))
+        #expect(!redacted.contains("tok999"))
+
+        // 4. P2-2: Reasoning model detection accuracy
+        #expect(CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "unsloth/Qwen4-35B-A3B-GGUF"))
+        #expect(CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "unsloth/GLM-4.7-GGUF"))
+        #expect(CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "openai/gpt-oss-20b-GGUF"))
+        #expect(CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "MiniMaxAI/MiniMax-M1-GGUF"))
+        #expect(!CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "Qwen/Qwen3-Coder-30B-A3B-Instruct-GGUF"))
+        #expect(!CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: "custom", customModelRepoID: "Qwen/Qwen3-30B-A3B-Instruct-2507-GGUF"))
+    }
 }

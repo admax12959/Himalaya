@@ -2197,13 +2197,15 @@ struct ComputeUnlimitedGuardsAndNavigationTests {
                 # Now run the generated extendWatchdogDeadline script mapped onto our sandbox paths
                 ext = open(sys.argv[2]).read()
                 ext = ext.replace('"/tmp/himalaya-watchdog.deadline"', json.dumps(dl_path))
-                ext = ext.replace('"/tmp/himalaya-watchdog.heartbeat"', json.dumps(hb_path))
+                ext = ext.replace('"/tmp/himalaya-heartbeat"', json.dumps(hb_path))
                 ext = ext.replace('"/tmp/himalaya-watchdog.json"', json.dumps(cfg_path))
+                if os.path.exists(hb_path): os.remove(hb_path)
                 buf = io.StringIO()
                 old = sys.stdout; sys.stdout = buf
                 try: exec(compile(ext, "<ext>", "exec"), {})
                 finally: sys.stdout = old
                 assert buf.getvalue().strip() == "HIMALAYA_WATCHDOG_DEADLINE:none", buf.getvalue()
+                assert os.path.isfile(hb_path), "extendWatchdogDeadline must refresh HEARTBEAT_FILE"
                 assert not os.path.exists(dl_path), "extend must not recreate a finite deadline when unlimited"
                 """,
                 capturedBootstrap.path, capturedExtend.path, sandbox.path

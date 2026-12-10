@@ -2217,6 +2217,53 @@ struct ColabInfraContractTests {
                 assert s_files == ["Model-Q4_K_M-00001-of-00002.gguf", "Model-Q4_K_M-00002-of-00002.gguf"], f"unexpected shards: {s_files}"
                 assert s_total == 500
                 assert s_sizes == {"Model-Q4_K_M-00001-of-00002.gguf": 300, "Model-Q4_K_M-00002-of-00002.gguf": 200}, f"unexpected shard sizes: {s_sizes}"
+                # Case 3: Unsloth Qwen4-style repo with single-file MTP/dflash sidecars alongside 2-shard main model -> MUST skip MTP/dflash & pick real 2-shard model
+                qwen4_tree = [
+                    {"type": "file", "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "lfs": {"size": 430_000_000}},
+                    {"type": "file", "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "lfs": {"size": 2_007_000_000}},
+                    {"type": "file", "path": "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", "lfs": {"size": 236_000_000}},
+                    {"type": "file", "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "lfs": {"size": 38_236_000_000}},
+                    {"type": "file", "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", "lfs": {"size": 21_764_000_000}},
+                    {"type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "lfs": {"size": 23_665_000_000}},
+                    {"type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "lfs": {"size": 11_521_000_000}},
+                    {"type": "file", "path": "mmproj-F16.gguf", "lfs": {"size": 900_000_000}},
+                ]
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(qwen4_tree)
+                q8_files, q8_total, _ = ns["_pick_gguf_files"]("unsloth/Qwen4-35B-A3B-GGUF", None, "Q8_0")
+                assert q8_files == ["Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"], f"picked aux GGUF: {q8_files}"
+                assert q8_total == 60_000_000_000
+                q4_files, _, _ = ns["_pick_gguf_files"]("unsloth/Qwen4-35B-A3B-GGUF", None, "Q4_K_M")
+                assert q4_files == ["UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf"], f"picked aux Q4 GGUF: {q4_files}"
+                # Case 4 (Carbon P0-2): Multi-shard repo with ONLY non-standard quant (IQ4_XS) MUST preserve all 3 shards on fallback
+                nonstd_tree = [
+                    {"type": "file", "path": "IQ4_XS/Model-IQ4_XS-00001-of-00003.gguf", "lfs": {"size": 20_000_000_000}},
+                    {"type": "file", "path": "IQ4_XS/Model-IQ4_XS-00002-of-00003.gguf", "lfs": {"size": 20_000_000_000}},
+                    {"type": "file", "path": "IQ4_XS/Model-IQ4_XS-00003-of-00003.gguf", "lfs": {"size": 4_000_000_000}},
+                ]
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(nonstd_tree)
+                fb_files, fb_total, _ = ns["_pick_gguf_files"]("org/nonstd-gguf", None, "Q8_0")
+                assert len(fb_files) == 3 and fb_total == 44_000_000_000, f"fallback dropped shards: {fb_files}"
+                # Case 5 (Carbon P1-3 & P2-2): Eagle-7B & imatrix/ real models MUST NOT be filtered; suffix -mtp/-eagle3/lora/vocab & tiny rogue 1-file sidecar MUST be rejected; Q4_0 must not match IQ4_0
+                mixed_tree = [
+                    {"type": "file", "path": "RWKV-v5-Eagle-7B-Q4_K_M.gguf", "lfs": {"size": 4_500_000_000}},
+                    {"type": "file", "path": "imatrix/Model-Q6_K-imatrix.gguf", "lfs": {"size": 6_000_000_000}},
+                    {"type": "file", "path": "imatrix.gguf", "lfs": {"size": 20_000_000}},
+                    {"type": "file", "path": "Model-Q8_0-mtp.gguf", "lfs": {"size": 500_000_000}},
+                    {"type": "file", "path": "Model-eagle3-Q8_0.gguf", "lfs": {"size": 400_000_000}},
+                    {"type": "file", "path": "ggml-vocab-qwen.gguf", "lfs": {"size": 10_000_000}},
+                    {"type": "file", "path": "TinyRogue-Q8_0.gguf", "lfs": {"size": 300_000_000}},
+                    {"type": "file", "path": "Q8_0/Main-Q8_0-00001-of-00002.gguf", "lfs": {"size": 30_000_000_000}},
+                    {"type": "file", "path": "Q8_0/Main-Q8_0-00002-of-00002.gguf", "lfs": {"size": 26_000_000_000}},
+                ]
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(mixed_tree)
+                eagle_files, _, _ = ns["_pick_gguf_files"]("org/eagle-repo", None, "Q4_K_M")
+                assert eagle_files == ["RWKV-v5-Eagle-7B-Q4_K_M.gguf"], f"Eagle-7B falsely filtered: {eagle_files}"
+                imatrix_files, _, _ = ns["_pick_gguf_files"]("org/eagle-repo", None, "Q6_K")
+                assert imatrix_files == ["imatrix/Model-Q6_K-imatrix.gguf"], f"imatrix/ quant falsely filtered: {imatrix_files}"
+                main_q8, main_tot, _ = ns["_pick_gguf_files"]("org/eagle-repo", None, "Q8_0")
+                assert main_q8 == ["Q8_0/Main-Q8_0-00001-of-00002.gguf", "Q8_0/Main-Q8_0-00002-of-00002.gguf"] and main_tot == 56_000_000_000, f"tiny rogue beat real model: {main_q8}"
+                iq_matched = ns["_match_quant"]([("Model-IQ4_0.gguf", 5_000_000_000)], "Q4_0")
+                assert iq_matched == [], f"Q4_0 must not match IQ4_0: {iq_matched}"
                 print("LLM_GGUF_PICKER_VERIFIED_OK")
                 """,
                 scriptFile.path
@@ -5838,6 +5885,13 @@ struct ColabInfraContractTests {
             if mode == "hf_401":
                 sys.stderr.write("HTTP Error 401: Unauthorized\\nHIMALAYA_WORKLOAD_ERR:hf_auth_401 | HTTP 401 Unauthorized\\n")
                 sys.exit(1)
+            if mode == "exit0_workload_err":
+                # Real google-colab-cli 0.8.0 exits 0 even when remote IPython raises SystemExit(1) after HIMALAYA_WORKLOAD_ERR!
+                sys.stderr.write("HIMALAYA_WORKLOAD_ERR:workload_exited_early | exit=-11\\nAn exception has occurred, use %tb to see the full traceback.\\nSystemExit: 1\\n")
+                sys.exit(0)
+            if mode == "exit0_traceback":
+                sys.stderr.write("Traceback (most recent call last):\\n  File \\"<stdin>\\", line 1\\nRuntimeError: boom\\n")
+                sys.exit(0)
             sys.exit(0)
             """,
             at: fakeColab
@@ -5917,6 +5971,44 @@ struct ColabInfraContractTests {
                 return
             }
             #expect(code.hasPrefix("hf_auth_401"))
+        }
+
+        // Carbon Audit P0-1: Real `colab exec` exits 0 on remote SystemExit/Traceback -> bootstrapWorkload MUST fail closed!
+        try AtomicFileStore.writeAtomically(Data("exit0_workload_err".utf8), to: errModeFile, permissions: 0o600)
+        do {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "live-gpu-sess",
+                config: customSwapConfig,
+                maxRunMinutesOverride: nil,
+                preserveWatchdogDeadline: true,
+                onProgress: { _ in }
+            )
+            Issue.record("Carbon P0-1: bootstrapWorkload MUST NOT succeed when colab exec exits 0 with HIMALAYA_WORKLOAD_ERR")
+        } catch let err as ComputeBackendError {
+            guard case .backendFailure(let code) = err else {
+                Issue.record("Expected .backendFailure on exit0_workload_err, got \(err)")
+                return
+            }
+            #expect(code.hasPrefix("workload_exited_early"))
+        }
+
+        try AtomicFileStore.writeAtomically(Data("exit0_traceback".utf8), to: errModeFile, permissions: 0o600)
+        do {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "live-gpu-sess",
+                config: customSwapConfig,
+                maxRunMinutesOverride: nil,
+                preserveWatchdogDeadline: true,
+                onProgress: { _ in }
+            )
+            Issue.record("Carbon P0-1: bootstrapWorkload MUST NOT succeed when colab exec exits 0 with Python Traceback")
+        } catch let err as ComputeBackendError {
+            guard case .backendFailure = err else {
+                Issue.record("Expected .backendFailure on exit0_traceback, got \(err)")
+                return
+            }
         }
 
         // 4. [P0-1 + P1-1 + P1-3 + P1-5] Real Python sandbox verifying:

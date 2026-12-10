@@ -535,20 +535,23 @@ public final class ComputeViewModel {
         let value: Element?; init(from decoder: any Decoder) throws { self.value = try? Element(from: decoder) }
     }
     private struct ComputePersistedState: Codable, Sendable {
+        static let currentMetadataCacheVersion = 2
         var draftConfig: ComputeDraftConfig; var guardsConfig: ComputeGuardsConfig; var artifactSyncConfig: ComputeArtifactSyncConfig
         var recentRuns: [ComputeRunHistoryEntry]; var agentPreferences: CodingAgentBindingPreferences
         var savedCustomModels: [ComputeCustomModelEntry]; var favoriteModelKeys: [String]
         var customModelMetadataCache: [String: ComputeModelSpec] = [:]
+        var customModelMetadataCacheVersion: Int = currentMetadataCacheVersion
         var autoRetryOnAllocationFailure: Bool; var sniperScheduleConfig: SniperScheduleConfig
         var sniperTelemetry: SniperTelemetryRingBuffer; var armedSniperState: PersistedArmedSniperState?
         var customColabPath: String?
 
         private enum LegacyKeys: String, CodingKey { case autoRetryInterval }
 
-        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?, customColabPath: String? = nil) {
+        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], customModelMetadataCacheVersion: Int = currentMetadataCacheVersion, autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?, customColabPath: String? = nil) {
             self.draftConfig = draftConfig; self.guardsConfig = guardsConfig; self.artifactSyncConfig = artifactSyncConfig
             self.recentRuns = recentRuns; self.agentPreferences = agentPreferences; self.savedCustomModels = savedCustomModels
             self.favoriteModelKeys = favoriteModelKeys; self.customModelMetadataCache = customModelMetadataCache
+            self.customModelMetadataCacheVersion = customModelMetadataCacheVersion
             self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure; self.sniperScheduleConfig = sniperScheduleConfig
             self.sniperTelemetry = sniperTelemetry; self.armedSniperState = armedSniperState
             self.customColabPath = customColabPath
@@ -563,9 +566,27 @@ public final class ComputeViewModel {
             agentPreferences = (try? c.decodeIfPresent(CodingAgentBindingPreferences.self, forKey: .agentPreferences)) ?? CodingAgentBindingPreferences()
             savedCustomModels = ((try? c.decodeIfPresent([LossyDecodable<ComputeCustomModelEntry>].self, forKey: .savedCustomModels)) ?? []).compactMap(\.value)
             favoriteModelKeys = (try? c.decodeIfPresent([String].self, forKey: .favoriteModelKeys)) ?? []
+            let cacheVer = (try? c.decodeIfPresent(Int.self, forKey: .customModelMetadataCacheVersion)) ?? 0
+            customModelMetadataCacheVersion = Self.currentMetadataCacheVersion
             var validCache: [String: ComputeModelSpec] = [:]
             for (k, wrapped) in (try? c.decodeIfPresent([String: LossyDecodable<ComputeModelSpec>].self, forKey: .customModelMetadataCache)) ?? [:] {
-                if let spec = wrapped.value, let norm = ComputeCustomModelEntry.normalizedRepoID(k) { validCache[norm] = spec }
+                guard let spec = wrapped.value, let norm = ComputeCustomModelEntry.normalizedRepoID(k) else { continue }
+                if cacheVer < Self.currentMetadataCacheVersion, let weights = spec.weightsGBByQuant, !weights.isEmpty {
+                    let vals = weights.values
+                    let minW = vals.min() ?? 0
+                    let maxW = vals.max() ?? 0
+                    let hasTinyWeight = minW <= 3.0
+                    let hasRatioAnomaly = minW > 0 && (maxW / minW) > 3.5
+                    let q8 = weights[.q8_0], q6 = weights[.q6_K], q4 = weights[.q4_K_M]
+                    let isInverted = (q8 != nil && q6 != nil && q8! < q6!)
+                        || (q8 != nil && q4 != nil && q8! < q4!)
+                        || (q6 != nil && q4 != nil && q6! < q4!)
+                    if hasTinyWeight || hasRatioAnomaly || isInverted {
+                        // Drop pre-v2 entries that may contain MTP/dflash/sidecar GGUF weights so they refetch cleanly.
+                        continue
+                    }
+                }
+                validCache[norm] = spec
             }
             customModelMetadataCache = validCache
             autoRetryOnAllocationFailure = (try? c.decodeIfPresent(Bool.self, forKey: .autoRetryOnAllocationFailure)) ?? false
@@ -1033,10 +1054,11 @@ public final class ComputeViewModel {
     }
     public func selectQuantization(_ preset: QuantizationPreset) { guard !pipelineMachine.isBusy else { return }; invalidateSniperOnDraftChange(); draftConfig.quantization = preset }
 
-    public func updateHFModelSearchQuery(_ rawQuery: String, debounceMs: Int = 250, limit: Int = 6) {
+    public func updateHFModelSearchQuery(_ rawQuery: String, recipe: ComputeRecipe? = nil, debounceMs: Int = 250, limit: Int = 6) {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetRecipe = recipe ?? draftConfig.recipe
         hfSearchQuery = trimmed; tasks.cancel(.hfSearch); hfSearchGeneration &+= 1; let gen = hfSearchGeneration
-        guard draftConfig.recipe == .llm, trimmed.count >= 2 else { hfSearchResults = []; isSearchingHFModels = false; hfSearchError = nil; return }
+        guard targetRecipe == .llm, trimmed.count >= 2 else { hfSearchResults = []; isSearchingHFModels = false; hfSearchError = nil; return }
         isSearchingHFModels = true; hfSearchError = nil
         tasks.set(.hfSearch, task: Task { [weak self] in
             if debounceMs > 0 { try? await Task.sleep(for: .milliseconds(debounceMs)) }
@@ -2109,17 +2131,39 @@ public final class ComputeViewModel {
 
     // MARK: - In-Place Model Hot-Swap (Preserve GPU & Dual Channels)
 
-    public func evaluateModelSwap(_ target: ComputeModelSwapTarget, confirmedUnknownVRAM: Bool = false) -> ComputeModelSwapVRAMVerdict {
-        ComputeModelSwapPlanner.evaluate(
+    public func evaluateModelSwap(
+        _ target: ComputeModelSwapTarget, confirmedUnknownVRAM: Bool = false, allowReloadCurrent: Bool = false, knownGated: Bool = false
+    ) -> ComputeModelSwapVRAMVerdict {
+        var resolvedSpec = modelSpec(for: target)
+        if knownGated {
+            if let existing = resolvedSpec {
+                if !existing.requiresHFToken {
+                    resolvedSpec = ComputeModelSpec(
+                        id: existing.id, recipe: existing.recipe, displayName: existing.displayName,
+                        hfRepoID: existing.hfRepoID, requiresHFToken: true,
+                        weightsGBByQuant: existing.weightsGBByQuant, kvCacheGB: existing.kvCacheGB
+                    )
+                }
+            } else if let repo = target.customModelRepoID {
+                resolvedSpec = ComputeModelSpec(
+                    id: repo, recipe: target.recipe, displayName: target.displayName,
+                    hfRepoID: repo, requiresHFToken: true, weightsGBByQuant: nil, kvCacheGB: nil
+                )
+            }
+        }
+        return ComputeModelSwapPlanner.evaluate(
             target: target, activeConfig: effectiveExecutionConfig, activeMeasuredVRAMGB: activeMeasuredVRAMGB,
             hasHFToken: hasHFToken, confirmedUnknownVRAM: confirmedUnknownVRAM,
-            targetModelSpec: modelSpec(for: target), activeAccelerator: activeAllocationAccelerator
+            targetModelSpec: resolvedSpec, activeAccelerator: activeAllocationAccelerator,
+            allowReloadCurrent: allowReloadCurrent
         )
     }
 
-    public func startModelHotSwap(target: ComputeModelSwapTarget, confirmedUnknownVRAM: Bool = false) {
+    public func startModelHotSwap(
+        target: ComputeModelSwapTarget, confirmedUnknownVRAM: Bool = false, allowReloadCurrent: Bool = false, knownGated: Bool = false
+    ) {
         guard canHotSwapModelInCurrentState, !modelSwapMachine.isBusy, pipelineMachine.activeRunID > 0,
-              evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM).isAllowed else { return }
+              evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM, allowReloadCurrent: allowReloadCurrent, knownGated: knownGated).isAllowed else { return }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
         applyModelSwapEffects(modelSwapMachine.transition(.startSwap(
@@ -2128,7 +2172,7 @@ public final class ComputeViewModel {
     }
 
     public func cancelModelHotSwap() { guard modelSwapMachine.isSwapping else { return }; HimalayaHaptics.tap(); applyModelSwapEffects(modelSwapMachine.transition(.requestCancel)) }
-    public func retryFailedModelSwap() { guard case .failed(_, _, let target, let reason, _, _) = modelSwapMachine.state, reason != .sessionLost404 else { return }; startModelHotSwap(target: target, confirmedUnknownVRAM: true) }
+    public func retryFailedModelSwap() { guard case .failed(_, _, let target, let reason, _, _) = modelSwapMachine.state, reason != .sessionLost404 else { return }; startModelHotSwap(target: target, confirmedUnknownVRAM: true, allowReloadCurrent: true) }
     public func restorePreviousModelAfterSwapFailure() {
         guard canHotSwapModelInCurrentState, modelSwapMachine.canRestorePreviousModel, pipelineMachine.activeRunID > 0 else { return }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }

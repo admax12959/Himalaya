@@ -25,6 +25,7 @@ struct ComputeHotSwapModelPopover: View {
     @State private var searchText = ""
     @State private var selectedQuantization: QuantizationPreset = .auto
     @State private var selectedChoice: ComputeHotSwapSelection?
+    @State private var selectedChoiceKnownGated = false
     @State private var confirmedUnknownVRAM = false
 
     var body: some View {
@@ -53,14 +54,16 @@ struct ComputeHotSwapModelPopover: View {
         let adHocCustomRow = built.adHoc
 
         let pendingTarget = resolvedPendingTarget(activeConfig: activeConfig, effectiveQuant: effectiveQuant, currentModelDisplayName: currentModelName)
-        let pendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: confirmedUnknownVRAM) : nil
-        let rawPendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: false) : nil
+        let pendingKnownGated: Bool = (selectedChoice != nil) ? selectedChoiceKnownGated : false
+        let pendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated) : nil
+        let rawPendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: false, knownGated: pendingKnownGated) : nil
         let subtitleText: String = if viewModel.pipelineMachine.isChannelUnavailable { l10n.computeHotSwapSubtitleChannelUnavailable }
             else if case .failed(_, _, _, _, false, _) = viewModel.modelSwapMachine.state { l10n.computeHotSwapSubtitleOldStopped }
             else { l10n.computeHotSwapSubtitleOnline }
 
         let onSelectRow: @MainActor @Sendable (ComputeHotSwapRowItem) -> Void = { [viewModel] item in
-            HimalayaHaptics.tap(); confirmedUnknownVRAM = false
+            guard !viewModel.isModelHotSwapInFlight else { return }
+            HimalayaHaptics.tap(); confirmedUnknownVRAM = false; selectedChoiceKnownGated = false
             if let customRepo = item.target.customModelRepoID {
                 selectedChoice = .custom(repoID: customRepo, displayName: item.target.displayName)
                 viewModel.ensureCustomModelMetadataLoaded(repoID: customRepo, recipe: recipe)
@@ -68,6 +71,19 @@ struct ComputeHotSwapModelPopover: View {
                 selectedChoice = .builtIn(modelID: item.target.modelID, displayName: item.target.displayName)
             }
         }
+        let onSelectHFRepo: @MainActor @Sendable (String, Bool) -> Void = { [viewModel] repoID, isGated in
+            guard !viewModel.isModelHotSwapInFlight else { return }
+            guard let norm = ComputeCustomModelEntry.normalizedRepoID(repoID) else { return }
+            HimalayaHaptics.tap(); confirmedUnknownVRAM = false; selectedChoiceKnownGated = isGated
+            let displayName = viewModel.customModelEntry(repoID: norm, recipe: recipe)?.displayName ?? ComputeCustomModelEntry.defaultDisplayName(for: norm)
+            selectedChoice = .custom(repoID: norm, displayName: displayName)
+            viewModel.ensureCustomModelMetadataLoaded(repoID: norm, recipe: recipe)
+        }
+        let hasAnyLocal = !favoriteItems.isEmpty || !nonFavCustom.isEmpty || !nonFavBuiltIn.isEmpty || adHocCustomRow != nil
+        let dedupedHFResults = deduplicatedHFResults(
+            rawResults: viewModel.hfSearchResults, favorites: favoriteItems,
+            nonFavCustom: nonFavCustom, nonFavBuiltIn: nonFavBuiltIn, adHoc: adHocCustomRow, recipe: recipe
+        )
 
         ComputePopoverContainer(width: 380, padding: 16, spacing: 12) {
             VStack(alignment: .leading, spacing: 6) {
@@ -83,15 +99,29 @@ struct ComputeHotSwapModelPopover: View {
 
             TextField(l10n.computePopModelSearchPlaceholder, text: $searchText)
                 .himalayaInputChrome().accessibilityLabel(l10n.computePopModelSearchPlaceholder).disabled(isBusy)
-                .onSubmit { if let adHocCustomRow { onSelectRow(adHocCustomRow) } }
+                .onSubmit {
+                    if let adHocCustomRow { onSelectRow(adHocCustomRow) }
+                    else if (favoriteItems.count + nonFavCustom.count + nonFavBuiltIn.count) == 1,
+                            let onlyLocal = (favoriteItems + nonFavCustom + nonFavBuiltIn).first { onSelectRow(onlyLocal) }
+                    else if !hasAnyLocal, !viewModel.isSearchingHFModels, viewModel.hfSearchQuery == query,
+                            dedupedHFResults.count == 1, let onlyHF = dedupedHFResults.first { onSelectHFRepo(onlyHF.repoID, onlyHF.isGated) }
+                }
 
             HimalayaScrollView(.vertical, indicators: .overlay) {
                 VStack(alignment: .leading, spacing: 10) {
-                    if let adHocCustomRow { hotSwapRow(item: adHocCustomRow, isDark: isDark, accent: accent) { onSelectRow(adHocCustomRow) } }
-                    if !favoriteItems.isEmpty { modelSection(title: l10n.computePopModelSectionFavorites, items: favoriteItems, isDark: isDark, accent: accent, onSelect: onSelectRow) }
-                    if !nonFavCustom.isEmpty { modelSection(title: l10n.computePopModelSectionCustom, items: nonFavCustom, isDark: isDark, accent: accent, onSelect: onSelectRow) }
+                    if let adHocCustomRow { hotSwapRow(item: adHocCustomRow, isDark: isDark, accent: accent) { onSelectRow(adHocCustomRow) }.disabled(isBusy) }
+                    if !favoriteItems.isEmpty { modelSection(title: l10n.computePopModelSectionFavorites, items: favoriteItems, isBusy: isBusy, isDark: isDark, accent: accent, onSelect: onSelectRow) }
+                    if !nonFavCustom.isEmpty { modelSection(title: l10n.computePopModelSectionCustom, items: nonFavCustom, isBusy: isBusy, isDark: isDark, accent: accent, onSelect: onSelectRow) }
                     if !nonFavBuiltIn.isEmpty {
-                        modelSection(title: (!favoriteItems.isEmpty || !nonFavCustom.isEmpty) ? l10n.computePopModelSectionRecommended : nil, items: nonFavBuiltIn, isDark: isDark, accent: accent, onSelect: onSelectRow)
+                        modelSection(title: (!favoriteItems.isEmpty || !nonFavCustom.isEmpty) ? l10n.computePopModelSectionRecommended : nil, items: nonFavBuiltIn, isBusy: isBusy, isDark: isDark, accent: accent, onSelect: onSelectRow)
+                    }
+                    if recipe == .llm && query.count >= 2 && normalizedCustomQuery == nil {
+                        liveHFSearchSection(query: query, recipe: recipe, hfResults: dedupedHFResults, hasAnyLocal: hasAnyLocal, activeCustomRepo: activeCustomRepo, isBusy: isBusy, isDark: isDark, accent: accent, onSelectRepo: onSelectHFRepo)
+                    } else if !query.isEmpty && !hasAnyLocal && recipe != .notebook {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(l10n.computePopModelCustomGuide).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                            searchOnHFButton(query: query, recipe: recipe, isBusy: isBusy)
+                        }
                     }
                 }
                 .padding(.vertical, 2)
@@ -99,26 +129,142 @@ struct ComputeHotSwapModelPopover: View {
             .frame(maxHeight: 248)
 
             HimalayaRowDivider()
-            confirmationFooter(activeConfig: activeConfig, currentModelDisplayName: currentModelName, pendingTarget: pendingTarget, pendingVerdict: pendingVerdict, rawPendingVerdict: rawPendingVerdict, vramCapacityGB: vramCapacityGB, isBusy: isBusy, isDark: isDark)
+            confirmationFooter(activeConfig: activeConfig, currentModelDisplayName: currentModelName, pendingTarget: pendingTarget, pendingVerdict: pendingVerdict, rawPendingVerdict: rawPendingVerdict, pendingKnownGated: pendingKnownGated, vramCapacityGB: vramCapacityGB, isBusy: isBusy, isDark: isDark)
         }
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: pendingTarget)
         .onAppear {
-            selectedQuantization = viewModel.effectiveExecutionConfig.quantization; selectedChoice = nil; confirmedUnknownVRAM = false
+            viewModel.clearHFModelSearch()
+            selectedQuantization = viewModel.effectiveExecutionConfig.quantization; selectedChoice = nil; selectedChoiceKnownGated = false; confirmedUnknownVRAM = false
             viewModel.prefetchMissingCustomModelMetadata(for: viewModel.effectiveExecutionConfig.recipe)
         }
+        .onDisappear { viewModel.clearHFModelSearch() }
         .onChange(of: selectedQuantization) { _, _ in confirmedUnknownVRAM = false }
         .onChange(of: searchText) { _, next in
-            if let repoID = ComputeCustomModelEntry.normalizedRepoID(next) {
-                viewModel.ensureCustomModelMetadataLoaded(repoID: repoID, recipe: viewModel.effectiveExecutionConfig.recipe)
+            let currentRecipe = viewModel.effectiveExecutionConfig.recipe
+            let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let repoID = ComputeCustomModelEntry.normalizedRepoID(trimmed) {
+                viewModel.clearHFModelSearch()
+                viewModel.ensureCustomModelMetadataLoaded(repoID: repoID, recipe: currentRecipe)
+            } else if currentRecipe == .llm {
+                viewModel.updateHFModelSearchQuery(trimmed, recipe: .llm)
             }
         }
     }
 
-    private func modelSection(title: String?, items: [ComputeHotSwapRowItem], isDark: Bool, accent: Color, onSelect: @escaping @MainActor @Sendable (ComputeHotSwapRowItem) -> Void) -> some View {
+    private func deduplicatedHFResults(
+        rawResults: [ComputeHFModelSearchItem], favorites: [ComputeHotSwapRowItem],
+        nonFavCustom: [ComputeHotSwapRowItem], nonFavBuiltIn: [ComputeHotSwapRowItem],
+        adHoc: ComputeHotSwapRowItem?, recipe: ComputeRecipe
+    ) -> [ComputeHFModelSearchItem] {
+        var localRepos = Set<String>()
+        for item in favorites + nonFavCustom + nonFavBuiltIn {
+            if let r = item.target.customModelRepoID { localRepos.insert(r.lowercased()) }
+            else if let spec = ComputeModelCatalog.model(id: item.target.modelID), spec.recipe == recipe, let r = spec.hfRepoID { localRepos.insert(r.lowercased()) }
+        }
+        if let r = adHoc?.target.customModelRepoID { localRepos.insert(r.lowercased()) }
+        var out: [ComputeHFModelSearchItem] = []
+        for item in rawResults where !localRepos.contains(item.repoID.lowercased()) { out.append(item) }
+        return out
+    }
+
+    private func liveHFSearchSection(
+        query: String, recipe: ComputeRecipe, hfResults: [ComputeHFModelSearchItem], hasAnyLocal: Bool, activeCustomRepo: String?, isBusy: Bool, isDark: Bool, accent: Color,
+        onSelectRepo: @escaping @MainActor @Sendable (String, Bool) -> Void
+    ) -> some View {
+        let tokenBadgeLabel = l10n.computePopRequiresTokenBadge
+        let currentTag = l10n.computeHotSwapCurrentTag
+        let green = HimalayaColor.statusGreen(isDark)
+        return VStack(alignment: .leading, spacing: 6) {
+            if hasAnyLocal { HimalayaRowDivider() }
+            HStack(spacing: 6) {
+                Text(l10n.computePopModelLiveHFSectionTitle).font(.system(size: 11, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                if viewModel.isSearchingHFModels {
+                    LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: green, spinnerTint: accent)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+
+            if !hfResults.isEmpty {
+                let selectedCustomRepo: String? = if case .custom(let repo, _) = selectedChoice { repo } else { nil }
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(hfResults) { @Sendable item in
+                        let isSelectedCandidate = (selectedCustomRepo == item.repoID)
+                        let isCurrent = (activeCustomRepo == item.repoID)
+                        let dlText = Self.formatCompactDownloads(item.downloads)
+                        let a11yLabel = Self.liveHFRowAccessibilityText(repoID: item.repoID, isCurrent: isCurrent, isGated: item.isGated, downloads: dlText, currentTag: currentTag, tokenBadge: tokenBadgeLabel)
+                        ComputeSelectableRow(
+                            isSelected: isSelectedCandidate, isDark: isDark, cornerRadius: 8, minHeight: 32,
+                            leadingPadding: 10, trailingPadding: 10, verticalPadding: 6,
+                            selectedFill: accent.opacity(isDark ? 0.15 : 0.10),
+                            borderColor: isSelectedCandidate ? accent.opacity(0.32) : nil,
+                            usePressStyle: true, accessibilityText: a11yLabel
+                        ) {
+                            onSelectRepo(item.repoID, item.isGated)
+                        } label: {
+                            HStack(spacing: 6) {
+                                if isCurrent { Circle().fill(green).frame(width: 6, height: 6).accessibilityHidden(true) }
+                                Text(item.repoID).font(.system(size: 12, weight: (isSelectedCandidate || isCurrent) ? .semibold : .regular))
+                                    .foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                if item.isGated {
+                                    Text(tokenBadgeLabel).font(.system(size: 10, weight: .semibold)).foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                        .padding(.horizontal, 5).padding(.vertical, 2).background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
+                                }
+                                Text(dlText).font(.system(size: 11)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            }
+                        }
+                        .disabled(isBusy)
+                    }
+                }
+            } else if viewModel.isSearchingHFModels {
+                Text(l10n.computePopModelSearchingHF).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textTertiary(isDark)).padding(.horizontal, 4)
+            } else {
+                if let err = viewModel.hfSearchError {
+                    Text(err).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark)).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                } else {
+                    Text(hasAnyLocal ? l10n.computePopModelHFSearchNoResults : l10n.computePopModelCustomGuide)
+                        .font(.system(size: 11.5)).foregroundStyle(hasAnyLocal ? HimalayaColor.textTertiary(isDark) : HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                }
+                searchOnHFButton(query: query, recipe: recipe, isBusy: isBusy)
+            }
+        }
+    }
+
+    private func searchOnHFButton(query: String, recipe: ComputeRecipe, isBusy: Bool) -> some View {
+        let label = (recipe == .llm) ? l10n.computePopModelSearchOnHF : l10n.computePopModelSearchOnHFGeneral
+        return HimalayaSecondaryButton(label, systemImage: "arrow.up.right.square", isDisabled: isBusy, fullWidth: true) {
+            var comps = URLComponents(string: "https://huggingface.co/models")
+            var items: [URLQueryItem] = []
+            if recipe == .llm { items.append(URLQueryItem(name: "library", value: "gguf")) }
+            items.append(URLQueryItem(name: "sort", value: "trending"))
+            if !query.isEmpty { items.append(URLQueryItem(name: "search", value: query)) }
+            comps?.queryItems = items
+            if let url = comps?.url { NSWorkspace.shared.open(url) }
+        }
+    }
+
+    private nonisolated static func formatCompactDownloads(_ n: Int) -> String {
+        if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000.0) }
+        if n >= 1_000 { return String(format: "%.1fk", Double(n) / 1_000.0) }
+        return "\(max(0, n))"
+    }
+
+    private nonisolated static func liveHFRowAccessibilityText(repoID: String, isCurrent: Bool, isGated: Bool, downloads: String, currentTag: String, tokenBadge: String) -> String {
+        var parts = [repoID]
+        if isCurrent { parts.append(currentTag) }
+        if isGated { parts.append(tokenBadge) }
+        parts.append(downloads)
+        return parts.joined(separator: ", ")
+    }
+
+    private func modelSection(title: String?, items: [ComputeHotSwapRowItem], isBusy: Bool, isDark: Bool, accent: Color, onSelect: @escaping @MainActor @Sendable (ComputeHotSwapRowItem) -> Void) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             if let title { Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(HimalayaColor.textTertiary(isDark)).padding(.horizontal, 6) }
             ForEach(items) { @Sendable item in
                 hotSwapRow(item: item, isDark: isDark, accent: accent) { onSelect(item) }
+                    .disabled(isBusy)
             }
         }
     }
@@ -199,7 +345,7 @@ struct ComputeHotSwapModelPopover: View {
     private func confirmationFooter(
         activeConfig: ComputeDraftConfig, currentModelDisplayName: String, pendingTarget: ComputeModelSwapTarget?,
         pendingVerdict: ComputeModelSwapVRAMVerdict?, rawPendingVerdict: ComputeModelSwapVRAMVerdict?,
-        vramCapacityGB: Double, isBusy: Bool, isDark: Bool
+        pendingKnownGated: Bool, vramCapacityGB: Double, isBusy: Bool, isDark: Bool
     ) -> some View {
         if let target = pendingTarget, let verdict = pendingVerdict, verdict != .sameAsCurrent {
             let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -241,21 +387,34 @@ struct ComputeHotSwapModelPopover: View {
                 }
                 HStack {
                     Spacer(minLength: 0)
-                    HimalayaPrimaryButton(l10n.computeHotSwapActionButton, systemImage: "arrow.triangle.2.circlepath") {
+                    HimalayaPrimaryButton(l10n.computeHotSwapActionButton, systemImage: "arrow.triangle.2.circlepath", isDisabled: !verdict.isAllowed || isBusy) {
                         if let customRepo = target.customModelRepoID, viewModel.customModelEntry(repoID: customRepo, recipe: target.recipe) == nil {
                             _ = viewModel.addCustomModel(repoID: customRepo, displayName: target.displayName, recipe: target.recipe, selectImmediately: false)
                         }
-                        viewModel.startModelHotSwap(target: target, confirmedUnknownVRAM: confirmedUnknownVRAM)
+                        viewModel.startModelHotSwap(target: target, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated)
                     }
-                    .disabled(!verdict.isAllowed || isBusy)
                 }
             }
             .padding(12)
             .background(HimalayaColor.segmentedTrack(isDark).opacity(isDark ? 0.52 : 0.44), in: shape)
             .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
         } else {
-            Text(l10n.computeHotSwapSelectHint).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 4).padding(.vertical, 2)
+            let currentTarget = ComputeModelSwapTarget(
+                recipe: activeConfig.recipe, modelID: activeConfig.modelID,
+                customModelRepoID: activeConfig.customModelRepoID,
+                quantization: activeConfig.quantization, displayName: currentModelDisplayName
+            )
+            let reloadVerdict = viewModel.evaluateModelSwap(currentTarget, confirmedUnknownVRAM: true, allowReloadCurrent: true)
+            HStack(spacing: 8) {
+                Text(l10n.computeHotSwapSelectHint).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
+                if activeConfig.recipe.supportsModelHotSwap && reloadVerdict.isAllowed {
+                    HimalayaSecondaryButton(l10n.computeHotSwapReloadCurrentButton, systemImage: "arrow.clockwise", isDisabled: isBusy) {
+                        viewModel.startModelHotSwap(target: currentTarget, confirmedUnknownVRAM: true, allowReloadCurrent: true)
+                    }
+                }
+            }
+            .padding(.horizontal, 4).padding(.vertical, 2)
         }
     }
 

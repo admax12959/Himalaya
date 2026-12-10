@@ -843,6 +843,7 @@ private struct ComputeDualChannelPanelView: View {
                         Text(l10n.computeChannelPreserveHelpBody).font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(width: 320, alignment: .leading)
+                    .padding(12)
                 }
                 Spacer(minLength: 0)
             }
@@ -852,7 +853,7 @@ private struct ComputeDualChannelPanelView: View {
         .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
     }
 
-    private func channelLeading(isInFlight: Bool, dotColor: Color, label: String, urlText: String?, statusText: String, isErrorText: Bool) -> some View {
+    private func channelLeading(isInFlight: Bool, dotColor: Color, label: String, urlText: String?, statusText: String, isErrorText: Bool, errorDetail: String? = nil) -> some View {
         HStack(spacing: 8) {
             if isInFlight {
                 LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: HimalayaColor.statusAmber(isDark))
@@ -867,6 +868,16 @@ private struct ComputeDualChannelPanelView: View {
                 Text(statusText).font(.system(size: 12))
                     .foregroundStyle(isErrorText ? HimalayaColor.statusRed(isDark) : HimalayaColor.textSecondary(isDark))
                     .lineLimit(isCompact ? 2 : 1).truncationMode(.tail)
+                if isErrorText, let detail = errorDetail?.trimmingCharacters(in: .whitespacesAndNewlines), !detail.isEmpty {
+                    HimalayaHelpPopoverTrigger(accessibilityLabel: l10n.showDetails, helpText: l10n.showDetails, arrowEdge: .bottom) {
+                        HimalayaScrollView(.vertical, indicators: .overlay) {
+                            Text(detail).font(.system(size: 11.5, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        .frame(width: 320).frame(maxHeight: 160).padding(12)
+                    }
+                }
             }
         }
     }
@@ -886,7 +897,7 @@ private struct ComputeDualChannelPanelView: View {
         case .disabled: l10n.computeChannelOfflineShort
         }
         return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
-            channelLeading(isInFlight: phase.isInFlight, dotColor: dot, label: l10n.computeChannelSSHLabel, urlText: phase == .connected ? viewModel.localSSHAccessURLString : nil, statusText: status, isErrorText: phase == .failed && !cfActive)
+            channelLeading(isInFlight: phase.isInFlight, dotColor: dot, label: l10n.computeChannelSSHLabel, urlText: phase == .connected ? viewModel.localSSHAccessURLString : nil, statusText: status, isErrorText: phase == .failed && !cfActive, errorDetail: phase == .failed ? viewModel.lastSSHErrorDetails : nil)
         } trailing: {
             if phase == .connected {
                 HimalayaIconButton(systemImage: "doc.on.doc", helpText: l10n.computeCopySSHAddressHelp) { viewModel.copySSHAddress() }
@@ -912,7 +923,7 @@ private struct ComputeDualChannelPanelView: View {
         }
         let pubURL = (phase == .active) ? viewModel.activePublicExposure?.publicURL.absoluteString : nil
         return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
-            channelLeading(isInFlight: phase.isInFlight, dotColor: dot, label: l10n.computeChannelCloudflareLabel, urlText: pubURL, statusText: status, isErrorText: phase == .failed)
+            channelLeading(isInFlight: phase.isInFlight, dotColor: dot, label: l10n.computeChannelCloudflareLabel, urlText: pubURL, statusText: status, isErrorText: phase == .failed, errorDetail: phase == .failed ? viewModel.lastCloudflareErrorDetails : nil)
         } trailing: {
             if isCompact {
                 if phase != .starting { SentenceFlowLayout(horizontalSpacing: 6, lineSpacing: 6) { cloudflareActionControls(phase: phase) } }
@@ -1433,6 +1444,9 @@ private struct ComputeModelSwapBannerView: View {
                     } else {
                         if viewModel.modelSwapMachine.canRestorePreviousModel {
                             HimalayaPrimaryButton(l10n.computeHotSwapRestorePreviousAction, systemImage: "arrow.uturn.backward") { viewModel.restorePreviousModelAfterSwapFailure() }
+                        }
+                        if reason != .sessionLost404 {
+                            HimalayaSecondaryButton(l10n.computeHotSwapRetryAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.retryFailedModelSwap() }
                         }
                         if reason == .missingHFToken {
                             HimalayaSecondaryButton(l10n.computeHotSwapConfigureTokenLink, systemImage: "key.fill") { viewModel.openConfigCenter(pane: .keysAndPublic) }

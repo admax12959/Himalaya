@@ -200,7 +200,7 @@ private struct ComputeModelPopoverView: View {
                     .onSubmit {
                         if isValidCustomQuery { applyCustomRepo(query); searchText = "" }
                         else if (favoriteItems.count + nonFavCustom.count + nonFavBuiltIn.count) == 1, let only = (favoriteItems + nonFavCustom + nonFavBuiltIn).first { onSelect(only) }
-                        else if !hasAnyLocal, viewModel.hfSearchResults.count == 1, let onlyHF = viewModel.hfSearchResults.first { applyCustomRepo(onlyHF.repoID) }
+                        else if !hasAnyLocal, !viewModel.isSearchingHFModels, viewModel.hfSearchQuery == query, viewModel.hfSearchResults.count == 1, let onlyHF = viewModel.hfSearchResults.first { applyCustomRepo(onlyHF.repoID) }
                     }
             }
 
@@ -233,7 +233,7 @@ private struct ComputeModelPopoverView: View {
                     } else if !query.isEmpty && !hasAnyLocal && recipe != .notebook {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(l10n.computePopModelCustomGuide).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
-                            searchOnHFButton(query: query)
+                            searchOnHFButton(query: query, recipe: recipe)
                         }
                     }
                 }
@@ -252,7 +252,7 @@ private struct ComputeModelPopoverView: View {
                 }
             }
         }
-        .onAppear { viewModel.prefetchMissingCustomModelMetadata(for: viewModel.draftConfig.recipe) }
+        .onAppear { viewModel.clearHFModelSearch(); viewModel.prefetchMissingCustomModelMetadata(for: viewModel.draftConfig.recipe) }
         .onDisappear { viewModel.clearHFModelSearch() }
         .onChange(of: searchText) { _, next in
             guard viewModel.draftConfig.recipe == .llm else { return }
@@ -332,15 +332,18 @@ private struct ComputeModelPopoverView: View {
                         .font(.system(size: 11.5)).foregroundStyle(hasAnyLocal ? HimalayaColor.textTertiary(isDark) : HimalayaColor.textSecondary(isDark))
                         .fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
                 }
-                searchOnHFButton(query: query)
+                searchOnHFButton(query: query, recipe: recipe)
             }
         }
     }
 
-    private func searchOnHFButton(query: String) -> some View {
-        HimalayaSecondaryButton(l10n.computePopModelSearchOnHF, systemImage: "arrow.up.right.square", fullWidth: true) {
+    private func searchOnHFButton(query: String, recipe: ComputeRecipe) -> some View {
+        let label = (recipe == .llm) ? l10n.computePopModelSearchOnHF : l10n.computePopModelSearchOnHFGeneral
+        return HimalayaSecondaryButton(label, systemImage: "arrow.up.right.square", fullWidth: true) {
             var comps = URLComponents(string: "https://huggingface.co/models")
-            var items = [URLQueryItem(name: "library", value: "gguf"), URLQueryItem(name: "sort", value: "trending")]
+            var items: [URLQueryItem] = []
+            if recipe == .llm { items.append(URLQueryItem(name: "library", value: "gguf")) }
+            items.append(URLQueryItem(name: "sort", value: "trending"))
             if !query.isEmpty { items.append(URLQueryItem(name: "search", value: query)) }
             comps?.queryItems = items
             if let url = comps?.url { NSWorkspace.shared.open(url) }

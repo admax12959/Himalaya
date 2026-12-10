@@ -153,7 +153,9 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
     public static func detectsReasoningSupport(modelID: String, customModelRepoID: String?) -> Bool {
         let trimmedCustom = customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let target = (trimmedCustom?.isEmpty == false ? trimmedCustom! : modelID.trimmingCharacters(in: .whitespacesAndNewlines)).lowercased()
-        return ["qwen3", "deepseek-r1", "qwq", "thinking", "reasoner", "-r1"].contains { target.contains($0) }
+        if ["thinking", "reasoner"].contains(where: { target.contains($0) }) { return true }
+        if ["qwen3-coder", "instruct-2507"].contains(where: { target.contains($0) }) { return false }
+        return ["qwen3", "qwen4", "deepseek-r1", "qwq", "-r1", "_r1", "glm-4.5", "glm-4.6", "glm-4.7", "glm-z1", "gpt-oss", "magistral", "minimax-m1"].contains { target.contains($0) }
     }
 
     public static func make(

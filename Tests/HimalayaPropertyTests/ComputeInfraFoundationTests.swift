@@ -930,6 +930,8 @@ struct ComputeInfraFoundationTests {
                     self.colab_request_hook = None
 
                 def execute_code(self, code, allow_stdin=False, timeout=None):
+                    # Anti-false-green: compile remote Python cell source just like IPython does so string-escaping bugs fail immediately.
+                    compile(code, "<remote-drive-cell>", "exec")
                     if self.kernel_id is None:
                         self.kernel_id = "newly-created-kernel-88"
                         if callable(self.on_kernel_started):

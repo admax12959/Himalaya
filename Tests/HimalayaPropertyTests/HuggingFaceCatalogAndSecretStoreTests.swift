@@ -171,9 +171,9 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                     let data = try JSONSerialization.data(withJSONObject: ["gated": false, "siblings": siblings])
                     return HTTPByteResponse(statusCode: 200, etag: nil, data: data)
                 }
-                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/main" {
+                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/main?recursive=true" {
                     let tree: [[String: Any]] = [
-                        ["type": "file", "path": "Model-Q8_0.gguf", "lfs": ["size": 10_737_418_240]]
+                        ["type": "file", "path": "Q8_0/Model-Q8_0.gguf", "lfs": ["size": 10_737_418_240]]
                     ]
                     let data = try JSONSerialization.data(withJSONObject: tree)
                     return HTTPByteResponse(statusCode: 200, etag: nil, data: data)
@@ -447,6 +447,47 @@ struct HuggingFaceCatalogAndSecretStoreTests {
     }
 
     // MARK: - 5. ComputeSecretStore Fail-Closed Corruption/Schema Guard & Snapshot Cache
+
+    @Test("HuggingFaceCatalogClient.extractGGUFWeights excludes MTP/dflash/draft/eagle3/lora/vocab/mmproj sidecars without false positives and sums real model shards")
+    func extractGGUFWeightsExcludesAuxiliarySidecars() {
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("draft/model-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("eagle/head-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("eagle3-Qwen-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Model-Q8_0-mtp.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("lora-adapter-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("ggml-vocab-qwen.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("imatrix.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("mmproj-BF16.gguf"))
+        // Anti-false-positive: legitimate Eagle models & imatrix-quantized model dirs MUST NOT be excluded
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("RWKV-v5-Eagle-7B-Q4_K_M.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Eagle-7B-Q8_0.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("imatrix/Model-Q4_K_M-imatrix.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf"))
+
+        let gib: Int64 = 1_073_741_824
+        let entries: [[String: Any]] = [
+            ["type": "file", "path": "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", "lfs": ["size": Int64(236_000_000)]],
+            ["type": "file", "path": "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf", "lfs": ["size": Int64(430_000_000)]],
+            ["type": "file", "path": "MTP/mtp-Qwen4-35B-A3B-Q6_K.gguf", "lfs": ["size": Int64(1_800_000_000)]],
+            ["type": "file", "path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", "lfs": ["size": Int64(2_007_000_000)]],
+            // Even an unnamed rogue tiny 1-file Q8_0 (0.5 GiB) must NOT beat the 2-shard 56 GiB main model
+            ["type": "file", "path": "TinyHead-Q8_0.gguf", "lfs": ["size": Int64(536_870_912)]],
+            ["type": "file", "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf", "lfs": ["size": 36 * gib]],
+            ["type": "file", "path": "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf", "lfs": ["size": 20 * gib]],
+            ["type": "file", "path": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf", "lfs": ["size": 27 * gib]],
+            ["type": "file", "path": "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf", "lfs": ["size": 20 * gib]],
+            ["type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf", "lfs": ["size": 22 * gib]],
+            ["type": "file", "path": "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf", "lfs": ["size": 11 * gib]],
+            ["type": "file", "path": "mmproj-F16.gguf", "lfs": ["size": Int64(900_000_000)]]
+        ]
+        let weights = HuggingFaceCatalogClient.extractGGUFWeights(from: entries)
+        #expect(weights?[.q8_0] == 56.0)
+        #expect(weights?[.q6_K] == 47.0)
+        #expect(weights?[.q4_K_M] == 33.0)
+    }
 
     @Test("ComputeSecretStore fails closed on corrupted JSON or future schemaVersion without erasing sibling tokens")
     func secretStoreFailClosedOnCorruptionAndUnsupportedSchema() async throws {

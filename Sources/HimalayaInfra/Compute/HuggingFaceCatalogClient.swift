@@ -245,7 +245,7 @@ public struct HuggingFaceCatalogClient: Sendable {
             } catch HTTPClientError.responseTooLarge { logger.info("HF blobs payload exceeded 4 MiB for \(repoID, privacy: .public); falling back to /tree/main") }
             catch { logger.debug("HF blobs fetch failed for \(repoID, privacy: .public)") }
         }
-        guard let treeURL = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/main") else { return nil }
+        guard let treeURL = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/main?recursive=true") else { return nil }
         guard let (resp, _) = try? await performWithAnon401Retry(url: treeURL, hfToken: hfToken, route: route, httpTransport: httpTransport, requestTimeout: requestTimeout),
               (200...299).contains(resp.statusCode), let entries = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]] else { return nil }
         return extractGGUFWeights(from: entries)
@@ -302,13 +302,30 @@ public struct HuggingFaceCatalogClient: Sendable {
         return false
     }
 
+    static func isAuxiliaryGGUFPath(_ path: String) -> Bool {
+        let lo = path.lowercased().replacingOccurrences(of: "\\", with: "/")
+        if lo.contains("mmproj") { return true }
+        let parts = lo.split(separator: "/").map(String.init)
+        let auxDirs: Set<String> = ["mtp", "draft", "eagle", "eagle3", "dflash", "speculative", "medusa", "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer"]
+        if parts.dropLast().contains(where: { auxDirs.contains($0) }) { return true }
+        let base = parts.last ?? lo
+        if base == "imatrix.gguf" || base.hasSuffix(".imatrix.gguf") { return true }
+        let stem = base.hasSuffix(".gguf") ? String(base.dropLast(5)) : base
+        if stem.hasPrefix("mmproj") || stem.hasPrefix("ggml-vocab") || stem.hasPrefix("vocab-") || stem.hasPrefix("vocab_") || stem.hasPrefix("tokenizer-") || stem.hasPrefix("tokenizer_") { return true }
+        let tokens = stem.split { $0 == "-" || $0 == "_" || $0 == "." }.map(String.init)
+        let auxTokens: Set<String> = ["mmproj", "mtp", "dflash", "draft", "eagle3", "medusa", "lora", "adapter", "projector", "speculative"]
+        if tokens.contains(where: { auxTokens.contains($0) }) { return true }
+        if stem.contains("eagle-head") || stem.contains("eagle_head") { return true }
+        return false
+    }
+
     private static func hasGGUFSiblingsWithoutSizes(in json: [String: Any]) -> Bool {
         guard let siblings = json["siblings"] as? [[String: Any]] else { return false }
         var saw = false
         for e in siblings {
             guard let n = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
             let lo = n.lowercased()
-            guard lo.hasSuffix(".gguf"), !lo.contains("mmproj") else { continue }
+            guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo) else { continue }
             saw = true
             if extractSiblingByteSize(e) != nil { return false }
         }
@@ -359,7 +376,7 @@ public struct HuggingFaceCatalogClient: Sendable {
             if let t = e["type"] as? String, t != "file" { continue }
             guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
             let lo = name.lowercased()
-            guard lo.hasSuffix(".gguf"), !lo.contains("mmproj"), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
+            guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
             let stem = ggufShardStem(name)
             files.append(PreparedGGUFFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
         }
@@ -372,12 +389,19 @@ public struct HuggingFaceCatalogClient: Sendable {
             guard !cands.isEmpty else { continue }
             var byStem: [String: [PreparedGGUFFile]] = [:]
             for c in cands { byStem[c.stem, default: []].append(c) }
-            guard let best = byStem.keys.min(by: { a, b in
+            var totalByStem: [String: Int64] = [:]
+            for (stemKey, shards) in byStem {
+                var seen = Set<String>(), sum: Int64 = 0
+                for s in shards where seen.insert(s.pathLower).inserted { sum += s.size }
+                totalByStem[stemKey] = sum
+            }
+            let maxTotal = totalByStem.values.max() ?? 0
+            let viableStems = maxTotal > 0 ? byStem.keys.filter { Double(totalByStem[$0] ?? 0) >= Double(maxTotal) * 0.25 } : Array(byStem.keys)
+            let pool = viableStems.isEmpty ? Array(byStem.keys) : viableStems
+            guard let best = pool.min(by: { a, b in
                 let ac = byStem[a]?.count ?? 0, bc = byStem[b]?.count ?? 0
                 return ac != bc ? ac < bc : (a.count != b.count ? a.count < b.count : a.lowercased() < b.lowercased())
-            }), let shards = byStem[best] else { continue }
-            var seen = Set<String>(), total: Int64 = 0
-            for s in shards where seen.insert(s.pathLower).inserted { total += s.size }
+            }), let total = totalByStem[best] else { continue }
             let gib = roundTenth(Double(total) / bytesPerGiB)
             if gib > 0 { result[preset] = gib }
         }
