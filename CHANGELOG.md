@@ -2,6 +2,23 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.15.2] - 2026-12-10
+
+### 修复与优化 / Fixed & Improved
+- **根治 Google Drive 挂载 `SyntaxError` 报错与异常吞没**：
+  - 修复 `ColabPythonBridgeScripts.driveMountBridge` 非原始多行字符串将 FUSE 校验脚本中的 `\n` 提前展开为真实换行导致的远端 `SyntaxError`，恢复云盘授权与挂载验证。
+  - 捕获并保留 `driveMountBridge` hook 异常（OAuth 401/代理离线/Keyring 故障不再被误判为 `remote_mount_error`），同时在发起与确认双阶段记录脱敏诊断日志并优雅排空 `stderr`。
+- **根治热切换假绿成功（`colab exec` 退出码恒 `0`）与 GGUF 旁路小权重误选**：
+  - 为 `bootstrapWorkload` 与 `extendWatchdogDeadline` 补齐 `HIMALAYA_WORKLOAD_READY` 标记及 `HIMALAYA_WORKLOAD_ERR:` / IPython `Traceback`/`SystemExit` 失败拦截，彻底杜绝远端 `llama-server` 崩溃却假绿显示就绪与 502。
+  - 在 Swift（`HuggingFaceCatalogClient`）与远端 Python（`_pick_gguf_files`）两端统一过滤 `MTP`、`dflash`、`draft`、`eagle3`、`medusa`、`lora`、`adapter`、`vocab`、`tokenizer`、`projector`、`imatrix.gguf` 等辅助文件并增加 25% 主干体积护栏（零误杀 `RWKV-Eagle-7B` 与 `imatrix/` 量化目录），补齐 `/tree/main?recursive=true` 与非标准量化多分片兜底，并升级 `customModelMetadataCache` v2 自动淘汰毒化与倒挂缓存。
+  - 修复 `extendWatchdogDeadline` 心跳文件路径（`/tmp/himalaya-heartbeat`），并为远端 PID 管理补齐 Linux 僵尸进程检测与 `PermissionError` 防护。
+- **支持保卡「重新加载当前模型」与热切换弹窗实时 Hugging Face 搜索**：
+  - 新增 `allowReloadCurrent` 与热切换弹窗底部 **「重新加载当前模型」** 一键恢复入口，升级重启接管实时 GPU 后可直接原地重载当前模型而无需释放机器；同步修复恢复失败后点击重试被 `.sameAsCurrent` 静默拦截的问题。
+  - 为原地热切换弹窗接入 250ms 防抖 Hugging Face GGUF 实时搜索、去重、忙态保护与 `knownGated` 缺失 Token Fail-Closed 拦截；修复 ComfyUI 误带 `library=gguf` 链接、主按钮 `.disabled()` 视觉失真及回车误选旧查询结果问题。
+- **Cloudflare 隧道稳定性、故障披露与推理模型识别加固**：
+  - Cloudflare Quick Tunnel 增加 `--protocol http2` 自动回退、分段进度保活、429 限流止损与双轮合并日志；在通道栏失败态新增可滚动错误详情弹窗（含 SSH 通道对等披露）。
+  - 扩展单引号 Python 字典与 Colab Runtime Proxy Token 日志脱敏规则；`detectsReasoningSupport` 新增 `Qwen4`、`GLM-4.5/4.6/4.7/Z1`、`gpt-oss`、`Magistral`、`MiniMax-M1` 并排除非推理 `Qwen3-Coder`。经全量 Carbon 对抗性审计、262 项测试与 DisplayLink 正式门禁验证通过。
+
 ## [v0.15.1] - 2026-12-09
 
 ### 修复与优化 / Fixed & Improved
