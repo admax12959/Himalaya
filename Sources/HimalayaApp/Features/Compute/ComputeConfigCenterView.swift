@@ -296,14 +296,36 @@ struct ComputeConfigCenterView: View {
     }
 
     private func costGuardsPane(isDark: Bool) -> some View {
-        let maxRunOpts = [60: "1h", 120: "2h", 240: "4h", 480: "8h"].sorted(by: { $0.key < $1.key }).map { HimalayaSegmentedOption($0.key, title: $0.value) }
-            + [HimalayaSegmentedOption(ComputeGuardsConfig.unlimitedMaxRunMinutes, title: l10n.computeGuardUnlimitedShort)]
-        let floorOpts = [0.0, 5.0, 10.0, 20.0].map { HimalayaSegmentedOption($0, title: "\(Int($0)) CU") }
-        let idleOpts = [15, 30, 60].map { HimalayaSegmentedOption($0, title: "\($0)m") }
-            + [HimalayaSegmentedOption(ComputeGuardsConfig.neverIdleShutdownMinutes, title: l10n.computeGuardNeverShort)]
-        let cfOpts = [HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort)]
-            + [30, 60, 120].map { HimalayaSegmentedOption($0, title: "\($0)m") }
-        let syncOpts = [(60, "1m"), (180, "3m"), (300, "5m")].map { HimalayaSegmentedOption($0.0, title: $0.1) }
+        let maxRunOpts: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(60, title: "1h"),
+            HimalayaSegmentedOption(120, title: "2h"),
+            HimalayaSegmentedOption(240, title: "4h"),
+            HimalayaSegmentedOption(480, title: "8h"),
+            HimalayaSegmentedOption(ComputeGuardsConfig.unlimitedMaxRunMinutes, title: l10n.computeGuardUnlimitedShort)
+        ]
+        let floorOpts: [HimalayaSegmentedOption<Double>] = [
+            HimalayaSegmentedOption(0.0, title: "0 CU"),
+            HimalayaSegmentedOption(5.0, title: "5 CU"),
+            HimalayaSegmentedOption(10.0, title: "10 CU"),
+            HimalayaSegmentedOption(20.0, title: "20 CU")
+        ]
+        let idleOpts: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(15, title: "15m"),
+            HimalayaSegmentedOption(30, title: "30m"),
+            HimalayaSegmentedOption(60, title: "60m"),
+            HimalayaSegmentedOption(ComputeGuardsConfig.neverIdleShutdownMinutes, title: l10n.computeGuardNeverShort)
+        ]
+        let cfOpts: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort),
+            HimalayaSegmentedOption(30, title: "30m"),
+            HimalayaSegmentedOption(60, title: "60m"),
+            HimalayaSegmentedOption(120, title: "120m")
+        ]
+        let syncOpts: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(60, title: "1m"),
+            HimalayaSegmentedOption(180, title: "3m"),
+            HimalayaSegmentedOption(300, title: "5m")
+        ]
 
         return VStack(alignment: .leading, spacing: 14) {
             ConcentricCard {
@@ -395,7 +417,10 @@ struct ComputeConfigCenterView: View {
     }
 
     private func paneHasProblem(_ pane: ComputeConfigPane) -> Bool {
-        ComputeCheckItemID.allCases.filter { $0.pane == pane }.contains { viewModel.preflightCheckMachine.status(for: $0).isFailed }
+        for item in ComputeCheckItemID.allCases where item.pane == pane {
+            if viewModel.preflightCheckMachine.status(for: item).isFailed { return true }
+        }
+        return false
     }
 }
 

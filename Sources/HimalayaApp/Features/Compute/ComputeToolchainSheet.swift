@@ -570,19 +570,35 @@ private struct ToolchainStepList: View {
     var body: some View {
         let isDark = self.isDark
         let accent = self.accent
-        let rows: [StepRow] = labels.enumerated().map { index, label in
-            let status = index < steps.count ? steps[index] : .pending
-            return StepRow(
-                id: index, label: label, status: status,
-                idleContent: Self.idleContent(status, isDark: isDark, accent: accent),
-                textColor: Self.textColor(status, isDark: isDark)
-            )
-        }
+        let rows = Self.makeRows(labels: labels, steps: steps, isDark: isDark, accent: accent)
         VStack(alignment: .leading, spacing: 8) {
             ForEach(rows) { @Sendable row in
                 ToolchainStepRowView(row: row, isDark: isDark, accent: accent)
             }
         }
+    }
+
+    private nonisolated static func makeRows(
+        labels: [String],
+        steps: [ColabToolchainStepStatus],
+        isDark: Bool,
+        accent: Color
+    ) -> [StepRow] {
+        var rows: [StepRow] = []
+        rows.reserveCapacity(labels.count)
+        for (index, label) in labels.enumerated() {
+            let status = index < steps.count ? steps[index] : .pending
+            rows.append(
+                StepRow(
+                    id: index,
+                    label: label,
+                    status: status,
+                    idleContent: Self.idleContent(status, isDark: isDark, accent: accent),
+                    textColor: Self.textColor(status, isDark: isDark)
+                )
+            )
+        }
+        return rows
     }
 
     private struct ToolchainStepRowView: View {
@@ -637,7 +653,7 @@ private struct ToolchainCompletedSteps: View {
     @State private var revealed = 0
 
     var body: some View {
-        ToolchainStepList(labels: labels, steps: labels.indices.map { $0 < revealed ? .done : .pending }, isDark: isDark, accent: accent)
+        ToolchainStepList(labels: labels, steps: Self.makeSteps(count: labels.count, revealed: revealed), isDark: isDark, accent: accent)
             .task {
                 HimalayaHaptics.success()
                 guard !reduceMotion else { revealed = labels.count; return }
@@ -647,6 +663,15 @@ private struct ToolchainCompletedSteps: View {
                     revealed = index + 1
                 }
             }
+    }
+
+    private nonisolated static func makeSteps(count: Int, revealed: Int) -> [ColabToolchainStepStatus] {
+        var result: [ColabToolchainStepStatus] = []
+        result.reserveCapacity(count)
+        for index in 0..<count {
+            result.append(index < revealed ? .done : .pending)
+        }
+        return result
     }
 }
 

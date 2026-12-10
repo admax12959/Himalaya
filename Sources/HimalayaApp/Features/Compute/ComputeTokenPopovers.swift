@@ -296,7 +296,7 @@ private struct ComputeModelPopoverView: View {
 
             if !viewModel.hfSearchResults.isEmpty {
                 let hfResults = viewModel.hfSearchResults
-                let favSet = Set(hfResults.map(\.repoID).filter { viewModel.isFavoriteCustomModel(repoID: $0, recipe: recipe) })
+                let favSet = favoriteHFRepoIDs(in: hfResults, recipe: recipe)
                 let unfavHelp = l10n.computePopModelUnfavoriteHelp, saveFavHelp = l10n.computePopModelSaveFavoriteHelp
                 VStack(alignment: .leading, spacing: 2) {
                     ForEach(hfResults) { @Sendable item in
@@ -345,6 +345,14 @@ private struct ComputeModelPopoverView: View {
             comps?.queryItems = items
             if let url = comps?.url { NSWorkspace.shared.open(url) }
         }
+    }
+
+    private func favoriteHFRepoIDs(in results: [ComputeHFModelSearchItem], recipe: ComputeRecipe) -> Set<String> {
+        var favSet: Set<String> = []
+        for item in results where viewModel.isFavoriteCustomModel(repoID: item.repoID, recipe: recipe) {
+            favSet.insert(item.repoID)
+        }
+        return favSet
     }
 
     private func buildModelSections(
@@ -471,8 +479,12 @@ private struct ComputePortPopoverView: View {
     var body: some View {
         let isDark = colorScheme == .dark, isBusy = viewModel.pipelineMachine.isBusy
         let portError = viewModel.portDraftValidationError ?? viewModel.draftConfig.portValidationError
-        let durationOptions = [HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort)]
-            + [30, 60, 120].map { HimalayaSegmentedOption($0, title: "\($0)m") }
+        let durationOptions: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort),
+            HimalayaSegmentedOption(30, title: "30m"),
+            HimalayaSegmentedOption(60, title: "60m"),
+            HimalayaSegmentedOption(120, title: "120m")
+        ]
 
         ComputePopoverContainer(width: 280, padding: 10, spacing: 8) {
             ComputePopoverHeader(l10n.computePopPortTitle, isDark: isDark, helpText: l10n.computePopPortExplain, helpToken: .port, viewModel: viewModel)
