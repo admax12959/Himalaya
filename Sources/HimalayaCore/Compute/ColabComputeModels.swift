@@ -663,7 +663,7 @@ public enum ComputeCheckItemID: String, Sendable, Equatable, Hashable, Codable, 
 }
 
 public enum ComputeCheckFailureKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    case missing, expired, invalid, locked, offline, missingPySocks, rsaOnlyKey, unavailable, timeout
+    case missing, expired, invalid, locked, notAdopted, offline, missingPySocks, rsaOnlyKey, unavailable, timeout
 }
 
 public enum ComputeCheckStatus: Sendable, Equatable, Hashable, Codable {

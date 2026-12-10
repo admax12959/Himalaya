@@ -305,6 +305,15 @@ struct ColabInfraContractTests {
         } catch let err as ComputeBackendError {
             #expect(err == .activeAccountNotAdopted)
         }
+
+        // 7. Rotated refresh_token in active keyring slot belonging to the SAME target account (whoami confirms email match)
+        //    MUST auto-reconcile into that account's isolated slot instead of failing with activeAccountNotAdopted!
+        mutated["google-colab-cli::oauth_token"] = #"{"token":"acc-B-rotated","refresh_token":"rt-B-rotated","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(mutated), to: keyringFile, permissions: 0o600)
+        let reconciledStateB = try await coordinator.prepareAccountSlot(accountID: acctB.id)
+        #expect(reconciledStateB == stateB)
+        let afterReconcile = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        #expect(afterReconcile["dev.himalaya.colab.slot::\(acctB.id)"]?.contains("rt-B-rotated") == true, "Rotated same-account token must be archived into its isolated slot")
     }
 
     // MARK: - 2. Proxy Stripping (.direct / .socks5Only) + PySocks Missing Fail-Closed

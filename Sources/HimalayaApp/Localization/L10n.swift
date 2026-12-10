@@ -5860,6 +5860,8 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Invalid", zhHans: "无效", zhHant: "無效", ja: "無効", de: "Ungültig")
         case .locked:
             return t(en: "Locked", zhHans: "已锁定", zhHant: "已鎖定", ja: "ロック中", de: "Gesperrt")
+        case .notAdopted:
+            return t(en: "Not adopted", zhHans: "未纳管", zhHant: "未納管", ja: "未取り込み", de: "Nicht übernommen")
         case .offline:
             return t(en: "Offline", zhHans: "网络不可用", zhHant: "網路無法使用", ja: "オフライン", de: "Offline")
         case .missingPySocks:

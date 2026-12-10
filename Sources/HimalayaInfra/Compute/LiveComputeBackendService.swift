@@ -302,7 +302,8 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         catch let err as ComputeBackendError {
             switch err {
             case .oauthAuthorizationRequired, .oauthRejected, .oauthTimedOut: return .failed(.expired)
-            case .keyringUnavailable, .activeAccountNotAdopted: return .failed(.locked)
+            case .keyringUnavailable: return .failed(.locked)
+            case .activeAccountNotAdopted: return .failed(.notAdopted)
             case .legacyTokenFileConflict: return .failed(.invalid)
             case .socks5MissingPySocks: return .failed(.missingPySocks)
             case .proxyOffline: return .failed(.offline)

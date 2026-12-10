@@ -202,14 +202,20 @@ public actor ColabSlotCoordinator {
     private func ensureActiveSlotUnlocked(accountID: String, forceBridgeCheck: Bool) async throws -> URL {
         guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
         let accounts = try await registryLock.withLock { try loadAccountsUnlocked() }
-        guard accounts.contains(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
+        guard let targetAccount = accounts.first(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
 
-        let alreadyVerified = !forceBridgeCheck && verifiedActiveSlotID == accountID
-            && (accounts.first(where: { $0.id == accountID })?.isActive == true)
+        let alreadyVerified = !forceBridgeCheck && verifiedActiveSlotID == accountID && targetAccount.isActive
 
         if !alreadyVerified {
             do {
                 try await runKeyringBridge(action: "switch-slot", accountID: accountID, knownIDs: accounts.map(\.id))
+            } catch ComputeBackendError.activeAccountNotAdopted {
+                if try await tryAutoReconcileSameAccountSlotUnlocked(targetAccount: targetAccount) {
+                    // Active keyring token belongs to the exact same managed account (e.g. rotated refresh_token); synced safely.
+                } else {
+                    verifiedActiveSlotID = nil
+                    throw ComputeBackendError.activeAccountNotAdopted
+                }
             } catch {
                 verifiedActiveSlotID = nil
                 throw error
@@ -550,9 +556,16 @@ public actor ColabSlotCoordinator {
         try await slotLock.withLock {
             guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
             let existing = try await registryLock.withLock { try loadAccountsUnlocked() }
-            guard existing.contains(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
+            guard let targetAccount = existing.first(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
             do {
                 _ = try await runKeyringBridge(action: "switch-slot", accountID: accountID, knownIDs: existing.map(\.id))
+            } catch ComputeBackendError.activeAccountNotAdopted {
+                if try await tryAutoReconcileSameAccountSlotUnlocked(targetAccount: targetAccount) {
+                    // Active keyring token belongs to the exact same target account; synced safely.
+                } else {
+                    verifiedActiveSlotID = nil
+                    throw ComputeBackendError.activeAccountNotAdopted
+                }
             } catch {
                 verifiedActiveSlotID = nil
                 throw error
@@ -603,6 +616,54 @@ public actor ColabSlotCoordinator {
     }
 
     // MARK: - Internal Helpers
+
+    private func tryAutoReconcileSameAccountSlotUnlocked(targetAccount: ComputeAccountSummary) async throws -> Bool {
+        guard pendingOAuth == nil else { return false }
+        let expectedEmail = targetAccount.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !expectedEmail.isEmpty else { return false }
+
+        let toolchain = await toolchainProvider()
+        let proxyConfig = proxyConfigProvider()
+        guard let (colabURL, _) = try? ComputeInfraHelpers.validateToolchainForNetwork(toolchain, proxyConfig: proxyConfig),
+              let probeDir = try? makeEphemeralOAuthConfigDir(prefix: "reconcile"),
+              let env = try? buildSanitizedEnvironment(for: proxyConfig, certifiBundlePath: toolchain.certifiBundlePath) else {
+            return false
+        }
+        defer { try? FileManager.default.removeItem(at: probeDir) }
+        let probeStateFile = probeDir.appendingPathComponent("colab-state.json", isDirectory: false)
+
+        let session: StreamingProcessSession
+        do {
+            session = try StreamingProcessSession.launch(configuration: StreamingProcessConfiguration(
+                executable: colabURL, arguments: ["--config", probeStateFile.path, "whoami"],
+                environment: env, enableStdin: false, timeout: .seconds(10), abortOnNonInteractiveOAuthPrompt: true
+            ))
+        } catch {
+            return false
+        }
+        var stdoutLines: [String] = []; var stderrLines: [String] = []
+        var exitResult = StreamingProcessExitResult(exitCode: -1)
+        await withTaskCancellationHandler {
+            for await event in session.events {
+                switch event {
+                case .stdoutLine(let line): stdoutLines.append(line)
+                case .stderrLine(let line): stderrLines.append(line)
+                case .exited(let res): exitResult = res
+                }
+            }
+            exitResult = await session.waitUntilExited()
+        } onCancel: { session.terminate() }
+
+        guard !exitResult.cancelled, !exitResult.timedOut, !exitResult.oauthPromptDetected, exitResult.exitCode == 0,
+              let actualEmail = Self.parseEmail(stdout: stdoutLines.joined(separator: "\n"), stderr: stderrLines.joined(separator: "\n")),
+              actualEmail.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == expectedEmail else {
+            return false
+        }
+
+        _ = try await runKeyringBridge(action: "commit-add", accountID: targetAccount.id, allowAutoRecovery: false)
+        logInfo("Auto-reconciled rotated active keyring token for managed slot \(targetAccount.id)")
+        return true
+    }
 
     private func upsertActiveAccount(accountID: String, email: String) async throws -> ComputeAccountSummary {
         try await registryLock.withLock {

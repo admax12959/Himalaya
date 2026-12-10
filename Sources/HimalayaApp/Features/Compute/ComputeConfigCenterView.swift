@@ -112,6 +112,9 @@ struct ComputeConfigCenterView: View {
             HStack(spacing: 8) {
                 Spacer(minLength: 0)
                 configCheckToolbarCluster(isDark: isDark)
+                if !viewModel.accounts.isEmpty && status == .failed(.notAdopted) {
+                    HimalayaSecondaryButton(l10n.computeAdoptExistingAccount) { viewModel.adoptExistingKeyringAccount() }
+                }
                 HimalayaSecondaryButton(l10n.computeAddAccountAction, systemImage: "plus") { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil) }
             }
             ConcentricCard {
