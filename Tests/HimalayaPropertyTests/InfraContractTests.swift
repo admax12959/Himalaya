@@ -818,6 +818,137 @@ struct InfraContractTests {
         let symlinkHostCenter = AppLogCenter(paths: AppSupportPaths(rootURL: hostSymlinkURL), capacity: 32, enableDiskPersistence: true)
         #expect(symlinkHostCenter.enableDiskPersistence == false, "Symlink targeting host default path must resolve symlinks and block disk persistence in tests")
 
+        // Dangling symlink canonicalization contracts (independent of whether host ~/Library/Application Support/Himalaya exists)
+        let realParentCString = try #require(realpath(symlinkParent.path, nil))
+        defer { free(realParentCString) }
+        let realParentPath = String(cString: realParentCString)
+
+        // (a) Absolute dangling symlink pointing to a nonexistent target + trailing nonexistent components
+        let danglingTarget = symlinkParent
+            .appendingPathComponent("nonexistent-parent/Himalaya", isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: danglingTarget.path))
+        let danglingLink = symlinkParent.appendingPathComponent("dangling-link")
+        try FileManager.default.createSymbolicLink(at: danglingLink, withDestinationURL: danglingTarget)
+
+        let canonicalDangling = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(danglingLink)
+        let canonicalTarget = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(danglingTarget)
+        #expect(canonicalDangling == canonicalTarget)
+        #expect(canonicalDangling.path == "\(realParentPath)/nonexistent-parent/Himalaya")
+
+        let canonicalDanglingSub = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            danglingLink.appendingPathComponent("logs/himalaya.log")
+        )
+        let canonicalTargetSub = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            danglingTarget.appendingPathComponent("logs/himalaya.log")
+        )
+        #expect(canonicalDanglingSub == canonicalTargetSub)
+        #expect(canonicalDanglingSub.path == "\(realParentPath)/nonexistent-parent/Himalaya/logs/himalaya.log")
+
+        // (b) Relative dangling symlink (../nonexistent-target/Himalaya)
+        let nestedDir = symlinkParent.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let relativeDanglingLink = nestedDir.appendingPathComponent("relative-dangling-link")
+        try FileManager.default.createSymbolicLink(
+            atPath: relativeDanglingLink.path,
+            withDestinationPath: "../nonexistent-target/Himalaya"
+        )
+        let expectedRelativeTarget = symlinkParent
+            .appendingPathComponent("nonexistent-target/Himalaya", isDirectory: true)
+        #expect(!FileManager.default.fileExists(atPath: expectedRelativeTarget.path))
+        let canonicalRelative = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(relativeDanglingLink)
+        let canonicalExpectedRelative = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(expectedRelativeTarget)
+        #expect(canonicalRelative == canonicalExpectedRelative)
+        #expect(canonicalRelative.path == "\(realParentPath)/nonexistent-target/Himalaya")
+        #expect(!canonicalRelative.path.contains("/nested/"))
+
+        // (c) Cyclic symlinks (a -> b, b -> a) must terminate cleanly within bounded redirects
+        let cycleA = symlinkParent.appendingPathComponent("cycle-a")
+        let cycleB = symlinkParent.appendingPathComponent("cycle-b")
+        try FileManager.default.createSymbolicLink(atPath: cycleA.path, withDestinationPath: "cycle-b")
+        try FileManager.default.createSymbolicLink(atPath: cycleB.path, withDestinationPath: "cycle-a")
+        let cycleStart = CFAbsoluteTimeGetCurrent()
+        let canonicalCycle = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(cycleA)
+        #expect((CFAbsoluteTimeGetCurrent() - cycleStart) < 5.0)
+        #expect(canonicalCycle.isFileURL)
+        #expect(
+            canonicalCycle.lastPathComponent == "cycle-a"
+                || canonicalCycle.lastPathComponent == "cycle-b"
+        )
+
+        // (d) Existing directory /var -> /private/var canonicalization, isDirectory normalization, and mkdir invariance
+        let canonicalExistingParentDir = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            URL(fileURLWithPath: symlinkParent.path, isDirectory: true)
+        )
+        let canonicalExistingParentFile = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            URL(fileURLWithPath: symlinkParent.path, isDirectory: false)
+        )
+        #expect(canonicalExistingParentDir == canonicalExistingParentFile)
+        #expect(canonicalExistingParentDir.path == realParentPath)
+        #expect(canonicalExistingParentDir.hasDirectoryPath == false)
+
+        let realVarCString = try #require(realpath("/var", nil))
+        defer { free(realVarCString) }
+        let realVarPath = String(cString: realVarCString)
+        let canonicalVarDir = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            URL(fileURLWithPath: "/var", isDirectory: true)
+        )
+        let canonicalVarFile = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+            URL(fileURLWithPath: "/var", isDirectory: false)
+        )
+        #expect(canonicalVarDir == canonicalVarFile)
+        #expect(canonicalVarDir.path == realVarPath)
+        if realParentPath.hasPrefix("/private/var/") {
+            let uncanonicalVarParentPath = String(realParentPath.dropFirst("/private".count))
+            let canonicalViaVar = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(
+                URL(fileURLWithPath: uncanonicalVarParentPath, isDirectory: true)
+            )
+            #expect(canonicalViaVar == canonicalExistingParentDir)
+            #expect(canonicalViaVar.path == realParentPath)
+        }
+
+        let mkdirTargetDir = symlinkParent.appendingPathComponent("mkdir-invariance-dir", isDirectory: true)
+        let mkdirTargetFile = URL(fileURLWithPath: mkdirTargetDir.path, isDirectory: false)
+        #expect(!FileManager.default.fileExists(atPath: mkdirTargetDir.path))
+        let canonicalBeforeMkdir = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(mkdirTargetDir)
+        let canonicalBeforeMkdirFile = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(mkdirTargetFile)
+        #expect(canonicalBeforeMkdir == canonicalBeforeMkdirFile)
+        try FileManager.default.createDirectory(at: mkdirTargetDir, withIntermediateDirectories: true)
+        let canonicalAfterMkdir = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(mkdirTargetDir)
+        let canonicalAfterMkdirFile = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(mkdirTargetFile)
+        #expect(canonicalBeforeMkdir == canonicalAfterMkdir)
+        #expect(canonicalAfterMkdir == canonicalAfterMkdirFile)
+        #expect(canonicalAfterMkdir.path == "\(realParentPath)/mkdir-invariance-dir")
+
+        // (e) POSIX symlink-before-dotdot semantics: <existingSymlink>/../<nonexistentLeaf>
+        let realTargetParent = symlinkParent.appendingPathComponent("real-target-parent", isDirectory: true)
+        let existingChild = realTargetParent.appendingPathComponent("existing-child", isDirectory: true)
+        let linkHolder = symlinkParent.appendingPathComponent("link-holder", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingChild, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: linkHolder, withIntermediateDirectories: true)
+        let linkToChild = linkHolder.appendingPathComponent("link-to-child")
+        try FileManager.default.createSymbolicLink(at: linkToChild, withDestinationURL: existingChild)
+
+        let viaSymlinkDotDot = URL(fileURLWithPath: "\(linkToChild.path)/../nonexistent-leaf", isDirectory: false)
+        let viaSymlinkDotDotAppended = linkToChild
+            .appendingPathComponent("..", isDirectory: false)
+            .appendingPathComponent("nonexistent-leaf", isDirectory: false)
+        let expectedPosixTarget = realTargetParent.appendingPathComponent("nonexistent-leaf", isDirectory: false)
+        #expect(!FileManager.default.fileExists(atPath: expectedPosixTarget.path))
+        let canonicalViaDotDot = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(viaSymlinkDotDot)
+        let canonicalViaDotDotAppended = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(viaSymlinkDotDotAppended)
+        let canonicalExpectedPosix = AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(expectedPosixTarget)
+        #expect(canonicalViaDotDot == canonicalExpectedPosix)
+        #expect(canonicalViaDotDotAppended == canonicalExpectedPosix)
+        #expect(canonicalViaDotDot.path == "\(realParentPath)/real-target-parent/nonexistent-leaf")
+        #expect(!canonicalViaDotDot.path.contains("/link-holder/"))
+
+        // (f) Root path "/" and out-of-bounds "/../../.." both canonicalize to file:///
+        let expectedRoot = URL(fileURLWithPath: "/", isDirectory: true)
+        #expect(AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(URL(fileURLWithPath: "/", isDirectory: true)) == expectedRoot)
+        #expect(AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(URL(fileURLWithPath: "/", isDirectory: false)) == expectedRoot)
+        #expect(AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(URL(fileURLWithPath: "/../../..", isDirectory: false)) == expectedRoot)
+        #expect(AppLogCenter.canonicalFileURLResolvingDanglingSymlinks(URL(fileURLWithPath: "/../../..", isDirectory: true)) == expectedRoot)
+
         // Explicit sandbox path retains full disk persistence behavior
         let isolatedLogDir = try makeTempDir("applog-sandbox-persist")
         defer { try? FileManager.default.removeItem(at: isolatedLogDir) }

@@ -4,6 +4,18 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
+TMP_CLI_DIR=""
+CLEAN_TEST_HOME=""
+cleanup_verify_tmp() {
+    if [[ -n "${TMP_CLI_DIR}" && -d "${TMP_CLI_DIR}" ]]; then
+        rm -rf "${TMP_CLI_DIR}"
+    fi
+    if [[ -n "${CLEAN_TEST_HOME}" && -d "${CLEAN_TEST_HOME}" ]]; then
+        rm -rf "${CLEAN_TEST_HOME}"
+    fi
+}
+trap cleanup_verify_tmp EXIT
+
 if [[ -f "${ROOT_DIR}/version.env" ]]; then
     # shellcheck disable=SC1091
     source "${ROOT_DIR}/version.env"
@@ -89,14 +101,17 @@ echo "=== Stage 1/5: Generate Dark & Light app icons + menu bar templates ==="
 swift "${ROOT_DIR}/scripts/generate_icon.swift" "${ROOT_DIR}/build/icons"
 
 echo "=== Stage 2/5: Swift 6 strict build (-warnings-as-errors) ==="
-swift build -Xswiftc -warnings-as-errors
-
-echo "=== Stage 3/5: Run Formal, Property, Contract & E2E tests ==="
 TEST_FLAGS=(-Xswiftc -warnings-as-errors)
 CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 if [[ -d "${CLT_FRAMEWORKS}" ]]; then
     TEST_FLAGS+=(-Xswiftc "-F${CLT_FRAMEWORKS}" -Xlinker "-F${CLT_FRAMEWORKS}")
 fi
+swift build -Xswiftc -warnings-as-errors
+swift build --build-tests "${TEST_FLAGS[@]}"
+
+echo "=== Stage 3/5: Run Formal, Property, Contract & E2E tests (isolated clean HOME) ==="
+CLEAN_TEST_HOME="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/himalaya-clean-home.XXXXXX")" && pwd -P)"
+chmod 700 "${CLEAN_TEST_HOME}"
 # Partition Stage 3 into five strictly disjoint, exhaustive passes (A ∪ B ∪ C ∪ D ∪ ¬(A∪B∪C∪D) = 100% of tests):
 # 1) Formal BFS/TLA+ proofs
 # 2) ComputeInfraFoundationTests isolated with --no-parallel so process-wide /dev/fd leak checks have zero sibling FD noise
@@ -108,11 +123,11 @@ FD_ISOLATED_FILTER='^HimalayaPropertyTests\.ComputeInfraFoundationTests/'
 CORE_CPU_FILTER='^HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/'
 COMPUTE_SUBPROCESS_FILTER='^(HimalayaPropertyTests\.(ColabCorePropertyTests|ColabBugRegressionPropertyTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests|ReleasePipelineContractTests|UpdaterContractTests)/|HimalayaE2ETests\.)'
 COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(ComputeInfraFoundationTests|CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests|ColabCorePropertyTests|ColabBugRegressionPropertyTests|ColabInfraContractTests|ComputeViewModelTests|CodingAgentBindingTests|ReleasePipelineContractTests|UpdaterContractTests)/|HimalayaE2ETests\.)'
-swift test "${TEST_FLAGS[@]}" --filter "${FORMAL_FILTER}"
-swift test "${TEST_FLAGS[@]}" --skip-build --no-parallel --filter "${FD_ISOLATED_FILTER}"
-swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
-swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER}"
-swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
+HOME="${CLEAN_TEST_HOME}" CFFIXED_USER_HOME="${CLEAN_TEST_HOME}" HIMALAYA_TEST_SANDBOX=1 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${FORMAL_FILTER}"
+HOME="${CLEAN_TEST_HOME}" CFFIXED_USER_HOME="${CLEAN_TEST_HOME}" HIMALAYA_TEST_SANDBOX=1 swift test "${TEST_FLAGS[@]}" --skip-build --no-parallel --filter "${FD_ISOLATED_FILTER}"
+HOME="${CLEAN_TEST_HOME}" CFFIXED_USER_HOME="${CLEAN_TEST_HOME}" HIMALAYA_TEST_SANDBOX=1 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
+HOME="${CLEAN_TEST_HOME}" CFFIXED_USER_HOME="${CLEAN_TEST_HOME}" HIMALAYA_TEST_SANDBOX=1 swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER}"
+HOME="${CLEAN_TEST_HOME}" CFFIXED_USER_HOME="${CLEAN_TEST_HOME}" HIMALAYA_TEST_SANDBOX=1 swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
 
 echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
 RELEASE_VERSION="${EXPECTED_RELEASE_VERSION}" \
@@ -140,14 +155,6 @@ echo "Verified signed Info.plist: CFBundleShortVersionString=${PLIST_SHORT_VERSI
 echo "=== Stage 5/5: Verify signature, DisplayLink formal safety gate & isolated --cli-status JSON contract ==="
 codesign --verify --deep --strict "${APP_DIR}"
 bash "${ROOT_DIR}/scripts/check_displaylink_safety.sh" "${APP_EXEC}"
-
-TMP_CLI_DIR=""
-cleanup_verify_tmp() {
-    if [[ -n "${TMP_CLI_DIR}" && -d "${TMP_CLI_DIR}" ]]; then
-        rm -rf "${TMP_CLI_DIR}"
-    fi
-}
-trap cleanup_verify_tmp EXIT
 
 TMP_CLI_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/himalaya-cli-status.XXXXXX")" && pwd -P)"
 chmod 700 "${TMP_CLI_DIR}"

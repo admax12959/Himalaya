@@ -243,6 +243,67 @@ public final class AppLogCenter: Sendable {
     private let osLoggers: [AppLogCategory: Logger]
     private static let internalLogger = Logger(subsystem: "dev.himalaya.infra", category: "AppLogCenter")
 
+    /// Canonicalizes a file URL by resolving symlinks component-by-component, including
+    /// dangling symlinks whose target does not yet exist on disk. Bounded to `maxRedirects`
+    /// expansions so cyclic symlinks always terminate cleanly.
+    public static func canonicalFileURLResolvingDanglingSymlinks(_ url: URL) -> URL {
+        guard url.isFileURL else {
+            return url.standardizedFileURL
+        }
+        let startPath = url.absoluteURL.path
+        guard startPath.hasPrefix("/") else {
+            return url.standardizedFileURL
+        }
+
+        let maxRedirects = 40
+        var remainingRedirects = maxRedirects
+        var resolvedComponents: [String] = []
+        var pendingReversed: [String] = startPath
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .reversed()
+            .map(String.init)
+
+        while let component = pendingReversed.popLast() {
+            if component == "." {
+                continue
+            }
+            if component == ".." {
+                if !resolvedComponents.isEmpty {
+                    resolvedComponents.removeLast()
+                }
+                continue
+            }
+
+            let candidatePath = resolvedComponents.isEmpty
+                ? "/\(component)"
+                : "/\(resolvedComponents.joined(separator: "/"))/\(component)"
+
+            if remainingRedirects > 0 {
+                var st = stat()
+                if lstat(candidatePath, &st) == 0,
+                   (st.st_mode & S_IFMT) == S_IFLNK,
+                   let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidatePath),
+                   !target.isEmpty
+                {
+                    remainingRedirects -= 1
+                    if target.hasPrefix("/") {
+                        resolvedComponents.removeAll(keepingCapacity: true)
+                    }
+                    let targetComponents = target.split(separator: "/", omittingEmptySubsequences: true)
+                    pendingReversed.append(contentsOf: targetComponents.reversed().map(String.init))
+                    continue
+                }
+            }
+
+            resolvedComponents.append(component)
+        }
+
+        let finalPath = resolvedComponents.isEmpty
+            ? "/"
+            : "/" + resolvedComponents.joined(separator: "/")
+        return URL(fileURLWithPath: finalPath, isDirectory: finalPath == "/")
+    }
+
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
         capacity: Int = 2000,
@@ -252,8 +313,8 @@ public final class AppLogCenter: Sendable {
     ) {
         let clampedCapacity = max(1, capacity)
         let clampedMaxBytes = max(256, maxDiskBytes)
-        let resolvedCandidateRoot = paths.rootURL.resolvingSymlinksInPath().standardizedFileURL
-        let resolvedHostDefaultRoot = AppSupportPaths().rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedCandidateRoot = Self.canonicalFileURLResolvingDanglingSymlinks(paths.rootURL)
+        let resolvedHostDefaultRoot = Self.canonicalFileURLResolvingDanglingSymlinks(AppSupportPaths().rootURL)
         let isHostDefaultPath = (resolvedCandidateRoot == resolvedHostDefaultRoot)
         let effectiveDiskPersistence = (Self.isNonInteractiveOrTestEnvironment && isHostDefaultPath)
             ? false
