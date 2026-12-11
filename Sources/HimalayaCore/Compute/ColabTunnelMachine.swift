@@ -22,6 +22,21 @@ public enum ColabTunnelLostReason: String, Sendable, Equatable, Hashable, Codabl
 /// Explicit `Sendable` dual-channel FSM governing independent Local SSH forwarding and Cloudflare Tunnel exposure.
 public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
     public static let maxReconnectAttempts: Int = 5
+    /// Fast exponential backoff delays (seconds) for attempts 1...5: 1s, 2s, 4s, 8s, 15s.
+    public static let fastReconnectBackoffSeconds: [Double] = [1.0, 2.0, 4.0, 8.0, 15.0]
+    /// Low-frequency background self-healing backoff delays (seconds) after fast attempts exhaust: 30s -> 60s cap.
+    public static let backgroundReconnectBackoffSeconds: [Double] = [30.0, 60.0]
+
+    public static func fastReconnectDelaySeconds(forAttempt attempt: Int) -> Double {
+        guard attempt >= 1 else { return 0.0 }
+        let index = min(attempt - 1, fastReconnectBackoffSeconds.count - 1)
+        return fastReconnectBackoffSeconds[index]
+    }
+
+    public static func backgroundReconnectDelaySeconds(forAttempt attempt: Int) -> Double {
+        let index = min(max(attempt - 1, 0), backgroundReconnectBackoffSeconds.count - 1)
+        return backgroundReconnectBackoffSeconds[index]
+    }
 
     public enum State: Sendable, Equatable, Hashable {
         case disconnected
@@ -47,18 +62,20 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
     public enum Event: Sendable, Equatable, Hashable {
         case open(endpoint: String, enableSSH: Bool = true, enableCloudflare: Bool)
         case connectionEstablished(generation: UInt64), connectionDropped(generation: UInt64)
-        case requestManualReconnect, reconnectAttemptFailed(generation: UInt64, isHTTP404: Bool)
+        case requestManualReconnect, forceReconnectNow, networkBecameAvailable, backgroundReconnectTick
+        case reconnectAttemptFailed(generation: UInt64, isHTTP404: Bool)
         case sshFailed(generation: UInt64), closeSSH
         case proxyGuardBlockedAssign(generation: UInt64, channel: ColabTunnelChannel = .ssh)
         case remoteNotFound404(generation: UInt64, channel: ColabTunnelChannel = .ssh)
         case requestCloudflareEnable, cloudflareReady(generation: UInt64), cloudflareFailed(generation: UInt64)
         case cloudflareExpired(generation: UInt64? = nil), closeCloudflare
-        case lockForShutdown, resetForNewSession
+        case detachLocalOnly, lockForShutdown, resetForNewSession
     }
 
     public enum Effect: Sendable, Equatable, Hashable {
         case spawnLocalSSHForward(generation: UInt64, endpoint: String, attempt: Int), terminateLocalSSHForward
         case startCloudflareTunnel(generation: UInt64, endpoint: String), closeCloudflareTunnel
+        case scheduleBackgroundReconnect(endpoint: String, attempt: Int, delaySeconds: Double), cancelBackgroundReconnect
         case notifyTunnelReady(endpoint: String), notifyAllChannelsRecovering(endpoint: String)
         case notifyAllChannelsUnavailable(endpoint: String)
         case notifySessionLost(endpoint: String, reason: ColabTunnelLostReason)
@@ -69,13 +86,16 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
     public private(set) var nextGeneration: UInt64
     public private(set) var activeCloudflareGeneration: UInt64
     public private(set) var nextCloudflareGeneration: UInt64
+    /// Tracks background self-healing tier (0 = inactive, 1 = 30s, 2 = 60s cap).
+    public private(set) var backgroundReconnectAttempt: Int
 
     public init(
         state: State = .disconnected,
         activeGeneration: UInt64 = 0,
         nextGeneration: UInt64 = 1,
         activeCloudflareGeneration: UInt64 = 0,
-        nextCloudflareGeneration: UInt64 = 1
+        nextCloudflareGeneration: UInt64 = 1,
+        backgroundReconnectAttempt: Int = 0
     ) {
         let sanitized: State
         if case .active(let ep, .reconnecting(let attempt), let cf) = state {
@@ -90,6 +110,9 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         let cfActive = sanitized.cloudflarePhase == .starting || sanitized.cloudflarePhase == .active
         self.activeCloudflareGeneration = cfActive ? (activeCloudflareGeneration == 0 ? 1 : activeCloudflareGeneration) : 0
         self.nextCloudflareGeneration = nextNonZeroAfter(self.activeCloudflareGeneration, minimum: nextCloudflareGeneration)
+        self.backgroundReconnectAttempt = sanitized.sshPhase == .failed || sanitized.sshPhase.isReconnecting
+            ? min(max(backgroundReconnectAttempt, 0), Self.backgroundReconnectBackoffSeconds.count)
+            : 0
     }
 
     public var isLockedClosed: Bool { state.isLockedClosed }
@@ -106,25 +129,28 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         channel == .ssh ? (activeGeneration != 0 && gen == activeGeneration) : (activeCloudflareGeneration != 0 && gen == activeCloudflareGeneration)
     }
 
-    private mutating func updateActive(endpoint: String, ssh: ColabSSHChannelPhase, cloudflare: ColabCloudflareExposurePhase, leadingEffects: [Effect] = []) -> [Effect] {
+    private mutating func updateActive(endpoint: String, ssh: ColabSSHChannelPhase, cloudflare: ColabCloudflareExposurePhase, leadingEffects: [Effect] = [], trailingEffects: [Effect] = []) -> [Effect] {
         let prev = state
         let updated = State.active(endpoint: endpoint, ssh: ssh, cloudflare: cloudflare)
         state = updated
         var effects = leadingEffects
         if !prev.isAnyChannelUsable && updated.isAnyChannelUsable {
             effects.append(.notifyTunnelReady(endpoint: endpoint))
-        } else if prev.isAnyChannelUsable && !updated.isAnyChannelUsable && updated.isAnyChannelInFlight {
+        } else if (prev.isAnyChannelUsable || prev.areAllChannelsUnavailable) && !updated.isAnyChannelUsable && updated.isAnyChannelInFlight {
             effects.append(.notifyAllChannelsRecovering(endpoint: endpoint))
         } else if (prev.isAnyChannelUsable || prev.isAnyChannelInFlight) && !updated.isAnyChannelUsable && !updated.isAnyChannelInFlight {
             effects.append(.notifyAllChannelsUnavailable(endpoint: endpoint))
         }
+        effects.append(contentsOf: trailingEffects)
         return effects
     }
 
     private mutating func teardownAllChannels(to nextState: State, sshFirst: Bool) -> [Effect] {
         let hadSSH = activeGeneration != 0, hadCF = activeCloudflareGeneration != 0
-        state = nextState; activeGeneration = 0; activeCloudflareGeneration = 0
+        let hadBackground = backgroundReconnectAttempt > 0
+        state = nextState; activeGeneration = 0; activeCloudflareGeneration = 0; backgroundReconnectAttempt = 0
         var effects: [Effect] = []
+        if hadBackground { effects.append(.cancelBackgroundReconnect) }
         if sshFirst {
             if hadSSH { effects.append(.terminateLocalSSHForward) }
             if hadCF { effects.append(.closeCloudflareTunnel) }
@@ -139,10 +165,45 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         teardownAllChannels(to: .sessionLost(endpoint: endpoint, reason: reason), sshFirst: true) + [.notifySessionLost(endpoint: endpoint, reason: reason)]
     }
 
+    private mutating func triggerImmediateSSHReconnect(endpoint ep: String, ssh: ColabSSHChannelPhase, cf: ColabCloudflareExposurePhase, useReconnectingAttemptOneOnFailed: Bool) -> [Effect] {
+        let hadBackground = backgroundReconnectAttempt > 0
+        backgroundReconnectAttempt = 0
+        let g = allocateNonZeroGeneration(&nextGeneration); activeGeneration = g
+        var leading: [Effect] = hadBackground ? [.cancelBackgroundReconnect] : []
+        switch ssh {
+        case .disabled:
+            leading.append(.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 0))
+            return updateActive(endpoint: ep, ssh: .connecting, cloudflare: cf, leadingEffects: leading)
+        case .failed:
+            if useReconnectingAttemptOneOnFailed {
+                leading.append(.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 1))
+                return updateActive(endpoint: ep, ssh: .reconnecting(attempt: 1), cloudflare: cf, leadingEffects: leading)
+            }
+            leading.append(.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 0))
+            return updateActive(endpoint: ep, ssh: .connecting, cloudflare: cf, leadingEffects: leading)
+        case .connecting, .connected, .reconnecting:
+            leading.append(.terminateLocalSSHForward)
+            leading.append(.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 1))
+            return updateActive(endpoint: ep, ssh: .reconnecting(attempt: 1), cloudflare: cf, leadingEffects: leading)
+        }
+    }
+
     public mutating func transition(_ event: Event) -> [Effect] {
         if case .lockForShutdown = event { return teardownAllChannels(to: .lockedClosed, sshFirst: false) }
+        if case .detachLocalOnly = event {
+            // Safe app-termination detach: closes local SSH forward only, NEVER tears down remote Cloudflare tunnel.
+            let hadSSH = activeGeneration != 0
+            let hadBackground = backgroundReconnectAttempt > 0
+            state = .disconnected; activeGeneration = 0; activeCloudflareGeneration = 0; backgroundReconnectAttempt = 0
+            var effects: [Effect] = []
+            if hadBackground { effects.append(.cancelBackgroundReconnect) }
+            if hadSSH { effects.append(.terminateLocalSSHForward) }
+            return effects
+        }
         if state == .lockedClosed {
-            if case .resetForNewSession = event { state = .disconnected; activeGeneration = 0; activeCloudflareGeneration = 0 }
+            if case .resetForNewSession = event {
+                state = .disconnected; activeGeneration = 0; activeCloudflareGeneration = 0; backgroundReconnectAttempt = 0
+            }
             return []
         }
 
@@ -154,6 +215,10 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             let trimmed = trimWhitespace(ep)
             guard !trimmed.isEmpty, (enSSH || enCF) else { return [] }
             var effects: [Effect] = []
+            if backgroundReconnectAttempt > 0 {
+                backgroundReconnectAttempt = 0
+                effects.append(.cancelBackgroundReconnect)
+            }
             if activeCloudflareGeneration != 0 { effects.append(.closeCloudflareTunnel) }
             if activeGeneration != 0 { effects.append(.terminateLocalSSHForward) }
             let sshPhase: ColabSSHChannelPhase
@@ -171,21 +236,34 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.active(let ep, let ssh, let cf), .connectionEstablished(let gen)):
             guard ssh.isInFlight, matchesGeneration(gen, channel: .ssh) else { return [] }
-            return updateActive(endpoint: ep, ssh: .connected, cloudflare: cf)
+            let hadBackground = backgroundReconnectAttempt > 0
+            backgroundReconnectAttempt = 0
+            return updateActive(endpoint: ep, ssh: .connected, cloudflare: cf, leadingEffects: hadBackground ? [.cancelBackgroundReconnect] : [])
 
         case (.active(let ep, .connected, let cf), .connectionDropped(let gen)):
             guard matchesGeneration(gen, channel: .ssh) else { return [] }
+            backgroundReconnectAttempt = 0
             let g = allocateNonZeroGeneration(&nextGeneration); activeGeneration = g
             return updateActive(endpoint: ep, ssh: .reconnecting(attempt: 1), cloudflare: cf, leadingEffects: [.terminateLocalSSHForward, .spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 1)])
 
         case (.active(let ep, let ssh, let cf), .requestManualReconnect):
+            return triggerImmediateSSHReconnect(endpoint: ep, ssh: ssh, cf: cf, useReconnectingAttemptOneOnFailed: false)
+
+        case (.active(let ep, let ssh, let cf), .forceReconnectNow):
+            return triggerImmediateSSHReconnect(endpoint: ep, ssh: ssh, cf: cf, useReconnectingAttemptOneOnFailed: true)
+
+        case (.active(let ep, let ssh, let cf), .networkBecameAvailable):
+            guard ssh != .disabled else { return [] }
+            return triggerImmediateSSHReconnect(endpoint: ep, ssh: ssh, cf: cf, useReconnectingAttemptOneOnFailed: true)
+
+        case (.active(let ep, .failed, let cf), .backgroundReconnectTick):
             let g = allocateNonZeroGeneration(&nextGeneration); activeGeneration = g
-            switch ssh {
-            case .disabled, .failed:
-                return updateActive(endpoint: ep, ssh: .connecting, cloudflare: cf, leadingEffects: [.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 0)])
-            case .connecting, .connected, .reconnecting:
-                return updateActive(endpoint: ep, ssh: .reconnecting(attempt: 1), cloudflare: cf, leadingEffects: [.terminateLocalSSHForward, .spawnLocalSSHForward(generation: g, endpoint: ep, attempt: 1)])
-            }
+            return updateActive(
+                endpoint: ep,
+                ssh: .reconnecting(attempt: Self.maxReconnectAttempts),
+                cloudflare: cf,
+                leadingEffects: [.spawnLocalSSHForward(generation: g, endpoint: ep, attempt: Self.maxReconnectAttempts)]
+            )
 
         case (.active(let ep, let ssh, let cf), .reconnectAttemptFailed(let gen, let isHTTP404)):
             guard ssh.isInFlight, matchesGeneration(gen, channel: .ssh) else { return [] }
@@ -194,7 +272,15 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             if case .reconnecting(let attempt) = ssh {
                 if attempt >= Self.maxReconnectAttempts {
                     activeGeneration = 0
-                    return updateActive(endpoint: ep, ssh: .failed, cloudflare: cf, leadingEffects: [.terminateLocalSSHForward])
+                    backgroundReconnectAttempt = min(backgroundReconnectAttempt + 1, Self.backgroundReconnectBackoffSeconds.count)
+                    let delay = Self.backgroundReconnectDelaySeconds(forAttempt: backgroundReconnectAttempt)
+                    return updateActive(
+                        endpoint: ep,
+                        ssh: .failed,
+                        cloudflare: cf,
+                        leadingEffects: [.terminateLocalSSHForward],
+                        trailingEffects: [.scheduleBackgroundReconnect(endpoint: ep, attempt: backgroundReconnectAttempt, delaySeconds: delay)]
+                    )
                 }
                 nextAttempt = attempt + 1
             } else { nextAttempt = 1 }
@@ -204,18 +290,29 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         case (.active(let ep, let ssh, let cf), .sshFailed(let gen)):
             guard (ssh == .connected || ssh.isInFlight), matchesGeneration(gen, channel: .ssh) else { return [] }
             activeGeneration = 0
-            return updateActive(endpoint: ep, ssh: .failed, cloudflare: cf, leadingEffects: [.terminateLocalSSHForward])
+            backgroundReconnectAttempt = min(max(backgroundReconnectAttempt + 1, 1), Self.backgroundReconnectBackoffSeconds.count)
+            let delay = Self.backgroundReconnectDelaySeconds(forAttempt: backgroundReconnectAttempt)
+            return updateActive(
+                endpoint: ep,
+                ssh: .failed,
+                cloudflare: cf,
+                leadingEffects: [.terminateLocalSSHForward],
+                trailingEffects: [.scheduleBackgroundReconnect(endpoint: ep, attempt: backgroundReconnectAttempt, delaySeconds: delay)]
+            )
 
         case (.active(let ep, let ssh, let cf), .closeSSH):
             guard ssh == .connected || ssh.isInFlight else { return [] }
+            let hadBackground = backgroundReconnectAttempt > 0
             activeGeneration = 0
-            return updateActive(endpoint: ep, ssh: .disabled, cloudflare: cf, leadingEffects: [.terminateLocalSSHForward])
+            backgroundReconnectAttempt = 0
+            var leading: [Effect] = hadBackground ? [.cancelBackgroundReconnect] : []
+            leading.append(.terminateLocalSSHForward)
+            return updateActive(endpoint: ep, ssh: .disabled, cloudflare: cf, leadingEffects: leading)
 
         case (.active(let ep, let ssh, let cf), .requestCloudflareEnable):
             guard cf == .disabled || cf == .failed || cf == .expired else { return [] }
             let g = allocateNonZeroGeneration(&nextCloudflareGeneration); activeCloudflareGeneration = g
-            state = .active(endpoint: ep, ssh: ssh, cloudflare: .starting)
-            return [.startCloudflareTunnel(generation: g, endpoint: ep)]
+            return updateActive(endpoint: ep, ssh: ssh, cloudflare: .starting, leadingEffects: [.startCloudflareTunnel(generation: g, endpoint: ep)])
 
         case (.active(let ep, let ssh, .starting), .cloudflareReady(let g)):
             guard matchesGeneration(g, channel: .cloudflare) else { return [] }

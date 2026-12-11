@@ -35,8 +35,22 @@ public enum ColabAccelerator: String, Sendable, Equatable, Hashable, Codable, Ca
     case t4, l4, a100, h100, g4
     public var id: String { rawValue }
     public var cliFlagValue: String { switch self { case .t4: "T4"; case .l4: "L4"; case .a100: "A100"; case .h100: "H100"; case .g4: "G4" } }
+    /// Marketing / display VRAM capacity in decimal GB (e.g. 16 GB T4, 24 GB L4, 80 GB A100).
     public var nominalVRAMGB: Double { switch self { case .t4: 16.0; case .l4: 24.0; case .a100: 80.0; case .h100: 80.0; case .g4: 96.0 } }
+    /// Conservative marketing VRAM capacity when A100 80GB strict filter is not locked.
     public var conservativeWorstCaseVRAMGB: Double { self == .a100 ? 40.0 : nominalVRAMGB }
+    /// Real Colab-measured usable GPU VRAM in binary GiB (accounts for ECC/driver reservation and decimal GB vs binary GiB).
+    public var usableVRAMGiB: Double {
+        switch self {
+        case .t4: 15.0
+        case .l4: 22.5
+        case .a100: 79.3
+        case .h100: 79.5
+        case .g4: 95.0
+        }
+    }
+    /// Conservative usable VRAM in GiB when A100 80GB strict filter is not locked (40GB A100 yields ~39.5 GiB usable).
+    public var conservativeUsableVRAMGiB: Double { self == .a100 ? 39.5 : usableVRAMGiB }
     public var estimatedCUPerHour: Double { switch self { case .t4: 1.9; case .l4: 4.8; case .a100: 11.8; case .h100: 18.5; case .g4: 9.6 } }
     public var supportsHighMem: Bool { self == .t4 || self == .a100 }
     public var supports80GBStrictFilter: Bool { self == .a100 }
@@ -56,24 +70,187 @@ public enum QuantizationPreset: String, Sendable, Equatable, Hashable, Codable, 
     public var isConcrete: Bool { self != .auto }
 }
 
+// MARK: - Canonical Hugging Face Repo ID
+
+/// Single-source Hugging Face repository identifier normalizer shared across Core, Infra, and App.
+/// Strips URL prefixes (`https://huggingface.co/`, `https://hf.co/`), `/tree/...`, `/blob/...`,
+/// `/resolve/...`, query/fragment suffixes, `.git`, and `:quant` hints, while validating `owner/repo`.
+public struct CanonicalHFRepoID: Sendable, Equatable, Hashable, Codable, CustomStringConvertible {
+    public let value: String
+    /// Case-insensitive canonical key (`value.lowercased()`) for cache and deduplication lookups.
+    public let normalizedKey: String
+
+    public var owner: String { String(value.split(separator: "/", maxSplits: 1)[0]) }
+    public var repoName: String { String(value.split(separator: "/", maxSplits: 1)[1]) }
+    public var description: String { value }
+
+    private static let allowedScalarSet = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+    private static let urlPrefixes: [String] = [
+        "https://huggingface.co/",
+        "http://huggingface.co/",
+        "https://www.huggingface.co/",
+        "http://www.huggingface.co/",
+        "huggingface.co/",
+        "www.huggingface.co/",
+        "https://hf.co/",
+        "http://hf.co/",
+        "hf.co/"
+    ]
+
+    public init?(_ raw: String) {
+        var working = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !working.isEmpty else { return nil }
+
+        let lowered = working.lowercased()
+        for prefix in Self.urlPrefixes where lowered.hasPrefix(prefix) {
+            working = String(working.dropFirst(prefix.count))
+            break
+        }
+
+        // Strip query string and URL fragment if present.
+        if let qIdx = working.firstIndex(of: "?") { working = String(working[..<qIdx]) }
+        if let fIdx = working.firstIndex(of: "#") { working = String(working[..<fIdx]) }
+        working = working.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !working.isEmpty, !working.contains(where: \.isWhitespace) else { return nil }
+
+        let rawParts = working.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        guard rawParts.count >= 2 else { return nil }
+        let owner = rawParts[0]
+        var repo = rawParts[1]
+
+        // Only allow extra path segments when they belong to known HF web URL subpaths (tree/blob/resolve/raw/commits/discussions).
+        if rawParts.count > 2 {
+            let sub = rawParts[2].lowercased()
+            let knownSubpaths: Set<String> = ["tree", "blob", "resolve", "raw", "commits", "discussions", "settings", "files"]
+            guard knownSubpaths.contains(sub) else { return nil }
+        }
+
+        // Strip `:quant` suffix (e.g. `Qwen/Qwen3-32B-GGUF:Q4_K_M`) and trailing `.git`.
+        if let colon = repo.firstIndex(of: ":") {
+            repo = String(repo[..<colon])
+        }
+        if repo.lowercased().hasSuffix(".git") {
+            repo = String(repo.dropLast(4))
+        }
+
+        guard Self.isValidSegment(owner), Self.isValidSegment(repo) else { return nil }
+        self.value = "\(owner)/\(repo)"
+        self.normalizedKey = self.value.lowercased()
+    }
+
+    private static func isValidSegment(_ segment: String) -> Bool {
+        guard !segment.isEmpty, segment != ".", segment != "..", !segment.contains("..") else { return false }
+        return segment.unicodeScalars.allSatisfy { allowedScalarSet.contains($0) }
+    }
+
+    public static func normalize(_ raw: String) -> String? {
+        CanonicalHFRepoID(raw)?.value
+    }
+
+    public static func cacheKey(_ raw: String) -> String? {
+        CanonicalHFRepoID(raw)?.normalizedKey
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = CanonicalHFRepoID(raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid Hugging Face repository ID: \(raw)")
+        }
+        self = parsed
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(value)
+    }
+}
+
 // MARK: - Model Specs & Catalog
 
 public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifiable {
     public let id: String, recipe: ComputeRecipe, displayName: String, hfRepoID: String?
     public let requiresHFToken: Bool, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?
+    public let hasGGUFFiles: Bool?, kvBytesPerToken: Double?, maxContextTokens: Int?
 
-    public init(id: String, recipe: ComputeRecipe, displayName: String, hfRepoID: String? = nil, requiresHFToken: Bool = false, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?) {
+    public init(
+        id: String,
+        recipe: ComputeRecipe,
+        displayName: String,
+        hfRepoID: String? = nil,
+        requiresHFToken: Bool = false,
+        weightsGBByQuant: [QuantizationPreset: Double]?,
+        kvCacheGB: Double?,
+        hasGGUFFiles: Bool? = nil,
+        kvBytesPerToken: Double? = nil,
+        maxContextTokens: Int? = nil
+    ) {
         self.id = id; self.recipe = recipe; self.displayName = displayName; self.hfRepoID = hfRepoID
         self.requiresHFToken = requiresHFToken; self.weightsGBByQuant = weightsGBByQuant; self.kvCacheGB = kvCacheGB
+        self.hasGGUFFiles = hasGGUFFiles
+        self.kvBytesPerToken = kvBytesPerToken
+        self.maxContextTokens = maxContextTokens.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, recipe, displayName, hfRepoID, requiresHFToken, weightsGBByQuant, kvCacheGB
+        case hasGGUFFiles, kvBytesPerToken, maxContextTokens
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            recipe: try c.decode(ComputeRecipe.self, forKey: .recipe),
+            displayName: try c.decode(String.self, forKey: .displayName),
+            hfRepoID: try c.decodeIfPresent(String.self, forKey: .hfRepoID),
+            requiresHFToken: try c.opt(.requiresHFToken, false),
+            weightsGBByQuant: try c.decodeIfPresent([QuantizationPreset: Double].self, forKey: .weightsGBByQuant),
+            kvCacheGB: try c.decodeIfPresent(Double.self, forKey: .kvCacheGB),
+            hasGGUFFiles: try c.decodeIfPresent(Bool.self, forKey: .hasGGUFFiles),
+            kvBytesPerToken: try c.decodeIfPresent(Double.self, forKey: .kvBytesPerToken),
+            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
+        )
+    }
+
+    /// Convenience adapter converting fetched `ComputeHFModelMetadata` into a `ComputeModelSpec`.
+    public static func fromHFMetadata(
+        _ metadata: ComputeHFModelMetadata,
+        recipe: ComputeRecipe,
+        displayName: String? = nil
+    ) -> ComputeModelSpec {
+        let canonical = CanonicalHFRepoID.normalize(metadata.repoID) ?? metadata.repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        return ComputeModelSpec(
+            id: canonical,
+            recipe: recipe,
+            displayName: nonEmptyTrimmed(displayName) ?? ComputeCustomModelEntry.defaultDisplayName(for: canonical),
+            hfRepoID: canonical,
+            requiresHFToken: metadata.isGated,
+            weightsGBByQuant: metadata.weightsGBByQuant,
+            kvCacheGB: metadata.kvCacheGB,
+            hasGGUFFiles: metadata.hasGGUFFiles,
+            kvBytesPerToken: metadata.kvBytesPerToken,
+            maxContextTokens: metadata.maxContextTokens
+        )
+    }
+
+    private var hasValidOptionalKVFields: Bool {
+        if let kv = kvCacheGB, (!kv.isFinite || kv < 0) { return false }
+        if let bpt = kvBytesPerToken, (!bpt.isFinite || bpt <= 0) { return false }
+        return true
+    }
+
+    public var isIncompatibleLLMFormat: Bool {
+        recipe == .llm && hasGGUFFiles == false
     }
 
     public var hasCompleteVRAMMetadata: Bool {
-        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv.isFinite, kv >= 0 else { return false }
+        guard !isIncompatibleLLMFormat, hasValidOptionalKVFields, let weights = weightsGBByQuant else { return false }
         return QuantizationPreset.concretePresets.allSatisfy { weights[$0].map { $0.isFinite && $0 > 0 } ?? false }
     }
 
     public func hasVRAMMetadata(for quantization: QuantizationPreset) -> Bool {
-        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv.isFinite, kv >= 0 else { return false }
+        guard !isIncompatibleLLMFormat, hasValidOptionalKVFields, let weights = weightsGBByQuant else { return false }
         if quantization.isConcrete { return weights[quantization].map { $0.isFinite && $0 > 0 } ?? false }
         return QuantizationPreset.concretePresets.contains { weights[$0].map { $0.isFinite && $0 > 0 } ?? false }
     }
@@ -81,12 +258,13 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
 
 public enum ComputeModelCatalog {
     public static let builtInModels: [ComputeModelSpec] = [
-        .init(id: "qwen3-32b", recipe: .llm, displayName: "Qwen3-32B", hfRepoID: "Qwen/Qwen3-32B-GGUF", weightsGBByQuant: [.q8_0: 36.0, .q6_K: 28.0, .q4_K_M: 21.0], kvCacheGB: 8.0),
-        .init(id: "qwen25-14b", recipe: .llm, displayName: "Qwen2.5-14B", hfRepoID: "Qwen/Qwen2.5-14B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 16.0, .q6_K: 13.0, .q4_K_M: 9.5], kvCacheGB: 4.0),
-        .init(id: "qwen25-7b", recipe: .llm, displayName: "Qwen2.5-7B", hfRepoID: "Qwen/Qwen2.5-7B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0),
-        .init(id: "llama31-8b", recipe: .llm, displayName: "Llama 3.1 8B", hfRepoID: "meta-llama/Llama-3.1-8B-Instruct", requiresHFToken: true, weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0),
-        .init(id: "flux-dev", recipe: .comfyui, displayName: "FLUX.1-dev", hfRepoID: "black-forest-labs/FLUX.1-dev", requiresHFToken: true, weightsGBByQuant: [.q8_0: 12.5, .q6_K: 9.8, .q4_K_M: 7.0], kvCacheGB: 6.0),
-        .init(id: "flux-schnell", recipe: .comfyui, displayName: "FLUX.1-schnell", hfRepoID: "black-forest-labs/FLUX.1-schnell", weightsGBByQuant: [.q8_0: 12.5, .q6_K: 9.8, .q4_K_M: 7.0], kvCacheGB: 5.5),
+        .init(id: "qwen3-32b", recipe: .llm, displayName: "Qwen3-32B", hfRepoID: "Qwen/Qwen3-32B-GGUF", weightsGBByQuant: [.q8_0: 36.0, .q6_K: 28.0, .q4_K_M: 21.0], kvCacheGB: 8.0, hasGGUFFiles: true),
+        .init(id: "qwen25-14b", recipe: .llm, displayName: "Qwen2.5-14B", hfRepoID: "Qwen/Qwen2.5-14B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 16.0, .q6_K: 13.0, .q4_K_M: 9.5], kvCacheGB: 4.0, hasGGUFFiles: true),
+        .init(id: "qwen25-7b", recipe: .llm, displayName: "Qwen2.5-7B", hfRepoID: "Qwen/Qwen2.5-7B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0, hasGGUFFiles: true),
+        .init(id: "llama31-8b", recipe: .llm, displayName: "Llama 3.1 8B", hfRepoID: "meta-llama/Llama-3.1-8B-Instruct", requiresHFToken: true, weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0, hasGGUFFiles: true),
+        // Real FLUX.1 BF16 checkpoint weights (~23.8 GB = 22.2 GiB); ComfyUI does not have a fabricated 7.0 GB Q4_K_M tier.
+        .init(id: "flux-dev", recipe: .comfyui, displayName: "FLUX.1-dev", hfRepoID: "black-forest-labs/FLUX.1-dev", requiresHFToken: true, weightsGBByQuant: [.q8_0: 22.2, .q6_K: 22.2, .q4_K_M: 22.2], kvCacheGB: 6.0),
+        .init(id: "flux-schnell", recipe: .comfyui, displayName: "FLUX.1-schnell", hfRepoID: "black-forest-labs/FLUX.1-schnell", weightsGBByQuant: [.q8_0: 22.2, .q6_K: 22.2, .q4_K_M: 22.2], kvCacheGB: 5.5),
         .init(id: "sdxl", recipe: .comfyui, displayName: "SDXL 1.0", hfRepoID: "stabilityai/stable-diffusion-xl-base-1.0", weightsGBByQuant: [.q8_0: 7.0, .q6_K: 7.0, .q4_K_M: 7.0], kvCacheGB: 2.0),
         .init(id: "nb-blank", recipe: .notebook, displayName: "Blank Notebook", weightsGBByQuant: [.q8_0: 1.5, .q6_K: 1.5, .q4_K_M: 1.5], kvCacheGB: 0.5),
         .init(id: "nb-torch", recipe: .notebook, displayName: "PyTorch 2.6", weightsGBByQuant: [.q8_0: 4.0, .q6_K: 4.0, .q4_K_M: 4.0], kvCacheGB: 2.0),
@@ -103,9 +281,7 @@ public struct ComputeCustomModelEntry: Sendable, Equatable, Hashable, Codable, I
     public var id: String { "\(recipe.rawValue):\(repoID)" }
 
     public static func normalizedRepoID(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        return (parts.count == 2 && !parts[0].isEmpty && !parts[1].isEmpty && !trimmed.contains(where: \.isWhitespace)) ? trimmed : nil
+        CanonicalHFRepoID.normalize(raw)
     }
 
     public static func defaultDisplayName(for repoID: String) -> String {
@@ -276,7 +452,7 @@ public struct SniperCandidate: Sendable, Equatable, Hashable, Codable {
 
         let tiers: [ColabAccelerator] = [.h100, .a100, .g4, .l4, .t4]
         let startRank = tiers.firstIndex(of: config.accelerator) ?? 0
-        let primaryCap = (config.accelerator == .a100 && !config.effectiveRequire80GB) ? config.accelerator.conservativeWorstCaseVRAMGB : config.accelerator.nominalVRAMGB
+        let primaryCap = (config.accelerator == .a100 && !config.effectiveRequire80GB) ? config.accelerator.conservativeUsableVRAMGiB : config.accelerator.usableVRAMGiB
         let matchingModel = model.flatMap { $0.recipe == config.recipe ? $0 : nil }
 
         func fits(_ c: SniperCandidate) -> Bool {
@@ -284,7 +460,8 @@ public struct SniperCandidate: Sendable, Equatable, Hashable, Codable {
             probe.accelerator = c.accelerator; probe.requestHighMem = c.requestHighMem; probe.require80GB = c.require80GB
             switch ComputeVRAMEstimator.estimate(config: probe, model: matchingModel) {
             case .estimated(let b): return b.fits
-            case .unknown: return c.accelerator.conservativeWorstCaseVRAMGB >= primaryCap
+            case .unknown: return c.accelerator.conservativeUsableVRAMGiB >= primaryCap
+            case .incompatibleFormat: return false
             }
         }
 
@@ -425,7 +602,7 @@ public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
     public var defaultIdleMinutes: Int { didSet { defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes) } }
     public var defaultCloudflareMinutes: Int { didSet { defaultCloudflareMinutes = Self.clampCloudflareMinutes(defaultCloudflareMinutes) } }
 
-    public init(maxRunMinutes: Int = 120, balanceFloorCU: Double = 5.0, defaultIdleMinutes: Int = 30, defaultCloudflareMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes) {
+    public init(maxRunMinutes: Int = ComputeGuardsConfig.unlimitedMaxRunMinutes, balanceFloorCU: Double = 5.0, defaultIdleMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, defaultCloudflareMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes) {
         self.maxRunMinutes = Self.clampMaxRunMinutes(maxRunMinutes)
         self.balanceFloorCU = nonNegativeFinite(balanceFloorCU)
         self.defaultIdleMinutes = Self.clampIdleMinutes(defaultIdleMinutes)
@@ -437,9 +614,9 @@ public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            maxRunMinutes: try c.opt(.maxRunMinutes, 120),
+            maxRunMinutes: try c.opt(.maxRunMinutes, Self.unlimitedMaxRunMinutes),
             balanceFloorCU: try c.opt(.balanceFloorCU, 5.0),
-            defaultIdleMinutes: try c.opt(.defaultIdleMinutes, 30),
+            defaultIdleMinutes: try c.opt(.defaultIdleMinutes, Self.neverIdleShutdownMinutes),
             defaultCloudflareMinutes: try c.opt(.defaultCloudflareMinutes, Self.sessionLifetimeCloudflareMinutes)
         )
     }
@@ -524,7 +701,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto,
         mountDrive: Bool = true, localPort: Int, enableCloudflareTunnel: Bool = true,
         cloudflareExposureMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
-        idleShutdownMinutes: Int = 30, saveBeforeShutdown: Bool = true
+        idleShutdownMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, saveBeforeShutdown: Bool = true
     ) {
         self.recipe = recipe; self.accelerator = accelerator; self.require80GB = require80GB; self.requestHighMem = requestHighMem
         self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID); self.quantization = quantization
@@ -552,7 +729,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
             localPort: try c.opt(.localPort, recipe.defaultLocalPort),
             enableCloudflareTunnel: try c.opt(.enableCloudflareTunnel, true),
             cloudflareExposureMinutes: try c.opt(.cloudflareExposureMinutes, ComputeGuardsConfig.sessionLifetimeCloudflareMinutes),
-            idleShutdownMinutes: try c.opt(.idleShutdownMinutes, 30),
+            idleShutdownMinutes: try c.opt(.idleShutdownMinutes, ComputeGuardsConfig.neverIdleShutdownMinutes),
             saveBeforeShutdown: try c.opt(.saveBeforeShutdown, true)
         )
     }
@@ -572,6 +749,104 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public var effectiveRequire80GB: Bool { accelerator.supports80GBStrictFilter && require80GB }
     public var effectiveHighMem: Bool { accelerator.effectiveHighMemFlag(requested: requestHighMem) }
     public var effectiveSaveBeforeShutdown: Bool { mountDrive && saveBeforeShutdown }
+}
+
+// MARK: - Anti-Accidental Release Token & Active Run Lease Anchor
+
+/// Explicit user-authorization token required to destroy/unassign a live billed Colab GPU.
+/// Prevents error paths, timeouts, Esc presses, or app-termination cancellations from accidentally unassigning a GPU.
+public struct UserReleaseToken: Sendable, Equatable, Hashable {
+    public enum Source: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+        case stopConfirmationSheet
+        case orphanRowConfirmation
+        case explicitGuardShutdown
+    }
+
+    public let source: Source
+    public let endpoint: String?
+    public let issuedAt: Date
+
+    public init(source: Source, endpoint: String? = nil, issuedAt: Date = Date()) {
+        self.source = source
+        self.endpoint = nonEmptyTrimmed(endpoint)
+        self.issuedAt = issuedAt
+    }
+
+    /// Returns `true` iff this token authorizes releasing `targetEndpoint`.
+    public func authorizes(endpoint targetEndpoint: String) -> Bool {
+        guard let normalized = nonEmptyTrimmed(targetEndpoint) else { return false }
+        if let bound = endpoint {
+            return bound == normalized
+        }
+        return true
+    }
+}
+
+/// Minimal persisted control-plane anchor for an active Colab GPU lease.
+/// Written immediately when an endpoint is acquired and cleared only upon verified release or authoritative absence.
+/// Runtime model/quant/pid/deadline truth lives remotely in `/tmp/himalaya/workload.json`.
+public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
+    public let accountID: String
+    public let endpoint: String
+    public let sessionName: String?
+    public let accelerator: ColabAccelerator
+    public let localPort: Int
+    public let recipe: ComputeRecipe
+    public let enableCloudflare: Bool
+    public let acquiredAt: Date
+
+    public init(
+        accountID: String,
+        endpoint: String,
+        sessionName: String? = nil,
+        accelerator: ColabAccelerator,
+        localPort: Int,
+        recipe: ComputeRecipe,
+        enableCloudflare: Bool = true,
+        acquiredAt: Date = Date()
+    ) {
+        self.accountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sessionName = nonEmptyTrimmed(sessionName)
+        self.accelerator = accelerator
+        self.localPort = localPort
+        self.recipe = recipe
+        self.enableCloudflare = enableCloudflare
+        self.acquiredAt = acquiredAt
+    }
+
+    public var isValid: Bool {
+        !accountID.isEmpty && !endpoint.isEmpty && ComputeDraftConfig.validatePort(localPort) == nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case accountID, endpoint, sessionName, accelerator, localPort, recipe, enableCloudflare, acquiredAt
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let rawAccountID = try c.decode(String.self, forKey: .accountID)
+        let rawEndpoint = try c.decode(String.self, forKey: .endpoint)
+        guard let acct = nonEmptyTrimmed(rawAccountID) else {
+            throw DecodingError.dataCorruptedError(forKey: .accountID, in: c, debugDescription: "ActiveRunLease.accountID must be non-empty")
+        }
+        guard let ep = nonEmptyTrimmed(rawEndpoint) else {
+            throw DecodingError.dataCorruptedError(forKey: .endpoint, in: c, debugDescription: "ActiveRunLease.endpoint must be non-empty")
+        }
+        let recipe = try c.decode(ComputeRecipe.self, forKey: .recipe)
+        let accelerator = try c.decode(ColabAccelerator.self, forKey: .accelerator)
+        let port = try c.opt(.localPort, recipe.defaultLocalPort)
+        self.init(
+            accountID: acct,
+            endpoint: ep,
+            sessionName: try c.decodeIfPresent(String.self, forKey: .sessionName),
+            accelerator: accelerator,
+            localPort: port,
+            recipe: recipe,
+            enableCloudflare: try c.opt(.enableCloudflare, true),
+            acquiredAt: try c.opt(.acquiredAt, Date())
+        )
+    }
 }
 
 // MARK: - Accounts, Usage, Sessions & History
@@ -693,48 +968,174 @@ public struct ComputeVRAMBreakdown: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+public enum ComputeModelFormatIncompatibility: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case missingGGUFForLLM
+}
+
 public enum ComputeVRAMEstimate: Sendable, Equatable, Hashable, Codable {
     case estimated(ComputeVRAMBreakdown)
     case unknown(capacityGB: Double, isConservativeWorstCase: Bool, phase: ComputeVRAMEstimationPhase, estimatedCUPerHour: Double)
+    case incompatibleFormat(reason: ComputeModelFormatIncompatibility, capacityGB: Double, isConservativeWorstCase: Bool, phase: ComputeVRAMEstimationPhase, estimatedCUPerHour: Double)
 
     public var isUnknown: Bool { if case .unknown = self { true } else { false } }
+    public var isIncompatibleFormat: Bool { if case .incompatibleFormat = self { true } else { false } }
+    public var incompatibilityReason: ComputeModelFormatIncompatibility? {
+        if case .incompatibleFormat(let reason, _, _, _, _) = self { return reason }
+        return nil
+    }
     public var breakdown: ComputeVRAMBreakdown? { if case .estimated(let v) = self { v } else { nil } }
-    public var capacityGB: Double { switch self { case .estimated(let b): b.capacityGB; case .unknown(let c, _, _, _): c } }
-    public var isConservativeWorstCase: Bool { switch self { case .estimated(let b): b.isConservativeWorstCase; case .unknown(_, let c, _, _): c } }
-    public var phase: ComputeVRAMEstimationPhase { switch self { case .estimated(let b): b.phase; case .unknown(_, _, let p, _): p } }
-    public var estimatedCUPerHour: Double { switch self { case .estimated(let b): b.estimatedCUPerHour; case .unknown(_, _, _, let r): r } }
+    public var capacityGB: Double {
+        switch self {
+        case .estimated(let b): b.capacityGB
+        case .unknown(let c, _, _, _): c
+        case .incompatibleFormat(_, let c, _, _, _): c
+        }
+    }
+    public var isConservativeWorstCase: Bool {
+        switch self {
+        case .estimated(let b): b.isConservativeWorstCase
+        case .unknown(_, let c, _, _): c
+        case .incompatibleFormat(_, _, let c, _, _): c
+        }
+    }
+    public var phase: ComputeVRAMEstimationPhase {
+        switch self {
+        case .estimated(let b): b.phase
+        case .unknown(_, _, let p, _): p
+        case .incompatibleFormat(_, _, _, let p, _): p
+        }
+    }
+    public var estimatedCUPerHour: Double {
+        switch self {
+        case .estimated(let b): b.estimatedCUPerHour
+        case .unknown(_, _, _, let r): r
+        case .incompatibleFormat(_, _, _, _, let r): r
+        }
+    }
 }
 
 public enum ComputeVRAMEstimator {
-    public static let systemOverheadGB: Double = 1.2
+    public static let baseSystemOverheadGiB: Double = 1.2
+    public static let weightsOverheadRatio: Double = 0.03
+    public static let systemOverheadGB: Double = baseSystemOverheadGiB
     public static let autoQuantSafetyHeadroomRatio: Double = 0.96
+    public static let minimumDynamicKVCacheGiB: Double = 0.1
+
+    /// Unified CUDA / runtime overhead formula: `roundTenth(1.2 + 0.03 * weightsGiB)`.
+    public static func systemOverheadGiB(forWeightsGiB weightsGiB: Double) -> Double {
+        let w = weightsGiB.isFinite ? max(0.0, weightsGiB) : 0.0
+        return roundTenth(baseSystemOverheadGiB + weightsOverheadRatio * w)
+    }
+
+    /// Single-source total VRAM budget formula shared between host preflight and remote runner:
+    /// `weightsGiB + kvCacheGiB + roundTenth(1.2 + 0.03 * weightsGiB)`.
+    public static func totalRequiredVRAMGiB(weightsGiB: Double, kvCacheGiB: Double) -> Double {
+        let w = weightsGiB.isFinite ? max(0.0, weightsGiB) : 0.0
+        let kv = kvCacheGiB.isFinite ? max(0.0, kvCacheGiB) : 0.0
+        return roundTenth(w + kv + systemOverheadGiB(forWeightsGiB: w))
+    }
+
+    /// Inverse weight budget (in GiB) for a target capacity, KV cache, and headroom ratio.
+    /// Keeps remote `.auto` quantization selection aligned with host `ComputeVRAMEstimator`.
+    public static func maxWeightsBudgetGiB(
+        capacityGiB: Double,
+        kvCacheGiB: Double,
+        headroomRatio: Double = autoQuantSafetyHeadroomRatio
+    ) -> Double {
+        guard capacityGiB.isFinite, capacityGiB > 0 else { return 0.0 }
+        let kv = kvCacheGiB.isFinite ? max(0.0, kvCacheGiB) : 0.0
+        let ratio = headroomRatio.isFinite ? min(1.0, max(0.1, headroomRatio)) : autoQuantSafetyHeadroomRatio
+        let remaining = (capacityGiB * ratio) - kv - baseSystemOverheadGiB
+        guard remaining > 0 else { return 0.0 }
+        return roundTenth(remaining / (1.0 + weightsOverheadRatio))
+    }
+
+    /// Conservative KV / activation workspace fallback when `kvBytesPerToken` and `kvCacheGB` are both unavailable.
+    public static func fallbackKVCacheGiB(recipe: ComputeRecipe, weightsGiB: Double, contextWindow: Int) -> Double {
+        let w = weightsGiB.isFinite ? max(0.0, weightsGiB) : 0.0
+        switch recipe {
+        case .comfyui:
+            return max(2.0, roundTenth(w * 0.25))
+        case .notebook:
+            return max(0.5, roundTenth(w * 0.25))
+        case .llm:
+            let ctx = max(4_096, contextWindow)
+            let ctxRatio = Double(ctx) / 32_768.0
+            let base32K: Double = w < 3.0 ? max(0.5, w * 0.4) : min(6.0, max(2.0, w * 0.22))
+            return max(0.5, roundTenth(base32K * ctxRatio))
+        }
+    }
+
+    private static func resolveKVCacheGiB(
+        model: ComputeModelSpec,
+        recipe: ComputeRecipe,
+        weightsGiB: Double,
+        gpuContextWindow: Int
+    ) -> Double? {
+        // Explicit corrupted non-finite / negative metadata MUST still fail closed to `.unknown`.
+        if let explicitKV = model.kvCacheGB, (!explicitKV.isFinite || explicitKV < 0) { return nil }
+        if let bytesPerToken = model.kvBytesPerToken, (!bytesPerToken.isFinite || bytesPerToken <= 0) { return nil }
+
+        let effectiveContext = model.maxContextTokens.map { min($0, gpuContextWindow) } ?? gpuContextWindow
+        if let bytesPerToken = model.kvBytesPerToken {
+            let computed = (bytesPerToken * Double(effectiveContext)) / 1_073_741_824.0
+            guard computed.isFinite else { return nil }
+            return max(minimumDynamicKVCacheGiB, roundTenth(computed))
+        }
+        if let explicitKV = model.kvCacheGB {
+            return roundTenth(explicitKV)
+        }
+        return fallbackKVCacheGiB(recipe: recipe, weightsGiB: weightsGiB, contextWindow: effectiveContext)
+    }
 
     public static func estimate(config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double? = nil) -> ComputeVRAMEstimate {
         let rate = config.accelerator.estimatedCUPerHour
         let (phase, isConservative, capacityGB): (ComputeVRAMEstimationPhase, Bool, Double) = {
             if let measured = actualMeasuredVRAMGB, measured.isFinite, measured > 0 { return (.measuredNvidiaSMI, false, roundTenth(measured)) }
             let conservative = config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB
-            return (.preAllocationEstimate, conservative, conservative ? config.accelerator.conservativeWorstCaseVRAMGB : config.accelerator.nominalVRAMGB)
+            return (.preAllocationEstimate, conservative, conservative ? config.accelerator.conservativeUsableVRAMGiB : config.accelerator.usableVRAMGiB)
         }()
         let unknown = ComputeVRAMEstimate.unknown(capacityGB: capacityGB, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate)
 
-        guard let model, model.recipe == config.recipe, let weightsByQuant = model.weightsGBByQuant,
-              let kvCacheGB = model.kvCacheGB, kvCacheGB.isFinite, kvCacheGB >= 0 else { return unknown }
+        guard let model, model.recipe == config.recipe else { return unknown }
+        if model.isIncompatibleLLMFormat {
+            return .incompatibleFormat(reason: .missingGGUFForLLM, capacityGB: capacityGB, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate)
+        }
+        guard let weightsByQuant = model.weightsGBByQuant else { return unknown }
         let available = QuantizationPreset.concretePresets.filter { weightsByQuant[$0].map { $0.isFinite && $0 > 0 } ?? false }
         guard !available.isEmpty else { return unknown }
 
-        let selectedQuant = (config.recipe != .llm || config.quantization == .auto)
-            ? (available.first { (weightsByQuant[$0] ?? .infinity) + kvCacheGB + systemOverheadGB <= capacityGB * autoQuantSafetyHeadroomRatio } ?? available.last!)
-            : config.quantization
+        let gpuContextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
+            measuredVRAMGB: actualMeasuredVRAMGB,
+            accelerator: config.accelerator
+        )
+
+        let selectedQuant: QuantizationPreset
+        if config.recipe != .llm || config.quantization == .auto {
+            var chosen: QuantizationPreset?
+            for preset in available {
+                guard let w = weightsByQuant[preset], w.isFinite, w > 0 else { continue }
+                guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return unknown }
+                if totalRequiredVRAMGiB(weightsGiB: w, kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
+                    chosen = preset
+                    break
+                }
+            }
+            selectedQuant = chosen ?? available.last!
+        } else {
+            selectedQuant = config.quantization
+        }
 
         guard let weightsGB = weightsByQuant[selectedQuant], weightsGB.isFinite, weightsGB > 0 else { return unknown }
-        let requiredGB = roundTenth(weightsGB + kvCacheGB + systemOverheadGB)
+        guard let kvCacheGB = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: weightsGB, gpuContextWindow: gpuContextWindow) else { return unknown }
+        let overheadGB = systemOverheadGiB(forWeightsGiB: weightsGB)
+        let requiredGB = totalRequiredVRAMGiB(weightsGiB: weightsGB, kvCacheGiB: kvCacheGB)
         guard requiredGB.isFinite else { return unknown }
 
         let fits = requiredGB <= capacityGB
         return .estimated(ComputeVRAMBreakdown(
             selectedQuantization: selectedQuant, weightsGB: roundTenth(weightsGB), kvCacheGB: roundTenth(kvCacheGB),
-            systemOverheadGB: systemOverheadGB, requiredGB: requiredGB, capacityGB: capacityGB,
+            systemOverheadGB: overheadGB, requiredGB: requiredGB, capacityGB: capacityGB,
             freeGB: fits ? roundTenth(max(0.0, capacityGB - requiredGB)) : 0.0,
             overflowGB: fits ? 0.0 : roundTenth(max(0.0, requiredGB - capacityGB)),
             fits: fits, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate
@@ -742,12 +1143,17 @@ public enum ComputeVRAMEstimator {
     }
 
     public static func suggestedQuantizationFix(config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double? = nil) -> QuantizationPreset? {
-        guard config.recipe == .llm, let model, model.recipe == config.recipe,
-              let weightsByQuant = model.weightsGBByQuant, let kvCacheGB = model.kvCacheGB, kvCacheGB.isFinite, kvCacheGB >= 0 else { return nil }
+        guard config.recipe == .llm, let model, model.recipe == config.recipe, !model.isIncompatibleLLMFormat,
+              let weightsByQuant = model.weightsGBByQuant else { return nil }
         let cap = estimate(config: config, model: model, actualMeasuredVRAMGB: actualMeasuredVRAMGB).capacityGB
+        let gpuContextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
+            measuredVRAMGB: actualMeasuredVRAMGB,
+            accelerator: config.accelerator
+        )
         return QuantizationPreset.concretePresets.first { preset in
             guard preset != config.quantization, let w = weightsByQuant[preset], w.isFinite, w > 0 else { return false }
-            return roundTenth(w + kvCacheGB + systemOverheadGB) <= cap
+            guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return false }
+            return totalRequiredVRAMGiB(weightsGiB: w, kvCacheGiB: kv) <= cap
         }
     }
 
@@ -802,15 +1208,16 @@ public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
 
 public enum ComputeModelSwapVRAMVerdict: Sendable, Equatable, Hashable {
     case unsupportedRecipe(ComputeRecipe), recipeMismatch(active: ComputeRecipe, target: ComputeRecipe), sameAsCurrent
-    case missingHFToken(modelName: String), vramOverflow(ComputeVRAMEstimate), requiresUnknownVRAMConfirmation(ComputeVRAMEstimate)
+    case missingHFToken(modelName: String), incompatibleModelFormat(ComputeModelFormatIncompatibility, ComputeVRAMEstimate)
+    case vramOverflow(ComputeVRAMEstimate), requiresUnknownVRAMConfirmation(ComputeVRAMEstimate)
     case allowedWithTightWarning(ComputeVRAMEstimate), allowed(ComputeVRAMEstimate)
 
     public var isAllowed: Bool { switch self { case .allowed, .allowedWithTightWarning: true; default: false } }
-    public var isHardBlocked: Bool { switch self { case .unsupportedRecipe, .recipeMismatch, .sameAsCurrent, .missingHFToken, .vramOverflow: true; default: false } }
+    public var isHardBlocked: Bool { switch self { case .unsupportedRecipe, .recipeMismatch, .sameAsCurrent, .missingHFToken, .incompatibleModelFormat, .vramOverflow: true; default: false } }
     public var requiresConfirmation: Bool { if case .requiresUnknownVRAMConfirmation = self { true } else { false } }
     public var isTightWarning: Bool { if case .allowedWithTightWarning = self { true } else { false } }
     public var estimate: ComputeVRAMEstimate? {
-        switch self { case .vramOverflow(let e), .requiresUnknownVRAMConfirmation(let e), .allowedWithTightWarning(let e), .allowed(let e): e; default: nil }
+        switch self { case .incompatibleModelFormat(_, let e), .vramOverflow(let e), .requiresUnknownVRAMConfirmation(let e), .allowedWithTightWarning(let e), .allowed(let e): e; default: nil }
     }
 }
 
@@ -837,6 +1244,8 @@ public enum ComputeModelSwapPlanner: Sendable {
         }
         let estimate = ComputeVRAMEstimator.estimate(config: candidate, model: resolvedSpec, actualMeasuredVRAMGB: activeMeasuredVRAMGB)
         switch estimate {
+        case .incompatibleFormat(let reason, _, _, _, _):
+            return .incompatibleModelFormat(reason, estimate)
         case .unknown: return confirmedUnknownVRAM ? .allowed(estimate) : .requiresUnknownVRAMConfirmation(estimate)
         case .estimated(let b):
             if !b.fits { return .vramOverflow(estimate) }
@@ -855,18 +1264,19 @@ public enum ComputeSSHKeyStatus: String, Sendable, Equatable, Hashable, Codable,
 public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
     case networkOffline, toolchainBusy, socks5MissingPySocks, cliToolchainUnavailable, keyringLocked, noActiveAccount, accountExpired
     case sshKeyUnsupported(ComputeSSHKeyStatus), missingHFToken(modelName: String), invalidPort(ComputePortValidationError)
+    case incompatibleModelFormat(ComputeModelFormatIncompatibility)
     case balanceUnknown(floorCU: Double), balanceBelowFloor(balanceCU: Double, floorCU: Double)
     case insufficientVRAM(requiredGB: Double, capacityGB: Double, suggestedQuant: QuantizationPreset?, canLock80GB: Bool, canUpgradeToA100: Bool)
 
     public var canUpgradeToG4: Bool {
         guard case .insufficientVRAM(let req, let cap, _, _, _) = self, req.isFinite, cap.isFinite else { return false }
-        return cap < ColabAccelerator.g4.nominalVRAMGB && req <= ColabAccelerator.g4.nominalVRAMGB
+        return cap < ColabAccelerator.g4.usableVRAMGiB && req <= ColabAccelerator.g4.usableVRAMGiB
     }
 
     public var recommendedUpgradeAccelerator: ColabAccelerator? {
         guard case .insufficientVRAM(let req, let cap, _, let lock80, let upA100) = self, req.isFinite, cap.isFinite else { return nil }
         if lock80 || upA100 { return .a100 }
-        return (cap < ColabAccelerator.g4.nominalVRAMGB && req <= ColabAccelerator.g4.nominalVRAMGB) ? .g4 : nil
+        return (cap < ColabAccelerator.g4.usableVRAMGiB && req <= ColabAccelerator.g4.usableVRAMGiB) ? .g4 : nil
     }
 }
 
@@ -897,9 +1307,9 @@ public struct ComputeGateInput: Sendable, Equatable, Hashable {
 public enum ComputeLaunchGateEvaluator {
     public static func recommendedUpgradeAccelerator(for requiredGB: Double, current: ColabAccelerator, require80GB: Bool) -> ColabAccelerator? {
         guard requiredGB.isFinite, requiredGB > 0 else { return nil }
-        let curCap = (current == .a100 && !require80GB) ? current.conservativeWorstCaseVRAMGB : current.nominalVRAMGB
-        if current == .a100 && !require80GB && requiredGB <= ColabAccelerator.a100.nominalVRAMGB { return .a100 }
-        return [ColabAccelerator.l4, .a100, .g4].first { $0.nominalVRAMGB > curCap && requiredGB <= $0.nominalVRAMGB }
+        let curCap = (current == .a100 && !require80GB) ? current.conservativeUsableVRAMGiB : current.usableVRAMGiB
+        if current == .a100 && !require80GB && requiredGB <= ColabAccelerator.a100.usableVRAMGiB { return .a100 }
+        return [ColabAccelerator.l4, .a100, .g4].first { $0.usableVRAMGiB > curCap && requiredGB <= $0.usableVRAMGiB }
     }
 
     public static func evaluate(_ input: ComputeGateInput) -> ComputeLaunchGateVerdict {
@@ -933,12 +1343,14 @@ public enum ComputeLaunchGateEvaluator {
         }
 
         switch estimate {
+        case .incompatibleFormat(let reason, _, _, _, _):
+            return .blocked(.incompatibleModelFormat(reason))
         case .unknown:
             return .requiresUnknownVRAMConfirmation(estimatedCUPerHour: rate, estimatedRunnableSeconds: runnableSeconds)
         case .estimated(let b):
             if !b.fits {
-                let lock80 = input.config.accelerator == .a100 && !input.config.effectiveRequire80GB && b.requiredGB <= ColabAccelerator.a100.nominalVRAMGB
-                let upA100 = !lock80 && input.config.accelerator.nominalVRAMGB < ColabAccelerator.a100.nominalVRAMGB && b.requiredGB <= ColabAccelerator.a100.nominalVRAMGB
+                let lock80 = input.config.accelerator == .a100 && !input.config.effectiveRequire80GB && b.requiredGB <= ColabAccelerator.a100.usableVRAMGiB
+                let upA100 = !lock80 && input.config.accelerator.usableVRAMGiB < ColabAccelerator.a100.usableVRAMGiB && b.requiredGB <= ColabAccelerator.a100.usableVRAMGiB
                 return .blocked(.insufficientVRAM(requiredGB: b.requiredGB, capacityGB: b.capacityGB, suggestedQuant: ComputeVRAMEstimator.suggestedQuantizationFix(config: input.config, model: matchingModel), canLock80GB: lock80, canUpgradeToA100: upA100))
             }
             return .ready(estimatedCUPerHour: rate, estimatedRunnableSeconds: runnableSeconds)
@@ -1116,8 +1528,38 @@ public struct ComputeArtifactSyncResult: Sendable, Equatable, Hashable, Codable 
 
 public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
     public let repoID: String, isGated: Bool, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?
-    public init(repoID: String, isGated: Bool, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?) {
+    public let hasGGUFFiles: Bool?, kvBytesPerToken: Double?, maxContextTokens: Int?
+
+    public init(
+        repoID: String,
+        isGated: Bool,
+        weightsGBByQuant: [QuantizationPreset: Double]?,
+        kvCacheGB: Double?,
+        hasGGUFFiles: Bool? = nil,
+        kvBytesPerToken: Double? = nil,
+        maxContextTokens: Int? = nil
+    ) {
         self.repoID = repoID; self.isGated = isGated; self.weightsGBByQuant = weightsGBByQuant; self.kvCacheGB = kvCacheGB
+        self.hasGGUFFiles = hasGGUFFiles
+        self.kvBytesPerToken = kvBytesPerToken.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.maxContextTokens = maxContextTokens.flatMap { $0 > 0 ? $0 : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case repoID, isGated, weightsGBByQuant, kvCacheGB, hasGGUFFiles, kvBytesPerToken, maxContextTokens
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            repoID: try c.decode(String.self, forKey: .repoID),
+            isGated: try c.opt(.isGated, false),
+            weightsGBByQuant: try c.decodeIfPresent([QuantizationPreset: Double].self, forKey: .weightsGBByQuant),
+            kvCacheGB: try c.decodeIfPresent(Double.self, forKey: .kvCacheGB),
+            hasGGUFFiles: try c.decodeIfPresent(Bool.self, forKey: .hasGGUFFiles),
+            kvBytesPerToken: try c.decodeIfPresent(Double.self, forKey: .kvBytesPerToken),
+            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
+        )
     }
 }
 
@@ -1381,6 +1823,7 @@ public protocol ComputeBackendService: Sendable {
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
     func unlockEndpointForReattach(_ endpoint: String) async
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult
+    func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult
 
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
@@ -1421,6 +1864,13 @@ public protocol ComputeBackendService: Sendable {
 public struct ComputeToolchainOperationUnsupportedError: Error, Sendable, Equatable { public init() {} }
 
 public extension ComputeBackendService {
+    func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
+        }
+        return try await stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+
     func unlockEndpointForReattach(_ endpoint: String) async {}
     func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport { try await inspectToolchain(requiresPySocks: requiresPySocks) }
     func invalidateToolchainCache() async {}

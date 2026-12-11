@@ -81,7 +81,7 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// Explicit 15-state `Sendable` FSM governing the entire Colab Pipeline stage lifecycle.
+/// Explicit 16-state `Sendable` FSM governing the entire Colab Pipeline stage lifecycle.
 public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public static let maxAllocationAttempts: Int = 3
     public static let maxTunnelReconnectAttempts: Int = 5
@@ -93,6 +93,9 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case allocating(runID: UInt64, attempt: Int)
         case mountingDrive(runID: UInt64, endpoint: String, afterBootstrap: Bool = false)
         case bootstrapping(runID: UInt64, endpoint: String, pendingDriveMount: Bool = false)
+        /// GPU is allocated & preserved (still billing), but Drive mount or workload bootstrap failed.
+        /// Exits ONLY via `.retryBootstrap`, `.retryDriveMount`, explicit stop with `UserReleaseToken`, authoritative 404, or local-only app termination.
+        case workloadFailed(runID: UInt64, endpoint: String, reason: ColabPipelineFailureReason)
         case exposing(runID: UInt64, endpoint: String)
         case channelUnavailable(runID: UInt64, endpoint: String)
         case ready(runID: UInt64, endpoint: String, readyConfirmationActive: Bool)
@@ -107,18 +110,18 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var activeRunID: UInt64 {
             switch self {
             case .preflight(let id), .allocating(let id, _), .mountingDrive(let id, _, _),
-                 .bootstrapping(let id, _, _), .exposing(let id, _), .channelUnavailable(let id, _),
-                 .ready(let id, _, _), .recoveringTunnel(let id, _, _), .reattaching(let id, _, _),
-                 .windingDown(let id, _, _), .canceling(let id, _): id
+                 .bootstrapping(let id, _, _), .workloadFailed(let id, _, _), .exposing(let id, _),
+                 .channelUnavailable(let id, _), .ready(let id, _, _), .recoveringTunnel(let id, _, _),
+                 .reattaching(let id, _, _), .windingDown(let id, _, _), .canceling(let id, _): id
             case .idle, .receipt, .sessionLost, .failed: 0
             }
         }
 
         public var activeEndpoint: String? {
             switch self {
-            case .mountingDrive(_, let ep, _), .bootstrapping(_, let ep, _), .exposing(_, let ep),
-                 .channelUnavailable(_, let ep), .ready(_, let ep, _), .recoveringTunnel(_, let ep, _),
-                 .reattaching(_, let ep, _), .windingDown(_, let ep, _),
+            case .mountingDrive(_, let ep, _), .bootstrapping(_, let ep, _), .workloadFailed(_, let ep, _),
+                 .exposing(_, let ep), .channelUnavailable(_, let ep), .ready(_, let ep, _),
+                 .recoveringTunnel(_, let ep, _), .reattaching(_, let ep, _), .windingDown(_, let ep, _),
                  .canceling(_, .newRunBilled(let ep, _)), .canceling(_, .reattachDetachment(let ep, _)): ep
             case .idle, .preflight, .allocating, .canceling(_, .newRunPreBilling),
                  .canceling(_, .inFlightAllocation), .receipt, .sessionLost, .failed: nil
@@ -127,7 +130,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         public var isBilling: Bool {
             switch self {
-            case .mountingDrive, .bootstrapping, .exposing, .channelUnavailable, .ready,
+            case .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready,
                  .recoveringTunnel, .reattaching, .windingDown, .canceling(_, .newRunBilled): true
             case .idle, .preflight, .allocating, .canceling(_, .newRunPreBilling),
                  .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment),
@@ -140,13 +143,14 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var isStarting: Bool {
             switch self {
             case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching: true
-            case .idle, .channelUnavailable, .ready, .recoveringTunnel, .windingDown, .canceling,
+            case .idle, .workloadFailed, .channelUnavailable, .ready, .recoveringTunnel, .windingDown, .canceling,
                  .receipt, .sessionLost, .failed: false
             }
         }
 
         public var isCanceling: Bool { if case .canceling = self { true } else { false } }
         public var isChannelUnavailable: Bool { if case .channelUnavailable = self { true } else { false } }
+        public var isWorkloadFailed: Bool { if case .workloadFailed = self { true } else { false } }
 
         public var isRunning: Bool {
             switch self {
@@ -181,9 +185,13 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case driveMountTimedOut(runID: UInt64)
         case bootstrapSucceeded(runID: UInt64)
         case bootstrapFailed(runID: UInt64)
+        case retryBootstrap(runID: UInt64)
+        case retryDriveMount(runID: UInt64)
         case exposeSucceeded(runID: UInt64)
         case exposeFailed(runID: UInt64)
         case retryExpose(runID: UInt64)
+        case forceReconnectNow(runID: UInt64)
+        case backgroundReconnectTick(runID: UInt64)
         case reattachSucceeded(runID: UInt64)
         case reattachFailed(runID: UInt64, isNotFound404: Bool)
         case readyConfirmationElapsed(runID: UInt64)
@@ -192,12 +200,14 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case tunnelReconnectFailed(runID: UInt64, isNotFound404: Bool, costCU: Double = 0.0)
         case proxyGuardBlockedAssign(runID: UInt64, costCU: Double)
         case remoteSessionLost404(runID: UInt64, costCU: Double)
+        case requestExplicitStop(token: UserReleaseToken, reason: ColabWindDownReason = .manualStop, saveToDrive: Bool = false)
         case requestWindDown(reason: ColabWindDownReason, saveToDrive: Bool)
         case windDownVerified(runID: UInt64, durationSeconds: Int, costCU: Double)
         case windDownUnverified(runID: UInt64)
         case requestCancel
         case cancelVerified(runID: UInt64, failureAfterCleanup: ColabPipelineFailureReason?)
         case cancelUnverified(runID: UInt64)
+        case prepareForAppTermination
         case receiptDismissed
         case resetToIdle
     }
@@ -213,6 +223,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case reattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin)
         case reconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool)
         case lockTunnelClosed(endpoint: String)
+        case detachLocalOnlyForTermination(endpoint: String?)
         case scheduleReadyConfirmationHitstop(runID: UInt64)
         case clearReadyConfirmation
         case markExternalSessionTakenOver(endpoint: String)
@@ -240,6 +251,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public var isStarting: Bool { state.isStarting }
     public var isCanceling: Bool { state.isCanceling }
     public var isChannelUnavailable: Bool { state.isChannelUnavailable }
+    public var isWorkloadFailed: Bool { state.isWorkloadFailed }
     public var isRunning: Bool { state.isRunning }
     public var isBusy: Bool { state.isBusy }
     public var isReadyConfirmationActive: Bool { state.isReadyConfirmationActive }
@@ -335,12 +347,24 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             }
         }
 
-        // Cross-state shared handlers for 404, proxy-guard, cancel, and wind-down.
+        // Cross-state shared handlers for termination, authoritative 404, proxy-guard, cancel, explicit stop, and wind-down.
         switch event {
+        case .prepareForAppTermination:
+            guard state != .idle else { return [] }
+            let ep = state.activeEndpoint
+            let hadConfirmation = state.isReadyConfirmationActive
+            _ = allocateNonZeroGeneration(&nextRunID)
+            state = .idle
+            var effects: [Effect] = []
+            if hadConfirmation { effects.append(.clearReadyConfirmation) }
+            effects.append(.detachLocalOnlyForTermination(endpoint: ep))
+            return effects
+
         case .remoteSessionLost404(let runID, let costCU):
             switch state {
             case .mountingDrive(let id, let ep, _) where runID == id,
                  .bootstrapping(let id, let ep, _) where runID == id,
+                 .workloadFailed(let id, let ep, _) where runID == id,
                  .exposing(let id, let ep) where runID == id,
                  .channelUnavailable(let id, let ep) where runID == id,
                  .recoveringTunnel(let id, let ep, _) where runID == id:
@@ -357,6 +381,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch state {
             case .mountingDrive(let id, let ep, _) where runID == id,
                  .bootstrapping(let id, let ep, _) where runID == id,
+                 .workloadFailed(let id, let ep, _) where runID == id,
                  .exposing(let id, let ep) where runID == id,
                  .channelUnavailable(let id, let ep) where runID == id,
                  .recoveringTunnel(let id, let ep, _) where runID == id:
@@ -370,6 +395,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             }
 
         case .requestCancel:
+            // Preserve-GPU-First: plain `.requestCancel` (without a `UserReleaseToken`) ONLY cancels pre-billing,
+            // in-flight allocation, or non-destructive reattach detachment. Billed GPUs require `.requestExplicitStop(token:...)`.
             switch state {
             case .preflight:
                 let cancelRunID = allocateNonZeroGeneration(&nextRunID)
@@ -379,11 +406,6 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 let cancelRunID = allocateNonZeroGeneration(&nextRunID)
                 state = .canceling(runID: cancelRunID, kind: .inFlightAllocation)
                 return [.abortAllocationAndReconcile(runID: cancelRunID)]
-            case .mountingDrive(_, let ep, _),
-                 .bootstrapping(_, let ep, _),
-                 .exposing(_, let ep),
-                 .channelUnavailable(_, let ep):
-                return enterBilledCancel(endpoint: ep, failureAfterCleanup: nil, reason: .manualStop)
             case .reattaching(_, let ep, let origin):
                 let cancelRunID = allocateNonZeroGeneration(&nextRunID)
                 state = .canceling(runID: cancelRunID, kind: .reattachDetachment(endpoint: ep, origin: origin))
@@ -392,9 +414,28 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 return []
             }
 
-        case .requestWindDown(let reason, let saveToDrive):
+        case .requestExplicitStop(let token, let reason, let saveToDrive):
+            guard reason != .errorCleanup else { return [] }
             switch state {
-            case .exposing(_, let ep), .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
+            case .mountingDrive(_, let ep, _),
+                 .bootstrapping(_, let ep, _),
+                 .workloadFailed(_, let ep, _),
+                 .exposing(_, let ep),
+                 .channelUnavailable(_, let ep),
+                 .recoveringTunnel(_, let ep, _):
+                guard token.authorizes(endpoint: ep) else { return [] }
+                return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive)
+            case .ready(_, let ep, let confirm):
+                guard token.authorizes(endpoint: ep) else { return [] }
+                return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive, hadConfirmation: confirm)
+            default:
+                return []
+            }
+
+        case .requestWindDown(let reason, let saveToDrive):
+            guard reason != .errorCleanup else { return [] }
+            switch state {
+            case .workloadFailed(_, let ep, _), .exposing(_, let ep), .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive)
             case .ready(_, let ep, let confirm):
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive, hadConfirmation: confirm)
@@ -476,7 +517,9 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         case (.mountingDrive(let activeID, let ep, _), .driveMountTimedOut(let runID)):
             guard runID == activeID else { return [] }
-            return enterBilledCancel(endpoint: ep, failureAfterCleanup: .driveMountTimedOut, reason: .errorCleanup)
+            // Preserve-GPU-First: Drive mount timeout NEVER auto-unassigns the live GPU.
+            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .driveMountTimedOut)
+            return []
 
         case (.bootstrapping(let activeID, let ep, let pendingDriveMount), .bootstrapSucceeded(let runID)):
             guard runID == activeID else { return [] }
@@ -489,7 +532,19 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         case (.bootstrapping(let activeID, let ep, _), .bootstrapFailed(let runID)):
             guard runID == activeID else { return [] }
-            return enterBilledCancel(endpoint: ep, failureAfterCleanup: .bootstrapFailed, reason: .errorCleanup)
+            // Preserve-GPU-First: bootstrap failure NEVER auto-unassigns the live GPU.
+            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .bootstrapFailed)
+            return []
+
+        case (.workloadFailed(let activeID, let ep, _), .retryBootstrap(let runID)):
+            guard runID == activeID else { return [] }
+            state = .bootstrapping(runID: activeID, endpoint: ep, pendingDriveMount: false)
+            return [.startBootstrapWorkload(runID: activeID, endpoint: ep)]
+
+        case (.workloadFailed(let activeID, let ep, let reason), .retryDriveMount(let runID)):
+            guard runID == activeID, reason == .driveMountTimedOut else { return [] }
+            state = .mountingDrive(runID: activeID, endpoint: ep, afterBootstrap: false)
+            return [.startDriveMount(runID: activeID, endpoint: ep)]
 
         case (.exposing(let activeID, let ep), .exposeSucceeded(let runID)),
              (.channelUnavailable(let activeID, let ep), .exposeSucceeded(let runID)):
@@ -521,6 +576,37 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             state = .exposing(runID: activeID, endpoint: ep)
             return [.openTunnel(runID: activeID, endpoint: ep)]
 
+        case (.channelUnavailable(let activeID, let ep), .tunnelDropped(let runID, let manual)):
+            guard runID == activeID else { return [] }
+            state = .recoveringTunnel(runID: activeID, endpoint: ep, attempt: 1)
+            return [.reconnectTunnel(runID: activeID, endpoint: ep, attempt: 1, manual: manual)]
+
+        case (.channelUnavailable(let activeID, let ep), .forceReconnectNow(let runID)),
+             (.recoveringTunnel(let activeID, let ep, _), .forceReconnectNow(let runID)):
+            guard runID == activeID else { return [] }
+            state = .recoveringTunnel(runID: activeID, endpoint: ep, attempt: 1)
+            return [.reconnectTunnel(runID: activeID, endpoint: ep, attempt: 1, manual: true)]
+
+        case (.ready(let activeID, let ep, let hadConfirmation), .forceReconnectNow(let runID)):
+            guard runID == activeID else { return [] }
+            state = .recoveringTunnel(runID: activeID, endpoint: ep, attempt: 1)
+            return hadConfirmation
+                ? [.clearReadyConfirmation, .reconnectTunnel(runID: activeID, endpoint: ep, attempt: 1, manual: true)]
+                : [.reconnectTunnel(runID: activeID, endpoint: ep, attempt: 1, manual: true)]
+
+        case (.exposing(let activeID, let ep), .forceReconnectNow(let runID)):
+            guard runID == activeID else { return [] }
+            return [.openTunnel(runID: activeID, endpoint: ep)]
+
+        case (.reattaching(let activeID, let ep, let origin), .forceReconnectNow(let runID)):
+            guard runID == activeID else { return [] }
+            return [.reattachTunnel(runID: activeID, endpoint: ep, origin: origin)]
+
+        case (.channelUnavailable(let activeID, let ep), .backgroundReconnectTick(let runID)):
+            guard runID == activeID else { return [] }
+            state = .recoveringTunnel(runID: activeID, endpoint: ep, attempt: Self.maxTunnelReconnectAttempts)
+            return [.reconnectTunnel(runID: activeID, endpoint: ep, attempt: Self.maxTunnelReconnectAttempts, manual: false)]
+
         case (.reattaching(let activeID, let ep, let origin), .reattachSucceeded(let runID)):
             guard runID == activeID else { return [] }
             state = .ready(runID: activeID, endpoint: ep, readyConfirmationActive: true)
@@ -531,9 +617,10 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case (.reattaching(let activeID, let ep, let origin), .reattachFailed(let runID, let isNotFound404)):
             guard runID == activeID else { return [] }
             if isNotFound404 { return enterLost404(endpoint: ep, costCU: 0.0, takeoverOrigin: origin) }
-            _ = allocateNonZeroGeneration(&nextRunID)
-            state = .idle
-            return [.lockTunnelClosed(endpoint: ep), .restoreExternalSessionAfterDetach(endpoint: ep, origin: origin, costCU: 0.0)]
+            // Preserve-GPU-First: transient/channel reattach error keeps the endpoint in `.channelUnavailable` self-healing
+            // instead of dropping back to `.idle` or blacklisting the managed endpoint.
+            state = .channelUnavailable(runID: activeID, endpoint: ep)
+            return origin == .externalTakeover ? [.markExternalSessionTakenOver(endpoint: ep)] : []
 
         case (.ready(let activeID, let ep, _), .readyConfirmationElapsed(let runID)):
             guard runID == activeID else { return [] }

@@ -2424,7 +2424,7 @@ TargetSafetyInvariant ==
 (***************************************************************************)
 (* 9. CombinedColabSpec                                                    *)
 (*    Joint specification of:                                              *)
-(*      - ColabPipelineMachine (15-state stage FSM + channelUnavailable)   *)
+(*      - ColabPipelineMachine (16-state stage FSM + workloadFailed + channelUnavailable) *)
 (*      - ColabTunnelMachine (Independent Dual-Channel SSH x CF + lock)    *)
 (*      - ColabDriveConsentMachine (120s countdown + /proc/mounts verify)  *)
 (*      - OrphanInstancesBannerMachine (attach/stop mutex + fail-closed)   *)
@@ -2435,6 +2435,7 @@ ColabPipelineStates == {
     "allocating",
     "mountingDrive",
     "bootstrapping",
+    "workloadFailed",
     "exposing",
     "channelUnavailable",
     "ready",
@@ -2476,7 +2477,7 @@ OrphanRowPhases == {"absent", "idle", "confirmingStop", "verifyingStop", "stoppe
 OrphanBulkPhases == {"idle", "confirming"}
 
 ColabIsBilling(pState, cKind) ==
-    \/ pState \in {"mountingDrive", "bootstrapping", "exposing", "channelUnavailable", "ready", "recoveringTunnel", "reattaching", "windingDown"}
+    \/ pState \in {"mountingDrive", "bootstrapping", "workloadFailed", "exposing", "channelUnavailable", "ready", "recoveringTunnel", "reattaching", "windingDown"}
     \/ (pState = "canceling" /\ cKind = "newRunBilled")
 
 ColabPipelineBusy(pState) ==
@@ -2764,27 +2765,22 @@ ColabDriveSkipped ==
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Preserve-GPU-First: Drive timeout enters workloadFailed keeping GPU & billing alive! *)
 ColabDriveTimeout ==
     /\ colabState = "mountingDrive"
     /\ colabDriveState \in {"waitingForAuthLink", "awaitingUserConsent", "linkExpired", "verifyingMount"}
     /\ colabPrevState' = colabState
-    /\ colabState' = "canceling"
-    /\ colabActiveRunID' = colabNextRunID
-    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabState' = "workloadFailed"
     /\ colabPendingDriveMount' = FALSE
     /\ colabDriveAfterBootstrap' = FALSE
-    /\ colabCancelKind' = "newRunBilled"
-    /\ colabTunnelState' = "lockedClosed"
-    /\ colabTunnelAttempt' = 0
-    /\ colabTunnelSSHPhase' = "disabled"
-    /\ colabTunnelCFPhase' = "disabled"
     /\ colabDriveState' = "timedOut"
     /\ colabDriveRemaining' = 0
     /\ colabDriveFuseVerified' = FALSE
     /\ colabDriveMyDriveVerified' = FALSE
-    /\ colabLastEffect' = "lockTunnelAndStopBilled"
+    /\ colabLastEffect' = "none"
     /\ colabLastEvent' = "driveMountTimedOut"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabBootstrapSucceeded(rid) ==
     /\ colabState = "bootstrapping"
@@ -2821,23 +2817,62 @@ ColabBootstrapSucceeded(rid) ==
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Preserve-GPU-First: bootstrap failure enters workloadFailed keeping GPU & billing alive! *)
 ColabBootstrapFailed(rid) ==
     /\ colabState = "bootstrapping"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
-    /\ colabState' = "canceling"
-    /\ colabActiveRunID' = colabNextRunID
-    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabState' = "workloadFailed"
     /\ colabPendingDriveMount' = FALSE
     /\ colabDriveAfterBootstrap' = FALSE
-    /\ colabCancelKind' = "newRunBilled"
+    /\ colabLastEffect' = "none"
+    /\ colabLastEvent' = "bootstrapFailed"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
+    /\ ColabKeepTunnelDriveOrphan
+
+ColabRetryBootstrap(rid) ==
+    /\ colabState = "workloadFailed"
+    /\ rid = colabActiveRunID
+    /\ colabPrevState' = colabState
+    /\ colabState' = "bootstrapping"
+    /\ colabPendingDriveMount' = FALSE
+    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabLastEffect' = "startBootstrapWorkload"
+    /\ colabLastEvent' = "retryBootstrap"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
+    /\ ColabKeepTunnelDriveOrphan
+
+ColabRetryDriveMount(rid) ==
+    /\ colabState = "workloadFailed"
+    /\ rid = colabActiveRunID
+    /\ colabDriveState = "timedOut"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "mountingDrive"
+    /\ colabPendingDriveMount' = FALSE
+    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabDriveState' = "waitingForAuthLink"
+    /\ colabDriveRemaining' = 120
+    /\ colabDriveFuseVerified' = FALSE
+    /\ colabDriveMyDriveVerified' = FALSE
+    /\ colabLastEffect' = "startDriveMount"
+    /\ colabLastEvent' = "retryDriveMount"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabWorkloadFailed404(rid) ==
+    /\ colabState = "workloadFailed"
+    /\ rid = colabActiveRunID
+    /\ colabPrevState' = colabState
+    /\ colabState' = "sessionLost"
+    /\ colabActiveRunID' = 0
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
     /\ colabTunnelSSHPhase' = "disabled"
     /\ colabTunnelCFPhase' = "disabled"
-    /\ colabLastEffect' = "lockTunnelAndStopBilled"
-    /\ colabLastEvent' = "bootstrapFailed"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin>>
+    /\ colabLastEffect' = "lockTunnelAndRecordSessionLost"
+    /\ colabLastEvent' = "workloadFailed404"
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 (* Dual-channel readiness: EITHER SSH connected OR Cloudflare active transitions exposing -> ready! *)
@@ -2996,6 +3031,60 @@ ColabReadyChannelRestart(restartSSH) ==
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Dual-channel single-channel recovery while ready: the dropped/restarting channel reconnects while the sibling stays usable *)
+ColabDualChannelSingleRecovery(recoverSSH) ==
+    /\ colabState = "ready"
+    /\ colabTunnelState = "active"
+    /\ IF recoverSSH
+       THEN /\ colabTunnelCFPhase = "active"
+            /\ colabTunnelSSHPhase \in {"connecting", "reconnecting"}
+            /\ colabTunnelSSHPhase' = "connected"
+            /\ colabTunnelCFPhase' = colabTunnelCFPhase
+            /\ colabTunnelAttempt' = 0
+       ELSE /\ colabTunnelSSHPhase = "connected"
+            /\ colabTunnelCFPhase = "starting"
+            /\ colabTunnelCFPhase' = "active"
+            /\ colabTunnelSSHPhase' = colabTunnelSSHPhase
+            /\ colabTunnelAttempt' = colabTunnelAttempt
+    /\ colabPrevState' = colabState
+    /\ colabLastEffect' = "none"
+    /\ colabLastEvent' = "dualChannelSingleRecovery"
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Network/Wake/Manual unified forceReconnectNow: resets backoff to attempt 1 and synchronizes Tunnel + Pipeline *)
+ColabNetworkOrWakeForceReconnect(rid) ==
+    /\ colabState \in {"channelUnavailable", "recoveringTunnel", "ready"}
+    /\ rid = colabActiveRunID
+    /\ colabTunnelState = "active"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "recoveringTunnel"
+    /\ colabReconnectAttempt' = 1
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabTunnelAttempt' = 1
+    /\ colabTunnelSSHPhase' = "reconnecting"
+    /\ colabLastEffect' = "reconnectTunnel"
+    /\ colabLastEvent' = "forceReconnectNow"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelCFPhase>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Low-frequency background self-healing tick (30s -> 60s) from channelUnavailable *)
+ColabBackgroundReconnectTick(rid) ==
+    /\ colabState = "channelUnavailable"
+    /\ rid = colabActiveRunID
+    /\ colabTunnelState = "active"
+    /\ colabTunnelSSHPhase = "failed"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "recoveringTunnel"
+    /\ colabReconnectAttempt' = 5
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabTunnelAttempt' = 5
+    /\ colabTunnelSSHPhase' = "reconnecting"
+    /\ colabLastEffect' = "reconnectTunnel"
+    /\ colabLastEvent' = "backgroundReconnectTick"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind, colabTunnelState, colabTunnelCFPhase>>
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
 (* Ready -> channelUnavailable when the sole remaining usable channel fails/expires/closes with no in-flight recovery *)
 ColabReadySoleChannelUnavailable(rid) ==
     /\ colabState = "ready"
@@ -3096,22 +3185,48 @@ ColabTunnelReconnectFailed(rid, is404) ==
     /\ UNCHANGED <<colabAllocAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Explicit token-gated stop / wind-down across ALL billed states *)
 ColabRequestWindDown ==
-    /\ colabState \in {"exposing", "ready", "recoveringTunnel", "channelUnavailable"}
+    /\ colabState \in {"mountingDrive", "bootstrapping", "workloadFailed", "exposing", "ready", "recoveringTunnel", "channelUnavailable"}
     /\ colabPrevState' = colabState
     /\ colabState' = "windingDown"
     /\ colabActiveRunID' = colabNextRunID
     /\ colabNextRunID' = NextColabRunID(colabNextRunID)
     /\ colabReconnectAttempt' = 0
     /\ colabReadyConfirmActive' = FALSE
+    /\ colabPendingDriveMount' = FALSE
+    /\ colabDriveAfterBootstrap' = FALSE
     /\ colabTunnelState' = "lockedClosed"
     /\ colabTunnelAttempt' = 0
     /\ colabTunnelSSHPhase' = "disabled"
     /\ colabTunnelCFPhase' = "disabled"
     /\ colabLastEffect' = "lockTunnelAndStopAndVerify"
-    /\ colabLastEvent' = "requestWindDown"
-    /\ UNCHANGED <<colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
+    /\ colabLastEvent' = "requestExplicitStop"
+    /\ UNCHANGED <<colabAllocAttempt, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+(* Safe app-termination local detach: NEVER emits stop/unassign or closes remote Cloudflare tunnel *)
+ColabPrepareForAppTermination ==
+    /\ colabState /= "idle"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "idle"
+    /\ colabActiveRunID' = 0
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabAllocAttempt' = 0
+    /\ colabReconnectAttempt' = 0
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabPendingDriveMount' = FALSE
+    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabReattachOrigin' = "none"
+    /\ colabCancelKind' = "none"
+    /\ colabTunnelState' = "disconnected"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ orphanRow1' = IF orphanRow1 = "attaching" THEN "idle" ELSE orphanRow1
+    /\ colabLastEffect' = "detachLocalOnlyForTermination"
+    /\ colabLastEvent' = "prepareForAppTermination"
+    /\ UNCHANGED <<colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabWindDownVerified(rid) ==
     /\ colabState = "windingDown"
@@ -3228,25 +3343,21 @@ ColabReattachFailed404(rid) ==
     /\ colabLastEvent' = "reattachFailed404"
     /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+(* Preserve-GPU-First: transient reattach failure enters channelUnavailable self-healing without losing endpoint! *)
 ColabReattachFailedTransient(rid) ==
     /\ colabState = "reattaching"
     /\ rid = colabActiveRunID
     /\ colabPrevState' = colabState
-    /\ colabState' = "idle"
-    /\ colabActiveRunID' = 0
-    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabState' = "channelUnavailable"
     /\ colabReattachOrigin' = "none"
-    /\ colabTunnelState' = "lockedClosed"
+    /\ colabTunnelState' = "active"
     /\ colabTunnelAttempt' = 0
-    /\ colabTunnelSSHPhase' = "disabled"
-    /\ colabTunnelCFPhase' = "disabled"
-    /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "idle" ELSE orphanRow1
-    /\ orphanRowRestart' = IF colabReattachOrigin = "appRestartRecovery" THEN "idle" ELSE orphanRowRestart
-    /\ orphanBannerPhase' = IF orphanBannerPhase /= "scanFailed" THEN "expanded" ELSE orphanBannerPhase
-    /\ orphanBulkStop' = IF colabReattachOrigin = "appRestartRecovery" /\ orphanRowRestart = "absent" THEN "idle" ELSE orphanBulkStop
-    /\ colabLastEffect' = "lockTunnelAndRestoreExternal"
+    /\ colabTunnelSSHPhase' = "failed"
+    /\ colabTunnelCFPhase' = "failed"
+    /\ orphanRow1' = IF colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "absent" ELSE orphanRow1
+    /\ colabLastEffect' = IF colabReattachOrigin = "externalTakeover" THEN "markExternalTakenOver" ELSE "none"
     /\ colabLastEvent' = "reattachFailedTransient"
-    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2>>
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabReattachProxyGuardBlocked(rid) ==
     /\ colabState = "reattaching"
@@ -3268,8 +3379,9 @@ ColabReattachProxyGuardBlocked(rid) ==
     /\ colabLastEvent' = "reattachProxyGuardBlocked"
     /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2>>
 
+(* Preserve-GPU-First: plain requestCancel (without UserReleaseToken) ONLY cancels pre-billing, allocation, or non-destructive reattach *)
 ColabCancelActive ==
-    /\ colabState \in {"preflight", "allocating", "mountingDrive", "bootstrapping", "exposing", "channelUnavailable", "reattaching"}
+    /\ colabState \in {"preflight", "allocating", "reattaching"}
     /\ colabPrevState' = colabState
     /\ colabState' = "canceling"
     /\ colabActiveRunID' = colabNextRunID
@@ -3280,21 +3392,17 @@ ColabCancelActive ==
     /\ colabCancelKind' =
         IF colabState = "preflight" THEN "newRunPreBilling"
         ELSE IF colabState = "allocating" THEN "inFlightAllocation"
-        ELSE IF colabState = "reattaching" THEN "reattachDetachment"
-        ELSE "newRunBilled"
+        ELSE "reattachDetachment"
     /\ colabTunnelState' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelState ELSE "lockedClosed"
     /\ colabTunnelAttempt' = 0
     /\ colabTunnelSSHPhase' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelSSHPhase ELSE "disabled"
     /\ colabTunnelCFPhase' = IF colabState \in {"preflight", "allocating"} THEN colabTunnelCFPhase ELSE "disabled"
-    /\ colabDriveState' = IF colabState = "mountingDrive" THEN "cancelled" ELSE colabDriveState
-    /\ colabDriveRemaining' = IF colabState = "mountingDrive" THEN 0 ELSE colabDriveRemaining
     /\ colabLastEffect' =
         IF colabState = "preflight" THEN "abortPreBillingLaunch"
         ELSE IF colabState = "allocating" THEN "abortAllocationAndReconcile"
-        ELSE IF colabState = "reattaching" THEN "detachReattachWithoutUnassign"
-        ELSE "lockTunnelAndStopBilled"
+        ELSE "detachReattachWithoutUnassign"
     /\ colabLastEvent' = "requestCancel"
-    /\ UNCHANGED <<colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+    /\ UNCHANGED <<colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabCancelVerified(rid) ==
     /\ colabState = "canceling"
@@ -3394,6 +3502,9 @@ CombinedColabNext ==
     \/ ColabDriveTimeout
     \/ \E rid \in ColabRunIDs : ColabBootstrapSucceeded(rid)
     \/ \E rid \in ColabRunIDs : ColabBootstrapFailed(rid)
+    \/ \E rid \in ColabRunIDs : ColabRetryBootstrap(rid)
+    \/ \E rid \in ColabRunIDs : ColabRetryDriveMount(rid)
+    \/ \E rid \in ColabRunIDs : ColabWorkloadFailed404(rid)
     \/ \E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabExposeSucceeded(rid, sshWon)
     \/ \E rid \in ColabRunIDs : ColabExposeFailed(rid)
     \/ \E rid \in ColabRunIDs : ColabExposeProxyGuardBlocked(rid)
@@ -3403,12 +3514,16 @@ CombinedColabNext ==
     \/ \E rid \in ColabRunIDs : ColabChannelUnavailable404(rid)
     \/ \E dropSSH \in BOOLEAN : ColabDualChannelIsolateFault(dropSSH)
     \/ \E restartSSH \in BOOLEAN : ColabReadyChannelRestart(restartSSH)
+    \/ \E recoverSSH \in BOOLEAN : ColabDualChannelSingleRecovery(recoverSSH)
+    \/ \E rid \in ColabRunIDs : ColabNetworkOrWakeForceReconnect(rid)
+    \/ \E rid \in ColabRunIDs : ColabBackgroundReconnectTick(rid)
     \/ \E rid \in ColabRunIDs : ColabReadySoleChannelUnavailable(rid)
     \/ \E rid \in ColabRunIDs : ColabReadyConfirmElapsed(rid)
     \/ \E rid \in ColabRunIDs : ColabTunnelDropped(rid)
     \/ \E rid \in ColabRunIDs : ColabTunnelRecovered(rid)
     \/ \E rid \in ColabRunIDs, is404 \in BOOLEAN : ColabTunnelReconnectFailed(rid, is404)
     \/ ColabRequestWindDown
+    \/ ColabPrepareForAppTermination
     \/ \E rid \in ColabRunIDs : ColabWindDownVerified(rid)
     \/ \E rid \in ColabRunIDs : ColabWindDownUnverified(rid)
     \/ ColabReceiptDismissed
@@ -3428,6 +3543,18 @@ CombinedColabNext ==
     \/ OrphanSessionsRefreshedDuringReattach
 
 CombinedColabSpec == CombinedColabInit /\ [][CombinedColabNext]_CombinedColabVars
+
+(* Weak-fairness recovery liveness: recoveringTunnel and channelUnavailable eventually recover or settle cleanly *)
+CombinedColabFairSpec ==
+    /\ CombinedColabSpec
+    /\ WF_CombinedColabVars(\E rid \in ColabRunIDs : ColabTunnelRecovered(rid))
+    /\ WF_CombinedColabVars(\E rid \in ColabRunIDs : ColabNetworkOrWakeForceReconnect(rid))
+    /\ WF_CombinedColabVars(\E rid \in ColabRunIDs : ColabBackgroundReconnectTick(rid))
+    /\ WF_CombinedColabVars(\E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabChannelUnavailableRecovered(rid, sshWon))
+
+CombinedColabRecoveryLiveness ==
+    (colabState \in {"recoveringTunnel", "channelUnavailable"})
+        ~> (colabState \in {"ready", "sessionLost", "windingDown", "receipt"})
 
 CombinedColabSafetyInvariant ==
     (* 1. Type & structural domain invariants *)
@@ -3489,9 +3616,17 @@ CombinedColabSafetyInvariant ==
     (* 10. Preserve-GPU-First: exposeFailed NEVER cancels or stops a live billed GPU *)
     /\ (colabLastEvent = "exposeFailed"
         => (colabState = "channelUnavailable" /\ colabLastEffect /= "lockTunnelAndStopBilled" /\ colabLastEffect /= "lockTunnelAndStopAndVerify"))
-    (* 11. Dual-Channel Independence: ready always holds >= 1 usable channel; channelUnavailable remains billed & busy *)
+    (* 11. Dual-Channel Independence: ready always holds >= 1 usable channel; channelUnavailable & workloadFailed remain billed & busy *)
     /\ (colabState = "ready" => ColabTunnelAnyUsable(colabTunnelState, colabTunnelSSHPhase, colabTunnelCFPhase))
     /\ (colabState = "channelUnavailable" => (ColabIsBilling(colabState, colabCancelKind) /\ ColabPipelineBusy(colabState)))
+    /\ (colabState = "workloadFailed" => (ColabIsBilling(colabState, colabCancelKind) /\ ColabPipelineBusy(colabState)))
+    (* 12. Phase 0 Anti-Accidental Release: bootstrap/drive failures, plain cancel, and app termination NEVER unassign a live GPU *)
+    /\ (colabLastEvent \in {"bootstrapFailed", "driveMountTimedOut"}
+        => (colabState = "workloadFailed" /\ colabLastEffect /= "lockTunnelAndStopBilled" /\ colabLastEffect /= "lockTunnelAndStopAndVerify"))
+    /\ (colabLastEvent = "requestCancel"
+        => (colabPrevState \in {"preflight", "allocating", "reattaching"} /\ colabCancelKind /= "newRunBilled"))
+    /\ (colabLastEvent = "prepareForAppTermination"
+        => (colabState = "idle" /\ colabLastEffect = "detachLocalOnlyForTermination"))
 
 (***************************************************************************)
 (* Coupled ComputeSniperMachine x ColabPipelineMachine Joint Specification *)
@@ -3936,7 +4071,7 @@ SniperSafetyInvariant ==
 (***************************************************************************)
 (* 10. Orthogonal ColabModelSwapMachine x ColabPipelineMachine Spec        *)
 (***************************************************************************)
-SwapStates == {"idle", "swapping", "canceling", "succeeded", "failed"}
+SwapStates == {"idle", "swapping", "canceling", "reconciling", "succeeded", "failed"}
 SwapStages == {"none", "downloading", "restartingServer", "healthChecking"}
 SwapStageOrder(st) ==
     CASE st = "downloading"      -> 0
@@ -3964,6 +4099,7 @@ SwapEffects == {
     "none",
     "executeModelSwap",
     "cancelSwapTask",
+    "reconcileRemoteWorkload",
     "commitRebindAndScheduleHitstop"
 }
 
@@ -3978,6 +4114,7 @@ VARIABLES
     swapNextID,
     swapStage,
     swapOldModelStillServing,
+    swapRolledBack,
     swapPrevState,
     swapPrevSwapID,
     swapPrevOldModelStillServing,
@@ -3992,6 +4129,7 @@ ModelSwapVars == <<
     swapNextID,
     swapStage,
     swapOldModelStillServing,
+    swapRolledBack,
     swapPrevState,
     swapPrevSwapID,
     swapPrevOldModelStillServing,
@@ -4009,6 +4147,7 @@ ModelSwapInit ==
     /\ swapNextID = 1
     /\ swapStage = "none"
     /\ swapOldModelStillServing = FALSE
+    /\ swapRolledBack = FALSE
     /\ swapPrevState = "idle"
     /\ swapPrevSwapID = 0
     /\ swapPrevOldModelStillServing = FALSE
@@ -4038,6 +4177,7 @@ SwapStart(rid) ==
     /\ swapStage' = "downloading"
     /\ swapOldModelStillServing' =
         IF swapState = "failed" /\ swapRunID = rid THEN swapOldModelStillServing ELSE TRUE
+    /\ swapRolledBack' = FALSE
     /\ swapFailureReason' = "none"
     /\ swapLastEffect' = "executeModelSwap"
     /\ swapLastEvent' = "startSwap"
@@ -4058,7 +4198,7 @@ SwapProgressUpdated(rid, sid, st, oldStopped) ==
         /\ swapOldModelStillServing' = nextStill
         /\ swapLastEffect' = "none"
         /\ swapLastEvent' = "progressUpdated"
-        /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapFailureReason, CombinedColabVars>>
+        /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapRolledBack, swapFailureReason, CombinedColabVars>>
 
 SwapProgressUpdatedCanceling(rid, sid, st, oldStopped) ==
     /\ st \in {"downloading", "restartingServer", "healthChecking"}
@@ -4071,7 +4211,7 @@ SwapProgressUpdatedCanceling(rid, sid, st, oldStopped) ==
     /\ swapOldModelStillServing' = (swapOldModelStillServing /\ ~oldStopped /\ (st = "downloading"))
     /\ swapLastEffect' = "none"
     /\ swapLastEvent' = "progressUpdatedCanceling"
-    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapStage, swapFailureReason, CombinedColabVars>>
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapStage, swapRolledBack, swapFailureReason, CombinedColabVars>>
 
 SwapSucceeded(rid, sid) ==
     /\ swapState \in {"swapping", "canceling"}
@@ -4081,24 +4221,44 @@ SwapSucceeded(rid, sid) ==
     /\ swapState' = "succeeded"
     /\ swapStage' = "none"
     /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
     /\ swapFailureReason' = "none"
     /\ swapLastEffect' = "commitRebindAndScheduleHitstop"
     /\ swapLastEvent' = "swapSucceeded"
     /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
 
-SwapFailed(rid, sid, reason, oldStopped) ==
+SwapFailed(rid, sid, reason, oldStopped, rolledBack) ==
     /\ reason \in (SwapFailureReasons \ {"none"})
     /\ oldStopped \in BOOLEAN
+    /\ rolledBack \in BOOLEAN
     /\ swapState = "swapping"
     /\ rid = swapRunID
     /\ sid = swapID
     /\ RecordSwapPrev
     /\ swapState' = "failed"
     /\ swapStage' = "none"
-    /\ swapOldModelStillServing' = (swapOldModelStillServing /\ ~oldStopped /\ ~SwapReasonImpliesOldStopped(reason))
+    /\ swapRolledBack' = IF reason = "sessionLost404" THEN FALSE ELSE rolledBack
+    /\ swapOldModelStillServing' =
+        IF reason = "sessionLost404" THEN FALSE
+        ELSE IF rolledBack THEN TRUE
+        ELSE (swapOldModelStillServing /\ ~oldStopped /\ ~SwapReasonImpliesOldStopped(reason))
     /\ swapFailureReason' = reason
     /\ swapLastEffect' = "none"
     /\ swapLastEvent' = "swapFailed"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
+
+(* Never swallow 404 sessionLost during canceling or reconciling *)
+SwapCancelingOrReconcilingSessionLost404(rid) ==
+    /\ swapState \in {"swapping", "canceling", "reconciling"}
+    /\ rid = swapRunID
+    /\ RecordSwapPrev
+    /\ swapState' = "failed"
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
+    /\ swapFailureReason' = "sessionLost404"
+    /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "sessionLost404"
     /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
 
 SwapRequestCancel ==
@@ -4109,33 +4269,76 @@ SwapRequestCancel ==
     /\ swapOldModelStillServing' = swapOldModelStillServing
     /\ swapLastEffect' = "cancelSwapTask"
     /\ swapLastEvent' = "requestCancel"
-    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapFailureReason, CombinedColabVars>>
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, swapRolledBack, swapFailureReason, CombinedColabVars>>
 
-(* CE #2: handles matching cancelCompleted in BOTH canceling AND swapping (unexpected backend cancellation) *)
-SwapCancelCompleted(rid, sid, reportedStillServing) ==
-    /\ reportedStillServing \in BOOLEAN
+(* Phase 2: cancel completion, cancel timeout, or network drop MUST enter reconciling against remote workload.json *)
+SwapEnterReconciling(rid, sid) ==
     /\ swapState \in {"swapping", "canceling"}
     /\ rid = swapRunID
     /\ sid = swapID
-    /\ LET effectiveStill == swapOldModelStillServing /\ reportedStillServing IN
-        /\ RecordSwapPrev
-        /\ IF effectiveStill THEN
-               /\ swapState' = "idle"
-               /\ swapRunID' = 0
-               /\ swapID' = 0
-               /\ swapStage' = "none"
-               /\ swapOldModelStillServing' = FALSE
-               /\ swapFailureReason' = "none"
-           ELSE
-               /\ swapState' = "failed"
-               /\ swapRunID' = swapRunID
-               /\ swapID' = swapID
-               /\ swapStage' = "none"
-               /\ swapOldModelStillServing' = FALSE
-               /\ swapFailureReason' = "canceledAfterOldStopped"
-        /\ swapLastEffect' = "none"
-        /\ swapLastEvent' = "cancelCompleted"
-        /\ UNCHANGED <<swapNextID, CombinedColabVars>>
+    /\ RecordSwapPrev
+    /\ swapState' = "reconciling"
+    /\ swapStage' = "none"
+    /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
+    /\ swapFailureReason' = "none"
+    /\ swapLastEffect' = "reconcileRemoteWorkload"
+    /\ swapLastEvent' = "enterReconciling"
+    /\ UNCHANGED <<swapRunID, swapID, swapNextID, CombinedColabVars>>
+
+SwapReconcileCompleted(rid, sid, outcome) ==
+    /\ outcome \in {"targetLive", "prevLiveUntouched", "prevLiveRolledBack", "noServerRunning", "sessionLost404"}
+    /\ swapState = "reconciling"
+    /\ rid = swapRunID
+    /\ sid = swapID
+    /\ RecordSwapPrev
+    /\ IF outcome = "targetLive" THEN
+           /\ swapState' = "succeeded"
+           /\ swapRunID' = swapRunID
+           /\ swapID' = swapID
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = FALSE
+           /\ swapRolledBack' = FALSE
+           /\ swapFailureReason' = "none"
+           /\ swapLastEffect' = "commitRebindAndScheduleHitstop"
+       ELSE IF outcome = "prevLiveUntouched" THEN
+           /\ swapState' = "idle"
+           /\ swapRunID' = 0
+           /\ swapID' = 0
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = FALSE
+           /\ swapRolledBack' = FALSE
+           /\ swapFailureReason' = "none"
+           /\ swapLastEffect' = "none"
+       ELSE IF outcome = "prevLiveRolledBack" THEN
+           /\ swapState' = "failed"
+           /\ swapRunID' = swapRunID
+           /\ swapID' = swapID
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = TRUE
+           /\ swapRolledBack' = TRUE
+           /\ swapFailureReason' = "serverStartOrOOMFailed"
+           /\ swapLastEffect' = "none"
+       ELSE IF outcome = "sessionLost404" THEN
+           /\ swapState' = "failed"
+           /\ swapRunID' = swapRunID
+           /\ swapID' = swapID
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = FALSE
+           /\ swapRolledBack' = FALSE
+           /\ swapFailureReason' = "sessionLost404"
+           /\ swapLastEffect' = "none"
+       ELSE
+           /\ swapState' = "failed"
+           /\ swapRunID' = swapRunID
+           /\ swapID' = swapID
+           /\ swapStage' = "none"
+           /\ swapOldModelStillServing' = FALSE
+           /\ swapRolledBack' = FALSE
+           /\ swapFailureReason' = "canceledAfterOldStopped"
+           /\ swapLastEffect' = "none"
+    /\ swapLastEvent' = "reconcileCompleted"
+    /\ UNCHANGED <<swapNextID, CombinedColabVars>>
 
 SwapRestorePreviousModel(rid) ==
     /\ ColabPipelineRunning(colabState)
@@ -4152,6 +4355,7 @@ SwapRestorePreviousModel(rid) ==
     /\ swapNextID' = NextSwapID(swapNextID)
     /\ swapStage' = "downloading"
     /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
     /\ swapFailureReason' = "none"
     /\ swapLastEffect' = "executeModelSwap"
     /\ swapLastEvent' = "restorePreviousModel"
@@ -4167,6 +4371,7 @@ SwapSuccessHitstopElapsed(rid, sid) ==
     /\ swapID' = 0
     /\ swapStage' = "none"
     /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
     /\ swapFailureReason' = "none"
     /\ swapLastEffect' = "none"
     /\ swapLastEvent' = "successHitstopElapsed"
@@ -4180,6 +4385,7 @@ SwapDismissFailure ==
     /\ swapID' = 0
     /\ swapStage' = "none"
     /\ swapOldModelStillServing' = FALSE
+    /\ swapRolledBack' = FALSE
     /\ swapFailureReason' = "none"
     /\ swapLastEffect' = "none"
     /\ swapLastEvent' = "dismissFailure"
@@ -4194,6 +4400,7 @@ SwapPipelineStep ==
            /\ swapID' = 0
            /\ swapStage' = "none"
            /\ swapOldModelStillServing' = FALSE
+           /\ swapRolledBack' = FALSE
            /\ swapFailureReason' = "none"
            /\ swapLastEffect' = IF swapState \in {"swapping", "canceling"} THEN "cancelSwapTask" ELSE "none"
            /\ swapLastEvent' = "abortForPipelineExit"
@@ -4209,10 +4416,13 @@ ModelSwapNext ==
     \/ \E rid \in ColabRunIDs, sid \in SwapIDs, st \in {"downloading", "restartingServer", "healthChecking"}, stopped \in BOOLEAN :
            SwapProgressUpdatedCanceling(rid, sid, st, stopped)
     \/ \E rid \in ColabRunIDs, sid \in SwapIDs : SwapSucceeded(rid, sid)
-    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, r \in (SwapFailureReasons \ {"none"}), stopped \in BOOLEAN :
-           SwapFailed(rid, sid, r, stopped)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, r \in (SwapFailureReasons \ {"none"}), stopped \in BOOLEAN, rb \in BOOLEAN :
+           SwapFailed(rid, sid, r, stopped, rb)
+    \/ \E rid \in ColabRunIDs : SwapCancelingOrReconcilingSessionLost404(rid)
     \/ SwapRequestCancel
-    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, still \in BOOLEAN : SwapCancelCompleted(rid, sid, still)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs : SwapEnterReconciling(rid, sid)
+    \/ \E rid \in ColabRunIDs, sid \in SwapIDs, oc \in {"targetLive", "prevLiveUntouched", "prevLiveRolledBack", "noServerRunning", "sessionLost404"} :
+           SwapReconcileCompleted(rid, sid, oc)
     \/ \E rid \in ColabRunIDs : SwapRestorePreviousModel(rid)
     \/ \E rid \in ColabRunIDs, sid \in SwapIDs : SwapSuccessHitstopElapsed(rid, sid)
     \/ SwapDismissFailure
@@ -4223,35 +4433,38 @@ ModelSwapSpec ==
 (* 1. Preserve-GPU-First: Model swap transitions NEVER release GPU or close tunnels *)
 SwapNeverStopsGPU ==
     /\ swapLastEffect \in SwapEffects
-    /\ (swapLastEvent \in {"startSwap", "progressUpdated", "progressUpdatedCanceling", "swapSucceeded", "swapFailed", "requestCancel", "cancelCompleted", "restorePreviousModel", "successHitstopElapsed", "dismissFailure"}
+    /\ (swapLastEvent \in {"startSwap", "progressUpdated", "progressUpdatedCanceling", "swapSucceeded", "swapFailed", "sessionLost404", "requestCancel", "enterReconciling", "reconcileCompleted", "restorePreviousModel", "successHitstopElapsed", "dismissFailure"}
         => swapLastEffect \in SwapEffects)
 
-(* 2. Monotonicity: once old model stops within a swap, oldModelStillServing NEVER flips back to TRUE *)
+(* 2. Monotonicity: once old model stops within a swap, oldModelStillServing NEVER flips back to TRUE unless remote rollback succeeded *)
 OldModelServingMonotonic ==
     /\ ((swapID /= 0 /\ swapID = swapPrevSwapID
          /\ swapState \in {"swapping", "canceling", "failed"}
          /\ swapPrevState \in {"swapping", "canceling", "failed"}
-         /\ ~swapPrevOldModelStillServing)
+         /\ ~swapPrevOldModelStillServing
+         /\ ~swapRolledBack)
         => ~swapOldModelStillServing)
     /\ (swapStage \in {"restartingServer", "healthChecking"} => ~swapOldModelStillServing)
+    /\ (swapRolledBack => (swapState = "failed" /\ swapOldModelStillServing /\ swapFailureReason /= "sessionLost404"))
 
-(* 3. Orthogonality: active swaps exist ONLY while ColabPipelineMachine is in a running state *)
+(* 3. Orthogonality: active swaps & reconciliation exist ONLY while ColabPipelineMachine is in a running state *)
 SwapOnlyWhenPipelineRunning ==
-    /\ (swapState \in {"swapping", "canceling"} => (ColabPipelineRunning(colabState) /\ swapRunID = colabActiveRunID))
+    /\ (swapState \in {"swapping", "canceling", "reconciling"} => (ColabPipelineRunning(colabState) /\ swapRunID = colabActiveRunID))
     /\ (swapLastEvent \in {"startSwap", "restorePreviousModel"} => ColabPipelineRunning(colabState))
 
-(* 4. Bounded liveness: canceling ALWAYS has an escape path to idle, succeeded (late-commit), or failed *)
+(* 4. Bounded liveness: canceling and reconciling ALWAYS have an escape path to idle, succeeded, or failed *)
 NoStuckCanceling ==
-    (swapState = "canceling") ~> (swapState \in {"idle", "succeeded", "failed"})
+    (swapState \in {"canceling", "reconciling"}) ~> (swapState \in {"idle", "succeeded", "failed"})
 
 ModelSwapSafetyInvariant ==
     /\ swapState \in SwapStates
     /\ swapStage \in SwapStages
     /\ swapFailureReason \in SwapFailureReasons
     /\ swapOldModelStillServing \in BOOLEAN
+    /\ swapRolledBack \in BOOLEAN
     /\ ((swapState = "swapping") <=> (swapStage \in {"downloading", "restartingServer", "healthChecking"}))
     /\ ((swapState = "failed") <=> (swapFailureReason \in (SwapFailureReasons \ {"none"})))
-    /\ ((swapState = "canceling") => (swapRunID \in ColabRunIDs /\ swapID \in SwapIDs))
+    /\ ((swapState \in {"canceling", "reconciling"}) => (swapRunID \in ColabRunIDs /\ swapID \in SwapIDs))
     /\ SwapNeverStopsGPU
     /\ OldModelServingMonotonic
     /\ SwapOnlyWhenPipelineRunning

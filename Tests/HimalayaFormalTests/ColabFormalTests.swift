@@ -35,6 +35,12 @@ struct ColabFormalTests {
                 endpoint: endpoint,
                 pendingDriveMount: pendingDriveMount
             )
+        case .workloadFailed(let runID, let endpoint, let reason):
+            normalizedState = .workloadFailed(
+                runID: normalizeGen(runID),
+                endpoint: endpoint,
+                reason: reason
+            )
         case .exposing(let runID, let endpoint):
             normalizedState = .exposing(runID: normalizeGen(runID), endpoint: endpoint)
         case .channelUnavailable(let runID, let endpoint):
@@ -70,7 +76,8 @@ struct ColabFormalTests {
             activeGeneration: activeSSH,
             nextGeneration: nextSSH,
             activeCloudflareGeneration: activeCF,
-            nextCloudflareGeneration: nextCF
+            nextCloudflareGeneration: nextCF,
+            backgroundReconnectAttempt: machine.backgroundReconnectAttempt
         )
     }
 
@@ -157,19 +164,24 @@ struct ColabFormalTests {
         )
     }
 
-    // MARK: - 1. ColabPipelineMachine Exhaustive BFS (15 States + Preserve-GPU-First)
+    // MARK: - 1. ColabPipelineMachine Exhaustive BFS (16 States + Preserve-GPU-First + HA Phase 0/1)
 
-    @Test("BFS 1: ColabPipelineMachine reaches all 15 states, proves Preserve-GPU-First (.channelUnavailable never auto-stops), anti-double-open, cancel-reattach safety, ready-hitstop preemption, no-orphan-billing, stale-runID immunity, deadlock freedom & reverse-BFS liveness")
+    @Test("BFS 1: ColabPipelineMachine reaches all 16 states, proves Preserve-GPU-First (.workloadFailed & .channelUnavailable never auto-stop, billed plain cancel blocked, termination local-only), anti-double-open, cancel-reattach safety, ready-hitstop preemption, no-orphan-billing, stale-runID immunity, deadlock freedom & reverse-BFS liveness")
     func verifyColabPipelineMachineExhaustiveBFS() {
         let ep = "m-s-ep1"
+        let validStopToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep)
+        let wrongEndpointToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: "m-s-other")
         let runIDs: [UInt64] = [1, 2]
         var events: [ColabPipelineMachine.Event] = [
             .startNewRun,
             .startReattach(endpoint: ep, origin: .externalTakeover),
             .startReattach(endpoint: ep, origin: .appRestartRecovery),
-            .requestWindDown(reason: .manualStop, saveToDrive: true),
+            .requestExplicitStop(token: validStopToken, reason: .manualStop, saveToDrive: true),
+            .requestExplicitStop(token: wrongEndpointToken, reason: .manualStop, saveToDrive: false),
             .requestWindDown(reason: .balanceFloorReached, saveToDrive: false),
+            .requestWindDown(reason: .errorCleanup, saveToDrive: false),
             .requestCancel,
+            .prepareForAppTermination,
             .receiptDismissed,
             .resetToIdle
         ]
@@ -187,9 +199,13 @@ struct ColabFormalTests {
                 .driveMountTimedOut(runID: rid),
                 .bootstrapSucceeded(runID: rid),
                 .bootstrapFailed(runID: rid),
+                .retryBootstrap(runID: rid),
+                .retryDriveMount(runID: rid),
                 .exposeSucceeded(runID: rid),
                 .exposeFailed(runID: rid),
                 .retryExpose(runID: rid),
+                .forceReconnectNow(runID: rid),
+                .backgroundReconnectTick(runID: rid),
                 .reattachSucceeded(runID: rid),
                 .reattachFailed(runID: rid, isNotFound404: false),
                 .reattachFailed(runID: rid, isNotFound404: true),
@@ -222,18 +238,26 @@ struct ColabFormalTests {
         var staleAllocationCleanedUpWitnesses = 0
         var cancelInFlightAllocWitnesses = 0
         var cancelReattachWitnesses = 0
-        var cancelBilledWitnesses = 0
+        var billedPlainCancelBlockedWitnesses = 0
+        var wrongTokenStopBlockedWitnesses = 0
+        var errorCleanupWindDownBlockedWitnesses = 0
+        var appTerminationLocalOnlyWitnesses = 0
         var readyHitstopPreemptedWitnesses = 0
         var reconnectExhaustedWitnesses = 0
         var doubleOpenRejectedWitnesses = 0
         var preStopTunnelLockWitnesses = 0
         var reattachFromTerminalWitnesses = 0
         var reattachBannerReleaseWitnesses = 0
+        var reattachTransientToUnavailableWitnesses = 0
         var exposingLossWitnesses = 0
         var cancelUnverifiedKindsWitnessed = Set<String>()
         var thirdVRAMVerifiedStopWitnesses = 0
         var sameRunIDLateAllocWitnesses = 0
-        var driveTimeoutCleanupWitnesses = 0
+        var driveTimeoutPreservedGPUWitnesses = 0
+        var bootstrapFailedPreservedGPUWitnesses = 0
+        var workloadFailedRetryBootstrapWitnesses = 0
+        var workloadFailedRetryDriveWitnesses = 0
+        var workloadFailedExplicitStopWitnesses = 0
         var comfyDriveFirstWitnesses = 0
         var deferredDriveBootstrapWitnesses = 0
         var deferredDriveMountEnterWitnesses = 0
@@ -241,6 +265,8 @@ struct ColabFormalTests {
         var preserveGPUOnExposeFailedWitnesses = 0
         var channelUnavailableDirectRecoverWitnesses = 0
         var channelUnavailableRetryExposeWitnesses = 0
+        var channelUnavailableForceReconnectWitnesses = 0
+        var channelUnavailableBackgroundTickWitnesses = 0
         var channelUnavailableExplicitStopWitnesses = 0
         var channelUnavailable404Witnesses = 0
         var exposingWindDownWitnesses = 0
@@ -254,6 +280,7 @@ struct ColabFormalTests {
             case .allocating: return "allocating"
             case .mountingDrive: return "mountingDrive"
             case .bootstrapping: return "bootstrapping"
+            case .workloadFailed: return "workloadFailed"
             case .exposing: return "exposing"
             case .channelUnavailable: return "channelUnavailable"
             case .ready: return "ready"
@@ -399,7 +426,20 @@ struct ColabFormalTests {
                                 violations += 1
                             }
                         }
-                    case .requestWindDown:
+                    case .requestWindDown(let reason, _) where reason != .errorCleanup:
+                        exposingWindDownWitnesses += 1
+                        let hasStop = effects.contains {
+                            if case .stopAndVerifySession = $0 { return true }
+                            return false
+                        }
+                        if case .windingDown = nextMachine.state,
+                           hasStop,
+                           effects.contains(.lockTunnelClosed(endpoint: activeEP)) {
+                            // valid
+                        } else {
+                            violations += 1
+                        }
+                    case .requestExplicitStop(let token, let reason, _) where reason != .errorCleanup && token.authorizes(endpoint: activeEP):
                         exposingWindDownWitnesses += 1
                         let hasStop = effects.contains {
                             if case .stopAndVerifySession = $0 { return true }
@@ -414,6 +454,55 @@ struct ColabFormalTests {
                         }
                     default:
                         break
+                    }
+                }
+
+                // Invariant 1c-bis: `.reattaching` non-404 failure enters `.channelUnavailable` preserving GPU & endpoint
+                if case .reattaching(let activeID, let activeEP, let origin) = current.state,
+                   case .reattachFailed(let rid, false) = event, rid == activeID {
+                    reattachTransientToUnavailableWitnesses += 1
+                    let expectedEffects: [ColabPipelineMachine.Effect] = origin == .externalTakeover ? [.markExternalSessionTakenOver(endpoint: activeEP)] : []
+                    if nextMachine.state != .channelUnavailable(runID: activeID, endpoint: activeEP)
+                        || !nextMachine.isBilling
+                        || nextMachine.activeEndpoint != activeEP
+                        || effects != expectedEffects
+                    {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 1c-ter: `.prepareForAppTermination` NEVER emits stop/unassign/lockTunnelClosed
+                if case .prepareForAppTermination = event, current.state != .idle {
+                    appTerminationLocalOnlyWitnesses += 1
+                    let hasDestructive = effects.contains {
+                        switch $0 {
+                        case .stopAndVerifySession, .lockTunnelClosed, .releaseRejectedEndpoint, .releaseRejectedEndpointAndRetryAllocate, .abortAllocationAndReconcile:
+                            return true
+                        default:
+                            return false
+                        }
+                    }
+                    if nextMachine.state != .idle
+                        || hasDestructive
+                        || !effects.contains(.detachLocalOnlyForTermination(endpoint: current.activeEndpoint))
+                    {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 1c-quater: `.requestWindDown(.errorCleanup)` and mismatched `UserReleaseToken` are ALWAYS rejected
+                if case .requestWindDown(.errorCleanup, _) = event {
+                    errorCleanupWindDownBlockedWitnesses += 1
+                    if nextMachine.state != current.state || !effects.isEmpty {
+                        violations += 1
+                    }
+                }
+                if case .requestExplicitStop(let token, _, _) = event,
+                   let activeEP = current.activeEndpoint,
+                   !token.authorizes(endpoint: activeEP) {
+                    wrongTokenStopBlockedWitnesses += 1
+                    if nextMachine.state != current.state || !effects.isEmpty {
+                        violations += 1
                     }
                 }
 
@@ -469,13 +558,41 @@ struct ColabFormalTests {
                         {
                             violations += 1
                         }
-                    case .requestWindDown, .requestCancel:
+                    case .forceReconnectNow(let rid) where rid == activeID:
+                        channelUnavailableForceReconnectWitnesses += 1
+                        if nextMachine.state != .recoveringTunnel(runID: activeID, endpoint: activeEP, attempt: 1)
+                            || effects != [.reconnectTunnel(runID: activeID, endpoint: activeEP, attempt: 1, manual: true)]
+                        {
+                            violations += 1
+                        }
+                    case .backgroundReconnectTick(let rid) where rid == activeID:
+                        channelUnavailableBackgroundTickWitnesses += 1
+                        if nextMachine.state != .recoveringTunnel(runID: activeID, endpoint: activeEP, attempt: ColabPipelineMachine.maxTunnelReconnectAttempts)
+                            || effects != [.reconnectTunnel(runID: activeID, endpoint: activeEP, attempt: ColabPipelineMachine.maxTunnelReconnectAttempts, manual: false)]
+                        {
+                            violations += 1
+                        }
+                    case .requestWindDown(let reason, _) where reason != .errorCleanup:
                         channelUnavailableExplicitStopWitnesses += 1
                         let hasStop = effects.contains {
                             if case .stopAndVerifySession = $0 { return true }
                             return false
                         }
                         if !hasStop || !effects.contains(.lockTunnelClosed(endpoint: activeEP)) {
+                            violations += 1
+                        }
+                    case .requestExplicitStop(let token, let reason, _) where reason != .errorCleanup && token.authorizes(endpoint: activeEP):
+                        channelUnavailableExplicitStopWitnesses += 1
+                        let hasStop = effects.contains {
+                            if case .stopAndVerifySession = $0 { return true }
+                            return false
+                        }
+                        if !hasStop || !effects.contains(.lockTunnelClosed(endpoint: activeEP)) {
+                            violations += 1
+                        }
+                    case .requestCancel:
+                        billedPlainCancelBlockedWitnesses += 1
+                        if nextMachine.state != current.state || !effects.isEmpty {
                             violations += 1
                         }
                     case .remoteSessionLost404(let rid, _) where rid == activeID:
@@ -505,19 +622,61 @@ struct ColabFormalTests {
                     }
                 }
 
-                // Invariant 1f: `.driveMountTimedOut` uses `.errorCleanup` + `.driveMountTimedOut` (NOT `.manualStop`)
-                if case .mountingDrive(let activeID, _, _) = current.state,
+                // Invariant 1f (Phase 0 Preserve-GPU-First): `.driveMountTimedOut` & `.bootstrapFailed` enter `.workloadFailed` (NEVER auto-unassign GPU!)
+                if case .mountingDrive(let activeID, let activeEP, _) = current.state,
                    case .driveMountTimedOut(let rid) = event,
                    rid == activeID {
-                    driveTimeoutCleanupWitnesses += 1
-                    let hasErrorCleanup = effects.contains {
-                        if case .stopAndVerifySession(_, _, false, .errorCleanup) = $0 { return true }
-                        return false
-                    }
-                    if case .canceling(_, .newRunBilled(_, .driveMountTimedOut)) = nextMachine.state, hasErrorCleanup {
-                        // valid
-                    } else {
+                    driveTimeoutPreservedGPUWitnesses += 1
+                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .driveMountTimedOut)
+                        || !effects.isEmpty
+                        || !nextMachine.isBilling
+                        || nextMachine.activeEndpoint != activeEP
+                    {
                         violations += 1
+                    }
+                }
+                if case .bootstrapping(let activeID, let activeEP, _) = current.state,
+                   case .bootstrapFailed(let rid) = event,
+                   rid == activeID {
+                    bootstrapFailedPreservedGPUWitnesses += 1
+                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .bootstrapFailed)
+                        || !effects.isEmpty
+                        || !nextMachine.isBilling
+                        || nextMachine.activeEndpoint != activeEP
+                    {
+                        violations += 1
+                    }
+                }
+                if case .workloadFailed(let activeID, let activeEP, let failReason) = current.state {
+                    if !current.isBilling || !current.isBusy || !current.isWorkloadFailed || current.isRunning {
+                        violations += 1
+                    }
+                    switch event {
+                    case .retryBootstrap(let rid) where rid == activeID:
+                        workloadFailedRetryBootstrapWitnesses += 1
+                        if nextMachine.state != .bootstrapping(runID: activeID, endpoint: activeEP, pendingDriveMount: false)
+                            || effects != [.startBootstrapWorkload(runID: activeID, endpoint: activeEP)]
+                        {
+                            violations += 1
+                        }
+                    case .retryDriveMount(let rid) where rid == activeID && failReason == .driveMountTimedOut:
+                        workloadFailedRetryDriveWitnesses += 1
+                        if nextMachine.state != .mountingDrive(runID: activeID, endpoint: activeEP, afterBootstrap: false)
+                            || effects != [.startDriveMount(runID: activeID, endpoint: activeEP)]
+                        {
+                            violations += 1
+                        }
+                    case .requestExplicitStop(let token, let reason, _) where reason != .errorCleanup && token.authorizes(endpoint: activeEP):
+                        workloadFailedExplicitStopWitnesses += 1
+                        if case .windingDown = nextMachine.state,
+                           effects.contains(.lockTunnelClosed(endpoint: activeEP)),
+                           effects.contains(where: { if case .stopAndVerifySession = $0 { return true }; return false }) {
+                            // valid
+                        } else {
+                            violations += 1
+                        }
+                    default:
+                        break
                     }
                 }
 
@@ -633,8 +792,16 @@ struct ColabFormalTests {
                         continue
                     }
                 }
-                if case .mountingDrive = current.state, event == .requestCancel {
-                    cancelBilledWitnesses += 1
+                if current.isBilling && event == .requestCancel {
+                    switch current.state {
+                    case .reattaching:
+                        break // handled by cancelReattachWitnesses above (non-destructive detach)
+                    default:
+                        billedPlainCancelBlockedWitnesses += 1
+                        if nextMachine.state != current.state || !effects.isEmpty {
+                            violations += 1
+                        }
+                    }
                 }
 
                 // Invariant 4: Ready hitstop preemption on tunnelDropped (#16 Red Line 5)
@@ -697,8 +864,9 @@ struct ColabFormalTests {
                                  .allocationFailed(let r, _), .driveMountVerified(let r),
                                  .driveMountSkipped(let r), .driveMountTimedOut(let r),
                                  .bootstrapSucceeded(let r), .bootstrapFailed(let r),
+                                 .retryBootstrap(let r), .retryDriveMount(let r),
                                  .exposeSucceeded(let r), .exposeFailed(let r),
-                                 .retryExpose(let r),
+                                 .retryExpose(let r), .forceReconnectNow(let r), .backgroundReconnectTick(let r),
                                  .reattachSucceeded(let r), .reattachFailed(let r, _),
                                  .readyConfirmationElapsed(let r), .tunnelDropped(let r, _),
                                  .tunnelRecovered(let r), .tunnelReconnectFailed(let r, _, _),
@@ -736,7 +904,7 @@ struct ColabFormalTests {
                         else { violations += 1 }
                     case .idle:
                         if case .canceling(_, .newRunBilled) = current.state { }
-                        else if case .reattaching = current.state { }
+                        else if case .prepareForAppTermination = event { }
                         else { violations += 1 }
                     default:
                         break
@@ -777,28 +945,69 @@ struct ColabFormalTests {
             }
         }
 
+        // Reverse-BFS recovery liveness: EVERY recoveringTunnel / channelUnavailable state can reach {ready, sessionLost, windingDown, receipt}!
+        var canReachRecoveredOrSettled = Set<Int>()
+        var recQueue: [Int] = []
+        for (idx, st) in queue.enumerated() {
+            switch st.state {
+            case .ready, .sessionLost, .windingDown, .receipt:
+                canReachRecoveredOrSettled.insert(idx)
+                recQueue.append(idx)
+            default:
+                break
+            }
+        }
+        var recCursor = 0
+        while recCursor < recQueue.count {
+            let target = recQueue[recCursor]
+            recCursor += 1
+            for pred in reverseAdj[target] where !canReachRecoveredOrSettled.contains(pred) {
+                canReachRecoveredOrSettled.insert(pred)
+                recQueue.append(pred)
+            }
+        }
+        var recoveringStatesChecked = 0
+        for (idx, st) in queue.enumerated() {
+            switch st.state {
+            case .recoveringTunnel, .channelUnavailable:
+                recoveringStatesChecked += 1
+                #expect(canReachRecoveredOrSettled.contains(idx), "State \(st.state) must satisfy recovery liveness")
+            default:
+                break
+            }
+        }
+
         #expect(violations == 0)
         #expect(deadlocks == 0)
         #expect(canReachIdle.count == queue.count, "Every reachable ColabPipelineMachine state must have a bounded path back to .idle")
-        #expect(reachedTags.count == 15, "All 15 explicit states must be reachable (found \(reachedTags.count))")
-        #expect(queue.count >= 35)
-        #expect(edges >= 1500)
+        #expect(recoveringStatesChecked > 0)
+        #expect(reachedTags.count == 16, "All 16 explicit states must be reachable (found \(reachedTags.count))")
+        #expect(queue.count >= 40)
+        #expect(edges >= 2000)
         #expect(staleCallbacksDropped > 0)
         #expect(staleAllocationCleanedUpWitnesses > 0)
         #expect(cancelInFlightAllocWitnesses > 0)
         #expect(cancelReattachWitnesses > 0)
-        #expect(cancelBilledWitnesses > 0)
+        #expect(billedPlainCancelBlockedWitnesses > 0)
+        #expect(wrongTokenStopBlockedWitnesses > 0)
+        #expect(errorCleanupWindDownBlockedWitnesses > 0)
+        #expect(appTerminationLocalOnlyWitnesses > 0)
         #expect(readyHitstopPreemptedWitnesses > 0)
         #expect(reconnectExhaustedWitnesses > 0)
         #expect(doubleOpenRejectedWitnesses > 0)
         #expect(preStopTunnelLockWitnesses > 0)
         #expect(reattachFromTerminalWitnesses > 0)
         #expect(reattachBannerReleaseWitnesses > 0)
+        #expect(reattachTransientToUnavailableWitnesses > 0)
         #expect(exposingLossWitnesses > 0)
         #expect(cancelUnverifiedKindsWitnessed.count == 4, "All 4 cancel kinds must exit .canceling on .cancelUnverified")
         #expect(thirdVRAMVerifiedStopWitnesses > 0)
         #expect(sameRunIDLateAllocWitnesses > 0)
-        #expect(driveTimeoutCleanupWitnesses > 0)
+        #expect(driveTimeoutPreservedGPUWitnesses > 0)
+        #expect(bootstrapFailedPreservedGPUWitnesses > 0)
+        #expect(workloadFailedRetryBootstrapWitnesses > 0)
+        #expect(workloadFailedRetryDriveWitnesses > 0)
+        #expect(workloadFailedExplicitStopWitnesses > 0)
         #expect(comfyDriveFirstWitnesses > 0)
         #expect(deferredDriveBootstrapWitnesses > 0)
         #expect(deferredDriveMountEnterWitnesses > 0)
@@ -806,6 +1015,8 @@ struct ColabFormalTests {
         #expect(preserveGPUOnExposeFailedWitnesses > 0)
         #expect(channelUnavailableDirectRecoverWitnesses > 0)
         #expect(channelUnavailableRetryExposeWitnesses > 0)
+        #expect(channelUnavailableForceReconnectWitnesses > 0)
+        #expect(channelUnavailableBackgroundTickWitnesses > 0)
         #expect(channelUnavailableExplicitStopWitnesses > 0)
         #expect(channelUnavailable404Witnesses > 0)
         #expect(exposingWindDownWitnesses > 0)
@@ -824,10 +1035,14 @@ struct ColabFormalTests {
             .open(endpoint: ep, enableSSH: true, enableCloudflare: true),
             .open(endpoint: ep, enableSSH: false, enableCloudflare: true),
             .requestManualReconnect,
+            .forceReconnectNow,
+            .networkBecameAvailable,
+            .backgroundReconnectTick,
             .closeSSH,
             .requestCloudflareEnable,
             .cloudflareExpired(generation: nil),
             .closeCloudflare,
+            .detachLocalOnly,
             .lockForShutdown,
             .resetForNewSession
         ]
@@ -869,6 +1084,11 @@ struct ColabFormalTests {
         var http404CFWitnesses = 0
         var reopenFromActiveUnavailableWitnesses = 0
         var staleOrStartingCFExpiredBlockedWitnesses = 0
+        var backgroundReconnectScheduledWitnesses = 0
+        var backgroundReconnectTickWitnesses = 0
+        var networkBecameAvailableResetWitnesses = 0
+        var unavailableNotifyRecoveringSyncWitnesses = 0
+        var detachLocalOnlyPreservedCFWitnesses = 0
 
         func tag(_ s: ColabTunnelMachine.State) -> String {
             switch s {
@@ -893,10 +1113,18 @@ struct ColabFormalTests {
                 let norm = Self.normalizeTunnel(next)
                 if norm.state != current.state { hasProgress = true }
 
-                // Invariant 1: lockedClosed ignores EVERYTHING except resetForNewSession
-                if current.isLockedClosed && event != .resetForNewSession && event != .lockForShutdown {
+                // Invariant 1: lockedClosed ignores EVERYTHING except resetForNewSession, lockForShutdown, detachLocalOnly
+                if current.isLockedClosed && event != .resetForNewSession && event != .lockForShutdown && event != .detachLocalOnly {
                     lockedClosedEventsBlocked += 1
                     if next.state != .lockedClosed || !effects.isEmpty {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 1b: detachLocalOnly NEVER closes remote Cloudflare tunnel
+                if event == .detachLocalOnly {
+                    if current.isCloudflareActive { detachLocalOnlyPreservedCFWitnesses += 1 }
+                    if next.state != .disconnected || effects.contains(.closeCloudflareTunnel) {
                         violations += 1
                     }
                 }
@@ -921,9 +1149,32 @@ struct ColabFormalTests {
                    case .reconnectAttemptFailed(let g, false) = event,
                    g == current.activeGeneration, current.activeGeneration != 0 {
                     exhaustedSSHToFailedWitnesses += 1
+                    let scheduledBG = effects.contains {
+                        if case .scheduleBackgroundReconnect(endpoint: ep, attempt: _, delaySeconds: let d) = $0 {
+                            return d == 30.0 || d == 60.0
+                        }
+                        return false
+                    }
+                    if scheduledBG { backgroundReconnectScheduledWitnesses += 1 }
                     if next.state != .active(endpoint: ep, ssh: .failed, cloudflare: cf)
                         || next.isSessionLost
+                        || !scheduledBG
                         || effects.contains(.closeCloudflareTunnel) {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 3b: backgroundReconnectTick probes from `.failed`; networkBecameAvailable / forceReconnectNow resets backoff
+                if case .active(_, .failed, _) = current.state, event == .backgroundReconnectTick {
+                    backgroundReconnectTickWitnesses += 1
+                    if !next.state.sshPhase.isReconnecting {
+                        violations += 1
+                    }
+                }
+                if case .active(_, let ssh, _) = current.state, ssh != .disabled,
+                   (event == .networkBecameAvailable || event == .forceReconnectNow) {
+                    if current.backgroundReconnectAttempt > 0 { networkBecameAvailableResetWitnesses += 1 }
+                    if next.backgroundReconnectAttempt != 0 || !next.state.sshPhase.isInFlight {
                         violations += 1
                     }
                 }
@@ -944,7 +1195,10 @@ struct ColabFormalTests {
                    case .connectionEstablished(let g) = event,
                    g == current.activeGeneration, current.activeGeneration != 0 {
                     sshFirstWinsReadyWitnesses += 1
-                    if !next.isAnyChannelUsable || effects != [.notifyTunnelReady(endpoint: ep)] {
+                    let expected: [ColabTunnelMachine.Effect] = current.backgroundReconnectAttempt > 0
+                        ? [.cancelBackgroundReconnect, .notifyTunnelReady(endpoint: ep)]
+                        : [.notifyTunnelReady(endpoint: ep)]
+                    if !next.isAnyChannelUsable || effects != expected {
                         violations += 1
                     }
                 }
@@ -1027,11 +1281,13 @@ struct ColabFormalTests {
                     }
                 }
 
-                // Invariant 8: Independent retry from `areAllChannelsUnavailable` restarts either channel
+                // Invariant 8: Independent retry / forceReconnectNow / networkBecameAvailable from `areAllChannelsUnavailable`
+                // restarts channel AND emits `.notifyAllChannelsRecovering` so pipeline stays in sync!
                 if current.areAllChannelsUnavailable,
-                   (event == .requestManualReconnect || event == .requestCloudflareEnable) {
+                   (event == .requestManualReconnect || event == .forceReconnectNow || event == .requestCloudflareEnable) {
                     retryFromUnavailableRecoveredWitnesses += 1
-                    if !next.isAnyChannelInFlight {
+                    unavailableNotifyRecoveringSyncWitnesses += 1
+                    if !next.isAnyChannelInFlight || !effects.contains(.notifyAllChannelsRecovering(endpoint: ep)) {
                         violations += 1
                     }
                 }
@@ -1100,6 +1356,11 @@ struct ColabFormalTests {
         #expect(http404CFWitnesses > 0)
         #expect(reopenFromActiveUnavailableWitnesses > 0)
         #expect(staleOrStartingCFExpiredBlockedWitnesses > 0)
+        #expect(backgroundReconnectScheduledWitnesses > 0)
+        #expect(backgroundReconnectTickWitnesses > 0)
+        #expect(networkBecameAvailableResetWitnesses > 0)
+        #expect(unavailableNotifyRecoveringSyncWitnesses > 0)
+        #expect(detachLocalOnlyPreservedCFWitnesses > 0)
     }
 
     // MARK: - 3. ColabDriveConsentMachine Exhaustive BFS
@@ -1522,12 +1783,16 @@ struct ColabFormalTests {
         case driveTimeout
         case bootstrapPass
         case bootstrapFail
+        case retryBootstrap
+        case retryDriveMount
         case exposePassSSH
         case exposePassCF
         case exposeFailSSH
         case exposeFailCF
         case exposeProxyGuardBlocked
         case channelUnavailableRetryExpose
+        case channelUnavailableForceReconnect
+        case channelUnavailableBackgroundTick
         case channelUnavailableRecoverSSH
         case channelUnavailableRecoverCF
         case channelUnavailable404
@@ -1536,6 +1801,8 @@ struct ColabFormalTests {
         case readyDropCFWhileSSHConnected
         case readyRestartSSHWhileCFActive
         case readyEnableCFWhileSSHConnected
+        case readyRecoverSSHWhileCFActive
+        case readyRecoverCFWhileSSHConnected
         case readyLoseSoleChannel
         case ready404
         case readyProxyGuardBlocked
@@ -1544,6 +1811,7 @@ struct ColabFormalTests {
         case tunnelReconnectFailTransient
         case tunnelReconnectFail404
         case requestWindDown
+        case prepareForAppTermination
         case windDownVerified
         case windDownUnverified
         case receiptDismissed
@@ -1598,6 +1866,8 @@ struct ColabFormalTests {
             case .allocating(_, let att): pTag = 2; pEp = 0; pAux = UInt64(att)
             case .mountingDrive(_, let ep, let after): pTag = 3; pEp = epCode(ep); pAux = after ? 1 : 0
             case .bootstrapping(_, let ep, let pend): pTag = 4; pEp = epCode(ep); pAux = pend ? 1 : 0
+            case .workloadFailed(_, let ep, let reason):
+                pTag = 15; pEp = epCode(ep); pAux = reason == .driveMountTimedOut ? 1 : 0
             case .exposing(_, let ep): pTag = 5; pEp = epCode(ep); pAux = 0
             case .channelUnavailable(_, let ep): pTag = 6; pEp = epCode(ep); pAux = 0
             case .ready(_, let ep, let conf): pTag = 7; pEp = epCode(ep); pAux = conf ? 1 : 0
@@ -1757,6 +2027,7 @@ struct ColabFormalTests {
             case .allocating(_, let a): .allocating(runID: 1, attempt: a)
             case .mountingDrive(_, let ep, let after): .mountingDrive(runID: 1, endpoint: ep, afterBootstrap: after)
             case .bootstrapping(_, let ep, let pend): .bootstrapping(runID: 1, endpoint: ep, pendingDriveMount: pend)
+            case .workloadFailed(_, let ep, let reason): .workloadFailed(runID: 1, endpoint: ep, reason: reason)
             case .exposing(_, let ep): .exposing(runID: 1, endpoint: ep)
             case .channelUnavailable(_, let ep): .channelUnavailable(runID: 1, endpoint: ep)
             case .ready(_, let ep, let conf): .ready(runID: 1, endpoint: ep, readyConfirmationActive: conf)
@@ -1827,7 +2098,11 @@ struct ColabFormalTests {
         var coupledWindDownLockWitnesses = 0
         var coupledCancelTakeoverRestoreWitnesses = 0
         var coupledCancelRestartRecoverySurfacedWitnesses = 0
-        var coupledDriveTimeoutTeardownWitnesses = 0
+        var coupledDriveTimeoutPreservedGPUWitnesses = 0
+        var coupledWorkloadFailedRecoveryWitnesses = 0
+        var coupledNetworkForceReconnectSyncWitnesses = 0
+        var coupledSingleChannelRecoveryWitnesses = 0
+        var coupledTerminationLocalOnlyWitnesses = 0
         var coupledTunnelDropPreemptWitnesses = 0
         var coupledTakeoverFromTerminalWitnesses = 0
         var coupledReattach404ReleasedWitnesses = 0
@@ -1867,6 +2142,11 @@ struct ColabFormalTests {
                     _ = t.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: false))
                 case .lockTunnelClosed:
                     _ = t.transition(.lockForShutdown)
+                case .detachLocalOnlyForTermination:
+                    _ = t.transition(.detachLocalOnly)
+                    if let attachingEP = o.attachingEndpoint {
+                        _ = o.transition(.attachCancelledOrFailed(endpoint: attachingEP))
+                    }
                 case .markExternalSessionTakenOver(let endpoint):
                     _ = o.transition(.attachSucceeded(endpoint: endpoint))
                 case .restoreExternalSessionAfterDetach(let endpoint, let origin, _):
@@ -1908,33 +2188,43 @@ struct ColabFormalTests {
                 default: break
                 }
                 if state.drive.isInFlight { list.append(.driveSkip); list.append(.driveTimeout) }
-                list.append(.cancelActive)
+                list.append(.requestWindDown)
+                list.append(.prepareForAppTermination)
             case .bootstrapping:
-                list.append(.bootstrapPass); list.append(.bootstrapFail); list.append(.cancelActive)
+                list.append(.bootstrapPass); list.append(.bootstrapFail)
+                list.append(.requestWindDown); list.append(.prepareForAppTermination)
+            case .workloadFailed(_, _, let reason):
+                list.append(.retryBootstrap)
+                if reason == .driveMountTimedOut { list.append(.retryDriveMount) }
+                list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .exposing:
                 if state.tunnel.state.sshPhase.isInFlight { list.append(.exposePassSSH); list.append(.exposeFailSSH) }
                 if state.tunnel.state.cloudflarePhase.isInFlight { list.append(.exposePassCF); list.append(.exposeFailCF) }
                 if state.tunnel.activeGeneration != 0 { list.append(.exposeProxyGuardBlocked) }
-                list.append(.requestWindDown); list.append(.cancelActive)
+                list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .channelUnavailable:
                 list.append(.channelUnavailableRetryExpose)
+                list.append(.channelUnavailableForceReconnect)
+                list.append(.channelUnavailableBackgroundTick)
                 list.append(.channelUnavailableRecoverSSH)
                 list.append(.channelUnavailableRecoverCF)
                 list.append(.channelUnavailable404)
-                list.append(.requestWindDown); list.append(.cancelActive)
+                list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .ready(_, _, let confirm):
                 if confirm { list.append(.readyConfirmElapsed) }
                 if state.tunnel.isCloudflareActive {
                     list.append(.readyDropSSHWhileCFActive)
                     list.append(.readyRestartSSHWhileCFActive)
+                    if state.tunnel.state.sshPhase.isInFlight { list.append(.readyRecoverSSHWhileCFActive) }
                 }
                 if state.tunnel.isSSHConnected {
                     list.append(.readyDropCFWhileSSHConnected)
                     list.append(.readyEnableCFWhileSSHConnected)
-                    if !state.tunnel.isCloudflareActive { list.append(.tunnelDrop) }
+                    if state.tunnel.state.cloudflarePhase == .starting { list.append(.readyRecoverCFWhileSSHConnected) }
+                    if !state.tunnel.isCloudflareActive && state.tunnel.state.cloudflarePhase != .starting { list.append(.tunnelDrop) }
                 }
                 list.append(.readyLoseSoleChannel)
-                list.append(.ready404); list.append(.readyProxyGuardBlocked); list.append(.requestWindDown)
+                list.append(.ready404); list.append(.readyProxyGuardBlocked); list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .recoveringTunnel:
                 list.append(.tunnelRecover); list.append(.tunnelReconnectFailTransient)
                 list.append(.tunnelReconnectFail404); list.append(.requestWindDown)
@@ -2037,6 +2327,14 @@ struct ColabFormalTests {
                 let effs = p.transition(.bootstrapFailed(runID: rid))
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
 
+            case .retryBootstrap:
+                let effs = p.transition(.retryBootstrap(runID: rid))
+                applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+
+            case .retryDriveMount:
+                let effs = p.transition(.retryDriveMount(runID: rid))
+                applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+
             case .exposePassSSH:
                 if case .exposing = p.state {
                     let tEffs = t.transition(.connectionEstablished(generation: t.activeGeneration))
@@ -2086,6 +2384,24 @@ struct ColabFormalTests {
                     applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
                 }
 
+            case .channelUnavailableForceReconnect:
+                if case .channelUnavailable = p.state {
+                    let tEffs = t.transition(.forceReconnectNow)
+                    if tEffs.contains(where: { if case .notifyAllChannelsRecovering = $0 { return true }; return false }) {
+                        let pEffs = p.transition(.forceReconnectNow(runID: rid))
+                        applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
+                    }
+                }
+
+            case .channelUnavailableBackgroundTick:
+                if case .channelUnavailable = p.state, t.state.sshPhase == .failed {
+                    let tEffs = t.transition(.backgroundReconnectTick)
+                    if tEffs.contains(where: { if case .notifyAllChannelsRecovering = $0 { return true }; return false }) {
+                        let pEffs = p.transition(.backgroundReconnectTick(runID: rid))
+                        applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
+                    }
+                }
+
             case .channelUnavailableRecoverSSH:
                 if case .channelUnavailable = p.state {
                     _ = t.transition(.requestManualReconnect)
@@ -2131,6 +2447,16 @@ struct ColabFormalTests {
             case .readyEnableCFWhileSSHConnected:
                 if case .ready = p.state, t.isSSHConnected {
                     _ = t.transition(.requestCloudflareEnable)
+                }
+
+            case .readyRecoverSSHWhileCFActive:
+                if case .ready = p.state, t.isCloudflareActive, t.state.sshPhase.isInFlight {
+                    _ = t.transition(.connectionEstablished(generation: t.activeGeneration))
+                }
+
+            case .readyRecoverCFWhileSSHConnected:
+                if case .ready = p.state, t.isSSHConnected, t.state.cloudflarePhase == .starting {
+                    _ = t.transition(.cloudflareReady(generation: t.activeCloudflareGeneration))
                 }
 
             case .readyLoseSoleChannel:
@@ -2200,8 +2526,17 @@ struct ColabFormalTests {
                 }
 
             case .requestWindDown:
-                let effs = p.transition(.requestWindDown(reason: .manualStop, saveToDrive: false))
+                let ep = p.activeEndpoint ?? epManaged
+                let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep)
+                let effs = p.transition(.requestExplicitStop(token: token, reason: .manualStop, saveToDrive: false))
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+
+            case .prepareForAppTermination:
+                let effs = p.transition(.prepareForAppTermination)
+                applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+                if d.isInFlight {
+                    _ = d.transition(.cancel)
+                }
 
             case .windDownVerified:
                 _ = p.transition(.windDownVerified(runID: rid, durationSeconds: 60, costCU: 1.0))
@@ -2243,6 +2578,7 @@ struct ColabFormalTests {
 
             case .reattachFailTransient:
                 if case .reattaching = p.state {
+                    _ = t.transition(.sshFailed(generation: t.activeGeneration))
                     let pEffs = p.transition(.reattachFailed(runID: rid, isNotFound404: false))
                     applyCoupledPipelineEffects(pEffs, tunnel: &t, drive: &d, orphan: &o)
                 }
@@ -2331,8 +2667,30 @@ struct ColabFormalTests {
                     if !next.tunnel.isLockedClosed { violations += 1 }
                 }
                 if event == .driveTimeout, case .mountingDrive = current.pipeline.state {
-                    coupledDriveTimeoutTeardownWitnesses += 1
-                    if !next.tunnel.isLockedClosed { violations += 1 }
+                    coupledDriveTimeoutPreservedGPUWitnesses += 1
+                    if case .workloadFailed(_, _, .driveMountTimedOut) = next.pipeline.state,
+                       next.pipeline.isBilling,
+                       !next.tunnel.isLockedClosed {
+                    } else { violations += 1 }
+                }
+                if (event == .retryBootstrap || event == .retryDriveMount), case .workloadFailed = current.pipeline.state {
+                    coupledWorkloadFailedRecoveryWitnesses += 1
+                    if !next.pipeline.isBilling || next.pipeline.isWorkloadFailed { violations += 1 }
+                }
+                if event == .channelUnavailableForceReconnect, case .channelUnavailable = current.pipeline.state {
+                    coupledNetworkForceReconnectSyncWitnesses += 1
+                    if case .recoveringTunnel(_, _, 1) = next.pipeline.state, next.tunnel.state.sshPhase.isInFlight {
+                    } else { violations += 1 }
+                }
+                if (event == .readyRecoverSSHWhileCFActive || event == .readyRecoverCFWhileSSHConnected),
+                   case .ready = current.pipeline.state, nextID != currentID {
+                    coupledSingleChannelRecoveryWitnesses += 1
+                    if case .ready = next.pipeline.state, next.tunnel.isSSHConnected && next.tunnel.isCloudflareActive {
+                    } else { violations += 1 }
+                }
+                if event == .prepareForAppTermination, current.pipeline.state != .idle {
+                    coupledTerminationLocalOnlyWitnesses += 1
+                    if next.pipeline.state != .idle || next.tunnel.isLockedClosed { violations += 1 }
                 }
                 if event == .allocRetryVRAM,
                    case .allocating(_, ColabPipelineMachine.maxAllocationAttempts) = current.pipeline.state {
@@ -2511,15 +2869,52 @@ struct ColabFormalTests {
             }
         }
 
+        // Reverse-BFS recovery liveness in joint product: EVERY recoveringTunnel / channelUnavailable state reaches {ready, sessionLost, windingDown, receipt}
+        var canReachRecoveredOrSettled = [Bool](repeating: false, count: queue.count)
+        var recQueue: [Int] = []
+        for idx in queue.indices {
+            switch queue[idx].pipeline.state {
+            case .ready, .sessionLost, .windingDown, .receipt:
+                canReachRecoveredOrSettled[idx] = true
+                recQueue.append(idx)
+            default:
+                break
+            }
+        }
+        var recCursor = 0
+        while recCursor < recQueue.count {
+            let target = recQueue[recCursor]
+            recCursor += 1
+            for pred in reverseAdj[target] where !canReachRecoveredOrSettled[pred] {
+                canReachRecoveredOrSettled[pred] = true
+                recQueue.append(pred)
+            }
+        }
+        var recoveringCoupledChecked = 0
+        for idx in queue.indices {
+            switch queue[idx].pipeline.state {
+            case .recoveringTunnel, .channelUnavailable:
+                recoveringCoupledChecked += 1
+                #expect(canReachRecoveredOrSettled[idx], "Joint state must satisfy recovery liveness")
+            default:
+                break
+            }
+        }
+
         #expect(violations == 0)
         #expect(deadlocks == 0)
         #expect(revQueue.count == queue.count, "Every coupled state must be able to return to pipeline .idle")
+        #expect(recoveringCoupledChecked > 0)
         #expect(queue.count >= 120, "Expected rich non-trivial coupled state space (visited \(queue.count))")
         #expect(edges >= 4000)
         #expect(coupledWindDownLockWitnesses > 0)
         #expect(coupledCancelTakeoverRestoreWitnesses > 0)
         #expect(coupledCancelRestartRecoverySurfacedWitnesses > 0)
-        #expect(coupledDriveTimeoutTeardownWitnesses > 0)
+        #expect(coupledDriveTimeoutPreservedGPUWitnesses > 0)
+        #expect(coupledWorkloadFailedRecoveryWitnesses > 0)
+        #expect(coupledNetworkForceReconnectSyncWitnesses > 0)
+        #expect(coupledSingleChannelRecoveryWitnesses > 0)
+        #expect(coupledTerminationLocalOnlyWitnesses > 0)
         #expect(coupledTunnelDropPreemptWitnesses > 0)
         #expect(coupledTakeoverFromTerminalWitnesses > 0)
         #expect(coupledReattach404ReleasedWitnesses > 0)
@@ -3489,10 +3884,11 @@ struct ColabFormalTests {
             if cur.pipeline.isBusy {
                 var pClean = cur.pipeline
                 switch pClean.state {
-                case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
+                case .preflight, .allocating, .reattaching:
                     _ = pClean.transition(.requestCancel)
-                case .ready, .recoveringTunnel, .channelUnavailable:
-                    _ = pClean.transition(.requestWindDown(reason: .manualStop, saveToDrive: false))
+                case .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .ready, .recoveringTunnel, .channelUnavailable:
+                    let stopToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: pClean.activeEndpoint)
+                    _ = pClean.transition(.requestExplicitStop(token: stopToken, reason: .manualStop, saveToDrive: false))
                 case .windingDown(let rid, _, _):
                     _ = pClean.transition(.windDownVerified(runID: rid, durationSeconds: 5, costCU: 0.1))
                 case .canceling(let rid, _):
@@ -3590,19 +3986,28 @@ struct ColabFormalTests {
                 oldModelStillServing: still,
                 previousConfig: prev
             )
+        case .reconciling(let rid, let sid, let target, let prev, let trigger):
+            normalizedState = .reconciling(
+                runID: normalizeGen(rid),
+                swapID: normalizeGen(sid),
+                target: target,
+                previousConfig: prev,
+                trigger: trigger
+            )
         case .succeeded(let rid, let sid, let target):
             normalizedState = .succeeded(
                 runID: normalizeGen(rid),
                 swapID: normalizeGen(sid),
                 target: target
             )
-        case .failed(let rid, let sid, let target, let reason, let still, let prev):
+        case .failed(let rid, let sid, let target, let reason, let still, let rolledBack, let prev):
             normalizedState = .failed(
                 runID: normalizeGen(rid),
                 swapID: normalizeGen(sid),
                 target: target,
                 reason: reason,
                 oldModelStillServing: still,
+                rolledBack: rolledBack,
                 previousConfig: prev
             )
         }
@@ -3610,7 +4015,7 @@ struct ColabFormalTests {
         return ColabModelSwapMachine(state: normalizedState, nextSwapID: next)
     }
 
-    @Test("BFS 11: ColabModelSwapMachine reaches all 5 states, 3 stages & 8 failure reasons, proves SwapNeverStopsGPU, OldModelServingMonotonic, SwapOnlyWhenPipelineRunning, NoStuckCanceling, stale-(runID,swapID) isolation, deadlock freedom & reverse-BFS liveness")
+    @Test("BFS 11: ColabModelSwapMachine reaches all 6 states (incl. .reconciling), 3 stages & 8 failure reasons, proves SwapNeverStopsGPU, rollback semantics, non-swallowing 404 in .canceling, OldModelServingMonotonic, NoStuckCanceling, stale-(runID,swapID) isolation, deadlock freedom & reverse-BFS liveness")
     func verifyColabModelSwapMachineExhaustiveBFS() {
         let prevConfig = ComputeDraftConfig.defaultConfig(for: .llm)
         let targetNew = ComputeModelSwapTarget(
@@ -3643,6 +4048,8 @@ struct ColabFormalTests {
 
         for rid in ids {
             events.append(.startSwap(runID: rid, target: targetNew, previousConfig: prevConfig, pipelineIsRunning: true))
+            events.append(.startReconcileAfterRestart(runID: rid, target: targetNew, previousConfig: prevConfig, pipelineIsRunning: true))
+            events.append(.sessionLost404(runID: rid))
             events.append(.restorePreviousModel(runID: rid, pipelineIsRunning: true))
             events.append(.restorePreviousModel(runID: rid, pipelineIsRunning: false))
             for sid in ids {
@@ -3652,11 +4059,20 @@ struct ColabFormalTests {
                 }
                 events.append(.swapSucceeded(runID: rid, swapID: sid))
                 for reason in ColabModelSwapMachine.FailureReason.allCases {
-                    events.append(.swapFailed(runID: rid, swapID: sid, reason: reason, oldServerStopped: false))
-                    events.append(.swapFailed(runID: rid, swapID: sid, reason: reason, oldServerStopped: true))
+                    events.append(.swapFailed(runID: rid, swapID: sid, reason: reason, oldServerStopped: false, rolledBack: false))
+                    events.append(.swapFailed(runID: rid, swapID: sid, reason: reason, oldServerStopped: true, rolledBack: false))
                 }
+                events.append(.swapFailed(runID: rid, swapID: sid, reason: .serverStartOrOOMFailed, oldServerStopped: true, rolledBack: true))
                 events.append(.cancelCompleted(runID: rid, swapID: sid, oldModelStillServing: true))
                 events.append(.cancelCompleted(runID: rid, swapID: sid, oldModelStillServing: false))
+                events.append(.cancelTimedOut(runID: rid, swapID: sid))
+                events.append(.connectionLostOrTimedOut(runID: rid, swapID: sid))
+                events.append(.reconcileCompleted(runID: rid, swapID: sid, outcome: .targetLive(targetNew)))
+                events.append(.reconcileCompleted(runID: rid, swapID: sid, outcome: .previousModelLive(rolledBack: false)))
+                events.append(.reconcileCompleted(runID: rid, swapID: sid, outcome: .previousModelLive(rolledBack: true)))
+                events.append(.reconcileCompleted(runID: rid, swapID: sid, outcome: .noServerRunning(reason: .canceledAfterOldStopped)))
+                events.append(.reconcileCompleted(runID: rid, swapID: sid, outcome: .sessionLost404))
+                events.append(.reconcileFailed(runID: rid, swapID: sid, reason: .backendError))
                 events.append(.successHitstopElapsed(runID: rid, swapID: sid))
             }
         }
@@ -3669,6 +4085,7 @@ struct ColabFormalTests {
         var reachedStateTags = Set<String>()
         var reachedStages = Set<ColabModelSwapMachine.Stage>()
         var reachedReasons = Set<ColabModelSwapMachine.FailureReason>()
+        var reachedReconcileTriggers = Set<ColabModelSwapMachine.ReconcileTrigger>()
         var edges = 0
         var violations = 0
         var deadlocks = 0
@@ -3678,13 +4095,19 @@ struct ColabFormalTests {
         var concurrentStartRejected = 0
         var invalidStartRejected = 0
         var monotonicOldStoppedWitnesses = 0
-        var cancelToIdleWitnesses = 0
-        var cancelToFailedRestoreWitnesses = 0
+        var rolledBackFailedWitnesses = 0
+        var cancelToReconcileWitnesses = 0
+        var cancelTimeoutToReconcileWitnesses = 0
+        var canceling404NotSwallowedWitnesses = 0
+        var reconcileToIdleWitnesses = 0
+        var reconcileToRolledBackWitnesses = 0
+        var reconcileToTargetLiveWitnesses = 0
         var restoreStartedWitnesses = 0
         var swapSucceededWitnesses = 0
         var cancelLateCommitWitnesses = 0
         var pipelineExitAbortBusyWitnesses = 0
         var cancelingEscapeWitnesses = 0
+        var reconcilingEscapeWitnesses = 0
         var unexpectedCancelWhileSwappingWitnesses = 0
 
         func stateTag(_ s: ColabModelSwapMachine.State) -> String {
@@ -3692,6 +4115,7 @@ struct ColabFormalTests {
             case .idle: return "idle"
             case .swapping: return "swapping"
             case .canceling: return "canceling"
+            case .reconciling: return "reconciling"
             case .succeeded: return "succeeded"
             case .failed: return "failed"
             }
@@ -3702,6 +4126,8 @@ struct ColabFormalTests {
             switch effect {
             case .executeModelSwap,
                  .cancelSwapTask,
+                 .scheduleCancelTimeout,
+                 .reconcileRemoteWorkload,
                  .commitSwappedConfig,
                  .rebindCodingAgents,
                  .scheduleSuccessHitstop:
@@ -3723,8 +4149,17 @@ struct ColabFormalTests {
                     violations += 1
                 }
             }
-            if case .failed(_, _, _, let reason, let still, _) = current.state {
+            if case .reconciling(_, _, _, _, let trigger) = current.state {
+                reachedReconcileTriggers.insert(trigger)
+            }
+            if case .failed(_, _, _, let reason, let still, let rolledBack, _) = current.state {
                 reachedReasons.insert(reason)
+                if rolledBack {
+                    rolledBackFailedWitnesses += 1
+                    if !still || reason == .sessionLost404 || current.canRestorePreviousModel {
+                        violations += 1
+                    }
+                }
                 if reason == .sessionLost404 && current.canRestorePreviousModel {
                     violations += 1
                 }
@@ -3735,6 +4170,7 @@ struct ColabFormalTests {
 
             var hasProgress = false
             var cancelingHasEscape = false
+            var reconcilingHasEscape = false
 
             for event in events {
                 edges += 1
@@ -3752,10 +4188,12 @@ struct ColabFormalTests {
                 }
 
                 // Invariant 2 (OldModelServingMonotonic): Within the same swapID, oldModelStillServing NEVER flips false -> true
+                // unless remote rollback succeeded (`wasRolledBack == true`)!
                 if current.activeSwapID > 0,
                    nextMachine.activeSwapID == current.activeSwapID,
-                   current.isBusy || current.failureReason != nil,
-                   nextMachine.isBusy || nextMachine.failureReason != nil
+                   (current.isSwapping || current.isCanceling || current.failureReason != nil),
+                   (nextMachine.isSwapping || nextMachine.isCanceling || nextMachine.failureReason != nil),
+                   !nextMachine.wasRolledBack
                 {
                     if !current.oldModelStillServing {
                         monotonicOldStoppedWitnesses += 1
@@ -3802,8 +4240,12 @@ struct ColabFormalTests {
                     switch event {
                     case .progressUpdated(let r, let s, _, _),
                          .swapSucceeded(let r, let s),
-                         .swapFailed(let r, let s, _, _),
+                         .swapFailed(let r, let s, _, _, _),
                          .cancelCompleted(let r, let s, _),
+                         .cancelTimedOut(let r, let s),
+                         .connectionLostOrTimedOut(let r, let s),
+                         .reconcileCompleted(let r, let s, _),
+                         .reconcileFailed(let r, let s, _),
                          .successHitstopElapsed(let r, let s):
                         return current.activeSwapID == 0 || r != current.activeRunID || s != current.activeSwapID
                     default:
@@ -3846,47 +4288,79 @@ struct ColabFormalTests {
                     }
                 }
 
-                // Invariant 6: NoStuckCanceling & accurate cancelCompleted outcome
-                if case .canceling(let curRID, let curSID, _, let recStill, _) = current.state {
-                    if case .cancelCompleted(let r, let s, let reportedStill) = event, r == curRID && s == curSID {
+                // Invariant 6: NoStuckCanceling — canceling enters `.reconciling` on cancelCompleted / cancelTimedOut and NEVER swallows 404!
+                if case .canceling(let curRID, let curSID, _, _, _) = current.state {
+                    switch event {
+                    case .cancelCompleted(let r, let s, _) where r == curRID && s == curSID:
                         cancelingHasEscape = true
-                        let effectiveStill = recStill && reportedStill
-                        if effectiveStill {
-                            cancelToIdleWitnesses += 1
-                            if nextMachine.state != .idle || !effects.isEmpty {
-                                violations += 1
-                            }
-                        } else {
-                            cancelToFailedRestoreWitnesses += 1
-                            if case .failed(curRID, curSID, _, .canceledAfterOldStopped, false, _) = nextMachine.state,
-                               nextMachine.canRestorePreviousModel,
-                               effects.isEmpty
-                            {
-                                // valid
-                            } else {
-                                violations += 1
-                            }
-                        }
-                    }
-                    if case .abortForPipelineExit = event {
+                        cancelToReconcileWitnesses += 1
+                        if case .reconciling(curRID, curSID, _, _, .cancelCompleted) = nextMachine.state,
+                           effects == [.reconcileRemoteWorkload(runID: curRID, swapID: curSID)] {
+                        } else { violations += 1 }
+                    case .cancelTimedOut(let r, let s) where r == curRID && s == curSID:
                         cancelingHasEscape = true
+                        cancelTimeoutToReconcileWitnesses += 1
+                        if case .reconciling(curRID, curSID, _, _, .cancelTimedOut) = nextMachine.state,
+                           effects == [.reconcileRemoteWorkload(runID: curRID, swapID: curSID)] {
+                        } else { violations += 1 }
+                    case .sessionLost404(let r) where r == curRID:
+                        cancelingHasEscape = true
+                        canceling404NotSwallowedWitnesses += 1
+                        if case .failed(curRID, curSID, _, .sessionLost404, false, false, _) = nextMachine.state, effects.isEmpty {
+                        } else { violations += 1 }
+                    case .swapFailed(let r, let s, .sessionLost404, _, _) where r == curRID && s == curSID:
+                        cancelingHasEscape = true
+                        canceling404NotSwallowedWitnesses += 1
+                        if case .failed(curRID, curSID, _, .sessionLost404, false, false, _) = nextMachine.state, effects.isEmpty {
+                        } else { violations += 1 }
+                    case .abortForPipelineExit:
+                        cancelingHasEscape = true
+                    default:
+                        break
                     }
                 }
 
-                // Invariant 6b (CE #2): Unexpected `.cancelCompleted` arriving while `.swapping` exits cleanly (zero deadlock)
-                if case .swapping(let curRID, let curSID, _, _, let recStill, _) = current.state,
-                   case .cancelCompleted(let r, let s, let reportedStill) = event,
+                // Invariant 6b (CE #2 + Phase 2): Unexpected `.cancelCompleted` arriving while `.swapping` enters `.reconciling`
+                if case .swapping(let curRID, let curSID, _, _, _, _) = current.state,
+                   case .cancelCompleted(let r, let s, _) = event,
                    r == curRID && s == curSID
                 {
                     unexpectedCancelWhileSwappingWitnesses += 1
-                    let effectiveStill = recStill && reportedStill
-                    if effectiveStill {
-                        if nextMachine.state != .idle || !effects.isEmpty { violations += 1 }
-                    } else {
-                        if case .failed(curRID, curSID, _, .canceledAfterOldStopped, false, _) = nextMachine.state,
-                           nextMachine.canRestorePreviousModel,
-                           effects.isEmpty {
-                        } else { violations += 1 }
+                    if case .reconciling(curRID, curSID, _, _, .cancelCompleted) = nextMachine.state,
+                       effects == [.reconcileRemoteWorkload(runID: curRID, swapID: curSID)] {
+                    } else { violations += 1 }
+                }
+
+                // Invariant 6c: `.reconciling` settles deterministically on reconcileCompleted / reconcileFailed / sessionLost404
+                if case .reconciling(let curRID, let curSID, _, _, _) = current.state {
+                    switch event {
+                    case .reconcileCompleted(let r, let s, let outcome) where r == curRID && s == curSID:
+                        reconcilingHasEscape = true
+                        switch outcome {
+                        case .targetLive(let liveTarget):
+                            reconcileToTargetLiveWitnesses += 1
+                            if nextMachine.state != .succeeded(runID: curRID, swapID: curSID, target: liveTarget) {
+                                violations += 1
+                            }
+                        case .previousModelLive(false):
+                            reconcileToIdleWitnesses += 1
+                            if nextMachine.state != .idle || !effects.isEmpty { violations += 1 }
+                        case .previousModelLive(true):
+                            reconcileToRolledBackWitnesses += 1
+                            if case .failed(curRID, curSID, _, _, true, true, _) = nextMachine.state, effects.isEmpty {
+                            } else { violations += 1 }
+                        case .noServerRunning, .sessionLost404:
+                            if case .failed(curRID, curSID, _, _, false, false, _) = nextMachine.state, effects.isEmpty {
+                            } else { violations += 1 }
+                        }
+                    case .reconcileFailed(let r, let s, _) where r == curRID && s == curSID:
+                        reconcilingHasEscape = true
+                    case .sessionLost404(let r) where r == curRID:
+                        reconcilingHasEscape = true
+                    case .abortForPipelineExit:
+                        reconcilingHasEscape = true
+                    default:
+                        break
                     }
                 }
 
@@ -3907,12 +4381,12 @@ struct ColabFormalTests {
                     }
                 }
 
-                // Invariant 8: abortForPipelineExit always returns to .idle and cancels iff busy
+                // Invariant 8: abortForPipelineExit always returns to .idle and cancels iff swapping/canceling
                 if case .abortForPipelineExit = event {
                     if nextMachine.state != .idle {
                         violations += 1
                     }
-                    if current.isBusy {
+                    if current.isSwapping || current.isCanceling {
                         pipelineExitAbortBusyWitnesses += 1
                         if effects != [.cancelSwapTask(runID: current.activeRunID, swapID: current.activeSwapID)] {
                             violations += 1
@@ -3937,6 +4411,13 @@ struct ColabFormalTests {
             if current.isCanceling {
                 if cancelingHasEscape {
                     cancelingEscapeWitnesses += 1
+                } else {
+                    violations += 1
+                }
+            }
+            if current.isReconciling {
+                if reconcilingHasEscape {
+                    reconcilingEscapeWitnesses += 1
                 } else {
                     violations += 1
                 }
@@ -3966,22 +4447,29 @@ struct ColabFormalTests {
         #expect(violations == 0)
         #expect(deadlocks == 0)
         #expect(canReachIdle.count == queue.count, "Every reachable ColabModelSwapMachine state must have a bounded path back to .idle")
-        #expect(reachedStateTags.count == 5, "All 5 explicit swap states must be reachable (found \(reachedStateTags.count))")
+        #expect(reachedStateTags.count == 6, "All 6 explicit swap states must be reachable (found \(reachedStateTags.count))")
         #expect(reachedStages.count == ColabModelSwapMachine.Stage.allCases.count, "All 3 swap stages must be reachable")
         #expect(reachedReasons.count == ColabModelSwapMachine.FailureReason.allCases.count, "All 8 swap failure reasons must be reachable")
-        #expect(queue.count >= 25, "Anti-vacuous guard: expected >= 25 reachable swap states (got \(queue.count))")
-        #expect(edges >= 1_000, "Anti-vacuous guard: expected >= 1000 explored edges (got \(edges))")
+        #expect(reachedReconcileTriggers.count == ColabModelSwapMachine.ReconcileTrigger.allCases.count, "All 4 reconcile triggers must be reachable")
+        #expect(queue.count >= 40, "Anti-vacuous guard: expected >= 40 reachable swap states (got \(queue.count))")
+        #expect(edges >= 2_000, "Anti-vacuous guard: expected >= 2000 explored edges (got \(edges))")
         #expect(staleCallbacksDropped > 0)
         #expect(concurrentStartRejected > 0)
         #expect(invalidStartRejected > 0)
         #expect(monotonicOldStoppedWitnesses > 0)
-        #expect(cancelToIdleWitnesses > 0)
-        #expect(cancelToFailedRestoreWitnesses > 0)
+        #expect(rolledBackFailedWitnesses > 0)
+        #expect(cancelToReconcileWitnesses > 0)
+        #expect(cancelTimeoutToReconcileWitnesses > 0)
+        #expect(canceling404NotSwallowedWitnesses > 0)
+        #expect(reconcileToIdleWitnesses > 0)
+        #expect(reconcileToRolledBackWitnesses > 0)
+        #expect(reconcileToTargetLiveWitnesses > 0)
         #expect(restoreStartedWitnesses > 0)
         #expect(swapSucceededWitnesses > 0)
         #expect(cancelLateCommitWitnesses > 0)
         #expect(pipelineExitAbortBusyWitnesses > 0)
         #expect(cancelingEscapeWitnesses > 0)
+        #expect(reconcilingEscapeWitnesses > 0)
         #expect(unexpectedCancelWhileSwappingWitnesses > 0)
     }
 
@@ -4056,7 +4544,7 @@ struct ColabFormalTests {
                 var s = cur.swap
                 if wasRunning && !p.isRunning && s.state != .idle {
                     let abortEffs = s.transition(.abortForPipelineExit)
-                    if cur.swap.isBusy && abortEffs.isEmpty {
+                    if (cur.swap.isSwapping || cur.swap.isCanceling) && abortEffs.isEmpty {
                         violations += 1
                     }
                     if case .windingDown = p.state {
@@ -4113,10 +4601,13 @@ struct ColabFormalTests {
                 .progressUpdated(runID: rid, swapID: sid, stage: .healthChecking, oldServerStopped: true),
                 .swapSucceeded(runID: rid, swapID: sid),
                 .swapFailed(runID: rid, swapID: sid, reason: .downloadFailed, oldServerStopped: false),
-                .swapFailed(runID: rid, swapID: sid, reason: .serverStartOrOOMFailed, oldServerStopped: true),
+                .swapFailed(runID: rid, swapID: sid, reason: .serverStartOrOOMFailed, oldServerStopped: true, rolledBack: true),
                 .requestCancel,
                 .cancelCompleted(runID: rid, swapID: sid, oldModelStillServing: true),
-                .cancelCompleted(runID: rid, swapID: sid, oldModelStillServing: false),
+                .cancelTimedOut(runID: rid, swapID: sid),
+                .reconcileCompleted(runID: rid, swapID: sid, outcome: .previousModelLive(rolledBack: false)),
+                .reconcileCompleted(runID: rid, swapID: sid, outcome: .previousModelLive(rolledBack: true)),
+                .reconcileCompleted(runID: rid, swapID: sid, outcome: .noServerRunning(reason: .canceledAfterOldStopped)),
                 .restorePreviousModel(runID: rid, pipelineIsRunning: cur.pipeline.isRunning),
                 .successHitstopElapsed(runID: rid, swapID: sid),
                 .dismissFailure
@@ -4127,7 +4618,7 @@ struct ColabFormalTests {
                 if cur.swap.isSwapping, case .cancelCompleted(let r, let sidEv, _) = ev,
                    r == cur.swap.activeRunID, sidEv == cur.swap.activeSwapID {
                     unexpectedCancelWhileSwappingCoupledWitnesses += 1
-                    if s.isBusy { violations += 1 }
+                    if !s.isReconciling { violations += 1 }
                 }
                 if cur.pipeline.isRunning && s.isSwapping {
                     switch cur.pipeline.state {

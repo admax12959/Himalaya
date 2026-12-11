@@ -14,41 +14,42 @@ struct ColabCorePropertyTests {
 
     // MARK: - 1. Two-Stage VRAM Estimator & Unknown Degradation
 
-    @Test("VRAM estimator uses conservative 40 GB for unlocked A100, 80 GB for strict A100, and real nvidia-smi capacity in stage 2")
+    @Test("VRAM estimator uses conservative 39.5 GiB usable for unlocked A100, 79.3 GiB for strict A100, and real nvidia-smi capacity in stage 2")
     func verifyTwoStageVRAMEstimator() throws {
         let model = try #require(ComputeModelCatalog.model(id: "qwen3-32b"))
 
-        // Stage 1A: A100 without require80GB -> conservative 40 GB worst-case!
+        // Stage 1A: A100 without require80GB -> conservative 39.5 GiB usable worst-case!
         var unlockedA100 = ComputeDraftConfig.defaultConfig(for: .llm)
         unlockedA100.accelerator = .a100
         unlockedA100.require80GB = false
-        unlockedA100.quantization = .q8_0 // 36 + 8 + 1.2 = 45.2 GB > 40 GB
+        unlockedA100.quantization = .q8_0 // 36 + 8 + roundTenth(1.2 + 0.03*36 = 2.3) = 46.3 GiB > 39.5 GiB
 
         let unlockedEst = ComputeVRAMEstimator.estimate(config: unlockedA100, model: model)
         let unlockedBreakdown = try #require(unlockedEst.breakdown)
         #expect(unlockedBreakdown.phase == .preAllocationEstimate)
         #expect(unlockedBreakdown.isConservativeWorstCase)
-        #expect(unlockedBreakdown.capacityGB == 40.0)
-        #expect(unlockedBreakdown.requiredGB == 45.2)
+        #expect(unlockedBreakdown.capacityGB == 39.5)
+        #expect(unlockedBreakdown.systemOverheadGB == 2.3)
+        #expect(unlockedBreakdown.requiredGB == 46.3)
         #expect(!unlockedBreakdown.fits)
-        #expect(unlockedBreakdown.overflowGB == 5.2)
+        #expect(unlockedBreakdown.overflowGB == 6.8)
 
-        // Suggested quantization fix for 40 GB should recommend Q6_K (28 + 8 + 1.2 = 37.2 <= 40.0)
+        // Suggested quantization fix for 39.5 GiB should recommend Q6_K (28 + 8 + 2.0 = 38.0 <= 39.5)
         let fix = ComputeVRAMEstimator.suggestedQuantizationFix(config: unlockedA100, model: model)
         #expect(fix == .q6_K)
 
-        // Stage 1B: A100 with require80GB -> 80 GB capacity, Q8_0 fits cleanly
+        // Stage 1B: A100 with require80GB -> 79.3 GiB usable capacity, Q8_0 fits cleanly
         var strictA100 = unlockedA100
         strictA100.require80GB = true
         let strictEst = ComputeVRAMEstimator.estimate(config: strictA100, model: model)
         let strictBreakdown = try #require(strictEst.breakdown)
         #expect(strictBreakdown.phase == .preAllocationEstimate)
         #expect(!strictBreakdown.isConservativeWorstCase)
-        #expect(strictBreakdown.capacityGB == 80.0)
+        #expect(strictBreakdown.capacityGB == 79.3)
         #expect(strictBreakdown.fits)
-        #expect(strictBreakdown.freeGB == 34.8)
+        #expect(strictBreakdown.freeGB == 33.0)
 
-        // Stage 2: Measured nvidia-smi overrides conservative 40 GB when real 80 GB card is allocated
+        // Stage 2: Measured nvidia-smi overrides conservative 39.5 GiB when real 80 GB card is allocated
         let measured80 = ComputeVRAMEstimator.estimate(
             config: unlockedA100,
             model: model,
@@ -67,7 +68,7 @@ struct ColabCorePropertyTests {
             actualMeasuredVRAMGB: 0.0
         )
         #expect(invalidMeasured.phase == .preAllocationEstimate)
-        #expect(invalidMeasured.capacityGB == 40.0)
+        #expect(invalidMeasured.capacityGB == 39.5)
     }
 
     @Test("VRAM estimator degrades to .unknown when model metadata is missing or incomplete")
@@ -76,7 +77,7 @@ struct ColabCorePropertyTests {
         let nilModelEst = ComputeVRAMEstimator.estimate(config: cfg, model: nil)
         #expect(nilModelEst.isUnknown)
         #expect(nilModelEst.breakdown == nil)
-        #expect(nilModelEst.capacityGB == 80.0)
+        #expect(nilModelEst.capacityGB == 79.3)
 
         let incompleteModel = ComputeModelSpec(
             id: "custom-gguf",
@@ -483,6 +484,19 @@ struct ColabCorePropertyTests {
         #expect(tla.contains("ColabReadyChannelRestart("))
         #expect(tla.contains("SniperUpdateCadenceExpired =="))
         #expect(tla.contains("sniperConsecutiveThrottleOr412"))
+        // Phase 0/1/2 HA TLA+ sync guards
+        #expect(tla.contains("\"workloadFailed\""))
+        #expect(tla.contains("ColabRetryBootstrap("))
+        #expect(tla.contains("ColabRetryDriveMount("))
+        #expect(tla.contains("ColabDualChannelSingleRecovery("))
+        #expect(tla.contains("ColabNetworkOrWakeForceReconnect("))
+        #expect(tla.contains("ColabBackgroundReconnectTick("))
+        #expect(tla.contains("ColabPrepareForAppTermination =="))
+        #expect(tla.contains("CombinedColabFairSpec =="))
+        #expect(tla.contains("CombinedColabRecoveryLiveness =="))
+        #expect(tla.contains("\"reconciling\""))
+        #expect(tla.contains("swapRolledBack"))
+        #expect(tla.contains("SwapReconcileCompleted("))
     }
 
     // MARK: - 6. ColabPipelineMachine P0/P1/P2 Hardening Regressions
@@ -628,16 +642,13 @@ struct ColabCorePropertyTests {
             #expect(m.state == .failed(reason: .allocationCapacity503))
         }
 
-        // 7. .driveMountTimedOut uses .errorCleanup + .driveMountTimedOut (NOT .manualStop)
+        // 7. Phase 0 Preserve-GPU-First: .driveMountTimedOut enters .workloadFailed keeping GPU alive (NEVER auto-unassigns!)
         do {
             var m = ColabPipelineMachine(state: .mountingDrive(runID: 70, endpoint: "m-s-drv"))
             let effs = m.transition(.driveMountTimedOut(runID: 70))
-            let cancelRunID = m.activeRunID
-            #expect(m.state == .canceling(runID: cancelRunID, kind: .newRunBilled(endpoint: "m-s-drv", failureAfterCleanup: .driveMountTimedOut)))
-            #expect(effs == [
-                .lockTunnelClosed(endpoint: "m-s-drv"),
-                .stopAndVerifySession(runID: cancelRunID, endpoint: "m-s-drv", saveToDrive: false, reason: .errorCleanup)
-            ])
+            #expect(m.state == .workloadFailed(runID: 70, endpoint: "m-s-drv", reason: .driveMountTimedOut))
+            #expect(effs.isEmpty)
+            #expect(m.isBilling && m.isWorkloadFailed && m.activeEndpoint == "m-s-drv")
         }
     }
 
@@ -658,9 +669,12 @@ struct ColabCorePropertyTests {
             ])
             #expect(tunnel.state == .active(endpoint: "m-s-dual-1", ssh: .connecting, cloudflare: .starting))
 
-            // SSH startup times out/fails immediately while CF is still starting -> CF is untouched, NOT unavailable yet
+            // SSH startup times out/fails immediately while CF is still starting -> CF is untouched, background SSH recovery scheduled
             let sshFailEffs = tunnel.transition(.sshFailed(generation: sshGen1))
-            #expect(sshFailEffs == [.terminateLocalSSHForward])
+            #expect(sshFailEffs == [
+                .terminateLocalSSHForward,
+                .scheduleBackgroundReconnect(endpoint: "m-s-dual-1", attempt: 1, delaySeconds: 30.0)
+            ])
             #expect(tunnel.state == .active(endpoint: "m-s-dual-1", ssh: .failed, cloudflare: .starting))
             #expect(!tunnel.areAllChannelsUnavailable)
 
@@ -669,11 +683,14 @@ struct ColabCorePropertyTests {
             #expect(cfReadyEffs == [.notifyTunnelReady(endpoint: "m-s-dual-1")])
             #expect(tunnel.isCloudflareActive && tunnel.isAnyChannelUsable && !tunnel.isSSHConnected)
 
-            // User retries Local SSH independently while Cloudflare stays active!
+            // User retries Local SSH independently while Cloudflare stays active (resets background reconnect)!
             let retrySSHEffs = tunnel.transition(.requestManualReconnect)
             let sshGen2 = tunnel.activeGeneration
             #expect(sshGen2 > sshGen1)
-            #expect(retrySSHEffs == [.spawnLocalSSHForward(generation: sshGen2, endpoint: "m-s-dual-1", attempt: 0)])
+            #expect(retrySSHEffs == [
+                .cancelBackgroundReconnect,
+                .spawnLocalSSHForward(generation: sshGen2, endpoint: "m-s-dual-1", attempt: 0)
+            ])
             #expect(tunnel.isCloudflareActive)
 
             // SSH connects -> BOTH channels now live; no duplicate notifyTunnelReady
@@ -708,14 +725,21 @@ struct ColabCorePropertyTests {
             #expect(!tunnel.areAllChannelsUnavailable) // SSH still connecting
 
             let bothDownEffs = tunnel.transition(.sshFailed(generation: sshGen))
-            #expect(bothDownEffs == [.terminateLocalSSHForward, .notifyAllChannelsUnavailable(endpoint: "m-s-dual-2")])
+            #expect(bothDownEffs == [
+                .terminateLocalSSHForward,
+                .notifyAllChannelsUnavailable(endpoint: "m-s-dual-2"),
+                .scheduleBackgroundReconnect(endpoint: "m-s-dual-2", attempt: 1, delaySeconds: 30.0)
+            ])
             #expect(tunnel.areAllChannelsUnavailable)
             #expect(!tunnel.isSessionLost)
 
-            // Retry Cloudflare from unavailable -> succeeds -> immediately emits `.notifyTunnelReady`!
+            // Retry Cloudflare from unavailable -> notifies pipeline recovering AND succeeds -> emits `.notifyTunnelReady`!
             let cfRetryEffs = tunnel.transition(.requestCloudflareEnable)
             let cfGen2 = tunnel.activeCloudflareGeneration
-            #expect(cfRetryEffs == [.startCloudflareTunnel(generation: cfGen2, endpoint: "m-s-dual-2")])
+            #expect(cfRetryEffs == [
+                .startCloudflareTunnel(generation: cfGen2, endpoint: "m-s-dual-2"),
+                .notifyAllChannelsRecovering(endpoint: "m-s-dual-2")
+            ])
             let recoverEffs = tunnel.transition(.cloudflareReady(generation: cfGen2))
             #expect(recoverEffs == [.notifyTunnelReady(endpoint: "m-s-dual-2")])
             #expect(tunnel.isCloudflareActive && tunnel.isAnyChannelUsable)
@@ -730,6 +754,7 @@ struct ColabCorePropertyTests {
             let sshGen3 = tunnel.activeGeneration
             let cfGen3 = tunnel.activeCloudflareGeneration
             #expect(reopenEffs == [
+                .cancelBackgroundReconnect,
                 .spawnLocalSSHForward(generation: sshGen3, endpoint: "m-s-dual-2", attempt: 0),
                 .startCloudflareTunnel(generation: cfGen3, endpoint: "m-s-dual-2")
             ])
@@ -957,7 +982,7 @@ struct ColabCorePropertyTests {
         #expect(mismatchVerdict.requiresConfirmation)
         #expect(ComputeVRAMEstimator.estimate(config: validLLM, model: flux).isUnknown)
 
-        // 88 GB model on unlocked A100 (40 GB) MUST NOT claim canLock80GB or canUpgradeToA100, and MUST recommend .g4 (96 GB)!
+        // 90.4 GiB model on unlocked A100 (39.5 GiB) MUST NOT claim canLock80GB or canUpgradeToA100, and MUST recommend .g4 (95.0 GiB)!
         let hugeModel = ComputeModelSpec(
             id: "giant-88gb",
             recipe: .llm,
@@ -965,7 +990,7 @@ struct ColabCorePropertyTests {
             hfRepoID: "org/giant-gguf",
             requiresHFToken: false,
             weightsGBByQuant: [.q4_K_M: 80.0],
-            kvCacheGB: 6.8 // 80 + 6.8 + 1.2 = 88.0 GB
+            kvCacheGB: 6.8 // 80 + 6.8 + roundTenth(1.2 + 0.03*80 = 3.6) = 90.4 GiB
         )
         var unlockedA100 = ComputeDraftConfig.defaultConfig(for: .llm, guards: guards)
         unlockedA100.accelerator = .a100
@@ -982,16 +1007,16 @@ struct ColabCorePropertyTests {
             Issue.record("Expected insufficientVRAM, got \(g4Verdict)")
             return
         }
-        #expect(req == 88.0)
-        #expect(!canLock80, "80GB A100 cannot fit an 88GB workload")
-        #expect(!canUpgradeA100, "A100 80GB cannot fit an 88GB workload")
+        #expect(req == 90.4)
+        #expect(!canLock80, "80GB A100 (79.3 GiB usable) cannot fit a 90.4 GiB workload")
+        #expect(!canUpgradeA100, "A100 80GB cannot fit a 90.4 GiB workload")
         #expect(reason.canUpgradeToG4)
         #expect(reason.recommendedUpgradeAccelerator == .g4)
-        #expect(ComputeLaunchGateEvaluator.recommendedUpgradeAccelerator(for: 88.0, current: .a100, require80GB: false) == .g4)
+        #expect(ComputeLaunchGateEvaluator.recommendedUpgradeAccelerator(for: 90.4, current: .a100, require80GB: false) == .g4)
         #expect(ComputeLaunchGateEvaluator.recommendedUpgradeAccelerator(for: 120.0, current: .g4, require80GB: false) == nil)
     }
 
-    @Test("Single-quantization custom GGUF VRAM estimation works while Infinity/NaN metadata fails closed")
+    @Test("Single-quantization custom GGUF VRAM estimation rejects L4 overflow (>22.5 GiB usable) while Infinity/NaN metadata fails closed")
     func verifySingleQuantizationAndNonFiniteVRAMMetadata() throws {
         let singleQuantModel = ComputeModelSpec(
             id: "bartowski/single-q4-gguf",
@@ -1007,14 +1032,30 @@ struct ColabCorePropertyTests {
         #expect(singleQuantModel.hasVRAMMetadata(for: .auto))
         #expect(!singleQuantModel.hasVRAMMetadata(for: .q8_0))
 
+        // L4 usable VRAM is 22.5 GiB; 18.0 + 4.0 + roundTenth(1.2 + 0.54) = 23.7 GiB MUST NOT false-green on L4!
         var cfg = ComputeDraftConfig.defaultConfig(for: .llm)
-        cfg.accelerator = .l4 // 24 GB
+        cfg.accelerator = .l4
         cfg.quantization = .q4_K_M
         let explicitEst = ComputeVRAMEstimator.estimate(config: cfg, model: singleQuantModel)
         let bd = try #require(explicitEst.breakdown)
         #expect(bd.selectedQuantization == .q4_K_M)
-        #expect(bd.requiredGB == 23.2)
-        #expect(bd.fits)
+        #expect(bd.capacityGB == 22.5)
+        #expect(bd.requiredGB == 23.7)
+        #expect(!bd.fits)
+        #expect(bd.overflowGB == 1.2)
+
+        // A model whose total fits within L4 22.5 GiB usable (15.0 + 4.0 + 1.7 = 20.7 GiB) DOES fit cleanly!
+        let fittingL4Model = ComputeModelSpec(
+            id: "bartowski/fit-l4-gguf",
+            recipe: .llm,
+            displayName: "Fit L4",
+            weightsGBByQuant: [.q4_K_M: 15.0],
+            kvCacheGB: 4.0
+        )
+        let fittingBd = try #require(ComputeVRAMEstimator.estimate(config: cfg, model: fittingL4Model).breakdown)
+        #expect(fittingBd.requiredGB == 20.7)
+        #expect(fittingBd.fits)
+        #expect(fittingBd.freeGB == 1.8)
 
         cfg.quantization = .auto
         let autoEst = ComputeVRAMEstimator.estimate(config: cfg, model: singleQuantModel)
@@ -1363,7 +1404,7 @@ struct ColabCorePropertyTests {
             allowFallbackTiers: true,
             allowRelaxHighMem: true
         )
-        #expect(unknownLadder.allSatisfy { $0.accelerator.conservativeWorstCaseVRAMGB >= ColabAccelerator.h100.nominalVRAMGB })
+        #expect(unknownLadder.allSatisfy { $0.accelerator.conservativeUsableVRAMGiB >= ColabAccelerator.h100.usableVRAMGiB })
     }
 
     @Test("ComputeSniperMachine enforces 400 pruning, 429/proxy circuit breakers, window-end in-flight settlement, and single-grab no-reentry")
@@ -1821,7 +1862,7 @@ struct ColabCorePropertyTests {
             displayName: "Llama-3.3-70B"
         )
 
-        // 1. A100 40GB hard-blocks 70B Q4_K_M (55.2 GB > 40.0 GB)
+        // 1. A100 40GB hard-blocks 70B Q4_K_M (42 + 12 + 2.5 = 56.5 GiB > 40.0 GiB)
         let blockedOn40 = ComputeModelSwapPlanner.evaluate(
             target: target70BQ4,
             activeConfig: activeA100,
@@ -1837,9 +1878,9 @@ struct ColabCorePropertyTests {
         #expect(blockedOn40.isHardBlocked && !blockedOn40.isAllowed)
         #expect(overflowEst.phase == .measuredNvidiaSMI)
         #expect(overflowEst.capacityGB == 40.0)
-        #expect((overflowEst.breakdown?.requiredGB ?? 0) == 55.2)
+        #expect((overflowEst.breakdown?.requiredGB ?? 0) == 56.5)
 
-        // 2. A100 80GB allows 70B Q4_K_M cleanly (55.2 / 80.0 = 69.0%)
+        // 2. A100 80GB allows 70B Q4_K_M cleanly (56.5 / 80.0 = 70.6%)
         let allowedOn80 = ComputeModelSwapPlanner.evaluate(
             target: target70BQ4,
             activeConfig: activeA100,
@@ -1855,7 +1896,7 @@ struct ColabCorePropertyTests {
         #expect(allowedOn80.isAllowed && !allowedOn80.isHardBlocked && !allowedOn80.isTightWarning)
         #expect(okEst.capacityGB == 80.0)
 
-        // 2b. A100 80GB with 70B Q6_K (71.2 / 80.0 = 89.0% >= 88%) -> .allowedWithTightWarning
+        // 2b. A100 80GB with 70B Q6_K (58 + 12 + 2.9 = 72.9 / 80.0 = 91.1% >= 88%) -> .allowedWithTightWarning
         let target70BQ6 = ComputeModelSwapTarget(
             recipe: .llm,
             modelID: "qwen3-32b",
@@ -1876,7 +1917,7 @@ struct ColabCorePropertyTests {
             return
         }
         #expect(tightOn80.isAllowed && tightOn80.isTightWarning && !tightOn80.isHardBlocked)
-        #expect((tightEst.breakdown?.requiredGB ?? 0) == 71.2)
+        #expect((tightEst.breakdown?.requiredGB ?? 0) == 72.9)
 
         // 3. Unknown custom repo requires confirmation until confirmedUnknownVRAM == true
         let unknownCustom = ComputeModelSwapTarget(
@@ -2102,9 +2143,300 @@ struct ColabCorePropertyTests {
             activeAccelerator: .t4
         )
         if case .vramOverflow(let est) = verdict {
-            #expect(est.capacityGB <= 16.0)
+            #expect(est.capacityGB == 15.0)
         } else {
             Issue.record("Expected .vramOverflow when activeAccelerator == .t4, got \(verdict)")
         }
+    }
+
+    // MARK: - 12. HA Phase 0–3 Anti-False-Green Core Property Suites
+
+    @Test("HA Phase 0: zero-default watchdog guards, UserReleaseToken gate, ActiveRunLease Codable, and Preserve-GPU-First workloadFailed / termination")
+    func verifyPhase0AntiAccidentalReleaseAndLeaseAnchor() throws {
+        // 1. Default guards never auto-suicide (maxRunMinutes == 0, defaultIdleMinutes == 0), while explicit persisted values survive!
+        let defaultGuards = ComputeGuardsConfig()
+        #expect(defaultGuards.maxRunMinutes == 0)
+        #expect(defaultGuards.defaultIdleMinutes == 0)
+        let defaultDraft = ComputeDraftConfig.defaultConfig(for: .llm)
+        #expect(defaultDraft.idleShutdownMinutes == 0)
+
+        let decoder = JSONDecoder()
+        let emptyGuards = try decoder.decode(ComputeGuardsConfig.self, from: Data("{}".utf8))
+        #expect(emptyGuards.maxRunMinutes == 0 && emptyGuards.defaultIdleMinutes == 0)
+        let legacyNonZeroGuards = try decoder.decode(
+            ComputeGuardsConfig.self,
+            from: Data(#"{"maxRunMinutes":120,"balanceFloorCU":5.0,"defaultIdleMinutes":30}"#.utf8)
+        )
+        #expect(legacyNonZeroGuards.maxRunMinutes == 120)
+        #expect(legacyNonZeroGuards.defaultIdleMinutes == 30)
+        let legacyNonZeroDraft = try decoder.decode(
+            ComputeDraftConfig.self,
+            from: Data(#"{"recipe":"llm","accelerator":"a100","idleShutdownMinutes":45}"#.utf8)
+        )
+        #expect(legacyNonZeroDraft.idleShutdownMinutes == 45)
+
+        // 2. UserReleaseToken endpoint authorization (fail-closed on mismatch / empty)
+        let boundToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: "m-s-gpu-1")
+        #expect(boundToken.authorizes(endpoint: "m-s-gpu-1"))
+        #expect(!boundToken.authorizes(endpoint: "m-s-gpu-2"))
+        #expect(!boundToken.authorizes(endpoint: "   "))
+        let wildcardToken = UserReleaseToken(source: .explicitGuardShutdown)
+        #expect(wildcardToken.authorizes(endpoint: "m-s-gpu-1"))
+
+        // 3. ActiveRunLease round-trips cleanly and rejects corrupted empty endpoint/accountID
+        let acquired = Date(timeIntervalSince1970: 1_750_000_000)
+        let lease = ActiveRunLease(
+            accountID: "acct-alpha",
+            endpoint: "m-s-lease-99",
+            sessionName: "himalaya-llm-1",
+            accelerator: .a100,
+            localPort: 8000,
+            recipe: .llm,
+            enableCloudflare: true,
+            acquiredAt: acquired
+        )
+        #expect(lease.isValid)
+        let encodedLease = try JSONEncoder().encode(lease)
+        let decodedLease = try decoder.decode(ActiveRunLease.self, from: encodedLease)
+        #expect(decodedLease == lease)
+
+        #expect(throws: Error.self) {
+            _ = try decoder.decode(
+                ActiveRunLease.self,
+                from: Data(#"{"accountID":" ","endpoint":"m-s-x","accelerator":"t4","localPort":8000,"recipe":"llm"}"#.utf8)
+            )
+        }
+
+        // 4. ColabPipelineMachine: bootstrapFailed / driveMountTimedOut preserve GPU in .workloadFailed with retry & token-gated stop
+        var pipeline = ColabPipelineMachine(state: .bootstrapping(runID: 1, endpoint: "m-s-gold"))
+        #expect(pipeline.transition(.requestCancel).isEmpty, "Plain cancel during billing MUST be a no-op")
+        #expect(pipeline.transition(.bootstrapFailed(runID: 1)).isEmpty)
+        #expect(pipeline.state == .workloadFailed(runID: 1, endpoint: "m-s-gold", reason: .bootstrapFailed))
+        #expect(pipeline.isBilling && pipeline.isWorkloadFailed && pipeline.activeEndpoint == "m-s-gold")
+
+        // Mismatched token is rejected; retryBootstrap re-enters bootstrapping without reallocating
+        let wrongTok = UserReleaseToken(source: .stopConfirmationSheet, endpoint: "m-s-other")
+        #expect(pipeline.transition(.requestExplicitStop(token: wrongTok)).isEmpty)
+        #expect(pipeline.transition(.retryBootstrap(runID: 1)) == [.startBootstrapWorkload(runID: 1, endpoint: "m-s-gold")])
+        #expect(pipeline.state == .bootstrapping(runID: 1, endpoint: "m-s-gold", pendingDriveMount: false))
+
+        // App termination detaches locally ONLY — zero stopAndVerifySession or lockTunnelClosed!
+        let termEffs = pipeline.transition(.prepareForAppTermination)
+        #expect(pipeline.state == .idle)
+        #expect(termEffs == [.detachLocalOnlyForTermination(endpoint: "m-s-gold")])
+    }
+
+    @Test("HA Phase 1: Tunnel fast+background backoff, networkBecameAvailable reset, dual-FSM sync, and reattach non-404 self-heal")
+    func verifyPhase1TunnelSelfHealingAndPipelineSync() {
+        #expect(ColabTunnelMachine.fastReconnectBackoffSeconds == [1.0, 2.0, 4.0, 8.0, 15.0])
+        #expect((1...5).map(ColabTunnelMachine.fastReconnectDelaySeconds(forAttempt:)) == [1.0, 2.0, 4.0, 8.0, 15.0])
+        #expect(ColabTunnelMachine.backgroundReconnectDelaySeconds(forAttempt: 1) == 30.0)
+        #expect(ColabTunnelMachine.backgroundReconnectDelaySeconds(forAttempt: 2) == 60.0)
+        #expect(ColabTunnelMachine.backgroundReconnectDelaySeconds(forAttempt: 9) == 60.0)
+
+        var tunnel = ColabTunnelMachine()
+        _ = tunnel.transition(.open(endpoint: "m-s-ha-1", enableSSH: true, enableCloudflare: false))
+        _ = tunnel.transition(.connectionEstablished(generation: tunnel.activeGeneration))
+        _ = tunnel.transition(.connectionDropped(generation: tunnel.activeGeneration))
+
+        // Exhaust attempts 1..4 -> stays reconnecting
+        for expectedNext in 2...5 {
+            _ = tunnel.transition(.reconnectAttemptFailed(generation: tunnel.activeGeneration, isHTTP404: false))
+            #expect(tunnel.state == .active(endpoint: "m-s-ha-1", ssh: .reconnecting(attempt: expectedNext), cloudflare: .disabled))
+        }
+        // 5th failure -> `.failed` + `.notifyAllChannelsUnavailable` + 30s background self-heal
+        let exhaustEffs = tunnel.transition(.reconnectAttemptFailed(generation: tunnel.activeGeneration, isHTTP404: false))
+        #expect(tunnel.areAllChannelsUnavailable)
+        #expect(tunnel.backgroundReconnectAttempt == 1)
+        #expect(exhaustEffs.contains(.notifyAllChannelsUnavailable(endpoint: "m-s-ha-1")))
+        #expect(exhaustEffs.contains(.scheduleBackgroundReconnect(endpoint: "m-s-ha-1", attempt: 1, delaySeconds: 30.0)))
+
+        // Background probe fails -> escalates to 60s cap (never permanently gives up!)
+        let tickEffs = tunnel.transition(.backgroundReconnectTick)
+        #expect(tickEffs.contains(.notifyAllChannelsRecovering(endpoint: "m-s-ha-1")))
+        let bgFailEffs = tunnel.transition(.reconnectAttemptFailed(generation: tunnel.activeGeneration, isHTTP404: false))
+        #expect(tunnel.backgroundReconnectAttempt == 2)
+        #expect(bgFailEffs.contains(.scheduleBackgroundReconnect(endpoint: "m-s-ha-1", attempt: 2, delaySeconds: 60.0)))
+
+        // Network recovery resets backoff to 0 AND notifies pipeline `.notifyAllChannelsRecovering`!
+        let netEffs = tunnel.transition(.networkBecameAvailable)
+        #expect(tunnel.backgroundReconnectAttempt == 0)
+        #expect(netEffs.contains(.cancelBackgroundReconnect))
+        #expect(netEffs.contains(.notifyAllChannelsRecovering(endpoint: "m-s-ha-1")))
+
+        // Reattaching transient error enters `.channelUnavailable` (never drops to `.idle`!)
+        var pipeline = ColabPipelineMachine()
+        _ = pipeline.transition(.startReattach(endpoint: "m-s-restart-1", origin: .appRestartRecovery))
+        let rid = pipeline.activeRunID
+        let reattachFailEffs = pipeline.transition(.reattachFailed(runID: rid, isNotFound404: false))
+        #expect(reattachFailEffs.isEmpty)
+        #expect(pipeline.state == .channelUnavailable(runID: rid, endpoint: "m-s-restart-1"))
+        #expect(pipeline.isBilling && pipeline.activeEndpoint == "m-s-restart-1")
+        // Unified forceReconnectNow advances pipeline from .channelUnavailable -> .recoveringTunnel(attempt: 1)
+        let forceEffs = pipeline.transition(.forceReconnectNow(runID: rid))
+        #expect(pipeline.state == .recoveringTunnel(runID: rid, endpoint: "m-s-restart-1", attempt: 1))
+        #expect(forceEffs == [.reconnectTunnel(runID: rid, endpoint: "m-s-restart-1", attempt: 1, manual: true)])
+    }
+
+    @Test("HA Phase 2: ColabModelSwapMachine reconciling truth path, automatic rollback semantics, cancel timeout, and non-swallowing 404")
+    func verifyPhase2TransactionalModelSwapFSM() {
+        let prev = ComputeDraftConfig.defaultConfig(for: .llm)
+        let target = ComputeModelSwapTarget(recipe: .llm, modelID: "qwen25-14b", quantization: .q6_K, displayName: "Qwen2.5-14B")
+
+        // 1. Cancel + cancelTimedOut enters `.reconciling`, then `.previousModelLive(rolledBack: true)` lands in rolled-back `.failed`
+        var swap = ColabModelSwapMachine()
+        _ = swap.transition(.startSwap(runID: 1, target: target, previousConfig: prev, pipelineIsRunning: true))
+        let sid = swap.activeSwapID
+        let cancelEffs = swap.transition(.requestCancel)
+        #expect(cancelEffs == [
+            .cancelSwapTask(runID: 1, swapID: sid),
+            .scheduleCancelTimeout(runID: 1, swapID: sid, timeoutSeconds: ColabModelSwapMachine.cancelTimeoutSeconds)
+        ])
+        let timeoutEffs = swap.transition(.cancelTimedOut(runID: 1, swapID: sid))
+        #expect(swap.isReconciling && swap.reconcileTrigger == .cancelTimedOut)
+        #expect(timeoutEffs == [.reconcileRemoteWorkload(runID: 1, swapID: sid)])
+
+        _ = swap.transition(.reconcileCompleted(runID: 1, swapID: sid, outcome: .previousModelLive(rolledBack: true)))
+        #expect(swap.wasRolledBack && swap.oldModelStillServing && !swap.canRestorePreviousModel)
+        #expect(swap.failureReason == .canceledAfterOldStopped)
+
+        // 2. `.canceling` NEVER swallows 404 `sessionLost404`!
+        var swap404 = ColabModelSwapMachine()
+        _ = swap404.transition(.startSwap(runID: 2, target: target, previousConfig: prev, pipelineIsRunning: true))
+        let sid2 = swap404.activeSwapID
+        _ = swap404.transition(.requestCancel)
+        _ = swap404.transition(.swapFailed(runID: 2, swapID: sid2, reason: .sessionLost404, oldServerStopped: true))
+        #expect(swap404.failureReason == .sessionLost404 && !swap404.isCanceling && !swap404.canRestorePreviousModel)
+
+        // 3. Direct rollback on swap failure sets oldModelStillServing == true & rolledBack == true
+        var swapRB = ColabModelSwapMachine()
+        _ = swapRB.transition(.startSwap(runID: 3, target: target, previousConfig: prev, pipelineIsRunning: true))
+        let sid3 = swapRB.activeSwapID
+        _ = swapRB.transition(.progressUpdated(runID: 3, swapID: sid3, stage: .restartingServer, oldServerStopped: true))
+        #expect(!swapRB.oldModelStillServing)
+        _ = swapRB.transition(.swapFailed(runID: 3, swapID: sid3, reason: .serverStartOrOOMFailed, oldServerStopped: true, rolledBack: true))
+        #expect(swapRB.wasRolledBack && swapRB.oldModelStillServing && !swapRB.canRestorePreviousModel)
+    }
+
+    @Test("HA Phase 3: CanonicalHFRepoID, usableVRAMGiB, real FLUX weights, decoupled nil-KV estimation, dynamic kvBytesPerToken, and non-GGUF LLM incompatibility")
+    func verifyPhase3UnifiedVRAMEstimatorAndCanonicalRepoID() throws {
+        // 1. CanonicalHFRepoID normalizes URLs, /tree, /blob, :quant, .git, and case-insensitive cache keys
+        let fromURL = try #require(CanonicalHFRepoID("https://huggingface.co/Qwen/Qwen3-32B-GGUF/tree/main?download=true"))
+        #expect(fromURL.value == "Qwen/Qwen3-32B-GGUF")
+        #expect(fromURL.normalizedKey == "qwen/qwen3-32b-gguf")
+        let fromBlobQuant = try #require(CanonicalHFRepoID("hf.co/unsloth/Llama-3.3-70B-GGUF:UD-Q4_K_XL"))
+        #expect(fromBlobQuant.value == "unsloth/Llama-3.3-70B-GGUF")
+        #expect(CanonicalHFRepoID("https://huggingface.co/org/repo/blob/main/model.gguf")?.value == "org/repo")
+        #expect(CanonicalHFRepoID("org/repo.git")?.value == "org/repo")
+        #expect(CanonicalHFRepoID("invalid-only-one-segment") == nil)
+        #expect(CanonicalHFRepoID("../escape/repo") == nil)
+
+        // 2. Real Colab usable VRAM capacities (binary GiB)
+        #expect(ColabAccelerator.t4.usableVRAMGiB == 15.0)
+        #expect(ColabAccelerator.l4.usableVRAMGiB == 22.5)
+        #expect(ColabAccelerator.a100.usableVRAMGiB == 79.3)
+        #expect(ColabAccelerator.a100.conservativeUsableVRAMGiB == 39.5)
+        #expect(ColabAccelerator.h100.usableVRAMGiB == 79.5)
+        #expect(ColabAccelerator.g4.usableVRAMGiB == 95.0)
+
+        // 3. Built-in FLUX models have real ~22.2 GiB weights (NEVER pass on T4 15.0 GiB or L4 22.5 GiB!)
+        for id in ["flux-dev", "flux-schnell"] {
+            let flux = try #require(ComputeModelCatalog.model(id: id))
+            for gpu in [ColabAccelerator.t4, .l4] {
+                var cfg = ComputeDraftConfig.defaultConfig(for: .comfyui)
+                cfg.modelID = id
+                cfg.accelerator = gpu
+                let bd = try #require(ComputeVRAMEstimator.estimate(config: cfg, model: flux).breakdown)
+                #expect(!bd.fits, "\(id) must NOT falsely fit on \(gpu.cliFlagValue)")
+            }
+        }
+
+        // 4. Decoupled kvCacheGB == nil: valid weights NEVER degrade to `.unknown`!
+        let nilKVComfy = ComputeModelSpec(
+            id: "community/custom-sdxl",
+            recipe: .comfyui,
+            displayName: "Custom SDXL",
+            weightsGBByQuant: [.q4_K_M: 6.5],
+            kvCacheGB: nil
+        )
+        #expect(nilKVComfy.hasVRAMMetadata(for: .auto))
+        var comfyCfg = ComputeDraftConfig.defaultConfig(for: .comfyui)
+        comfyCfg.accelerator = .t4
+        let comfyBD = try #require(ComputeVRAMEstimator.estimate(config: comfyCfg, model: nilKVComfy).breakdown)
+        #expect(comfyBD.kvCacheGB == 2.0) // max(2.0, roundTenth(6.5 * 0.25 = 1.6))
+        #expect(comfyBD.requiredGB == ComputeVRAMEstimator.totalRequiredVRAMGiB(weightsGiB: 6.5, kvCacheGiB: 2.0))
+        #expect(comfyBD.fits)
+
+        let nilKVLLM = ComputeModelSpec(
+            id: "unsloth/gemma-3-12b-gguf",
+            recipe: .llm,
+            displayName: "Gemma-3 12B",
+            weightsGBByQuant: [.q4_K_M: 7.5],
+            kvCacheGB: nil,
+            hasGGUFFiles: true
+        )
+        var llmL4 = ComputeDraftConfig.defaultConfig(for: .llm)
+        llmL4.accelerator = .l4
+        llmL4.quantization = .q4_K_M
+        let nilKVLLMBD = try #require(ComputeVRAMEstimator.estimate(config: llmL4, model: nilKVLLM).breakdown)
+        #expect(nilKVLLMBD.kvCacheGB > 0)
+        #expect(nilKVLLMBD.fits)
+
+        // 5. Dynamic kvBytesPerToken scales with target GPU recommended context window & enforces 0.1 GiB small-model floor
+        let tinyDynamicModel = ComputeModelSpec(
+            id: "org/tiny-0.5b-gguf",
+            recipe: .llm,
+            displayName: "Tiny 0.5B",
+            weightsGBByQuant: [.q4_K_M: 0.4],
+            kvCacheGB: nil,
+            hasGGUFFiles: true,
+            kvBytesPerToken: 1_024.0, // 16K * 1KB = 16 MiB < 0.05 GiB -> floored at 0.1 GiB, NEVER unknown!
+            maxContextTokens: 32_768
+        )
+        var llmT4 = ComputeDraftConfig.defaultConfig(for: .llm)
+        llmT4.accelerator = .t4
+        llmT4.quantization = .q4_K_M
+        let tinyBD = try #require(ComputeVRAMEstimator.estimate(config: llmT4, model: tinyDynamicModel).breakdown)
+        #expect(tinyBD.kvCacheGB == 0.1)
+        #expect(tinyBD.fits)
+
+        // 6. `.llm` with `hasGGUFFiles == false` returns `.incompatibleFormat(.missingGGUFForLLM)` and hard-blocks gate + swap planner!
+        let nonGGUFLLM = ComputeModelSpec(
+            id: "org/safetensors-only-llm",
+            recipe: .llm,
+            displayName: "Safetensors LLM",
+            weightsGBByQuant: [.q8_0: 14.0],
+            kvCacheGB: 3.0,
+            hasGGUFFiles: false
+        )
+        let incompatibleEst = ComputeVRAMEstimator.estimate(config: llmL4, model: nonGGUFLLM)
+        #expect(incompatibleEst.isIncompatibleFormat)
+        #expect(incompatibleEst.incompatibilityReason == .missingGGUFForLLM)
+        let acct = ComputeAccountSummary(id: "a1", email: "u@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 50.0)
+        let gateVerdict = ComputeLaunchGateEvaluator.evaluate(
+            ComputeGateInput(
+                config: llmL4, model: nonGGUFLLM, guards: ComputeGuardsConfig(), activeAccount: acct,
+                isNetworkOnline: true, isKeyringUnlocked: true, sshKeyStatus: .ed25519Ready, hasHFToken: true
+            )
+        )
+        #expect(gateVerdict == .blocked(.incompatibleModelFormat(.missingGGUFForLLM)))
+        let swapVerdict = ComputeModelSwapPlanner.evaluate(
+            target: ComputeModelSwapTarget(recipe: .llm, modelID: "qwen3-32b", customModelRepoID: "org/safetensors-only-llm"),
+            activeConfig: ComputeDraftConfig.defaultConfig(for: .llm),
+            activeMeasuredVRAMGB: 79.3,
+            hasHFToken: true,
+            targetModelSpec: nonGGUFLLM
+        )
+        #expect(swapVerdict.isHardBlocked && !swapVerdict.isAllowed)
+
+        // 7. ComputeHFModelMetadata backward-compatible decoding + single-source maxWeightsBudgetGiB alignment
+        let decoder = JSONDecoder()
+        let legacyMeta = try decoder.decode(
+            ComputeHFModelMetadata.self,
+            from: Data(#"{"repoID":"org/model","isGated":false,"weightsGBByQuant":["Q4_K_M",8.0],"kvCacheGB":2.0}"#.utf8)
+        )
+        #expect(legacyMeta.hasGGUFFiles == nil && legacyMeta.kvBytesPerToken == nil && legacyMeta.maxContextTokens == nil)
+        let maxW = ComputeVRAMEstimator.maxWeightsBudgetGiB(capacityGiB: 22.5, kvCacheGiB: 4.0)
+        #expect(ComputeVRAMEstimator.totalRequiredVRAMGiB(weightsGiB: maxW, kvCacheGiB: 4.0) <= 22.5)
     }
 }
