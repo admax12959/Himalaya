@@ -18,6 +18,9 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var isKeyringAvailable: Bool
     private let simulatedDelayMs: Int
     private var customColabPath: String?
+    private let previewDeviceIdentity = ColabDeviceIdentity(deviceID: "dev-preview00001", deviceName: "Preview Mac")
+    private var previewOwnerLease: RemoteOwnerLease?
+    private var previewLeaseEpoch: Int = 0
 
     private static let sampleHFSearchResults: [ComputeHFModelSearchItem] = [
         ComputeHFModelSearchItem(repoID: "bartowski/Qwen_Qwen3-32B-GGUF", downloads: 128_400, likes: 620, isGated: false),
@@ -54,6 +57,54 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary? { try await pace(); return accounts.first(where: \.isActive) }
     public func cancelAccountAuthorization() async {}
     public func releaseAdoptedExternalBinding (accountID: String, endpoint: String) async {}
+    public func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async {
+        await closeLocalTunnel(endpoint: endpoint)
+    }
+    public nonisolated func localDeviceIdentity() -> ColabDeviceIdentity { previewDeviceIdentity }
+    public func claimOrInspectRemoteShuttle(
+        accountID: String,
+        sessionName: String,
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?,
+        handoffGraceSeconds: Int?
+    ) async throws -> RemoteShuttleTruthSnapshot {
+        try await pace()
+        let now = Date().timeIntervalSince1970
+        if mode == .inspectOnly {
+            return RemoteShuttleTruthSnapshot(owner: previewOwnerLease, claimed: false, fencedOut: false)
+        }
+        if let expectedEpoch, previewLeaseEpoch != expectedEpoch {
+            return RemoteShuttleTruthSnapshot(owner: previewOwnerLease, claimed: false, fencedOut: true)
+        }
+        previewLeaseEpoch += 1
+        let leaseState: RemoteOwnerLeaseState = switch mode {
+        case .claimActive: .active
+        case .parkKeepalive: .parkedKeepalive
+        case .parkOffline: .detachedOffline
+        case .inspectOnly: .active
+        }
+        let updated = RemoteOwnerLease(
+            ownerDeviceID: device.deviceID,
+            ownerDeviceName: device.deviceName,
+            leaseEpoch: previewLeaseEpoch,
+            state: leaseState,
+            updatedAtEpoch: now,
+            serverNowEpoch: now
+        )
+        previewOwnerLease = updated
+        let graceUntil = (mode == .parkOffline && (handoffGraceSeconds ?? 0) > 0) ? (now + TimeInterval(handoffGraceSeconds ?? 0)) : nil
+        return RemoteShuttleTruthSnapshot(
+            owner: updated,
+            watchdog: RemoteWatchdogSnapshot(alive: true, deadlineEpoch: nil, unlimited: true, idleTimeoutSeconds: 0, handoffGraceUntilEpoch: graceUntil),
+            claimed: true,
+            fencedOut: false
+        )
+    }
+    public func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease? {
+        try await pace()
+        return previewOwnerLease
+    }
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async {}
     public func closeLocalTunnel(endpoint: String) async {}
     public func isLocalTunnelAlive(endpoint: String) async -> Bool { true }

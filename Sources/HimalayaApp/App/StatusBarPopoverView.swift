@@ -721,6 +721,31 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
+        case .parkedForShuttle(_, let keepaliveActive, _):
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: keepaliveActive ? .accent : nil,
+                summaryText: "\(gpuLabel) · \(keepaliveActive ? l10n.menuBarComputeShuttleKeepalive : l10n.menuBarComputeShuttleOffline)",
+                summaryTone: keepaliveActive ? .accent : .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .handedOff(_, let toDeviceName, _):
+            let displayDevice = toDeviceName.isEmpty ? l10n.computeShuttleOtherMacFallback : toDeviceName
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: nil,
+                summaryText: l10n.menuBarComputeHandedOff(device: displayDevice),
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
         case .windingDown, .canceling:
             return StatusBarModulePulseItem(
                 moduleID: .compute,

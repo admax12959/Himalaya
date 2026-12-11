@@ -2424,8 +2424,8 @@ TargetSafetyInvariant ==
 (***************************************************************************)
 (* 9. CombinedColabSpec                                                    *)
 (*    Joint specification of:                                              *)
-(*      - ColabPipelineMachine (16-state stage FSM + workloadFailed + channelUnavailable) *)
-(*      - ColabTunnelMachine (Independent Dual-Channel SSH x CF + lock)    *)
+(*      - ColabPipelineMachine (18-state stage FSM + Mode A shuttle)       *)
+(*      - ColabTunnelMachine (Independent Dual-Channel SSH x CF + shuttle) *)
 (*      - ColabDriveConsentMachine (120s countdown + /proc/mounts verify)  *)
 (*      - OrphanInstancesBannerMachine (attach/stop mutex + fail-closed)   *)
 (***************************************************************************)
@@ -2441,6 +2441,8 @@ ColabPipelineStates == {
     "ready",
     "recoveringTunnel",
     "reattaching",
+    "parkedForShuttle",
+    "handedOff",
     "windingDown",
     "canceling",
     "receipt",
@@ -2482,6 +2484,12 @@ ColabIsBilling(pState, cKind) ==
 
 ColabPipelineBusy(pState) ==
     pState \notin {"idle", "sessionLost", "failed"}
+
+ColabAllowsAutoTunnelReconnect(pState) ==
+    pState \in {"exposing", "channelUnavailable", "ready", "recoveringTunnel"}
+
+ColabAllowsGuardShutdown(pState) ==
+    pState \in {"workloadFailed", "exposing", "channelUnavailable", "ready", "recoveringTunnel"}
 
 ColabTunnelAnyUsable(tState, sshPhase, cfPhase) ==
     tState = "active" /\ (sshPhase = "connected" \/ cfPhase = "active")
@@ -3438,8 +3446,74 @@ ColabCancelUnverified(rid) ==
     /\ colabLastEvent' = "cancelUnverified"
     /\ UNCHANGED <<colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanRow2, orphanBulkStop>>
 
+ColabParkForShuttle ==
+    /\ colabState \in {"ready", "reattaching", "channelUnavailable", "recoveringTunnel"}
+    /\ colabPrevState' = colabState
+    /\ colabState' = "parkedForShuttle"
+    /\ colabActiveRunID' = 0
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabReconnectAttempt' = 0
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabReattachOrigin' = "none"
+    /\ colabTunnelState' = "lockedClosed"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ orphanRow1' = IF colabState = "reattaching" /\ colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "absent" ELSE orphanRow1
+    /\ colabLastEffect' = "detachLocalTunnelForShuttle"
+    /\ colabLastEvent' = "parkForShuttle"
+    /\ UNCHANGED <<colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabYieldToRemoteOwner ==
+    /\ colabState \in {"ready", "reattaching", "channelUnavailable", "recoveringTunnel", "exposing", "parkedForShuttle"}
+    /\ colabPrevState' = colabState
+    /\ colabState' = "handedOff"
+    /\ colabActiveRunID' = 0
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabReconnectAttempt' = 0
+    /\ colabReadyConfirmActive' = FALSE
+    /\ colabReattachOrigin' = "none"
+    /\ colabTunnelState' = "lockedClosed"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "disabled"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ orphanRow1' = IF colabState = "reattaching" /\ colabReattachOrigin = "externalTakeover" /\ orphanRow1 = "attaching" THEN "absent" ELSE orphanRow1
+    /\ colabLastEffect' = "detachLocalTunnelForShuttle"
+    /\ colabLastEvent' = "yieldToRemoteOwner"
+    /\ UNCHANGED <<colabAllocAttempt, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabResumeFromShuttle ==
+    /\ colabState = "parkedForShuttle"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "reattaching"
+    /\ colabActiveRunID' = colabNextRunID
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabReattachOrigin' = "appRestartRecovery"
+    /\ colabTunnelState' = "active"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connecting"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ colabLastEffect' = "reattachTunnel"
+    /\ colabLastEvent' = "resumeFromShuttle"
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabTakeoverFromShuttle ==
+    /\ colabState = "handedOff"
+    /\ colabPrevState' = colabState
+    /\ colabState' = "reattaching"
+    /\ colabActiveRunID' = colabNextRunID
+    /\ colabNextRunID' = NextColabRunID(colabNextRunID)
+    /\ colabReattachOrigin' = "appRestartRecovery"
+    /\ colabTunnelState' = "active"
+    /\ colabTunnelAttempt' = 0
+    /\ colabTunnelSSHPhase' = "connecting"
+    /\ colabTunnelCFPhase' = "disabled"
+    /\ colabLastEffect' = "reattachTunnel"
+    /\ colabLastEvent' = "takeoverFromShuttle"
+    /\ UNCHANGED <<colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabCancelKind, colabDriveState, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
 ColabResetFromTerminal ==
-    /\ colabState \in {"sessionLost", "failed"}
+    /\ colabState \in {"sessionLost", "failed", "handedOff"}
     /\ colabPrevState' = colabState
     /\ colabState' = "idle"
     /\ colabLastEffect' = "none"
@@ -3536,6 +3610,10 @@ CombinedColabNext ==
     \/ ColabCancelActive
     \/ \E rid \in ColabRunIDs : ColabCancelVerified(rid)
     \/ \E rid \in ColabRunIDs : ColabCancelUnverified(rid)
+    \/ ColabParkForShuttle
+    \/ ColabYieldToRemoteOwner
+    \/ ColabResumeFromShuttle
+    \/ ColabTakeoverFromShuttle
     \/ ColabResetFromTerminal
     \/ OrphanArmStopRow2
     \/ OrphanArmBulkStop
@@ -3627,6 +3705,19 @@ CombinedColabSafetyInvariant ==
         => (colabPrevState \in {"preflight", "allocating", "reattaching"} /\ colabCancelKind /= "newRunBilled"))
     /\ (colabLastEvent = "prepareForAppTermination"
         => (colabState = "idle" /\ colabLastEffect = "detachLocalOnlyForTermination"))
+    (* 13. Mode A Cross-Machine Shuttle Fencing: parkedForShuttle & handedOff are non-billing, non-reconnecting, and guard-fenced *)
+    /\ (colabState \in {"parkedForShuttle", "handedOff"}
+        => (   ~ColabIsBilling(colabState, colabCancelKind)
+            /\ ~ColabAllowsAutoTunnelReconnect(colabState)
+            /\ ~ColabAllowsGuardShutdown(colabState)
+            /\ colabTunnelState = "lockedClosed"
+            /\ ~colabReadyConfirmActive))
+    /\ (colabLastEvent \in {"parkForShuttle", "yieldToRemoteOwner"}
+        => (colabLastEffect = "detachLocalTunnelForShuttle" /\ colabState \in {"parkedForShuttle", "handedOff"}))
+    /\ (colabPrevState = "handedOff"
+        => (   colabState \in {"handedOff", "reattaching", "idle", "sessionLost"}
+            /\ colabLastEffect /= "lockTunnelAndStopAndVerify"
+            /\ colabLastEffect /= "lockTunnelAndStopBilled"))
 
 (***************************************************************************)
 (* Coupled ComputeSniperMachine x ColabPipelineMachine Joint Specification *)
@@ -4567,6 +4658,232 @@ PreflightSafetyInvariant ==
 PreflightLiveness ==
     (preflightInFlight /= {}) ~> (preflightInFlight = {})
 
+(***************************************************************************)
+(* 12. DualNodeShuttleSpec (Node A x Node B x Remote VM Epoch Fencing)     *)
+(***************************************************************************)
+ShuttleNodes == {"A", "B"}
+ShuttleOther(n) == IF n = "A" THEN "B" ELSE "A"
+ShuttleNodeStates == {"idle", "reattaching", "ready", "recoveringTunnel", "channelUnavailable", "parkedKeepalive", "parkedOffline", "handedOff"}
+ShuttleOwnerLeaseStates == {"active", "parked_keepalive", "detached_offline"}
+ShuttleWatchdogPhases == {"healthy", "handoffGrace", "staleLocalExpired"}
+ShuttleEpochs == 0..3
+
+VARIABLES
+    shuttleState,
+    shuttleEpoch,
+    shuttleOnline,
+    shuttleSshActive,
+    remoteOwner,
+    remoteOwnerState,
+    remoteOwnerEpoch,
+    remoteSshHolder,
+    remoteVmAlive,
+    remoteWatchdogPhase,
+    remoteRateLimited429
+
+DualNodeShuttleVars == <<
+    shuttleState,
+    shuttleEpoch,
+    shuttleOnline,
+    shuttleSshActive,
+    remoteOwner,
+    remoteOwnerState,
+    remoteOwnerEpoch,
+    remoteSshHolder,
+    remoteVmAlive,
+    remoteWatchdogPhase,
+    remoteRateLimited429
+>>
+
+ShuttleCompressEpoch(e, eA, eB, eR) ==
+    IF e = 0 THEN 0
+    ELSE 1 + Cardinality({x \in {eA, eB, eR} : x > 0 /\ x < e})
+
+DualNodeShuttleInit ==
+    /\ shuttleState = [n \in ShuttleNodes |-> IF n = "A" THEN "ready" ELSE "idle"]
+    /\ shuttleEpoch = [n \in ShuttleNodes |-> IF n = "A" THEN 1 ELSE 0]
+    /\ shuttleOnline = [n \in ShuttleNodes |-> TRUE]
+    /\ shuttleSshActive = [n \in ShuttleNodes |-> (n = "A")]
+    /\ remoteOwner = "A"
+    /\ remoteOwnerState = "active"
+    /\ remoteOwnerEpoch = 1
+    /\ remoteSshHolder = "A"
+    /\ remoteVmAlive = TRUE
+    /\ remoteWatchdogPhase = "healthy"
+    /\ remoteRateLimited429 = FALSE
+
+ShuttleParkKeepalive(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleState[n] \in {"ready", "channelUnavailable", "recoveringTunnel"}
+    /\ remoteOwner = n
+    /\ shuttleEpoch[n] = remoteOwnerEpoch
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = "parkedKeepalive"]
+    /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+    /\ remoteOwnerState' = "parked_keepalive"
+    /\ remoteSshHolder' = IF remoteSshHolder = n THEN "none" ELSE remoteSshHolder
+    /\ UNCHANGED <<shuttleEpoch, shuttleOnline, remoteOwner, remoteOwnerEpoch, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+ShuttleParkOffline(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleState[n] \in {"ready", "channelUnavailable", "recoveringTunnel", "parkedKeepalive"}
+    /\ remoteOwner = n
+    /\ shuttleEpoch[n] = remoteOwnerEpoch
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = "parkedOffline"]
+    /\ shuttleOnline' = [shuttleOnline EXCEPT ![n] = FALSE]
+    /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+    /\ remoteOwnerState' = "detached_offline"
+    /\ remoteSshHolder' = IF remoteSshHolder = n THEN "none" ELSE remoteSshHolder
+    /\ remoteWatchdogPhase' = "handoffGrace"
+    /\ UNCHANGED <<shuttleEpoch, remoteOwner, remoteOwnerEpoch, remoteVmAlive, remoteRateLimited429>>
+
+ShuttleStartReattach(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleState[n] \in {"idle", "parkedKeepalive", "parkedOffline", "handedOff"}
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = "reattaching"]
+    /\ UNCHANGED <<shuttleEpoch, shuttleOnline, shuttleSshActive, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+(* Passive cold-start recovery (.reattaching) observing own remote parked lease restores parked state without claimActive or SSH *)
+ShuttlePassiveReattachRestoreParked(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleState[n] = "reattaching"
+    /\ remoteOwner = n
+    /\ remoteOwnerState \in {"parked_keepalive", "detached_offline"}
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = IF remoteOwnerState = "parked_keepalive" THEN "parkedKeepalive" ELSE "parkedOffline"]
+    /\ shuttleEpoch' = [shuttleEpoch EXCEPT ![n] = remoteOwnerEpoch]
+    /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<shuttleOnline, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+ShuttleCompleteClaimAndAttach(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleState[n] = "reattaching"
+    /\ LET other == ShuttleOther(n)
+           rawNewEpoch == remoteOwnerEpoch + 1
+           rawEA == IF n = "A" THEN rawNewEpoch ELSE shuttleEpoch["A"]
+           rawEB == IF n = "B" THEN rawNewEpoch ELSE shuttleEpoch["B"]
+           newEpoch == ShuttleCompressEpoch(rawNewEpoch, rawEA, rawEB, rawNewEpoch)
+           newEA == ShuttleCompressEpoch(rawEA, rawEA, rawEB, rawNewEpoch)
+           newEB == ShuttleCompressEpoch(rawEB, rawEA, rawEB, rawNewEpoch)
+       IN
+        IF remoteRateLimited429 THEN
+            /\ shuttleState' = [shuttleState EXCEPT ![n] = "channelUnavailable"]
+            /\ UNCHANGED <<shuttleEpoch, shuttleOnline, shuttleSshActive, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+        ELSE
+            /\ shuttleState' = [shuttleState EXCEPT ![n] = "ready"]
+            /\ shuttleEpoch' = [x \in ShuttleNodes |-> IF x = "A" THEN newEA ELSE newEB]
+            /\ shuttleSshActive' = [x \in ShuttleNodes |-> (x = n)]
+            /\ remoteOwner' = n
+            /\ remoteOwnerState' = "active"
+            /\ remoteOwnerEpoch' = newEpoch
+            /\ remoteSshHolder' = n
+            /\ remoteWatchdogPhase' = "healthy"
+            /\ UNCHANGED <<shuttleOnline, remoteVmAlive, remoteRateLimited429>>
+
+ShuttleHeartbeatYield(n) ==
+    /\ shuttleOnline[n]
+    /\ remoteOwner /= n
+    /\ shuttleState[n] \in {"ready", "reattaching", "channelUnavailable", "recoveringTunnel", "parkedKeepalive", "parkedOffline"}
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = "handedOff"]
+    /\ shuttleEpoch' = [shuttleEpoch EXCEPT ![n] = remoteOwnerEpoch]
+    /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+    /\ UNCHANGED <<shuttleOnline, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+ShuttleNetworkDrop(n) ==
+    /\ shuttleOnline[n]
+    /\ shuttleOnline' = [shuttleOnline EXCEPT ![n] = FALSE]
+    /\ IF shuttleState[n] = "ready" THEN
+        /\ shuttleState' = [shuttleState EXCEPT ![n] = "recoveringTunnel"]
+        /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+        /\ remoteSshHolder' = IF remoteSshHolder = n THEN "none" ELSE remoteSshHolder
+       ELSE
+        /\ UNCHANGED <<shuttleState, shuttleSshActive, remoteSshHolder>>
+    /\ UNCHANGED <<shuttleEpoch, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+(* DarkWake / network recovery: parked or handedOff nodes NEVER spawn SSH; fenced non-owners yield to handedOff *)
+ShuttleDarkWakeOrNetworkRecover(n) ==
+    /\ ~shuttleOnline[n]
+    /\ shuttleOnline' = [shuttleOnline EXCEPT ![n] = TRUE]
+    /\ IF shuttleState[n] \in {"parkedKeepalive", "parkedOffline", "handedOff", "idle"} THEN
+        /\ UNCHANGED <<shuttleState, shuttleEpoch, shuttleSshActive, remoteSshHolder>>
+       ELSE IF remoteOwner /= n THEN
+        /\ shuttleState' = [shuttleState EXCEPT ![n] = "handedOff"]
+        /\ shuttleEpoch' = [shuttleEpoch EXCEPT ![n] = remoteOwnerEpoch]
+        /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+        /\ UNCHANGED remoteSshHolder
+       ELSE IF ~remoteRateLimited429 THEN
+        /\ shuttleState' = [shuttleState EXCEPT ![n] = "ready"]
+        /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = TRUE]
+        /\ remoteSshHolder' = n
+        /\ UNCHANGED shuttleEpoch
+       ELSE
+        /\ shuttleState' = [shuttleState EXCEPT ![n] = "channelUnavailable"]
+        /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+        /\ UNCHANGED <<shuttleEpoch, remoteSshHolder>>
+    /\ UNCHANGED <<remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+(* 1Hz stale local deadline guard tick: strictly rejected for parked/handedOff/reattaching/non-owner, NEVER destroys VM *)
+ShuttleStale1HzGuardTick(n) ==
+    /\ IF shuttleState[n] \in {"parkedKeepalive", "parkedOffline", "handedOff", "reattaching", "idle"} THEN
+        /\ UNCHANGED <<shuttleState, shuttleEpoch, shuttleSshActive, remoteVmAlive>>
+       ELSE IF remoteOwner /= n THEN
+        /\ shuttleState' = [shuttleState EXCEPT ![n] = "handedOff"]
+        /\ shuttleEpoch' = [shuttleEpoch EXCEPT ![n] = remoteOwnerEpoch]
+        /\ shuttleSshActive' = [shuttleSshActive EXCEPT ![n] = FALSE]
+        /\ remoteVmAlive' = TRUE
+       ELSE
+        /\ UNCHANGED <<shuttleState, shuttleEpoch, shuttleSshActive, remoteVmAlive>>
+    /\ UNCHANGED <<shuttleOnline, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteWatchdogPhase, remoteRateLimited429>>
+
+ShuttleDismissHandedOff(n) ==
+    /\ shuttleState[n] = "handedOff"
+    /\ shuttleState' = [shuttleState EXCEPT ![n] = "idle"]
+    /\ shuttleEpoch' = [shuttleEpoch EXCEPT ![n] = 0]
+    /\ UNCHANGED <<shuttleOnline, shuttleSshActive, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase, remoteRateLimited429>>
+
+ShuttleToggle429 ==
+    /\ remoteRateLimited429' = ~remoteRateLimited429
+    /\ UNCHANGED <<shuttleState, shuttleEpoch, shuttleOnline, shuttleSshActive, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteWatchdogPhase>>
+
+ShuttleMarkStaleDeadline ==
+    /\ remoteWatchdogPhase /= "staleLocalExpired"
+    /\ remoteWatchdogPhase' = "staleLocalExpired"
+    /\ UNCHANGED <<shuttleState, shuttleEpoch, shuttleOnline, shuttleSshActive, remoteOwner, remoteOwnerState, remoteOwnerEpoch, remoteSshHolder, remoteVmAlive, remoteRateLimited429>>
+
+DualNodeShuttleNext ==
+    \/ \E n \in ShuttleNodes : ShuttleParkKeepalive(n)
+    \/ \E n \in ShuttleNodes : ShuttleParkOffline(n)
+    \/ \E n \in ShuttleNodes : ShuttleStartReattach(n)
+    \/ \E n \in ShuttleNodes : ShuttlePassiveReattachRestoreParked(n)
+    \/ \E n \in ShuttleNodes : ShuttleCompleteClaimAndAttach(n)
+    \/ \E n \in ShuttleNodes : ShuttleHeartbeatYield(n)
+    \/ \E n \in ShuttleNodes : ShuttleNetworkDrop(n)
+    \/ \E n \in ShuttleNodes : ShuttleDarkWakeOrNetworkRecover(n)
+    \/ \E n \in ShuttleNodes : ShuttleStale1HzGuardTick(n)
+    \/ \E n \in ShuttleNodes : ShuttleDismissHandedOff(n)
+    \/ ShuttleToggle429
+    \/ ShuttleMarkStaleDeadline
+
+DualNodeShuttleSpec == DualNodeShuttleInit /\ [][DualNodeShuttleNext]_DualNodeShuttleVars
+
+DualNodeShuttleSafetyInvariant ==
+    /\ \A n \in ShuttleNodes : shuttleState[n] \in ShuttleNodeStates
+    /\ \A n \in ShuttleNodes : shuttleEpoch[n] \in ShuttleEpochs
+    /\ \A n \in ShuttleNodes : shuttleOnline[n] \in BOOLEAN
+    /\ \A n \in ShuttleNodes : shuttleSshActive[n] \in BOOLEAN
+    /\ remoteOwner \in ShuttleNodes
+    /\ remoteOwnerState \in ShuttleOwnerLeaseStates
+    /\ remoteOwnerEpoch \in 1..3
+    /\ remoteSshHolder \in (ShuttleNodes \cup {"none"})
+    /\ remoteWatchdogPhase \in ShuttleWatchdogPhases
+    /\ remoteRateLimited429 \in BOOLEAN
+    (* Iron Rule 1: Zero accidental VM release across all shuttle/guard/DarkWake/429 paths *)
+    /\ remoteVmAlive = TRUE
+    (* Iron Rule 2: Parked, handedOff, idle, and reattaching nodes NEVER hold active SSH *)
+    /\ \A n \in ShuttleNodes : (shuttleState[n] \in {"idle", "reattaching", "parkedKeepalive", "parkedOffline", "handedOff"} => ~shuttleSshActive[n])
+    (* Iron Rule 3: Single SSH holder exclusivity — at most one node ever holds SSH *)
+    /\ ~(shuttleSshActive["A"] /\ shuttleSshActive["B"])
+    /\ (remoteSshHolder \in ShuttleNodes => shuttleSshActive[remoteSshHolder])
+    /\ (\A n \in ShuttleNodes : shuttleSshActive[n] => (remoteOwner = n /\ remoteSshHolder = n))
+
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
     /\ SidebarSafetyInvariant
@@ -4581,5 +4898,6 @@ AllMachinesSafetyInvariant ==
     /\ SniperSafetyInvariant
     /\ ModelSwapSafetyInvariant
     /\ PreflightSafetyInvariant
+    /\ DualNodeShuttleSafetyInvariant
 
 =============================================================================

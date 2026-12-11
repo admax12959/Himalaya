@@ -17,6 +17,27 @@ public actor MockComputeBackendService: ComputeBackendService {
         public let preserveWatchdogDeadline: Bool
     }
 
+    public struct ShuttleClaimCallRecord: Sendable, Equatable {
+        public let accountID: String
+        public let sessionName: String
+        public let mode: ColabShuttleClaimMode
+        public let device: ColabDeviceIdentity
+        public let expectedEpoch: Int?
+        public let handoffGraceSeconds: Int?
+    }
+
+    public struct RetainedBindingRecord: Sendable, Equatable {
+        public let accountID: String
+        public let sessionName: String
+        public let endpoint: String
+    }
+
+    public struct TunnelOpenRecord: Sendable, Equatable {
+        public let endpoint: String
+        public let localPort: Int
+        public let remotePort: Int
+    }
+
     public enum SimulatedBootstrapPlan: Sendable {
         case succeed(steps: [ComputeWorkloadProgress]? = nil, stepDelayMs: Int? = nil)
         case succeedAfterDelayIgnoringCancel(steps: [ComputeWorkloadProgress], finalDelayMs: Int)
@@ -132,6 +153,20 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var toolchainInspectDelayMs: Int?
     private var toolchainEventLog: [String] = []
 
+    // Mode A cross-machine shuttle spies / handlers.
+    private let deviceIdentity: ColabDeviceIdentity
+    private var shuttleClaimCalls: [ShuttleClaimCallRecord] = []
+    private var shuttleClaimHandler: (@Sendable (String, String, ColabShuttleClaimMode, ColabDeviceIdentity, Int?, Int?) async throws -> RemoteShuttleTruthSnapshot)?
+    private var shuttleTruthQueue: [Result<RemoteShuttleTruthSnapshot, ComputeBackendError>] = []
+    private var shuttleTruthOverride: RemoteShuttleTruthSnapshot?
+    private var heartbeatOwnerQueue: [Result<RemoteOwnerLease?, ComputeBackendError>] = []
+    private var heartbeatOwnerOverride: RemoteOwnerLease?
+    private var heartbeatOwnerHandler: (@Sendable (String, String) async throws -> RemoteOwnerLease?)?
+    private var heartbeatCheckingOwnerCallCount = 0
+    private var retainedSessionBindings: [RetainedBindingRecord] = []
+    private var releasedAdoptedExternalBindings: [String] = []
+    private var tunnelOpenRecords: [TunnelOpenRecord] = []
+
     public init(
         accounts: [ComputeAccountSummary]? = nil,
         sessions: [ColabServerSession] = [],
@@ -141,8 +176,10 @@ public actor MockComputeBackendService: ComputeBackendService {
         hasPySocks: Bool = true,
         hasHFToken: Bool = true,
         hasCFToken: Bool = false,
-        simulatedDelayMs: Int = 20
+        simulatedDelayMs: Int = 20,
+        deviceIdentity: ColabDeviceIdentity = ColabDeviceIdentity(deviceID: "dev-mock00000001", deviceName: "Mock Mac")
     ) {
+        self.deviceIdentity = deviceIdentity
         self.accounts = accounts ?? [
             ComputeAccountSummary(
                 id: "preview-acct-1", email: "researcher@example.com",
@@ -183,6 +220,21 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedLastBootstrapMaxRunMinutesOverride() -> Int? { lastBootstrapMaxRunMinutesOverride }
     public func recordedBootstrapCalls() -> [BootstrapCallRecord] { bootstrapCalls }
     public func recordedTunnelOpenAttempts() -> Int { tunnelOpenAttempts }
+    public func recordedTunnelOpenRecords() -> [TunnelOpenRecord] { tunnelOpenRecords }
+    public func recordedShuttleClaimCalls() -> [ShuttleClaimCallRecord] { shuttleClaimCalls }
+    public func recordedHeartbeatCheckingOwnerCallCount() -> Int { heartbeatCheckingOwnerCallCount }
+    public func recordedRetainedSessionBindings() -> [RetainedBindingRecord] { retainedSessionBindings }
+    public func recordedReleasedAdoptedExternalBindings() -> [String] { releasedAdoptedExternalBindings }
+    public func setShuttleClaimHandler(_ handler: (@Sendable (String, String, ColabShuttleClaimMode, ColabDeviceIdentity, Int?, Int?) async throws -> RemoteShuttleTruthSnapshot)?) {
+        shuttleClaimHandler = handler
+    }
+    public func setShuttleTruthQueue(_ queue: [Result<RemoteShuttleTruthSnapshot, ComputeBackendError>]) { shuttleTruthQueue = queue }
+    public func setShuttleTruthOverride(_ snapshot: RemoteShuttleTruthSnapshot?) { shuttleTruthOverride = snapshot }
+    public func setHeartbeatOwnerQueue(_ queue: [Result<RemoteOwnerLease?, ComputeBackendError>]) { heartbeatOwnerQueue = queue }
+    public func setHeartbeatOwnerOverride(_ owner: RemoteOwnerLease?) { heartbeatOwnerOverride = owner }
+    public func setHeartbeatOwnerHandler(_ handler: (@Sendable (String, String) async throws -> RemoteOwnerLease?)?) {
+        heartbeatOwnerHandler = handler
+    }
     public func recordedCloudflareOpenAttempts() -> Int { cloudflareOpenAttempts }
     public func recordedLastCloudflareExposureMinutes() -> Int? { lastCloudflareExposureMinutes }
     public func recordedHFMetadataFetchCount(for repoID: String) -> Int {
@@ -419,7 +471,47 @@ public actor MockComputeBackendService: ComputeBackendService {
         return "adopted-\(endpoint)"
     }
 
-    public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async {}
+    public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async {
+        releasedAdoptedExternalBindings.append(endpoint)
+    }
+
+    public func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async {
+        retainedSessionBindings.append(RetainedBindingRecord(accountID: accountID, sessionName: sessionName, endpoint: endpoint))
+        await closeLocalTunnel(endpoint: endpoint)
+    }
+
+    public nonisolated func localDeviceIdentity() -> ColabDeviceIdentity {
+        deviceIdentity
+    }
+
+    public func claimOrInspectRemoteShuttle(
+        accountID: String,
+        sessionName: String,
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?,
+        handoffGraceSeconds: Int?
+    ) async throws -> RemoteShuttleTruthSnapshot {
+        shuttleClaimCalls.append(ShuttleClaimCallRecord(
+            accountID: accountID,
+            sessionName: sessionName,
+            mode: mode,
+            device: device,
+            expectedEpoch: expectedEpoch,
+            handoffGraceSeconds: handoffGraceSeconds
+        ))
+        try await pace()
+        if let handler = shuttleClaimHandler {
+            return try await handler(accountID, sessionName, mode, device, expectedEpoch, handoffGraceSeconds)
+        }
+        if !shuttleTruthQueue.isEmpty {
+            return try shuttleTruthQueue.removeFirst().get()
+        }
+        if let override = shuttleTruthOverride {
+            return override
+        }
+        return RemoteShuttleTruthSnapshot()
+    }
 
     public func unlockEndpointForReattach(_ endpoint: String) async {
         unlockedEndpoints.append(endpoint)
@@ -586,6 +678,20 @@ public actor MockComputeBackendService: ComputeBackendService {
         return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
     }
 
+    public func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease? {
+        try await pace()
+        kernelHeartbeatCallCount += 1
+        heartbeatCheckingOwnerCallCount += 1
+        if !kernelHeartbeatErrorQueue.isEmpty, let injected = kernelHeartbeatErrorQueue.removeFirst() { throw injected }
+        if let handler = heartbeatOwnerHandler {
+            return try await handler(accountID, sessionName)
+        }
+        if !heartbeatOwnerQueue.isEmpty {
+            return try heartbeatOwnerQueue.removeFirst().get()
+        }
+        return heartbeatOwnerOverride
+    }
+
     public func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult {
         try await pace()
         artifactSyncCallCount += 1
@@ -604,6 +710,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle {
         lifecycleOrder.append("openTunnel")
         tunnelOpenAttempts += 1
+        tunnelOpenRecords.append(TunnelOpenRecord(endpoint: endpoint, localPort: localPort, remotePort: remotePort))
         if let customDelay = sshTunnelDelayMs {
             if customDelay > 0 { try await Task.sleep(for: .milliseconds(customDelay)) }
         } else {

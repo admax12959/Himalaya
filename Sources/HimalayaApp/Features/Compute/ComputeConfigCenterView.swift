@@ -12,6 +12,7 @@ struct ComputeConfigCenterView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+    @State private var isAdvancedLlamaExpanded = false
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -271,6 +272,104 @@ struct ComputeConfigCenterView: View {
                     }
                 }
             }
+
+            advancedLlamaArgsSection(isDark: isDark)
+        }
+        .onAppear {
+            if !viewModel.draftConfig.extraLlamaArgs.isEmpty || !viewModel.isExtraLlamaArgsValid {
+                isAdvancedLlamaExpanded = true
+            }
+        }
+        .onChange(of: viewModel.draftConfig.extraLlamaArgs) { _, newValue in
+            if ColabLlamaArgsSanitizer.validate(newValue) != nil {
+                isAdvancedLlamaExpanded = true
+            }
+        }
+    }
+
+    private func advancedLlamaArgsSection(isDark: Bool) -> some View {
+        let validationError = ColabLlamaArgsSanitizer.validate(viewModel.draftConfig.extraLlamaArgs)
+        let fieldShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let borderColor = (validationError != nil)
+            ? HimalayaColor.statusRed(isDark)
+            : HimalayaColor.borderControl(isDark)
+
+        return ConcentricCard {
+            DisclosureGroup(isExpanded: $isAdvancedLlamaExpanded) {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 6) {
+                        Text(l10n.computeExtraLlamaArgsLabel)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        HimalayaHelpPopoverTrigger(
+                            accessibilityLabel: l10n.computeExtraLlamaArgsLabel,
+                            helpText: l10n.computeExtraLlamaArgsLabel,
+                            arrowEdge: .trailing
+                        ) {
+                            Text(l10n.computeExtraLlamaArgsHelp)
+                                .font(.system(size: 12))
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: 268, alignment: .leading)
+                                .padding(12)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField(
+                            l10n.computeExtraLlamaArgsPlaceholder,
+                            text: $viewModel.draftConfig.extraLlamaArgs
+                        )
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .disabled(viewModel.pipelineMachine.isBusy)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: HimalayaControlHeight.standard)
+                        .background(HimalayaColor.controlSurface(isDark), in: fieldShape)
+                        .overlay(fieldShape.strokeBorder(borderColor, lineWidth: 1).allowsHitTesting(false))
+                        .himalayaKeyboardFocusRing(shape: fieldShape)
+                        .accessibilityLabel(l10n.computeExtraLlamaArgsLabel)
+
+                        if !viewModel.draftConfig.extraLlamaArgs.isEmpty {
+                            HimalayaSecondaryButton(l10n.computeRemoveAction, isDisabled: viewModel.pipelineMachine.isBusy) {
+                                viewModel.draftConfig.extraLlamaArgs = ""
+                            }
+                        }
+                    }
+
+                    if let validationError {
+                        HStack(alignment: .top, spacing: 6) {
+                            HimalayaIcon("exclamationmark.circle.fill", size: 12)
+                                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeExtraLlamaArgsValidationMessage(validationError))
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.top, 8)
+                .padding(.horizontal, 4)
+                .padding(.bottom, 4)
+            } label: {
+                HStack(spacing: 8) {
+                    Text(l10n.computeAdvancedLlamaSectionTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    if validationError != nil {
+                        Circle()
+                            .fill(HimalayaColor.statusRed(isDark))
+                            .frame(width: 6, height: 6)
+                            .accessibilityHidden(true)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .padding(.horizontal, 4)
         }
     }
 

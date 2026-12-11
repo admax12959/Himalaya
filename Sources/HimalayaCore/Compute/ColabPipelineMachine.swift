@@ -81,7 +81,7 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// Explicit 16-state `Sendable` FSM governing the entire Colab Pipeline stage lifecycle.
+/// Explicit 18-state `Sendable` FSM governing the entire Colab Pipeline stage lifecycle (including Mode A cross-machine shuttle).
 public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public static let maxAllocationAttempts: Int = 3
     public static let maxTunnelReconnectAttempts: Int = 5
@@ -101,6 +101,10 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case ready(runID: UInt64, endpoint: String, readyConfirmationActive: Bool)
         case recoveringTunnel(runID: UInt64, endpoint: String, attempt: Int)
         case reattaching(runID: UInt64, endpoint: String, origin: ColabReattachOrigin)
+        /// Non-destructive Mode A shuttle park: local SSH & auto-reconnect are suspended and local cost/duration guards are fenced off.
+        case parkedForShuttle(endpoint: String, keepaliveActive: Bool, leaseEpoch: Int)
+        /// Non-destructive Mode A remote-owner handoff: another Mac owns the VM; local SSH, guards, AND accidental manual stops are strictly forbidden.
+        case handedOff(endpoint: String, toDeviceName: String, leaseEpoch: Int)
         case windingDown(runID: UInt64, endpoint: String, saveToDrive: Bool)
         case canceling(runID: UInt64, kind: ColabCancelKind)
         case receipt(endpoint: String, durationSeconds: Int, costCU: Double, savedToDrive: Bool)
@@ -113,7 +117,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                  .bootstrapping(let id, _, _), .workloadFailed(let id, _, _), .exposing(let id, _),
                  .channelUnavailable(let id, _), .ready(let id, _, _), .recoveringTunnel(let id, _, _),
                  .reattaching(let id, _, _), .windingDown(let id, _, _), .canceling(let id, _): id
-            case .idle, .receipt, .sessionLost, .failed: 0
+            case .idle, .parkedForShuttle, .handedOff, .receipt, .sessionLost, .failed: 0
             }
         }
 
@@ -121,7 +125,9 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch self {
             case .mountingDrive(_, let ep, _), .bootstrapping(_, let ep, _), .workloadFailed(_, let ep, _),
                  .exposing(_, let ep), .channelUnavailable(_, let ep), .ready(_, let ep, _),
-                 .recoveringTunnel(_, let ep, _), .reattaching(_, let ep, _), .windingDown(_, let ep, _),
+                 .recoveringTunnel(_, let ep, _), .reattaching(_, let ep, _),
+                 .parkedForShuttle(let ep, _, _), .handedOff(let ep, _, _),
+                 .windingDown(_, let ep, _),
                  .canceling(_, .newRunBilled(let ep, _)), .canceling(_, .reattachDetachment(let ep, _)): ep
             case .idle, .preflight, .allocating, .canceling(_, .newRunPreBilling),
                  .canceling(_, .inFlightAllocation), .receipt, .sessionLost, .failed: nil
@@ -132,9 +138,9 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch self {
             case .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready,
                  .recoveringTunnel, .reattaching, .windingDown, .canceling(_, .newRunBilled): true
-            case .idle, .preflight, .allocating, .canceling(_, .newRunPreBilling),
-                 .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment),
-                 .receipt, .sessionLost, .failed: false
+            case .idle, .preflight, .allocating, .parkedForShuttle, .handedOff,
+                 .canceling(_, .newRunPreBilling), .canceling(_, .inFlightAllocation),
+                 .canceling(_, .reattachDetachment), .receipt, .sessionLost, .failed: false
             }
         }
 
@@ -143,7 +149,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var isStarting: Bool {
             switch self {
             case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching: true
-            case .idle, .workloadFailed, .channelUnavailable, .ready, .recoveringTunnel, .windingDown, .canceling,
+            case .idle, .workloadFailed, .channelUnavailable, .ready, .recoveringTunnel,
+                 .parkedForShuttle, .handedOff, .windingDown, .canceling,
                  .receipt, .sessionLost, .failed: false
             }
         }
@@ -151,6 +158,37 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var isCanceling: Bool { if case .canceling = self { true } else { false } }
         public var isChannelUnavailable: Bool { if case .channelUnavailable = self { true } else { false } }
         public var isWorkloadFailed: Bool { if case .workloadFailed = self { true } else { false } }
+        public var isParkedForShuttle: Bool { if case .parkedForShuttle = self { true } else { false } }
+        public var isHandedOff: Bool { if case .handedOff = self { true } else { false } }
+
+        public var shuttleLeaseEpoch: Int? {
+            switch self {
+            case .parkedForShuttle(_, _, let epoch), .handedOff(_, _, let epoch): epoch
+            default: nil
+            }
+        }
+
+        /// True only when this machine actively owns the tunnel channel and may auto-reconnect SSH on drop/wake/network recovery.
+        /// Strictly `false` in `.parkedForShuttle`, `.handedOff`, `.reattaching`, and all non-channel states.
+        public var allowsAutoTunnelReconnect: Bool {
+            switch self {
+            case .exposing, .channelUnavailable, .ready, .recoveringTunnel: true
+            case .idle, .preflight, .allocating, .mountingDrive, .bootstrapping, .workloadFailed,
+                 .reattaching, .parkedForShuttle, .handedOff, .windingDown, .canceling,
+                 .receipt, .sessionLost, .failed: false
+            }
+        }
+
+        /// True only when this machine is the active local owner eligible to trigger automated cost/duration guard shutdowns.
+        /// Strictly `false` in `.parkedForShuttle`, `.handedOff`, `.reattaching`, and all pre-ready/terminal states.
+        public var allowsGuardShutdown: Bool {
+            switch self {
+            case .workloadFailed, .exposing, .channelUnavailable, .ready, .recoveringTunnel: true
+            case .idle, .preflight, .allocating, .mountingDrive, .bootstrapping,
+                 .reattaching, .parkedForShuttle, .handedOff, .windingDown, .canceling,
+                 .receipt, .sessionLost, .failed: false
+            }
+        }
 
         public var isRunning: Bool {
             switch self {
@@ -200,6 +238,10 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case tunnelReconnectFailed(runID: UInt64, isNotFound404: Bool, costCU: Double = 0.0)
         case proxyGuardBlockedAssign(runID: UInt64, costCU: Double)
         case remoteSessionLost404(runID: UInt64, costCU: Double)
+        case parkForShuttle(keepaliveActive: Bool, leaseEpoch: Int)
+        case yieldToRemoteOwner(toDeviceName: String, leaseEpoch: Int)
+        case resumeFromShuttle(endpoint: String)
+        case takeoverFromShuttle(endpoint: String)
         case requestExplicitStop(token: UserReleaseToken, reason: ColabWindDownReason = .manualStop, saveToDrive: Bool = false)
         case requestWindDown(reason: ColabWindDownReason, saveToDrive: Bool)
         case windDownVerified(runID: UInt64, durationSeconds: Int, costCU: Double)
@@ -223,6 +265,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case reattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin)
         case reconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool)
         case lockTunnelClosed(endpoint: String)
+        /// Closes ONLY the local SSH tunnel & background reconnect without tearing down remote Cloudflare or `colab-state.json`.
+        case detachLocalTunnelForShuttle(endpoint: String)
         case detachLocalOnlyForTermination(endpoint: String?)
         case scheduleReadyConfirmationHitstop(runID: UInt64)
         case clearReadyConfirmation
@@ -252,6 +296,11 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
     public var isCanceling: Bool { state.isCanceling }
     public var isChannelUnavailable: Bool { state.isChannelUnavailable }
     public var isWorkloadFailed: Bool { state.isWorkloadFailed }
+    public var isParkedForShuttle: Bool { state.isParkedForShuttle }
+    public var isHandedOff: Bool { state.isHandedOff }
+    public var shuttleLeaseEpoch: Int? { state.shuttleLeaseEpoch }
+    public var allowsAutoTunnelReconnect: Bool { state.allowsAutoTunnelReconnect }
+    public var allowsGuardShutdown: Bool { state.allowsGuardShutdown }
     public var isRunning: Bool { state.isRunning }
     public var isBusy: Bool { state.isBusy }
     public var isReadyConfirmationActive: Bool { state.isReadyConfirmationActive }
@@ -373,6 +422,9 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 return enterLost404(endpoint: ep, costCU: costCU, hadConfirmation: confirm)
             case .reattaching(let id, let ep, let origin) where runID == id:
                 return enterLost404(endpoint: ep, costCU: 0.0, takeoverOrigin: origin)
+            case .parkedForShuttle(let ep, _, _) where runID == 0,
+                 .handedOff(let ep, _, _) where runID == 0:
+                return enterLost404(endpoint: ep, costCU: costCU)
             default:
                 return []
             }
@@ -414,8 +466,78 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 return []
             }
 
+        case .parkForShuttle(let keepaliveActive, let leaseEpoch):
+            let sanitizedEpoch = max(0, leaseEpoch)
+            switch state {
+            case .ready(_, let ep, let confirm):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .parkedForShuttle(endpoint: ep, keepaliveActive: keepaliveActive, leaseEpoch: sanitizedEpoch)
+                return confirm
+                    ? [.clearReadyConfirmation, .detachLocalTunnelForShuttle(endpoint: ep)]
+                    : [.detachLocalTunnelForShuttle(endpoint: ep)]
+            case .reattaching(_, let ep, let origin):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .parkedForShuttle(endpoint: ep, keepaliveActive: keepaliveActive, leaseEpoch: sanitizedEpoch)
+                var effects: [Effect] = [.detachLocalTunnelForShuttle(endpoint: ep)]
+                if origin == .externalTakeover {
+                    effects.append(.markExternalSessionTakenOver(endpoint: ep))
+                }
+                return effects
+            case .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .parkedForShuttle(endpoint: ep, keepaliveActive: keepaliveActive, leaseEpoch: sanitizedEpoch)
+                return [.detachLocalTunnelForShuttle(endpoint: ep)]
+            case .parkedForShuttle(let ep, let prevKeepalive, let currentEpoch):
+                guard sanitizedEpoch >= currentEpoch else { return [] }
+                guard prevKeepalive != keepaliveActive || sanitizedEpoch != currentEpoch else { return [] }
+                state = .parkedForShuttle(endpoint: ep, keepaliveActive: keepaliveActive, leaseEpoch: sanitizedEpoch)
+                return []
+            default:
+                return []
+            }
+
+        case .yieldToRemoteOwner(let toDeviceName, let leaseEpoch):
+            let normalizedName = trimWhitespace(toDeviceName)
+            let sanitizedEpoch = max(0, leaseEpoch)
+            switch state {
+            case .ready(_, let ep, let confirm):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .handedOff(endpoint: ep, toDeviceName: normalizedName, leaseEpoch: sanitizedEpoch)
+                return confirm
+                    ? [.clearReadyConfirmation, .detachLocalTunnelForShuttle(endpoint: ep)]
+                    : [.detachLocalTunnelForShuttle(endpoint: ep)]
+            case .reattaching(_, let ep, let origin):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .handedOff(endpoint: ep, toDeviceName: normalizedName, leaseEpoch: sanitizedEpoch)
+                var effects: [Effect] = [.detachLocalTunnelForShuttle(endpoint: ep)]
+                if origin == .externalTakeover {
+                    effects.append(.markExternalSessionTakenOver(endpoint: ep))
+                }
+                return effects
+            case .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _), .exposing(_, let ep):
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .handedOff(endpoint: ep, toDeviceName: normalizedName, leaseEpoch: sanitizedEpoch)
+                return [.detachLocalTunnelForShuttle(endpoint: ep)]
+            case .parkedForShuttle(let ep, _, let currentEpoch):
+                guard sanitizedEpoch >= currentEpoch else { return [] }
+                _ = allocateNonZeroGeneration(&nextRunID)
+                state = .handedOff(endpoint: ep, toDeviceName: normalizedName, leaseEpoch: sanitizedEpoch)
+                return [.detachLocalTunnelForShuttle(endpoint: ep)]
+            case .handedOff(let ep, _, let currentEpoch):
+                guard sanitizedEpoch > currentEpoch else { return [] }
+                state = .handedOff(endpoint: ep, toDeviceName: normalizedName, leaseEpoch: sanitizedEpoch)
+                return []
+            default:
+                return []
+            }
+
         case .requestExplicitStop(let token, let reason, let saveToDrive):
             guard reason != .errorCleanup else { return [] }
+            let isGuardShutdown = (token.source == .explicitGuardShutdown)
+                || reason == .idleTimeout || reason == .balanceFloorReached || reason == .maxRunLimitReached
+            if isGuardShutdown && !state.allowsGuardShutdown {
+                return []
+            }
             switch state {
             case .mountingDrive(_, let ep, _),
                  .bootstrapping(_, let ep, _),
@@ -428,12 +550,19 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             case .ready(_, let ep, let confirm):
                 guard token.authorizes(endpoint: ep) else { return [] }
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive, hadConfirmation: confirm)
+            case .parkedForShuttle(let ep, _, _):
+                // Guard shutdowns are strictly forbidden in `.parkedForShuttle`; only explicit user manual stop is accepted.
+                guard !isGuardShutdown, reason == .manualStop, token.authorizes(endpoint: ep) else { return [] }
+                return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive)
+            case .handedOff:
+                // Iron rule: NEVER unassign a VM owned by another device, even if user accidentally clicks stop.
+                return []
             default:
                 return []
             }
 
         case .requestWindDown(let reason, let saveToDrive):
-            guard reason != .errorCleanup else { return [] }
+            guard reason != .errorCleanup, state.allowsGuardShutdown else { return [] }
             switch state {
             case .workloadFailed(_, let ep, _), .exposing(_, let ep), .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive)
@@ -691,7 +820,21 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
                 return [.restoreExternalSessionAfterDetach(endpoint: ep, origin: origin, costCU: 0.0)]
             }
 
-        case (.receipt, .receiptDismissed), (.receipt, .resetToIdle), (.sessionLost, .resetToIdle), (.failed, .resetToIdle):
+        case (.parkedForShuttle(let activeEP, _, _), .resumeFromShuttle(let ep)):
+            let normalized = trimWhitespace(ep)
+            guard !normalized.isEmpty, normalized == activeEP else { return [] }
+            let runID = allocateNonZeroGeneration(&nextRunID)
+            state = .reattaching(runID: runID, endpoint: activeEP, origin: .appRestartRecovery)
+            return [.reattachTunnel(runID: runID, endpoint: activeEP, origin: .appRestartRecovery)]
+
+        case (.handedOff(let activeEP, _, _), .takeoverFromShuttle(let ep)):
+            let normalized = trimWhitespace(ep)
+            guard !normalized.isEmpty, normalized == activeEP else { return [] }
+            let runID = allocateNonZeroGeneration(&nextRunID)
+            state = .reattaching(runID: runID, endpoint: activeEP, origin: .appRestartRecovery)
+            return [.reattachTunnel(runID: runID, endpoint: activeEP, origin: .appRestartRecovery)]
+
+        case (.receipt, .receiptDismissed), (.receipt, .resetToIdle), (.sessionLost, .resetToIdle), (.failed, .resetToIdle), (.handedOff, .resetToIdle):
             state = .idle
             return []
 

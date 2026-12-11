@@ -308,8 +308,29 @@ struct ComputeViewModelTests {
     @Test("Running cost guards automatically trigger wind-down on maxRunLimitReached and balanceFloorReached")
     @MainActor
     func runningCostGuardsTriggerWindDown() async throws {
-        // 1. Explicit opt-in max run duration guard triggers wind-down with guard token
-        let (vm1, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 1))
+        // 1. Explicit opt-in max run duration guard runs remote inspectOnly fence with positively expired remote watchdog
+        let backend1 = MockComputeBackendService(simulatedDelayMs: 5)
+        let nowEpoch = Date().timeIntervalSince1970
+        let localDev1 = backend1.localDeviceIdentity()
+        await backend1.setShuttleTruthOverride(RemoteShuttleTruthSnapshot(
+            owner: RemoteOwnerLease(
+                ownerDeviceID: localDev1.deviceID,
+                ownerDeviceName: localDev1.deviceName,
+                leaseEpoch: 1,
+                state: .active,
+                updatedAtEpoch: nowEpoch - 120,
+                serverNowEpoch: nowEpoch
+            ),
+            watchdog: RemoteWatchdogSnapshot(
+                alive: true,
+                deadlineEpoch: nowEpoch - 5,
+                unlimited: false,
+                idleTimeoutSeconds: 0
+            ),
+            claimed: true,
+            fencedOut: false
+        ))
+        let (vm1, _) = makeFixture(backend: backend1)
         await vm1.bootstrapIfNeeded()
         vm1.guardsConfig.maxRunMinutes = 120
         vm1.setMountDrive(false)
@@ -327,11 +348,20 @@ struct ComputeViewModelTests {
         )
         let triggeredMax = vm1.evaluateRunningCostGuards()
         #expect(triggeredMax)
-        if case .windingDown = vm1.pipelineMachine.state {
-            // expected
-        } else {
-            Issue.record("Expected .windingDown on maxRunLimitReached, got \(vm1.pipelineMachine.state)")
+        // Carbon P0-1: Guard shutdown performs async remote inspectOnly fence before entering .windingDown -> .receipt.
+        for _ in 0..<150 {
+            let st = vm1.pipelineMachine.state
+            if case .windingDown = st { break }
+            if case .receipt = st { break }
+            if !(await backend1.recordedStoppedEndpoints().isEmpty) { break }
+            try await Task.sleep(for: .milliseconds(5))
         }
+        let sawWindDownOrStopped: Bool = switch vm1.pipelineMachine.state {
+        case .windingDown, .receipt: true
+        default: !(await backend1.recordedStoppedEndpoints().isEmpty)
+        }
+        #expect(sawWindDownOrStopped, "Expected .windingDown/.receipt after remote fence, got \(vm1.pipelineMachine.state)")
+        #expect((await backend1.recordedShuttleClaimCalls()).contains { $0.mode == .inspectOnly })
 
         // 2. Phase 0 Balance floor guard: alerts user WITHOUT silently auto-stopping the live GPU
         let (vm2, _) = makeFixture(backend: MockComputeBackendService(simulatedDelayMs: 1))
@@ -3810,14 +3840,15 @@ struct ComputeViewModelTests {
         #expect(vmA.footerNotice != .cancelledNoCharge)
         await vmA.shutdownLocalSubprocessesOnAppTerminate()
 
-        // Part B: newly appeared unnamed orphan endpoint not in pre-allocation snapshot MUST be stopped & verified.
+        // Part B (Carbon P0-4): newly appeared unnamed session from another device/browser with the SAME accelerator
+        // MUST NOT be blindly killed by accelerator matching; it stays alive and is surfaced in orphanBannerMachine!
         let backendB = MockComputeBackendService(simulatedDelayMs: 120)
-        let unnamedOrphan = ColabServerSession(
+        let unnamedForeign = ColabServerSession(
             endpoint: "m-s-unnamed-late-ce3", sessionName: nil, accelerator: .a100,
             hardwareLabel: "A100", isHighMem: false, origin: .unnamedExternal,
-            estimatedCUPerHour: 11.8, ageMinutes: 0, accountID: "preview-acct-1"
+            estimatedCUPerHour: 13.10, ageMinutes: 0, accountID: "preview-acct-1"
         )
-        await backendB.setCustomOrphanSessionOnAllocateStart(unnamedOrphan)
+        await backendB.setCustomOrphanSessionOnAllocateStart(unnamedForeign)
         let (vmB, _) = makeFixture(backend: backendB)
         await vmB.bootstrapIfNeeded()
         vmB.setMountDrive(false)
@@ -3837,7 +3868,8 @@ struct ComputeViewModelTests {
         }
         #expect(vmB.pipelineMachine.state == .idle)
         #expect(vmB.footerNotice == .cancelledNoCharge)
-        #expect(await backendB.recordedStoppedEndpoints().contains("m-s-unnamed-late-ce3"))
+        #expect(!(await backendB.recordedStoppedEndpoints()).contains("m-s-unnamed-late-ce3"), "Carbon P0-4: cancel MUST NOT blindly kill unnamed/foreign same-accelerator VM")
+        #expect(vmB.orphanBannerMachine.endpoints.contains("m-s-unnamed-late-ce3"))
         await vmB.shutdownLocalSubprocessesOnAppTerminate()
     }
 
@@ -5168,6 +5200,254 @@ struct ComputeViewModelTests {
         _ = vm.addCustomModel(repoID: nonGGUFRepo)
         #expect(vm.currentVRAMEstimate.incompatibilityReason == .missingGGUFForLLM)
         #expect(vm.launchGateVerdict == .blocked(.incompatibleModelFormat(.missingGGUFForLLM)))
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("v0.16.0 production regression: forceReconnectNow with SSH connected + CF active stays .ready across 429 & background recovery, restores tunnel handle, and rebinds Coding Agents back to local SSH")
+    @MainActor
+    func forceReconnectWithCloudflareActiveStaysReadyAcross429AndRebindsCodingAgents() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        // Attempt 1 (initial open) succeeds; then after forceReconnectNow(), 5 fast retries hit 429 -> ssh=.failed
+        // -> background reconnect tick (attempt 7) succeeds!
+        await backend.setSSHTunnelErrorQueue([
+            nil,
+            .sshConcurrencyLimit429,
+            .sshConcurrencyLimit429,
+            .sshConcurrencyLimit429,
+            .sshConcurrencyLimit429,
+            .sshConcurrencyLimit429,
+            nil
+        ])
+        await backend.setSSHTunnelDelayMs(8)
+        let agentMgr = MockCodingAgentBindingManager(installedAgents: [.pi: "/usr/local/bin/pi"])
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-v016-prod-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(
+                isHealthy: true,
+                latencyMs: 10,
+                socksReachable: true,
+                httpReachable: true,
+                httpsReachable: true
+            ),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: agentMgr,
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        vm.fastReconnectDelayOverride = .milliseconds(5)
+        vm.backgroundReconnectDelayOverride = .milliseconds(30)
+        vm.agentPreferences.autoImportOnReady = true
+
+        await vm.bootstrapIfNeeded()
+        vm.selectRecipe(.llm)
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        // 1. Reach `.ready` with BOTH SSH `.connected` and Cloudflare `.active`, and Coding Agent `.pi` bound to 127.0.0.1
+        var bothUp = false
+        for _ in 0..<250 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               await agentMgr.binding(for: .pi)?.baseURLRoot.contains("127.0.0.1") == true {
+                bothUp = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(bothUp, "Expected initial .ready with SSH connected, CF active, and .pi bound to 127.0.0.1")
+        #expect(vm.activeTunnelHandle != nil)
+
+        // 2. Trigger `forceReconnectNow()` while SSH is STILL `.connected` and Cloudflare is `.active`!
+        let importsBeforeReconnect = await agentMgr.recordedImportCallCount()
+        vm.forceReconnectNow()
+
+        // Must NEVER downgrade `.ready` -> `.recoveringTunnel` when Cloudflare is active!
+        let immediatelyReady: Bool = if case .ready = vm.pipelineMachine.state { true } else { false }
+        #expect(immediatelyReady, "forceReconnectNow with active Cloudflare must keep pipeline in .ready immediately")
+        #expect(vm.tunnelMachine.isCloudflareActive)
+        #expect(vm.tunnelMachine.state.sshPhase.isInFlight)
+
+        // 3. Observe the entire 5x429 -> background reconnect -> SSH recovery timeline
+        var everLeftReady = false
+        var observedSSHFailed = false
+        var observedCloudflareAgentFailover = false
+        var recoveredSSHAndReboundAgents = false
+        for _ in 0..<400 {
+            if case .ready = vm.pipelineMachine.state {
+                // healthy
+            } else {
+                everLeftReady = true
+            }
+            if vm.tunnelMachine.state.sshPhase == .failed {
+                observedSSHFailed = true
+            }
+            if await agentMgr.binding(for: .pi)?.baseURLRoot.contains("trycloudflare.com") == true {
+                observedCloudflareAgentFailover = true
+            }
+            if observedSSHFailed,
+               vm.tunnelMachine.isSSHConnected,
+               vm.activeTunnelHandle != nil,
+               await agentMgr.binding(for: .pi)?.baseURLRoot.contains("127.0.0.1") == true {
+                recoveredSSHAndReboundAgents = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+
+        // Anti-vacuous assertions: prove 5x429 fast attempts + background recovery really ran, pipeline stayed .ready throughout,
+        // activeTunnelHandle was restored, and Coding Agents failed over to CF and seamlessly rebound back to local SSH!
+        #expect(!everLeftReady, "pipelineState must remain .ready throughout the entire CF-backed SSH reconnect lifecycle")
+        #expect(observedSSHFailed, "Must have exhausted the 5 fast 429 retries into ssh=.failed before background reconnect")
+        #expect(await backend.recordedTunnelOpenAttempts() >= 7, "Expected initial + 5x429 fast retries + background recovery (>= 7)")
+        #expect(observedCloudflareAgentFailover, "Coding Agents must fail over to trycloudflare.com while SSH is recovering")
+        #expect(recoveredSSHAndReboundAgents, "SSH must recover via background reconnect and rebind Coding Agents back to 127.0.0.1")
+        #expect(vm.activeTunnelHandle != nil)
+        #expect(await agentMgr.recordedImportCallCount() > importsBeforeReconnect)
+        #expect(await backend.recordedStoppedEndpoints().isEmpty, "GPU must never be stopped during SSH reconnect")
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Defensive dual-FSM desync self-healing: .recoveringTunnel + CF active converges to .ready on SSH connectionEstablished, and nw_path_satisfied never kills healthy connected SSH")
+    @MainActor
+    func defensiveDualFSMDesyncSelfHealsOnSSHEstablishedAndNWPathNeverKillsHealthySSH() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend.setSSHTunnelDelayMs(25)
+        let agentMgr = MockCodingAgentBindingManager(installedAgents: [.pi: "/usr/local/bin/pi"])
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-desync-heal-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(
+                isHealthy: true,
+                latencyMs: 10,
+                socksReachable: true,
+                httpReachable: true,
+                httpsReachable: true
+            ),
+            autoStartTasks: false
+        )
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: agentMgr,
+            paths: paths,
+            logCenter: AppLogCenter(paths: paths, capacity: 64, enableDiskPersistence: false),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        vm.fastReconnectDelayOverride = .milliseconds(15)
+        vm.networkPathDebounceMs = 5
+        vm.agentPreferences.autoImportOnReady = true
+
+        await vm.bootstrapIfNeeded()
+        vm.selectRecipe(.llm)
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        // 1. Reach `.ready` with SSH `.connected` + Cloudflare `.active`
+        var initialReady = false
+        for _ in 0..<250 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive {
+                initialReady = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(initialReady)
+        let runID = vm.pipelineMachine.activeRunID
+        #expect(runID > 0)
+
+        // 2. Explicitly inject the dual-FSM desync: put pipeline into `.recoveringTunnel` while `tunnelMachine` holds `cloudflare == .active`
+        //    (so `ColabTunnelMachine.transition(.connectionEstablished)` will NOT emit `.notifyTunnelReady`).
+        vm.applyPipelineEventForTesting(.forceReconnectNow(runID: runID), applyEffects: true)
+        let enteredDesync: Bool = if case .recoveringTunnel = vm.pipelineMachine.state { true } else { false }
+        #expect(enteredDesync, "Precondition: pipeline must be in .recoveringTunnel")
+        #expect(vm.tunnelMachine.isCloudflareActive, "Precondition: Cloudflare must remain .active during desync")
+        #expect(vm.tunnelMachine.state.sshPhase.isInFlight, "Precondition: SSH reconnect must be in-flight")
+
+        // 3. Once SSH `connectionEstablished` lands, `reconcilePipelineWhenChannelUsable` MUST converge pipeline 100% back to `.ready`!
+        var converged = false
+        for _ in 0..<250 {
+            if case .ready = vm.pipelineMachine.state,
+               vm.tunnelMachine.isSSHConnected,
+               vm.tunnelMachine.isCloudflareActive,
+               vm.activeTunnelHandle != nil {
+                converged = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(converged, "SSH connectionEstablished MUST converge desynced .recoveringTunnel + CF-active back to .ready")
+
+        // 4. Trigger `nw_path_satisfied` (`forceTunnelRebuildIfReady: false`) while healthy -> MUST NOT kill/reopen SSH!
+        let opensAfterConverge = await backend.recordedTunnelOpenAttempts()
+        vm.handleNetworkPathChanged(isSatisfied: true)
+        try await Task.sleep(for: .milliseconds(60))
+        #expect(await backend.recordedTunnelOpenAttempts() == opensAfterConverge, "nw_path_satisfied in healthy .ready must NOT reopen healthy SSH")
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.activeTunnelHandle != nil)
+
+        // 5. Directly test the `.recoveringTunnel` `nw_path_satisfied` guard:
+        //    Place pipeline into `.recoveringTunnel` while SSH is ALREADY `.connected` and CF is `.active`,
+        //    then fire `nw_path_satisfied` (`forceTunnelRebuildIfReady: false`).
+        //    Must self-heal `.recoveringTunnel` -> `.ready` WITHOUT killing healthy SSH (`openLocalTunnel` count unchanged)!
+        vm.applyPipelineEventForTesting(.tunnelDropped(runID: runID, manual: false), applyEffects: false)
+        let injectedRecoveringWithConnectedSSH: Bool = if case .recoveringTunnel = vm.pipelineMachine.state { true } else { false }
+        #expect(injectedRecoveringWithConnectedSSH && vm.tunnelMachine.isSSHConnected && vm.tunnelMachine.isCloudflareActive)
+
+        let opensBeforeNWPath = await backend.recordedTunnelOpenAttempts()
+        vm.handleNetworkPathChanged(isSatisfied: true)
+
+        var healedByNWPath = false
+        for _ in 0..<150 {
+            if case .ready = vm.pipelineMachine.state {
+                healedByNWPath = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(healedByNWPath, "nw_path_satisfied in .recoveringTunnel with usable channel must self-heal pipeline to .ready")
+        #expect(await backend.recordedTunnelOpenAttempts() == opensBeforeNWPath, "nw_path_satisfied must NEVER kill an already-connected healthy SSH tunnel")
+        #expect(vm.tunnelMachine.isSSHConnected)
+        #expect(vm.activeTunnelHandle != nil)
+
+        // 6. Anti-vacuous control: explicit proxy change (`forceTunnelRebuildIfReady: true`) MUST still rebuild SSH while keeping `.ready`!
+        vm.handleProxyConfigChanged()
+        var rebuiltOnProxyChange = false
+        for _ in 0..<200 {
+            if await backend.recordedTunnelOpenAttempts() > opensBeforeNWPath,
+               vm.tunnelMachine.isSSHConnected,
+               case .ready = vm.pipelineMachine.state {
+                rebuiltOnProxyChange = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(rebuiltOnProxyChange, "Explicit proxy change must still rebuild SSH while preserving .ready via Cloudflare")
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 }

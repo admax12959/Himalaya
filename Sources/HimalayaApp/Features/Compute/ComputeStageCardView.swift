@@ -92,6 +92,11 @@ struct ComputeStageCardView: View {
             return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting)
         case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
             return (theme.accent, "\(l10n.computeTruthBillingApproxPrefix) \(rateStr) \(l10n.computeCUPerHourUnit)")
+        case .parkedForShuttle(_, let keepaliveActive, _):
+            return (theme.accent, keepaliveActive ? l10n.computeTruthShuttleKeepalive : l10n.computeTruthShuttleOffline)
+        case .handedOff(_, let toDevice, _):
+            let displayDevice = toDevice.isEmpty ? l10n.computeShuttleOtherMacFallback : toDevice
+            return (HimalayaColor.textTertiary(isDark), l10n.computeTruthHandedOff(device: displayDevice))
         case .idle, .sessionLost, .failed, .preflight, .allocating, .receipt,
              .canceling(_, .newRunPreBilling), .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment):
             return nil
@@ -130,6 +135,10 @@ struct ComputeStageCardView: View {
             runningBody(isDark: isDark)
         case .channelUnavailable:
             channelUnavailableBody(isDark: isDark)
+        case .parkedForShuttle(_, let keepaliveActive, _):
+            shuttleParkedBody(keepaliveActive: keepaliveActive, isDark: isDark)
+        case .handedOff(_, let toDeviceName, _):
+            shuttleHandedOffBody(toDeviceName: toDeviceName, isDark: isDark)
         case .windingDown(_, _, let saveToDrive):
             HStack(spacing: 10) {
                 LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
@@ -199,7 +208,104 @@ struct ComputeStageCardView: View {
                 codingAgentsRunningRow(isRecovering: isRecovering, isDark: isDark)
             }
             ComputeRunningMeterStripView(viewModel: viewModel, telemetry: viewModel.telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark)
+            runtimeTelemetryStrip(isDark: isDark)
             ComputeDualChannelPanelView(viewModel: viewModel, l10n: l10n, isCompact: isCompact, isDark: isDark)
+        }
+    }
+
+    @ViewBuilder
+    private func runtimeTelemetryStrip(isDark: Bool) -> some View {
+        let regionText = viewModel.activeRuntimeRegion?.displayLabel(preferChinese: l10n.prefersChineseCities)
+        let tokText: String? = viewModel.activeMeasuredTokPerSec.flatMap { ($0.isFinite && $0 > 0) ? String(format: "%.1f tok/s", $0) : nil }
+        let ctxText: String? = viewModel.activeActualContextWindow.flatMap { $0 > 0 ? l10n.computeTelemetryContextShort(tokens: $0) : nil }
+        let calibratedText: String? = viewModel.isCurrentRateCalibrated ? l10n.computeTelemetryCalibratedRateBadge(rate: viewModel.currentRateCUPerHour) : nil
+
+        if regionText != nil || tokText != nil || ctxText != nil || calibratedText != nil {
+            SentenceFlowLayout(horizontalSpacing: 10, lineSpacing: 6) {
+                if let regionText {
+                    telemetryMetaChip(symbol: "globe", text: regionText, isDark: isDark)
+                }
+                if let tokText {
+                    telemetryMetaChip(symbol: "gauge.with.dots.needle.67percent", text: tokText, isDark: isDark)
+                }
+                if let ctxText {
+                    telemetryMetaChip(symbol: "text.alignleft", text: ctxText, isDark: isDark)
+                }
+                if let calibratedText {
+                    telemetryMetaChip(symbol: "waveform.path.ecg", text: calibratedText, isDark: isDark)
+                        .help(l10n.computeTelemetryCalibratedRateHelp)
+                }
+            }
+        }
+    }
+
+    private func telemetryMetaChip(symbol: String, text: String, isDark: Bool) -> some View {
+        HStack(spacing: 5) {
+            HimalayaIcon(symbol, size: 11)
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(HimalayaColor.segmentedTrack(isDark).opacity(0.60), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func shuttleParkedBody(keepaliveActive: Bool, isDark: Bool) -> some View {
+        let tint = theme.accent
+        return VStack(alignment: .leading, spacing: 16) {
+            ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
+            ComputeTintedCallout(tint: tint, isDark: isDark, borderOpacity: 0.28) {
+                HStack(alignment: .top, spacing: 10) {
+                    HimalayaIcon(keepaliveActive ? "heart.text.square.fill" : "moon.zzz.fill", size: 16)
+                        .foregroundStyle(tint)
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(keepaliveActive ? l10n.computeShuttleParkedKeepaliveTitle : l10n.computeShuttleParkedOfflineTitle)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(keepaliveActive ? l10n.computeShuttleParkedKeepaliveBody : l10n.computeShuttleParkedOfflineBody)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            runtimeTelemetryStrip(isDark: isDark)
+        }
+    }
+
+    private func shuttleHandedOffBody(toDeviceName: String, isDark: Bool) -> some View {
+        let displayDevice = toDeviceName.isEmpty ? l10n.computeShuttleOtherMacFallback : toDeviceName
+        let tint = HimalayaColor.textSecondary(isDark)
+        return VStack(alignment: .leading, spacing: 16) {
+            ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
+            ComputeTintedCallout(tint: tint, isDark: isDark, fillOpacityDark: 0.10, fillOpacityLight: 0.05, borderOpacity: 0.24) {
+                HStack(alignment: .top, spacing: 10) {
+                    HimalayaIcon("laptopcomputer.and.arrow.down", size: 16)
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .padding(.top, 1)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.computeShuttleHandedOffTitle(device: displayDevice))
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                        Text(l10n.computeShuttleHandedOffBody)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            runtimeTelemetryStrip(isDark: isDark)
         }
     }
 
@@ -556,7 +662,7 @@ struct ComputeStageCardView: View {
                             viewModel.openToolchainManager()
                         }
                     } else {
-                        HimalayaPrimaryButton(l10n.computeStartRun, systemImage: "play.fill", size: .hero, isDisabled: verdict.isBlocked, fullWidth: isCompact) {
+                        HimalayaPrimaryButton(l10n.computeStartRun, systemImage: "play.fill", size: .hero, isDisabled: verdict.isBlocked || !viewModel.isExtraLlamaArgsValid, fullWidth: isCompact) {
                             viewModel.requestStartRun()
                         }
                         .help(isCompact ? "" : "⌘↩")
@@ -583,6 +689,46 @@ struct ComputeStageCardView: View {
             runningFooter(isDark: isDark)
         case .channelUnavailable:
             channelUnavailableFooter(isDark: isDark)
+        case .parkedForShuttle(_, let keepaliveActive, _):
+            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 10) {
+                HimalayaSecondaryButton(
+                    keepaliveActive ? l10n.computeShuttleSwitchOfflineAction : l10n.computeShuttleSwitchKeepaliveAction,
+                    systemImage: keepaliveActive ? "moon.zzz" : "heart.text.square",
+                    isLoading: viewModel.isShuttleActionInFlight,
+                    isDisabled: viewModel.isShuttleActionInFlight,
+                    fullWidth: isCompact
+                ) {
+                    viewModel.parkForShuttle(mode: keepaliveActive ? .offline : .keepalive)
+                }
+            } trailing: {
+                HimalayaPrimaryButton(
+                    l10n.computeShuttlePullBackAction,
+                    systemImage: "arrow.down.left.circle.fill",
+                    size: .hero,
+                    isDisabled: viewModel.isShuttleActionInFlight,
+                    fullWidth: isCompact
+                ) {
+                    viewModel.resumeOrTakeoverFromShuttle()
+                }
+                .help(l10n.computeShuttlePullBackHelp)
+            }
+        case .handedOff:
+            // Carbon iron rule: NEVER render any red stop/release button in `.handedOff`!
+            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 10) {
+                HimalayaSecondaryButton(l10n.computeReturnToStandby, fullWidth: isCompact) {
+                    viewModel.resetFromTerminalState()
+                }
+            } trailing: {
+                HimalayaPrimaryButton(
+                    l10n.computeShuttlePullBackAction,
+                    systemImage: "arrow.down.left.circle.fill",
+                    size: .hero,
+                    fullWidth: isCompact
+                ) {
+                    viewModel.resumeOrTakeoverFromShuttle()
+                }
+                .help(l10n.computeShuttlePullBackHelp)
+            }
         case .sessionLost, .failed:
             let isSessionLost: Bool = if case .sessionLost = viewModel.pipelineMachine.state { true } else { false }
             let sniperState = viewModel.sniperMachine.state
@@ -644,6 +790,16 @@ struct ComputeStageCardView: View {
 
     @ViewBuilder
     private func standbyReasonSlot(verdict: ComputeLaunchGateVerdict, isDark: Bool) -> some View {
+        if let argsError = viewModel.extraLlamaArgsValidationError {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    HimalayaIcon("exclamationmark.circle.fill", size: 13).foregroundStyle(HimalayaColor.statusRed(isDark)).accessibilityHidden(true)
+                    Text("\(l10n.computeBlockInvalidExtraLlamaArgs): \(l10n.computeExtraLlamaArgsValidationMessage(argsError))")
+                        .font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark)).fixedSize(horizontal: false, vertical: true)
+                }
+                HimalayaSecondaryButton(l10n.computeFixOpenConfig) { viewModel.openConfigCenter(pane: .networkAndEnv) }
+            }
+        } else {
         switch verdict {
         case .blocked(.toolchainBusy):
             toolchainProgressFooterLine(isDark: isDark)
@@ -686,6 +842,7 @@ struct ComputeStageCardView: View {
                 Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
                     .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
             }
+        }
         }
     }
 
@@ -782,23 +939,62 @@ struct ComputeStageCardView: View {
         let stopLabel = (viewModel.effectiveExecutionConfig.effectiveSaveBeforeShutdown && viewModel.driveConsentMachine.state == .mounted) ? l10n.computeStopAndSave : l10n.computeStopDirectButton
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
 
-        return HStack(spacing: 10) {
-            ComputeTokenPopoverTrigger(token: .connectionHealth, arrowEdge: .top, viewModel: viewModel, l10n: l10n) { hovered, active, open in
-                Button(action: open) {
-                    HStack(spacing: 7) {
-                        Circle().fill(healthDot).frame(width: 7, height: 7).accessibilityHidden(true)
-                        Text(healthText).font(.system(size: 13)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).truncationMode(.tail)
-                        HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 6)
-                    .background((hovered || active) ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
-                    .contentShape(Rectangle())
+        let healthTrigger = ComputeTokenPopoverTrigger(token: .connectionHealth, arrowEdge: .top, viewModel: viewModel, l10n: l10n) { hovered, active, open in
+            Button(action: open) {
+                HStack(spacing: 7) {
+                    Circle().fill(healthDot).frame(width: 7, height: 7).accessibilityHidden(true)
+                    Text(healthText).font(.system(size: 13)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).truncationMode(.tail)
+                    HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
                 }
-                .buttonStyle(HimalayaPressButtonStyle())
-                .help(l10n.computeHealthButtonHelp)
-                .accessibilityLabel("\(healthText), \(l10n.computeHealthButtonHelp)")
+                .padding(.horizontal, 8).padding(.vertical, 6)
+                .background((hovered || active) ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+                .contentShape(Rectangle())
             }
-            Spacer(minLength: 8)
+            .buttonStyle(HimalayaPressButtonStyle())
+            .help(l10n.computeHealthButtonHelp)
+            .accessibilityLabel("\(healthText), \(l10n.computeHealthButtonHelp)")
+        }
+
+        let shuttleMenu = Menu {
+            Button {
+                viewModel.parkForShuttle(mode: .keepalive)
+            } label: {
+                Label(l10n.computeShuttleParkKeepaliveAction, systemImage: "heart.text.square")
+            }
+            Button {
+                viewModel.parkForShuttle(mode: .offline)
+            } label: {
+                Label(l10n.computeShuttleParkOfflineAction, systemImage: "moon.zzz")
+            }
+        } label: {
+            HStack(spacing: 6) {
+                HimalayaIcon("arrow.left.arrow.right", size: 11.5)
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .accessibilityHidden(true)
+                Text(l10n.computeShuttleMenuTitle)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                HimalayaIcon("chevron.down", size: 9)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(HimalayaColor.controlSurface(isDark), in: shape)
+            .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1).allowsHitTesting(false))
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(HimalayaPressButtonStyle())
+        .disabled(viewModel.isShuttleActionInFlight)
+        .help(l10n.computeShuttleMenuHelp)
+        .accessibilityLabel("\(l10n.computeShuttleMenuTitle), \(l10n.computeShuttleMenuHelp)")
+
+        let trailingControls = HStack(spacing: 8) {
+            shuttleMenu
             HimalayaDestructiveButton(stopLabel, systemImage: "stop.fill", prominence: .subtle) { viewModel.presentStopConfirmation() }
             HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
                 if viewModel.canHotSwapModelInCurrentState {
@@ -816,6 +1012,12 @@ struct ComputeStageCardView: View {
                 Button(l10n.computeCopyDiagnosticBundleAction) { viewModel.copyDiagnosticBundle(l10n: l10n) }
                 Button(l10n.computeViewLogsAction, action: onOpenLogs)
             }
+        }
+
+        return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 10, spacerMinLength: 8) {
+            healthTrigger
+        } trailing: {
+            trailingControls
         }
     }
 

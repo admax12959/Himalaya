@@ -1,4 +1,5 @@
 import Foundation
+public import HimalayaCore
 
 /// Hardened embedded Python bridge scripts executed strictly by `colab`'s owning Python interpreter
 /// (or on the Colab VM via `colab exec`).
@@ -572,13 +573,20 @@ if __name__ == "__main__": main()
 
     // MARK: - 5. Remote PID Stop, Secret Prelude, Heartbeat & Artifact Sync
 
-    public static func remoteStopByPidFileScript(pidFilePath: String, graceSeconds: Double = 3.0) -> String {
+    public static func remoteStopByPidFileScript(pidFilePath: String, graceSeconds: Double = 3.0, cleanupPaths: [String] = []) -> String {
         let g = String(format: "%.2f", min(max(graceSeconds, 0.2), 15.0))
         let esc = pidFilePath.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"").replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "")
+        let cleanupJSON = (try? JSONSerialization.data(withJSONObject: cleanupPaths, options: [])).flatMap { String(data: $0, encoding: .utf8) } ?? "[]"
         return """
         import json, os, signal, sys, time
         pid_path = "\(esc)"
-        def _out(d, rc=0): sys.stdout.write("HIMALAYA_PID_STOP:" + json.dumps(d) + "\\n"); sys.stdout.flush(); sys.exit(rc)
+        cleanup_paths = json.loads(\(String(reflecting: cleanupJSON)))
+        def _cleanup_extra():
+            for _cp in cleanup_paths:
+                try:
+                    if _cp and os.path.exists(_cp): os.remove(_cp)
+                except OSError: pass
+        def _out(d, rc=0): _cleanup_extra(); sys.stdout.write("HIMALAYA_PID_STOP:" + json.dumps(d) + "\\n"); sys.stdout.flush(); sys.exit(rc)
         def _is_zombie(p):
             try:
                 wp, _ = os.waitpid(p, os.WNOHANG)
@@ -632,7 +640,442 @@ if __name__ == "__main__": main()
         return lines.joined(separator: "\n")
     }
 
-    public static let kernelHeartbeatPayload: String = "print('HIMALAYA_KERNEL_HEARTBEAT_OK')\n"
+    public static let kernelHeartbeatPayload: String = #"""
+import json, os, time
+_hb = os.environ.get("HIMALAYA_HEARTBEAT_FILE", "/tmp/himalaya-heartbeat")
+_sd = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+_now = time.time()
+try:
+    with open(_hb, "w", encoding="utf-8") as _hfh:
+        _hfh.write(f"{_now:.2f}\n")
+except OSError:
+    pass
+_op = os.path.join(_sd, "owner.json")
+if os.path.isfile(_op):
+    try:
+        with open(_op, "r", encoding="utf-8") as _ofh:
+            _od = json.load(_ofh)
+        if isinstance(_od, dict):
+            _od["server_now_epoch"] = round(_now, 3)
+            print("HIMALAYA_OWNER_LEASE:" + json.dumps(_od, separators=(",", ":"), ensure_ascii=True), flush=True)
+    except Exception:
+        pass
+print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
+"""#
+
+    /// Single-round-trip atomic cross-machine shuttle lease claim/park/inspect script + 5-in-1 remote truth snapshot.
+    /// Uses exclusively VM-local `time.time()`, `owner.lock` (`fcntl.flock(LOCK_EX)`), atomic `0o600` temp->fsync->replace
+    /// for `owner.json`, and optional `handoff_grace_until` watchdog update.
+    /// Supports `HIMALAYA_STATE_DIR` and `WATCHDOG_STATE_FILE` environment overrides for pure-sandbox E2E execution.
+    public static func remoteShuttleClaimOrInspectScript(
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int? = nil,
+        handoffGraceSeconds: Int? = nil
+    ) -> String {
+        var reqObj: [String: Any] = [
+            "mode": mode.rawValue,
+            "device_id": device.deviceID,
+            "device_name": device.deviceName
+        ]
+        if let expectedEpoch { reqObj["expected_epoch"] = expectedEpoch }
+        if let handoffGraceSeconds, handoffGraceSeconds > 0 { reqObj["handoff_grace_seconds"] = handoffGraceSeconds }
+        let reqData = (try? JSONSerialization.data(withJSONObject: reqObj, options: [.sortedKeys])) ?? Data("{}".utf8)
+        let reqB64 = reqData.base64EncodedString()
+        return """
+        import base64, fcntl, json, math, os, re, socket, sys, time, urllib.request
+        _REQ = json.loads(base64.b64decode("\(reqB64)").decode("utf-8"))
+        STATE_DIR = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+        PROC_ROOT = os.environ.get("HIMALAYA_PROC_ROOT", "/proc")
+        OWNER_LOCK_FILE = os.path.join(STATE_DIR, "owner.lock")
+        OWNER_FILE = os.path.join(STATE_DIR, "owner.json")
+        WORKLOAD_FILE = os.path.join(STATE_DIR, "workload.json")
+        AUTH_FILE = os.path.join(STATE_DIR, "auth.json")
+        SWAPD_PID_FILE = os.path.join(STATE_DIR, "swapd.pid")
+        SWAP_LOCK_FILE = os.path.join(STATE_DIR, "swap.lock")
+        BILLING_START_FILE = os.path.join(STATE_DIR, "billing_start.json")
+        WATCHDOG_CFG_FILE = os.environ.get("WATCHDOG_STATE_FILE") or os.environ.get("HIMALAYA_WATCHDOG_CFG_FILE") or "/tmp/himalaya-watchdog.json"
+        WATCHDOG_PID_FILE = os.environ.get("HIMALAYA_WATCHDOG_PID_FILE", "/tmp/himalaya-watchdog.pid")
+        WATCHDOG_DEADLINE_FILE = os.environ.get("HIMALAYA_WATCHDOG_DEADLINE_FILE", "/tmp/himalaya-watchdog.deadline")
+        WATCHDOG_SCRIPT_FILE = os.environ.get("HIMALAYA_WATCHDOG_SCRIPT_FILE", "/tmp/himalaya-watchdog.py")
+        HEARTBEAT_FILE = os.environ.get("HIMALAYA_HEARTBEAT_FILE", "/tmp/himalaya-heartbeat")
+        CF_STATE_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_STATE_FILE", "/tmp/himalaya-cloudflare.json")
+        CF_PID_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_PID_FILE", "/tmp/himalaya-cloudflared.pid")
+        CF_LOG_FILE = os.environ.get("HIMALAYA_CF_LOG_FILE") or os.environ.get("HIMALAYA_CLOUDFLARE_LOG_FILE") or "/tmp/himalaya-cloudflared.log"
+        PROC_MOUNTS_PATH = os.environ.get("HIMALAYA_PROC_MOUNTS_PATH", "/proc/mounts")
+        DRIVE_MOUNT_POINT = os.path.normpath(os.environ.get("HIMALAYA_DRIVE_MOUNT_POINT", "/content/drive"))
+
+        def _read_json(path):
+            if not path or not os.path.isfile(path): return None
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    val = json.load(fh)
+                return val if isinstance(val, dict) else None
+            except Exception:
+                return None
+
+        def _read_int(path):
+            if not path or not os.path.isfile(path): return None
+            try:
+                v = int(open(path, "r", encoding="utf-8").read().strip())
+                return v if v > 1 else None
+            except Exception:
+                return None
+
+        def _read_float(path):
+            if not path or not os.path.isfile(path): return None
+            try:
+                v = float(open(path, "r", encoding="utf-8").read().strip())
+                return v if math.isfinite(v) and v > 0 else None
+            except Exception:
+                return None
+
+        def _atomic_write_json_0600(path, obj):
+            parent = os.path.dirname(path) or "."
+            os.makedirs(parent, exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}.{time.time_ns()}"
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(obj, fh, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except BaseException:
+                try: os.remove(tmp)
+                except OSError: pass
+                raise
+
+        def _touch_hb(ts):
+            try:
+                parent = os.path.dirname(HEARTBEAT_FILE)
+                if parent: os.makedirs(parent, exist_ok=True)
+                with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
+                    fh.write(f"{ts:.2f}\\n")
+                os.utime(HEARTBEAT_FILE, (ts, ts))
+            except OSError:
+                pass
+
+        def _watchdog_supports_handoff_grace():
+            if not WATCHDOG_SCRIPT_FILE or not os.path.isfile(WATCHDOG_SCRIPT_FILE):
+                return False
+            try:
+                with open(WATCHDOG_SCRIPT_FILE, "r", encoding="utf-8", errors="ignore") as wsfh:
+                    return "handoff_grace_until" in wsfh.read(65536)
+            except OSError:
+                return False
+
+        def _is_alive(pid, expected_st=None):
+            if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1: return False
+            try:
+                raw = open(f"{PROC_ROOT}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                if rp >= 0:
+                    fs = raw[rp + 2:].split()
+                    if fs and fs[0] == "Z": return False
+                    if expected_st is not None and len(fs) > 19 and fs[19] != str(expected_st): return False
+            except OSError:
+                pass
+            try:
+                os.kill(pid, 0)
+                return True
+            except PermissionError:
+                return True
+            except OSError:
+                return False
+
+        def _read_vm_boot_epoch(now_ts):
+            try:
+                with open(f"{PROC_ROOT}/stat", "r", encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        if ln.startswith("btime "):
+                            v = float(ln.split()[1])
+                            if math.isfinite(v) and v > 0: return round(v, 3)
+            except Exception:
+                pass
+            try:
+                with open(f"{PROC_ROOT}/uptime", "r", encoding="utf-8", errors="ignore") as fh:
+                    up = float(fh.read().split()[0])
+                    if math.isfinite(up) and up >= 0 and now_ts > up: return round(now_ts - up, 3)
+            except Exception:
+                pass
+            return None
+
+        os.makedirs(STATE_DIR, exist_ok=True)
+        try: os.chmod(STATE_DIR, 0o700)
+        except OSError: pass
+
+        mode = str(_REQ.get("mode") or "inspect_only")
+        expected_epoch = _REQ.get("expected_epoch")
+        handoff_grace_s = int(_REQ.get("handoff_grace_seconds") or 0)
+        claimed = False
+        fenced_out = False
+        owner_out = None
+
+        with open(OWNER_LOCK_FILE, "a+", encoding="utf-8") as lfh:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+            server_now = time.time()
+            existing_owner = _read_json(OWNER_FILE)
+            cur_epoch = 0
+            if isinstance(existing_owner, dict):
+                raw_ep = existing_owner.get("lease_epoch")
+                if isinstance(raw_ep, int) and not isinstance(raw_ep, bool) and raw_ep >= 0:
+                    cur_epoch = raw_ep
+                owner_out = dict(existing_owner)
+            if mode == "inspect_only":
+                if expected_epoch is not None and cur_epoch != int(expected_epoch):
+                    fenced_out = True
+            elif mode in ("claim_active", "parked_keepalive", "detached_offline"):
+                if expected_epoch is not None and cur_epoch != int(expected_epoch):
+                    claimed = False
+                    fenced_out = True
+                else:
+                    state_map = {
+                        "claim_active": "active",
+                        "parked_keepalive": "parked_keepalive",
+                        "detached_offline": "detached_offline",
+                    }
+                    new_epoch = cur_epoch + 1
+                    owner_doc = {
+                        "owner_device_id": str(_REQ.get("device_id") or ""),
+                        "owner_device_name": str(_REQ.get("device_name") or ""),
+                        "lease_epoch": new_epoch,
+                        "state": state_map[mode],
+                        "updated_at_epoch": round(server_now, 3),
+                        "server_now_epoch": round(server_now, 3),
+                    }
+                    _atomic_write_json_0600(OWNER_FILE, owner_doc)
+                    owner_out = dict(owner_doc)
+                    claimed = True
+                    fenced_out = False
+                    if mode == "detached_offline" and handoff_grace_s > 0:
+                        grace_until = round(server_now + handoff_grace_s, 3)
+                        wcfg_upd = _read_json(WATCHDOG_CFG_FILE) or {}
+                        wcfg_upd["handoff_grace_until"] = grace_until
+                        _atomic_write_json_0600(WATCHDOG_CFG_FILE, wcfg_upd)
+                        raw_upd_idle = wcfg_upd.get("idle_timeout_s") if wcfg_upd.get("idle_timeout_s") is not None else wcfg_upd.get("idle_timeout_seconds")
+                        upd_idle_s = int(raw_upd_idle) if isinstance(raw_upd_idle, (int, float)) and not isinstance(raw_upd_idle, bool) and math.isfinite(raw_upd_idle) and raw_upd_idle > 0 else 0
+                        if upd_idle_s > 0 and not _watchdog_supports_handoff_grace():
+                            _touch_hb(max(server_now, grace_until - upd_idle_s))
+                        else:
+                            _touch_hb(server_now)
+                    elif mode in ("claim_active", "parked_keepalive"):
+                        _touch_hb(server_now)
+            if owner_out is not None:
+                owner_out["server_now_epoch"] = round(server_now, 3)
+
+        # 1. Workload live probe
+        workload_out = _read_json(WORKLOAD_FILE)
+        if isinstance(workload_out, dict) and workload_out.get("phase"):
+            srv = workload_out.get("serving") if isinstance(workload_out.get("serving"), dict) else None
+            wl_alive = _is_alive(srv.get("pid"), srv.get("starttime")) if srv else False
+            wl_healthy = False
+            if wl_alive and srv and isinstance(srv.get("port"), int) and not isinstance(srv.get("port"), bool) and srv["port"] > 0:
+                port = int(srv["port"])
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+                        if srv.get("recipe") == "llm":
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as r:
+                                if r.status == 200:
+                                    alias = srv.get("alias")
+                                    if alias:
+                                        with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2.0) as mr:
+                                            mj = json.loads(mr.read().decode("utf-8", errors="replace"))
+                                            ids = [m.get("id") for m in (mj.get("data") or []) if isinstance(m, dict)]
+                                            wl_healthy = (alias in ids) if ids else True
+                                    else:
+                                        wl_healthy = True
+                        else:
+                            wl_healthy = True
+                except Exception:
+                    wl_healthy = False
+            workload_out["is_process_alive"] = wl_alive
+            workload_out["is_healthy"] = wl_healthy
+        else:
+            workload_out = None
+
+        # 2. Watchdog truth
+        wd_pid = _read_int(WATCHDOG_PID_FILE)
+        wd_alive = _is_alive(wd_pid)
+        wcfg = _read_json(WATCHDOG_CFG_FILE) or {}
+        file_dl = _read_float(WATCHDOG_DEADLINE_FILE)
+        raw_cfg_dl = wcfg.get("deadline_epoch")
+        cfg_dl = float(raw_cfg_dl) if isinstance(raw_cfg_dl, (int, float)) and not isinstance(raw_cfg_dl, bool) and math.isfinite(raw_cfg_dl) and raw_cfg_dl > 0 else None
+        if "unlimited" in wcfg:
+            wd_unlimited = bool(wcfg.get("unlimited"))
+        else:
+            wd_unlimited = ("deadline_epoch" in wcfg and wcfg.get("deadline_epoch") is None and file_dl is None)
+        if wd_unlimited:
+            wd_dl = None
+        elif cfg_dl is not None and file_dl is not None:
+            wd_dl = max(cfg_dl, file_dl)
+        else:
+            wd_dl = file_dl if file_dl is not None else cfg_dl
+        raw_idle = wcfg.get("idle_timeout_s") if wcfg.get("idle_timeout_s") is not None else wcfg.get("idle_timeout_seconds")
+        wd_idle = int(raw_idle) if isinstance(raw_idle, (int, float)) and not isinstance(raw_idle, bool) and math.isfinite(raw_idle) and raw_idle > 0 else 0
+        raw_grace = wcfg.get("handoff_grace_until")
+        if raw_grace is None:
+            raw_grace = wcfg.get("handoff_grace_until_epoch")
+        wd_grace = float(raw_grace) if isinstance(raw_grace, (int, float)) and not isinstance(raw_grace, bool) and math.isfinite(raw_grace) and raw_grace > 0 else None
+        watchdog_out = {
+            "alive": wd_alive,
+            "deadline_epoch": wd_dl,
+            "unlimited": wd_unlimited,
+            "idle_timeout_seconds": wd_idle,
+            "idle_timeout_s": wd_idle,
+            "handoff_grace_until_epoch": wd_grace,
+            "handoff_grace_until": wd_grace,
+        }
+
+        # 3. Google Drive FUSE truth
+        drive_fuse = False
+        drive_mydrive = False
+        try:
+            with open(PROC_MOUNTS_PATH, "r", encoding="utf-8", errors="replace") as mfh:
+                for ln in mfh:
+                    ps = ln.split()
+                    if len(ps) >= 3 and os.path.normpath(ps[1]) == DRIVE_MOUNT_POINT and ps[2] == "fuse.drive":
+                        drive_fuse = True
+                        break
+            if drive_fuse:
+                for cand in ("MyDrive", "My Drive"):
+                    if os.path.isdir(os.path.join(DRIVE_MOUNT_POINT, cand)):
+                        drive_mydrive = True
+                        break
+        except OSError:
+            pass
+        drive_out = {
+            "mounted": bool(drive_fuse and drive_mydrive),
+            "mount_point": DRIVE_MOUNT_POINT if drive_fuse else None,
+            "my_drive_present": bool(drive_mydrive),
+        }
+
+        # 4. Cloudflare tunnel truth (with v0.16.0 bounded log fallback + strict PID/state cross-check)
+        cf_cfg = _read_json(CF_STATE_FILE) or {}
+        raw_state_pid = cf_cfg.get("pid")
+        state_pid = raw_state_pid if isinstance(raw_state_pid, int) and not isinstance(raw_state_pid, bool) and raw_state_pid > 1 else None
+        file_pid = _read_int(CF_PID_FILE)
+        if state_pid is None:
+            cf_cfg = {}
+        file_pid_alive = _is_alive(file_pid)
+        state_pid_alive = _is_alive(state_pid)
+        if file_pid_alive and state_pid != file_pid:
+            cf_pid = file_pid
+            cf_alive = True
+            cf_cfg = {}
+        elif state_pid_alive:
+            cf_pid = state_pid
+            cf_alive = True
+        else:
+            cf_pid = file_pid if file_pid is not None else state_pid
+            cf_alive = False
+            cf_cfg = {}
+        cf_url = cf_cfg.get("public_url") if isinstance(cf_cfg.get("public_url"), str) and cf_cfg.get("public_url").strip() else None
+        cf_is_named = bool(cf_cfg.get("is_named", False))
+        raw_cf_exp = cf_cfg.get("expires_at_epoch")
+        cf_exp = float(raw_cf_exp) if isinstance(raw_cf_exp, (int, float)) and not isinstance(raw_cf_exp, bool) and math.isfinite(raw_cf_exp) and raw_cf_exp > 0 else None
+        if cf_alive and cf_url is None and CF_LOG_FILE and os.path.isfile(CF_LOG_FILE):
+            try:
+                cf_url_re = re.compile(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com")
+                cf_log_chunks = []
+                cf_log_size = os.path.getsize(CF_LOG_FILE)
+                with open(CF_LOG_FILE, "rb") as cf_fh:
+                    if cf_log_size <= 524288:
+                        cf_log_chunks.append(cf_fh.read(524288).decode("utf-8", errors="replace"))
+                    else:
+                        cf_log_chunks.append(cf_fh.read(262144).decode("utf-8", errors="replace"))
+                        cf_fh.seek(max(0, cf_log_size - 262144))
+                        cf_log_chunks.append(cf_fh.read(262144).decode("utf-8", errors="replace"))
+                last_cf_url = None
+                for cf_chunk in cf_log_chunks:
+                    for cf_m in cf_url_re.findall(cf_chunk):
+                        if cf_m.lower() != "https://api.trycloudflare.com":
+                            last_cf_url = cf_m
+                if last_cf_url:
+                    cf_url = last_cf_url
+                    cf_is_named = False
+                    cf_exp = None
+                    if mode != "inspect_only" and not fenced_out and CF_STATE_FILE:
+                        try:
+                            _atomic_write_json_0600(CF_STATE_FILE, {
+                                "pid": int(cf_pid),
+                                "public_url": cf_url,
+                                "is_named": False,
+                                "updated_at": round(server_now, 3),
+                                "expires_at_epoch": None,
+                            })
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+        cf_not_expired = (cf_exp is None) or (cf_exp > server_now)
+        cf_active = bool(cf_alive and cf_url and cf_not_expired)
+        cloudflare_out = {
+            "active": cf_active,
+            "pid": cf_pid if cf_alive else None,
+            "public_url": cf_url if cf_active else None,
+            "is_named": cf_is_named if cf_active else False,
+            "expires_at_epoch": cf_exp if cf_active else None,
+        }
+
+        # 5. swapd liveness truth
+        swapd_pid = _read_int(SWAPD_PID_FILE)
+        swapd_alive = _is_alive(swapd_pid)
+        if not swapd_alive and os.path.isfile(SWAP_LOCK_FILE):
+            try:
+                with open(SWAP_LOCK_FILE, "r+", encoding="utf-8") as sfh:
+                    try:
+                        fcntl.flock(sfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(sfh.fileno(), fcntl.LOCK_UN)
+                    except BlockingIOError:
+                        swapd_alive = True
+            except OSError:
+                pass
+        swapd_out = {"pid": swapd_pid if swapd_alive else None, "is_alive": bool(swapd_alive)}
+
+        # 6. Auth truth ($STATE_DIR/auth.json, 0o600)
+        auth_cfg = _read_json(AUTH_FILE) or {}
+        auth_token = auth_cfg.get("bearer_token") if isinstance(auth_cfg.get("bearer_token"), str) and auth_cfg.get("bearer_token").strip() else None
+        auth_out = {
+            "requires_api_key": bool(auth_cfg.get("requires_api_key", False)),
+            "bearer_token": auth_token,
+        }
+
+        # 7. Boot & billing timestamps
+        vm_boot = _read_vm_boot_epoch(server_now)
+        if vm_boot is None and isinstance(workload_out, dict):
+            raw_vb = workload_out.get("vm_boot_at_epoch")
+            if isinstance(raw_vb, (int, float)) and not isinstance(raw_vb, bool) and math.isfinite(raw_vb) and raw_vb > 0:
+                vm_boot = float(raw_vb)
+        billing_doc = _read_json(BILLING_START_FILE) or {}
+        billing_start = None
+        for cand_b in (
+            billing_doc.get("billing_started_at_epoch"),
+            workload_out.get("billing_started_at_epoch") if isinstance(workload_out, dict) else None,
+            wcfg.get("started"),
+            vm_boot,
+        ):
+            if isinstance(cand_b, (int, float)) and not isinstance(cand_b, bool) and math.isfinite(cand_b) and cand_b > 0:
+                billing_start = round(float(cand_b), 3)
+                break
+
+        truth = {
+            "owner": owner_out,
+            "workload": workload_out,
+            "watchdog": watchdog_out,
+            "drive": drive_out,
+            "cloudflare": cloudflare_out,
+            "swapd": swapd_out,
+            "auth": auth_out,
+            "vm_boot_at_epoch": vm_boot,
+            "billing_started_at_epoch": billing_start,
+            "claimed": claimed,
+            "fenced_out": fenced_out,
+        }
+        print("HIMALAYA_SHUTTLE_TRUTH:" + json.dumps(truth, separators=(",", ":"), ensure_ascii=True), flush=True)
+        """
+    }
 
     public static let remoteArtifactSyncScript: String = #"""
 import base64, hashlib, json, os, stat, sys, time

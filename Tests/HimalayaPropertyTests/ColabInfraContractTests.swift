@@ -2221,13 +2221,15 @@ struct ColabInfraContractTests {
         let script = unwrapSwapdScriptIfLauncher(String(decoding: try AtomicFileStore.readData(at: scriptFile), as: UTF8.self))
 
         #expect(script.contains("--host\", \"127.0.0.1\""))
-        #expect(script.contains("\"-ngl\", \"99\""))
+        #expect(script.contains("\"-ngl\", \"999\""))
         #expect(script.contains("CONTEXT_WINDOW = 65536"))
-        #expect(script.contains("\"-c\", str(CONTEXT_WINDOW)"))
-        #expect(script.contains("\"--alias\", MODEL_ALIAS"))
+        #expect(script.contains("\"-c\", str(context_window)"))
+        #expect(script.contains("\"--alias\", alias"))
+        #expect(script.contains("MODEL_ALIAS, CONTEXT_WINDOW"))
         #expect(script.contains("\"--jinja\""))
         #expect(script.contains("\"-fa\", \"on\""))
-        #expect(script.contains("\"-ctk\", \"q8_0\", \"-ctv\", \"q8_0\""))
+        #expect(script.contains("return [\"f16\", \"q8_0\"]"))
+        #expect(script.contains("\"-ctk\", kv_type, \"-ctv\", kv_type"))
         #expect(script.contains("/health"))
         #expect(script.contains("/usr/local/cuda/lib64"))
 
@@ -4738,7 +4740,7 @@ struct ColabInfraContractTests {
                 src = open(sys.argv[1], "r", encoding="utf-8").read()
                 tree = ast.parse(src)
                 compile(tree, "<remote>", "exec")
-                ns = {"subprocess": subprocess, "sys": sys, "threading": __import__("threading"), "_EMIT_LOCK": __import__("threading").Lock(), "CONTEXT_WINDOW": 65536, "VRAM_BUDGET_GB": 30.3, "SYSTEM_OVERHEAD_GB": 1.2, "WEIGHTS_OVERHEAD_RATIO": 0.03, "AUTO_HEADROOM_RATIO": 0.96, "_MEASURED_VRAM_GB": None}
+                ns = {"subprocess": subprocess, "sys": sys, "time": __import__("time"), "threading": __import__("threading"), "_EMIT_LOCK": __import__("threading").Lock(), "CONTEXT_WINDOW": 65536, "VRAM_BUDGET_GB": 30.3, "SYSTEM_OVERHEAD_GB": 1.2, "WEIGHTS_OVERHEAD_RATIO": 0.03, "AUTO_HEADROOM_RATIO": 0.96, "_MEASURED_VRAM_GB": None, "_GPU_COMPUTE_CAP": None, "_VM_BOOT_AT_EPOCH": None, "_BILLING_STARTED_AT_EPOCH": None, "_read_vm_boot_epoch": lambda ts: ts, "_ensure_billing_started_at_epoch": lambda ts: ts, "_query_gpu_compute_capability": lambda: 8.0}
                 for node in tree.body:
                     if isinstance(node, ast.FunctionDef) and node.name == "_probe_remote_vram_and_tune":
                         mod = ast.Module(body=[node], type_ignores=[])

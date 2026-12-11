@@ -30,6 +30,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let toolchainCacheTTL: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
+    private let deviceIdentity: ColabDeviceIdentity
     private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: false)
     private let toolchainCacheLock = OSAllocatedUnfairLock(initialState: CachedToolchainReportState())
     private let terminatingFlag = OSAllocatedUnfairLock(initialState: false)
@@ -68,6 +69,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         self.logCenter = logCenter
         self.logCategory = logCategory
         self.appSupportPaths = appSupportPaths
+        self.deviceIdentity = ColabDeviceIdentityProvider.resolve(appSupportPaths: appSupportPaths)
         self.homeDirectoryURL = homeDirectoryURL
         self.toolchainResolver = toolchainResolver
         self.hfCatalogClient = hfCatalogClient
@@ -112,6 +114,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult { try await withToolchainInvalidation { try await cliRunner.allocateSession(request: request) } }
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await cliRunner.adoptExternalSession(accountID: accountID, endpoint: endpoint) }
     public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async { await cliRunner.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint) }
+    public func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async { await cliRunner.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint) }
     public func unlockEndpointForReattach(_ endpoint: String) async { await cliRunner.unlockEndpointForReattach(endpoint) }
     public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
         if isAppTerminating {
@@ -138,6 +141,29 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async { await cliRunner.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws { try await cliRunner.extendWatchdogDeadline(accountID: accountID, sessionName: sessionName, additionalSeconds: additionalSeconds) }
     public func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult { try await cliRunner.sendKernelHeartbeat(accountID: accountID, sessionName: sessionName, endpoint: endpoint) }
+    public func localDeviceIdentity() -> ColabDeviceIdentity { deviceIdentity }
+    public func claimOrInspectRemoteShuttle(
+        accountID: String,
+        sessionName: String,
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?,
+        handoffGraceSeconds: Int?
+    ) async throws -> RemoteShuttleTruthSnapshot {
+        try await withToolchainInvalidation {
+            try await cliRunner.claimOrInspectRemoteShuttle(
+                accountID: accountID,
+                sessionName: sessionName,
+                mode: mode,
+                device: device,
+                expectedEpoch: expectedEpoch,
+                handoffGraceSeconds: handoffGraceSeconds
+            )
+        }
+    }
+    public func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease? {
+        try await cliRunner.sendKernelHeartbeatCheckingOwner(accountID: accountID, sessionName: sessionName)
+    }
     public func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult { try await cliRunner.syncRemoteArtifacts(request: request) }
     public func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle { try await withToolchainInvalidation { try await cliRunner.openLocalTunnel(accountID: accountID, sessionName: sessionName, endpoint: endpoint, localPort: localPort, remotePort: remotePort) } }
     public func closeLocalTunnel(endpoint: String) async { await cliRunner.closeLocalTunnel(endpoint: endpoint) }

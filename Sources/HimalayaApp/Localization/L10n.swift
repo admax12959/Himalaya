@@ -6914,3 +6914,194 @@ extension L10n {
         t(en: "Off", zhHans: "不关闭", zhHant: "不關閉", ja: "オフ", de: "Aus")
     }
 }
+
+// MARK: - Mode A Cross-Machine Shuttle, Runtime Telemetry & Extra llama-server Args
+
+extension L10n {
+    public var menuBarComputeShuttleKeepalive: String {
+        t(en: "Shuttle · Keepalive", zhHans: "穿梭挂起 · 保活", zhHant: "穿梭掛起 · 保活", ja: "シャトル待機 · 維持", de: "Shuttle · Aktiv")
+    }
+    public var menuBarComputeShuttleOffline: String {
+        t(en: "Shuttle · Offline", zhHans: "穿梭挂起 · 离线", zhHant: "穿梭掛起 · 離線", ja: "シャトル待機 · オフライン", de: "Shuttle · Offline")
+    }
+    public func menuBarComputeHandedOff(device: String) -> String {
+        t(en: "Handed off · \(device)", zhHans: "已转交 · \(device)", zhHant: "已轉交 · \(device)", ja: "引き継ぎ済み · \(device)", de: "Übergeben · \(device)")
+    }
+    public var computeShuttleOtherMacFallback: String {
+        t(en: "another Mac", zhHans: "另一台 Mac", zhHant: "另一台 Mac", ja: "別の Mac", de: "einem anderen Mac")
+    }
+    public var computeTruthShuttleKeepalive: String {
+        t(en: "Shuttle parked · Keepalive", zhHans: "穿梭挂起 · 纯保活", zhHant: "穿梭掛起 · 純保活", ja: "シャトル待機 · 維持中", de: "Shuttle geparkt · Aktiv")
+    }
+    public var computeTruthShuttleOffline: String {
+        t(en: "Shuttle parked · Offline grace", zhHans: "穿梭挂起 · 离线宽限", zhHant: "穿梭掛起 · 離線寬限", ja: "シャトル待機 · オフライン猶予", de: "Shuttle geparkt · Offline")
+    }
+    public func computeTruthHandedOff(device: String) -> String {
+        t(en: "Controlled by \(device)", zhHans: "已由 \(device) 接管", zhHant: "已由 \(device) 接管", ja: "\(device) が制御中", de: "Gesteuert von \(device)")
+    }
+    public var computeShuttleMenuTitle: String {
+        t(en: "Shuttle", zhHans: "穿梭挂起", zhHant: "穿梭掛起", ja: "シャトル", de: "Shuttle")
+    }
+    public var computeShuttleMenuHelp: String {
+        t(
+            en: "Park this Mac without releasing the remote GPU so another Mac can take over seamlessly.",
+            zhHans: "挂起本机连接而不释放云端 GPU，方便另一台 Mac 无缝接管。",
+            zhHant: "掛起本機連線而不釋放雲端 GPU，方便另一台 Mac 無縫接管。",
+            ja: "クラウド GPU を解放せずこの Mac を待機させ、別の Mac でシームレスに引き継ぎます。",
+            de: "Diesen Mac parken, ohne die Remote-GPU freizugeben – nahtlose Übernahme auf einem anderen Mac."
+        )
+    }
+    public var computeShuttleParkKeepaliveAction: String {
+        t(en: "Park for Shuttle · Keepalive", zhHans: "挂起待穿梭 · 纯保活", zhHant: "掛起待穿梭 · 純保活", ja: "シャトル待機 · 維持のみ", de: "Für Shuttle parken · Aktiv")
+    }
+    public var computeShuttleParkOfflineAction: String {
+        t(en: "Park Offline · 2h Grace", zhHans: "离线优雅挂起 · 2h 宽限", zhHant: "離線優雅掛起 · 2h 寬限", ja: "オフライン待機 · 2時間猶予", de: "Offline parken · 2 Std. Frist")
+    }
+    public var computeShuttlePullBackAction: String {
+        t(en: "Pull Back to This Mac", zhHans: "穿梭拉回本机", zhHant: "穿梭拉回本機", ja: "この Mac に引き戻す", de: "Auf diesen Mac zurückholen")
+    }
+    public var computeShuttlePullBackHelp: String {
+        t(
+            en: "Claim ownership and reconnect this Mac to the running remote GPU.",
+            zhHans: "重新接管归属并将本机连接回运行中的云端 GPU。",
+            zhHant: "重新接管歸屬並將本機連回執行中的雲端 GPU。",
+            ja: "所有権を取得して稼働中のクラウド GPU にこの Mac を再接続します。",
+            de: "Eigentum übernehmen und diesen Mac wieder mit der laufenden Remote-GPU verbinden."
+        )
+    }
+    public var computeShuttleSwitchOfflineAction: String {
+        t(en: "Switch to Offline Grace", zhHans: "切为离线宽限", zhHant: "切為離線寬限", ja: "オフライン猶予へ切替", de: "Zu Offline-Frist wechseln")
+    }
+    public var computeShuttleSwitchKeepaliveAction: String {
+        t(en: "Switch to Keepalive", zhHans: "切为纯保活", zhHant: "切為純保活", ja: "維持モードへ切替", de: "Zu Aktiv-Halten wechseln")
+    }
+    public var computeShuttleParkedKeepaliveTitle: String {
+        t(en: "Parked for Shuttle · Keepalive Active", zhHans: "已挂起待穿梭 · 保活心跳运行中", zhHant: "已掛起待穿梭 · 保活心跳執行中", ja: "シャトル待機中 · キープアライブ有効", de: "Für Shuttle geparkt · Keepalive aktiv")
+    }
+    public var computeShuttleParkedKeepaliveBody: String {
+        t(
+            en: "Local SSH and cost guards are suspended while lightweight heartbeats keep the remote GPU alive. When another Mac takes over, this Mac yields automatically.",
+            zhHans: "本地 SSH 与自动停机守卫已暂停，轻量心跳正在维持云端 GPU 存活；另一台 Mac 接管后本机将自动退让。",
+            zhHant: "本機 SSH 與自動停機守衛已暫停，輕量心跳正在維持雲端 GPU 存活；另一台 Mac 接管後本機將自動退讓。",
+            ja: "ローカル SSH と自動停止ガードを停止し、軽量ハートビートで GPU を維持しています。別の Mac が引き継ぐと自動で譲ります。",
+            de: "Lokales SSH und Schutzregeln sind pausiert; leichte Heartbeats halten die GPU aktiv. Übernimmt ein anderer Mac, gibt dieser Mac automatisch nach."
+        )
+    }
+    public var computeShuttleParkedOfflineTitle: String {
+        t(en: "Parked Offline · 2h Handoff Grace", zhHans: "已离线优雅挂起 · 2 小时交接宽限", zhHant: "已離線優雅掛起 · 2 小時交接寬限", ja: "オフライン待機中 · 2 時間引き継ぎ猶予", de: "Offline geparkt · 2 Std. Übergabefrist")
+    }
+    public var computeShuttleParkedOfflineBody: String {
+        t(
+            en: "Local SSH, keepalive timers, and sleep prevention are off. You can close this Mac and pull the GPU onto another Mac within the 2-hour grace window.",
+            zhHans: "本地 SSH、心跳与防休眠均已释放。现在可安全合盖休眠，2 小时宽限内随时在另一台 Mac 接管此 GPU。",
+            zhHant: "本機 SSH、心跳與防休眠均已釋放。現在可安全闔蓋休眠，2 小時寬限內隨時在另一台 Mac 接管此 GPU。",
+            ja: "ローカル SSH・ハートビート・スリープ防止を解除しました。Mac を閉じても 2 時間以内なら別の Mac で引き継げます。",
+            de: "Lokales SSH, Heartbeat und Ruhezustandssperre sind deaktiviert. Sie können diesen Mac schließen und die GPU innerhalb von 2 Stunden übernehmen."
+        )
+    }
+    public func computeShuttleHandedOffTitle(device: String) -> String {
+        t(en: "Handed Off to \(device)", zhHans: "已由 \(device) 接管运行", zhHant: "已由 \(device) 接管執行", ja: "\(device) に引き継ぎ済み", de: "An \(device) übergeben")
+    }
+    public var computeShuttleHandedOffBody: String {
+        t(
+            en: "This Mac will not reconnect SSH or trigger automatic shutdowns while another device controls the GPU. Pull it back anytime when you're ready.",
+            zhHans: "云端 GPU 现由其他设备主控，本机已停止重连与自动停机保护，不会干扰远端运行；需要时可一键拉回本机。",
+            zhHant: "雲端 GPU 現由其他裝置主控，本機已停止重連與自動停機保護，不會干擾遠端執行；需要時可一鍵拉回本機。",
+            ja: "別のデバイスが GPU を制御中のため、この Mac は SSH 再接続も自動停止も行いません。必要なときにいつでも引き戻せます。",
+            de: "Solange das andere Gerät die GPU steuert, baut dieser Mac weder SSH auf noch löst er Abschaltungen aus. Sie können die GPU jederzeit zurückholen."
+        )
+    }
+    public func computeTelemetryCalibratedRateBadge(rate: Double) -> String {
+        let formatted = String(format: "%.1f", rate)
+        return t(en: "Calibrated \(formatted) CU/h", zhHans: "实测 \(formatted) CU/时", zhHant: "實測 \(formatted) CU/時", ja: "実測 \(formatted) CU/時", de: "Kalibriert \(formatted) CU/h")
+    }
+    public var computeTelemetryCalibratedRateHelp: String {
+        t(
+            en: "Burn rate calibrated from recent single-GPU balance samples.",
+            zhHans: "根据近期单卡独立运行的余额样本自动校准的实时费率。",
+            zhHant: "根據近期單卡獨立執行的餘額樣本自動校準的即時費率。",
+            ja: "直近の単一 GPU 稼働時の残高サンプルから自動校正した消費レートです。",
+            de: "Aus aktuellen Einzel-GPU-Guthabenproben kalibrierte Verbrauchsrate."
+        )
+    }
+    public func computeTelemetryContextShort(tokens: Int) -> String {
+        if tokens >= 1024 && tokens % 1024 == 0 {
+            return "\(tokens / 1024)K ctx"
+        }
+        if tokens >= 1000 {
+            return String(format: "%.1fK ctx", Double(tokens) / 1000.0)
+        }
+        return "\(tokens) ctx"
+    }
+    public var computeAdvancedLlamaSectionTitle: String {
+        t(en: "Advanced Inference Arguments", zhHans: "高级推理参数", zhHant: "進階推論參數", ja: "高度な推論引数", de: "Erweiterte Inferenz-Argumente")
+    }
+    public var computeExtraLlamaArgsLabel: String {
+        t(en: "Extra llama-server args", zhHans: "额外 llama-server 参数", zhHant: "額外 llama-server 參數", ja: "追加 llama-server 引数", de: "Zusätzliche llama-server-Argumente")
+    }
+    public var computeExtraLlamaArgsPlaceholder: String {
+        t(en: "e.g. --temp 0.7 --top-p 0.9", zhHans: "例如 --temp 0.7 --top-p 0.9", zhHant: "例如 --temp 0.7 --top-p 0.9", ja: "例: --temp 0.7 --top-p 0.9", de: "z. B. --temp 0.7 --top-p 0.9")
+    }
+    public var computeExtraLlamaArgsHelp: String {
+        t(
+            en: "Appended directly to llama-server argv without shell expansion. Shell metacharacters (;, |, &, `, $(), ${}) and line breaks are blocked.",
+            zhHans: "以安全参数数组直接追加至 llama-server 启动命令（不经 Shell 展开）。禁止分号、管道、反引号、$()、${} 及换行符。",
+            zhHant: "以安全參數陣列直接附加至 llama-server 啟動命令（不經 Shell 展開）。禁止分號、管線、反引號、$()、${} 與換行符。",
+            ja: "シェル展開なしで llama-server の引数配列へ直接追加します。シェル特殊文字（; | & ` $() ${}）や改行は禁止です。",
+            de: "Wird ohne Shell-Expansion direkt an llama-server übergeben. Shell-Metazeichen (;, |, &, `, $(), ${}) und Zeilenumbrüche sind gesperrt."
+        )
+    }
+    public func computeExtraLlamaArgsValidationMessage(_ error: ColabLlamaArgsValidationError) -> String {
+        switch error {
+        case .forbiddenMetacharacter(let token):
+            t(
+                en: "Forbidden shell metacharacter: \(token)",
+                zhHans: "包含禁止的 Shell 特殊字符：\(token)",
+                zhHant: "包含禁止的 Shell 特殊字元：\(token)",
+                ja: "禁止されたシェル文字が含まれています：\(token)",
+                de: "Unzulässiges Shell-Metazeichen: \(token)"
+            )
+        case .forbiddenControlCharacter:
+            t(
+                en: "Control characters and line breaks are not allowed.",
+                zhHans: "不允许包含换行符或控制字符。",
+                zhHant: "不允許包含換行符或控制字元。",
+                ja: "制御文字や改行は使用できません。",
+                de: "Steuerzeichen und Zeilenumbrüche sind nicht erlaubt."
+            )
+        case .unclosedQuote:
+            t(
+                en: "Unclosed quote in arguments.",
+                zhHans: "参数中存在未闭合的引号。",
+                zhHant: "參數中存在未閉合的引號。",
+                ja: "引数に閉じられていない引用符があります。",
+                de: "Nicht geschlossenes Anführungszeichen in den Argumenten."
+            )
+        case .danglingEscape:
+            t(
+                en: "Trailing backslash escape is incomplete.",
+                zhHans: "末尾存在悬空的反斜杠转义符。",
+                zhHant: "結尾存在懸空的反斜線跳脫字元。",
+                ja: "末尾のバックスラッシュエスケープが不完全です。",
+                de: "Abschließender Backslash ist unvollständig."
+            )
+        case .reservedFlag(let flag):
+            t(
+                en: "Managed flag is not allowed here: \(flag)",
+                zhHans: "不允许覆盖受管启动参数：\(flag)",
+                zhHant: "不允許覆蓋受管啟動參數：\(flag)",
+                ja: "管理対象のフラグは指定できません：\(flag)",
+                de: "Verwaltetes Flag ist hier nicht zulässig: \(flag)"
+            )
+        }
+    }
+    public var computeBlockInvalidExtraLlamaArgs: String {
+        t(
+            en: "Extra llama-server args contain invalid syntax",
+            zhHans: "额外 llama-server 参数格式非法",
+            zhHant: "額外 llama-server 參數格式無效",
+            ja: "追加 llama-server 引数の構文が不正です",
+            de: "Zusätzliche llama-server-Argumente sind ungültig"
+        )
+    }
+}

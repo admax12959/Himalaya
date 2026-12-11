@@ -6,8 +6,10 @@ public import Foundation
 public typealias ColabPipelineState = ColabPipelineMachine.State
 
 public enum ColabToolchainPolicy {
-    /// The only CLI version Himalaya has verified end-to-end. Raising it surfaces `.updateAvailable` to older installs.
-    public static let testedCLIVersion = "0.8.0"
+    /// Recommended CLI version Himalaya has verified end-to-end.
+    public static let testedCLIVersion = "0.8.1"
+    /// All CLI versions verified end-to-end as fully compatible (`0.8.0` remains supported via `proxy_guard`'s `suppress_origin` shim).
+    public static let compatibleCLIVersions: [String] = ["0.8.0", "0.8.1"]
     public static let minimumUVVersion = "0.5.0"
     /// A `.running` canvas that has not resolved after this long fails with `.timedOut` (deadlock guard).
     public static let maxWaitingDurationSeconds = 900
@@ -73,8 +75,10 @@ public enum ColabToolchainCompatibility: Sendable, Equatable, Hashable, Codable 
             return .incompatible(version: raw, missingSymbols: missingSymbols)
         }
         if requiresPySocks && !hasPySocks { return .missingPySocks }
-        if installed == tested { return .compatible(version: raw) }
-        // Older (lower minor or lower patch) → recommend the tested version; same major.minor with newer patch → yellow-card pass.
+        if installed == tested || ColabToolchainPolicy.compatibleCLIVersions.compactMap(ColabToolchainVersion.init).contains(installed) {
+            return .compatible(version: raw)
+        }
+        // Older unverified version → recommend the tested version; same major.minor with newer patch → yellow-card pass.
         return installed > tested ? .compatibleUnverified(version: raw) : .updateAvailable(installed: raw, recommended: ColabToolchainPolicy.testedCLIVersion)
     }
 
@@ -220,6 +224,7 @@ public enum ComputeToolchainMutationGate {
         switch pipelineState {
         case .idle, .receipt, .failed: return nil
         case .sessionLost: return operation.isUninstall ? .sessionLostUninstallForbidden : nil
+        case .parkedForShuttle, .handedOff: return .pipelineActive
         default: return .pipelineActive
         }
     }

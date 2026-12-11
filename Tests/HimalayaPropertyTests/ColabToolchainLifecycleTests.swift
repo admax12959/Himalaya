@@ -622,7 +622,7 @@ struct ColabToolchainGateTests {
         case .idle, .receipt, .failed: .allowed
         case .sessionLost: .sessionLostOnlyUninstallForbidden
         case .preflight, .allocating, .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready,
-             .recoveringTunnel, .reattaching, .windingDown, .canceling: .blocked
+             .recoveringTunnel, .reattaching, .parkedForShuttle, .handedOff, .windingDown, .canceling: .blocked
         }
     }
 
@@ -640,6 +640,9 @@ struct ColabToolchainGateTests {
         .recoveringTunnel(runID: 1, endpoint: "m-s-1", attempt: 2),
         .reattaching(runID: 1, endpoint: "m-s-1", origin: .externalTakeover),
         .reattaching(runID: 1, endpoint: "m-s-1", origin: .appRestartRecovery),
+        .parkedForShuttle(endpoint: "m-s-1", keepaliveActive: true, leaseEpoch: 1),
+        .parkedForShuttle(endpoint: "m-s-1", keepaliveActive: false, leaseEpoch: 2),
+        .handedOff(endpoint: "m-s-1", toDeviceName: "Mac B", leaseEpoch: 3),
         .windingDown(runID: 1, endpoint: "m-s-1", saveToDrive: true),
         .canceling(runID: 1, kind: .newRunPreBilling),
         .canceling(runID: 1, kind: .inFlightAllocation),
@@ -956,7 +959,7 @@ struct ColabToolchainInstallerContractTests {
         let cfg = mixedProxy()
         let install = try ColabToolchainInstallerService.buildManualCopyCommand(operation: .install, proxyConfig: cfg, useChinaMirror: false)
         #expect(install.contains("command -v uv") && install.contains("https://astral.sh/uv/install.sh"))
-        #expect(install.contains("uv tool install --managed-python --force --with PySocks google-colab-cli==0.8.0"))
+        #expect(install.contains("uv tool install --managed-python --force --with PySocks google-colab-cli==\(ColabToolchainPolicy.testedCLIVersion)"))
         #expect(!install.contains("--reinstall") && !install.contains("--index-url") && !install.contains("UV_PYTHON_INSTALL_MIRROR"))
         let repair = try ColabToolchainInstallerService.buildManualCopyCommand(operation: .repair, proxyConfig: cfg, useChinaMirror: false)
         #expect(repair.contains("--force --reinstall --with PySocks"))
@@ -1043,10 +1046,10 @@ struct ColabToolchainScriptExecutionTests {
         #expect(snap.step == 4 && snap.totalSteps == 3 && snap.uvWasSkipped)
         #expect(snap.stepStates == ["skipped", "done", "done"])
         let prov = try #require(ColabToolchainInstallerService.readInstallProvenance(paths: box.paths))
-        #expect(prov.installedVersion == "0.8.0" && prov.uvInstalledByHimalaya == false && prov.installMethod == "uv-tool")
+        #expect(prov.installedVersion == ColabToolchainPolicy.testedCLIVersion && prov.uvInstalledByHimalaya == false && prov.installMethod == "uv-tool")
 
         let calls = try String(contentsOf: box.uvLog, encoding: .utf8)
-        #expect(calls.contains("tool install --managed-python --force --with PySocks google-colab-cli==0.8.0"))
+        #expect(calls.contains("tool install --managed-python --force --with PySocks google-colab-cli==\(ColabToolchainPolicy.testedCLIVersion)"))
         #expect(!calls.contains("--reinstall") && !calls.contains("--index-url"))
 
         // The very snapshot the script wrote drives the FSM to a completed state (script ↔ machine contract).
@@ -1062,7 +1065,7 @@ struct ColabToolchainScriptExecutionTests {
     func repairMirrorAndUpgradeArguments() async throws {
         var seen = 0
         for (op, mirror, expectedFragment, forbidden) in [
-            (ColabToolchainOperationKind.repair, false, "--force --reinstall --with PySocks google-colab-cli==0.8.0", "--index-url"),
+            (ColabToolchainOperationKind.repair, false, "--force --reinstall --with PySocks google-colab-cli==\(ColabToolchainPolicy.testedCLIVersion)", "--index-url"),
             (.upgrade(targetVersion: "0.8.1"), true, "--index-url https://pypi.tuna.tsinghua.edu.cn/simple google-colab-cli==0.8.1", "--reinstall"),
         ] {
             let box = try makeSandbox(); defer { try? FileManager.default.removeItem(at: box.root) }

@@ -83,6 +83,7 @@ private final class ComputeTaskBag {
         case orphanSettledTimer, codingAgent, codingAgentAutoSync, codexCopyHitstop, activeModelSwap, modelSwapHitstop
         case modelSwapCancelTimeout, modelSwapReconcile, backgroundTunnelReconnect, networkPathDebounce, wakeGraceDebounce
         case leaseRecovery, reattachReconcile, metadataLaunchAwait
+        case guardShutdownFence, shuttleAction, wakeOwnerInspect
         case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
         case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
     }
@@ -262,6 +263,7 @@ public final class ComputeViewModel {
     public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm) {
         didSet {
             guard draftConfig != oldValue else { return }
+            if draftConfig.isExtraLlamaArgsValid { lastValidExtraLlamaArgs = draftConfig.extraLlamaArgs }
             if draftConfig.accelerator != oldValue.accelerator { cachedSniperBestHoursSummary = nil }
             if !isRestoringPersistedState { schedulePersistState() }
         }
@@ -330,8 +332,18 @@ public final class ComputeViewModel {
     public var portInputDraft: String = "8000"
     @ObservationIgnored public private(set) var activeSessionName: String?
     @ObservationIgnored public private(set) var pendingAllocationSessionName: String?
+    @ObservationIgnored public private(set) var pendingAllocationNotebookHash: String?
     public private(set) var activeMeasuredVRAMGB: Double?
     public private(set) var activeAllocationAccelerator: ColabAccelerator?
+    public private(set) var activeRuntimeRegion: ColabRuntimeRegion?
+    public private(set) var activeMeasuredTokPerSec: Double?
+    public private(set) var activeActualContextWindow: Int?
+    public private(set) var activeMMProjFile: String?
+    public private(set) var activeRemoteAuth: RemoteAuthSnapshot?
+    public private(set) var activeRemoteDisplayName: String?
+    public private(set) var localOwnedLeaseEpoch: Int?
+    public private(set) var measuredBurnRateSnapshot: MeasuredBurnRateSnapshot?
+    public private(set) var isShuttleActionInFlight: Bool = false
     public private(set) var activeTunnelHandle: ComputeTunnelHandle?
     public private(set) var activePublicExposure: ComputePublicExposureHandle?
     public private(set) var activeDriveChallenge: ComputeDriveMountChallenge?
@@ -395,6 +407,7 @@ public final class ComputeViewModel {
     @ObservationIgnored private var lastTimelineStageTimestamp: Date?
     @ObservationIgnored private var codingAgentGeneration: UInt64 = 0
     @ObservationIgnored private var lastPublishedCodingAgentDescriptor: CodingAgentEndpointDescriptor?
+    @ObservationIgnored private var inFlightCodingAgentDescriptor: CodingAgentEndpointDescriptor?
     @ObservationIgnored private var oauthGeneration: UInt64 = 0
     @ObservationIgnored private var configSheetActionGeneration: UInt64 = 0
     @ObservationIgnored private var secretMutationGeneration: [ComputeSecretKind: UInt64] = [:]
@@ -403,6 +416,15 @@ public final class ComputeViewModel {
     @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var proxyRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var isActiveRunExternalTakeover: Bool = false
+    @ObservationIgnored private var isActiveRunHimalayaManagedShuttle: Bool = false
+    @ObservationIgnored private var pendingAttachRemoteSwapdAlive: Bool = false
+    @ObservationIgnored private var pendingAttachRemoteSwapTarget: ComputeModelSwapTarget?
+    @ObservationIgnored private var pendingReattachForceClaim: Bool = false
+    @ObservationIgnored private var lastValidExtraLlamaArgs: String = ""
+    @ObservationIgnored private var burnRateCalibrationBaseline: (accountID: String, accelerator: ColabAccelerator, snapshot: ComputeUsageSnapshot)?
+    @ObservationIgnored private var shuttleOperationGeneration: UInt64 = 0
+    @ObservationIgnored private var guardFenceGeneration: UInt64 = 0
+    @ObservationIgnored private var wakeInspectGeneration: UInt64 = 0
     @ObservationIgnored private var hasBootstrappedOnce = false
     @ObservationIgnored private var hasLoadedPersistedState = false
     @ObservationIgnored private var hasPendingPersist = false
@@ -473,7 +495,10 @@ public final class ComputeViewModel {
 
     // MARK: - Derived Domain Projections (Pure Computed Properties)
 
+    public var localDeviceIdentity: ColabDeviceIdentity { backend.localDeviceIdentity() }
     public var activeAccount: ComputeAccountSummary? { accounts.first(where: \.isActive) ?? accounts.first }
+    public var extraLlamaArgsValidationError: ColabLlamaArgsValidationError? { draftConfig.extraLlamaArgsValidationError }
+    public var isExtraLlamaArgsValid: Bool { draftConfig.isExtraLlamaArgsValid }
     public var hasHFToken: Bool { secretMetadata[.huggingFace]?.isPresent == true }
     public var hasCFToken: Bool { secretMetadata[.cloudflareTunnel]?.isPresent == true }
 
@@ -581,6 +606,8 @@ public final class ComputeViewModel {
         switch pipelineMachine.state {
         case .ready: .green
         case .recoveringTunnel, .channelUnavailable, .workloadFailed, .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling: .amber
+        case .parkedForShuttle(_, let keepaliveActive, _): keepaliveActive ? .neutral : nil
+        case .handedOff: nil
         case .sessionLost: .red
         case .failed: sniperMachine.state.isActive ? .amber : .red
         case .idle, .receipt: (sniperMachine.state.isActive || !orphanBannerMachine.endpoints.isEmpty || orphanBannerMachine.bannerPhase == .scanFailed) ? .amber : nil
@@ -614,7 +641,17 @@ public final class ComputeViewModel {
     private var effectiveActiveMaxRunMinutes: Int { activeRunMaxRunMinutesOverride ?? activeRunInitialMaxRunMinutes ?? guardsConfig.maxRunMinutes }
     public var isActiveRunMaxRunUnlimited: Bool { effectiveActiveMaxRunMinutes <= 0 }
     public var effectiveRemainingSeconds: Int? { watchdogDeadlineAt.map { max(0, Int($0.timeIntervalSinceNow)) } }
-    public var currentRateCUPerHour: Double { (activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator).estimatedCUPerHour }
+    public var currentRateCUPerHour: Double {
+        let gpu = activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator
+        return MeasuredBurnRateSnapshot.effectiveRateCUPerHour(for: gpu, measured: measuredBurnRateSnapshot)
+    }
+    public var isCurrentRateCalibrated: Bool {
+        let gpu = activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator
+        guard let measured = measuredBurnRateSnapshot, measured.accelerator == gpu, measured.measuredCUPerHour.isFinite, measured.measuredCUPerHour > 0 else {
+            return false
+        }
+        return true
+    }
     public var installedCodingAgents: [CodingAgentKind] { CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.isInstalled == true } }
     public var importedCodingAgents: [CodingAgentKind] { CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.phase == .imported } }
     public var staleCodingAgents: [CodingAgentKind] { CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.phase == .staleNeedsCleanup } }
@@ -807,6 +844,10 @@ public final class ComputeViewModel {
     private func handleConnectivityTopologyChange(source: String, isNetworkAvailable: Bool, forceTunnelRebuildIfReady: Bool) {
         guard !isTerminating else { return }
         recordTimelineMilestone(stage: "connectivity_change", detail: "source=\(source) online=\(isNetworkAvailable)")
+        // Carbon P0-2: Strictly skip auto SSH reconnect when parked for shuttle or handed off to another Mac.
+        if pipelineMachine.isParkedForShuttle || pipelineMachine.isHandedOff {
+            return
+        }
         if isNetworkAvailable {
             Task { [backend] in await backend.resetAssignWorkerPool() }
         }
@@ -814,39 +855,76 @@ public final class ComputeViewModel {
             scheduleLeaseRecovery(lease: lease)
             return
         }
+        guard pipelineMachine.state.allowsAutoTunnelReconnect || pipelineMachine.isWorkloadFailed || { if case .reattaching = pipelineMachine.state { true } else { false } }() else {
+            return
+        }
         switch pipelineMachine.state {
         case .ready(let runID, let endpoint, _):
             if forceTunnelRebuildIfReady {
-                logCompute(.info, "Proxy configuration changed while ready; rebuilding tunnel immediately")
-                forceReconnectNow()
+                logCompute(.info, "Proxy configuration changed while ready; inspecting remote owner before rebuilding tunnel")
+                inspectRemoteOwnerBeforeReconnect(source: source, runID: runID, endpoint: endpoint) { [weak self] in
+                    self?.forceReconnectNow()
+                }
             } else if isNetworkAvailable {
-                Task { [weak self] in
+                inspectRemoteOwnerBeforeReconnect(source: source, runID: runID, endpoint: endpoint) { [weak self] in
                     guard let self, !self.isTerminating, case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
-                    let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
-                    let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
-                    guard !self.isTerminating, case .ready(let latestRun, let latestEP, _) = self.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
-                    if !alive {
-                        self.logCompute(.warning, "Tunnel liveness probe failed after \(source); forcing immediate reconnect")
-                        self.forceReconnectNow()
+                    Task { @MainActor [weak self] in
+                        guard let self, !self.isTerminating, case .ready(let checkRun, let checkEP, _) = self.pipelineMachine.state, checkRun == runID, checkEP == endpoint else { return }
+                        let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
+                        let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
+                        guard !self.isTerminating, case .ready(let latestRun, let latestEP, _) = self.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
+                        if !alive {
+                            self.logCompute(.warning, "Tunnel liveness probe failed after \(source); forcing immediate reconnect")
+                            self.forceReconnectNow()
+                        }
                     }
                 }
             }
         case .channelUnavailable(let runID, let endpoint):
             guard isNetworkAvailable else { return }
-            logCompute(.info, "Network/proxy became available (\(source)); resetting backoff and reconnecting \(endpoint)")
-            tasks.cancel(.backgroundTunnelReconnect)
-            localPortInUseRetryCount = 0
-            applyTunnelEffects(tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
-            if case .channelUnavailable(let curRun, _) = pipelineMachine.state, curRun == runID {
-                applyPipelineEffects(pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+            inspectRemoteOwnerBeforeReconnect(source: source, runID: runID, endpoint: endpoint) { [weak self] in
+                guard let self, !self.isTerminating, case .channelUnavailable(let curRun, let curEP) = self.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
+                if self.tunnelMachine.isAnyChannelUsable {
+                    self.logCompute(.info, "Connectivity changed (\(source)) while channelUnavailable with usable channel; reconciling pipeline to ready")
+                    _ = self.reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
+                    if self.tunnelMachine.isSSHConnected && !forceTunnelRebuildIfReady {
+                        return
+                    }
+                }
+                guard !self.tunnelMachine.isSSHConnected || forceTunnelRebuildIfReady else { return }
+                self.logCompute(.info, "Network/proxy became available (\(source)); resetting backoff and reconnecting \(endpoint)")
+                self.tasks.cancel(.backgroundTunnelReconnect)
+                self.localPortInUseRetryCount = 0
+                self.applyTunnelEffects(self.tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
+                if case .channelUnavailable(let latestRun, _) = self.pipelineMachine.state, latestRun == runID {
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+                }
             }
-        case .recoveringTunnel(let runID, _, _):
+        case .recoveringTunnel(let runID, let endpoint, _):
             guard isNetworkAvailable else { return }
-            logCompute(.info, "Connectivity changed (\(source)) while recovering tunnel; resetting backoff immediately")
-            tasks.cancel(.backgroundTunnelReconnect)
-            localPortInUseRetryCount = 0
-            applyTunnelEffects(tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
-        case .exposing(let runID, _), .reattaching(let runID, _, _):
+            inspectRemoteOwnerBeforeReconnect(source: source, runID: runID, endpoint: endpoint) { [weak self] in
+                guard let self, !self.isTerminating, case .recoveringTunnel(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
+                if self.tunnelMachine.isAnyChannelUsable {
+                    self.logCompute(.info, "Connectivity changed (\(source)) while recovering tunnel with usable channel; reconciling pipeline to ready")
+                    _ = self.reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
+                    if self.tunnelMachine.isSSHConnected && !forceTunnelRebuildIfReady {
+                        return
+                    }
+                }
+                guard !self.tunnelMachine.isSSHConnected || forceTunnelRebuildIfReady else { return }
+                self.logCompute(.info, "Connectivity changed (\(source)) while recovering tunnel; resetting backoff immediately")
+                self.tasks.cancel(.backgroundTunnelReconnect)
+                self.localPortInUseRetryCount = 0
+                self.applyTunnelEffects(self.tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
+            }
+        case .exposing(let runID, let endpoint):
+            guard isNetworkAvailable, forceTunnelRebuildIfReady || tunnelMachine.state.sshPhase == .failed else { return }
+            inspectRemoteOwnerBeforeReconnect(source: source, runID: runID, endpoint: endpoint) { [weak self] in
+                guard let self, !self.isTerminating, case .exposing(let curRun, let curEP) = self.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
+                self.tasks.cancel(.backgroundTunnelReconnect)
+                self.applyPipelineEffects(self.pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+            }
+        case .reattaching(let runID, _, _):
             guard isNetworkAvailable, forceTunnelRebuildIfReady || tunnelMachine.state.sshPhase == .failed else { return }
             tasks.cancel(.backgroundTunnelReconnect)
             applyPipelineEffects(pipelineMachine.transition(.forceReconnectNow(runID: runID)))
@@ -856,6 +934,74 @@ public final class ComputeViewModel {
         default:
             break
         }
+    }
+
+    /// Carbon P0-2: Lightweight `inspectOnly` owner fence before auto-reconnecting SSH after wake, network switch, or drop.
+    /// If another Mac now owns the VM (or lease epoch advanced), silently yields to `.handedOff` without opening SSH.
+    private func inspectRemoteOwnerBeforeReconnect(
+        source: String,
+        runID: UInt64,
+        endpoint: String,
+        onStillOwned: @escaping @MainActor () -> Void
+    ) {
+        guard !isTerminating, pipelineMachine.state.allowsAutoTunnelReconnect,
+              pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else { return }
+        guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName, !sessionName.isEmpty else {
+            onStillOwned()
+            return
+        }
+        wakeInspectGeneration &+= 1
+        let gen = wakeInspectGeneration
+        let localDev = localDeviceIdentity
+        let expectedEpoch = localOwnedLeaseEpoch
+        tasks.set(.wakeOwnerInspect, task: Task { [weak self] in
+            guard let self else { return }
+            do {
+                let truth = try await self.backend.claimOrInspectRemoteShuttle(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    mode: .inspectOnly,
+                    device: localDev,
+                    expectedEpoch: nil,
+                    handoffGraceSeconds: nil
+                )
+                guard !Task.isCancelled, !self.isTerminating, self.wakeInspectGeneration == gen,
+                      self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint,
+                      self.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
+                if let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                    self.logCompute(.info, "Shuttle owner fence triggered on \(source): VM now owned by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (epoch \(owner.leaseEpoch)); yielding silently")
+                    await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                    return
+                }
+                onStillOwned()
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard !Task.isCancelled, !self.isTerminating, self.wakeInspectGeneration == gen,
+                      self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+                self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "wake_inspect_\(source)") { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                } onStillPresentOrInconclusive: { [weak self] _ in
+                    guard let self, self.pipelineMachine.activeRunID == runID, self.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
+                    onStillOwned()
+                }
+            } catch {
+                guard !Task.isCancelled, !self.isTerminating, self.wakeInspectGeneration == gen,
+                      self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint,
+                      self.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
+                self.logCompute(.warning, "Remote owner inspect before reconnect (\(source)) failed transiently: \(error)")
+                onStillOwned()
+            }
+        })
+    }
+
+    private func isFencedOutByRemoteOwner(_ owner: RemoteOwnerLease, localDevice: ColabDeviceIdentity, expectedEpoch: Int?) -> Bool {
+        if !owner.isOwned(by: localDevice.deviceID) {
+            return true
+        }
+        if let expectedEpoch, owner.leaseEpoch != expectedEpoch {
+            return true
+        }
+        return false
     }
 
     private func loadPersistedStateIfEnabled() async {
@@ -871,6 +1017,7 @@ public final class ComputeViewModel {
         case .success(let loaded?):
             isRestoringPersistedState = true
             draftConfig = loaded.draftConfig; guardsConfig = loaded.guardsConfig; artifactSyncConfig = loaded.artifactSyncConfig
+            lastValidExtraLlamaArgs = loaded.draftConfig.isExtraLlamaArgsValid ? loaded.draftConfig.extraLlamaArgs : ""
             recentRuns = Array(loaded.recentRuns.prefix(12)); agentPreferences = loaded.agentPreferences
             savedCustomModels = Self.deduplicatedCustomModels(loaded.savedCustomModels)
             favoriteModelKeys = Self.deduplicatedStrings(loaded.favoriteModelKeys)
@@ -935,8 +1082,12 @@ public final class ComputeViewModel {
 
     private func enqueuePersistStateNow() {
         guard enableIO, hasPendingPersist else { return }; hasPendingPersist = false
+        var persistedDraft = draftConfig
+        if !persistedDraft.isExtraLlamaArgsValid {
+            persistedDraft.extraLlamaArgs = lastValidExtraLlamaArgs
+        }
         let snapshot = ComputePersistedState(
-            draftConfig: draftConfig, guardsConfig: guardsConfig, artifactSyncConfig: artifactSyncConfig,
+            draftConfig: persistedDraft, guardsConfig: guardsConfig, artifactSyncConfig: artifactSyncConfig,
             recentRuns: Array(recentRuns.prefix(12)), agentPreferences: agentPreferences,
             savedCustomModels: savedCustomModels, favoriteModelKeys: favoriteModelKeys,
             customModelMetadataCache: customModelsByID.filter { Self.hasUsefulCustomMetadata($0.value) },
@@ -1021,6 +1172,7 @@ public final class ComputeViewModel {
                     activeRunAccountID = lease.accountID
                     activeSessionName = recovered.sessionName ?? lease.sessionName
                     activeAllocationAccelerator = recovered.accelerator ?? lease.accelerator
+                    activeRuntimeRegion = recovered.runtimeRegion
                     billingStartedAt = lease.acquiredAt
                     runStartedAt = lease.acquiredAt
                     var exec = activeExecutionConfig ?? ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig)
@@ -1030,6 +1182,7 @@ public final class ComputeViewModel {
                     exec.enableCloudflareTunnel = lease.enableCloudflare
                     if !exec.accelerator.supports80GBStrictFilter { exec.require80GB = false }
                     activeExecutionConfig = exec
+                    pendingReattachForceClaim = false
                     logCompute(.info, "Recovered persisted lease endpoint=\(recovered.endpoint) on account=\(lease.accountID) (attempt=\(attempt))")
                     applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: recovered.endpoint, origin: .appRestartRecovery)))
                     return
@@ -1055,6 +1208,7 @@ public final class ComputeViewModel {
                     exec.localPort = lease.localPort
                     exec.enableCloudflareTunnel = lease.enableCloudflare
                     activeExecutionConfig = exec
+                    pendingReattachForceClaim = false
                     applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: lease.endpoint, origin: .appRestartRecovery)))
                     return
                 case .inconclusive(let reason):
@@ -1087,6 +1241,7 @@ public final class ComputeViewModel {
             guard !Task.isCancelled, usageRefreshGeneration == gen, activeAccount?.id == accountID else { return }
             usageSnapshot = usage
             usageSnapshotBilledBaselineCU = shouldKeepBillingMaintenanceAlive ? liveBilledCostCU : 0.0
+            recordUsageSampleForBurnRateCalibration(usage, accountID: accountID)
             if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
                 accounts[idx].lastKnownBalanceCU = usage.balanceCU
                 accounts[idx].lastSyncedAt = usage.fetchedAt
@@ -1133,6 +1288,8 @@ public final class ComputeViewModel {
                 activeRunAccountID = managed.accountID.isEmpty ? accountID : managed.accountID
                 activeSessionName = managed.sessionName
                 activeAllocationAccelerator = managed.accelerator ?? draftConfig.accelerator
+                activeRuntimeRegion = managed.runtimeRegion
+                pendingReattachForceClaim = false
                 applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: managed.endpoint, origin: .appRestartRecovery)))
             }
         } catch let err as ComputeBackendError where err == .oauthAuthorizationRequired {
@@ -1153,6 +1310,30 @@ public final class ComputeViewModel {
                 accounts[idx].isExpired = true
             }
             invalidateCheckItem(.account)
+        }
+    }
+
+    /// Calibrates the displayed CU/h burn rate using strictly single-card (`activeAssignments == 1`) usage samples.
+    public func recordUsageSampleForBurnRateCalibration(_ usage: ComputeUsageSnapshot, accountID: String) {
+        guard pipelineMachine.isBilling || pipelineMachine.isRunning else {
+            burnRateCalibrationBaseline = nil
+            return
+        }
+        guard usage.activeAssignments == 1 else {
+            burnRateCalibrationBaseline = nil
+            return
+        }
+        let gpu = activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator
+        if let baseline = burnRateCalibrationBaseline, baseline.accountID == accountID, baseline.accelerator == gpu {
+            if let calibrated = MeasuredBurnRateSnapshot.calibrate(accelerator: gpu, baseline: baseline.snapshot, current: usage) {
+                measuredBurnRateSnapshot = calibrated
+            }
+            let elapsed = usage.fetchedAt.timeIntervalSince(baseline.snapshot.fetchedAt)
+            if usage.balanceCU > baseline.snapshot.balanceCU || !elapsed.isFinite || elapsed > MeasuredBurnRateSnapshot.maximumSampleIntervalSeconds {
+                burnRateCalibrationBaseline = (accountID, gpu, usage)
+            }
+        } else {
+            burnRateCalibrationBaseline = (accountID, gpu, usage)
         }
     }
 
@@ -1494,6 +1675,10 @@ public final class ComputeViewModel {
         commitPortDraft()
         if !isSniperLaunchInFlight && _sniperMachine.state != .idle { cancelSniper() }
         let execConfig = effectiveExecutionConfig
+        guard execConfig.isExtraLlamaArgsValid else {
+            logCompute(.warning, "Blocked launch: invalid extra llama-server args")
+            return
+        }
         let verdict = launchGateVerdict(for: execConfig)
         switch verdict {
         case .blocked(let reason):
@@ -1555,6 +1740,10 @@ public final class ComputeViewModel {
 
         footerNotice = .none; lastErrorDetails = nil; lastSSHErrorDetails = nil; lastCloudflareErrorDetails = nil
         lastAllocationError = nil; lastPreflightBlockedReason = nil; activeMeasuredVRAMGB = nil; activeAllocationAccelerator = nil
+        activeRuntimeRegion = nil; activeMeasuredTokPerSec = nil; activeActualContextWindow = nil; activeMMProjFile = nil
+        activeRemoteAuth = nil; activeRemoteDisplayName = nil; localOwnedLeaseEpoch = nil
+        burnRateCalibrationBaseline = nil; pendingAllocationNotebookHash = nil
+        isActiveRunHimalayaManagedShuttle = false; pendingAttachRemoteSwapdAlive = false; pendingAttachRemoteSwapTarget = nil; pendingReattachForceClaim = false
         activeTunnelHandle = nil; activePublicExposure = nil; activeDriveChallenge = nil; activeTakeoverOriginSession = nil
         isActiveRunExternalTakeover = false; renewalPhase = .idle; tasks.cancel(.renewalConfirm); tasks.cancel(.extendWatchdog)
         let startedAt = clockProvider()
@@ -1580,19 +1769,248 @@ public final class ComputeViewModel {
         applyPipelineEffects(pipelineMachine.transition(.requestCancel))
     }
 
-    public func presentStopConfirmation() { guard pipelineMachine.isBilling else { return }; presentSheet(.stopConfirmation) }
+    public func presentStopConfirmation() {
+        guard !pipelineMachine.isHandedOff, pipelineMachine.isBilling else { return }
+        presentSheet(.stopConfirmation)
+    }
 
     /// The SOLE authorized GPU release entry point for active billed sessions. Requires an explicit `UserReleaseToken`.
     public func requestExplicitStop(token: UserReleaseToken, reason: ColabWindDownReason = .manualStop, saveToDrive: Bool? = nil) {
         dismissActiveSheet()
-        guard !isTerminating, pipelineMachine.isBilling, let endpoint = pipelineMachine.activeEndpoint,
+        let isGuardShutdown = (token.source == .explicitGuardShutdown)
+            || reason == .idleTimeout || reason == .balanceFloorReached || reason == .maxRunLimitReached
+        guard !isTerminating, !pipelineMachine.isHandedOff, let endpoint = pipelineMachine.activeEndpoint,
               token.authorizes(endpoint: endpoint) else { return }
+        if isGuardShutdown {
+            guard pipelineMachine.state.allowsGuardShutdown else { return }
+        } else {
+            guard pipelineMachine.isBilling || (pipelineMachine.isParkedForShuttle && reason == .manualStop) else { return }
+        }
         HimalayaHaptics.tap()
         pendingReleaseToken = token
         let resolvedSave = saveToDrive ?? (effectiveExecutionConfig.effectiveSaveBeforeShutdown && _driveConsentMachine.state == .mounted)
         if _driveConsentMachine.isInFlight { applyDriveConsentEffects(transitionDriveConsent(.cancel)) }
-        tasks.cancel(.pipeline); tasks.cancel(.backgroundTunnelReconnect)
+        tasks.cancel(.pipeline); tasks.cancel(.backgroundTunnelReconnect); tasks.cancel(.guardShutdownFence); tasks.cancel(.wakeOwnerInspect); tasks.cancel(.shuttleAction)
         applyPipelineEffects(pipelineMachine.transition(.requestExplicitStop(token: token, reason: reason, saveToDrive: resolvedSave)))
+    }
+
+    // MARK: - Mode A Cross-Machine GPU Shuttle (Non-Destructive Park / Handoff / Pull-Back)
+
+    /// Suspends local SSH & cost guards without releasing the remote GPU or deleting `colab-state.json` (`kernel_id` preserved).
+    public func parkForShuttle(mode: ColabShuttleParkMode) {
+        guard !isTerminating else { return }
+        let canPark: Bool = switch pipelineMachine.state {
+        case .ready, .channelUnavailable, .recoveringTunnel, .parkedForShuttle: true
+        default: false
+        }
+        guard canPark, let endpoint = pipelineMachine.activeEndpoint,
+              let accountID = effectiveRunAccountID,
+              let sessionName = activeSessionName, !sessionName.isEmpty else { return }
+        HimalayaHaptics.tap()
+        shuttleOperationGeneration &+= 1
+        let gen = shuttleOperationGeneration
+        isShuttleActionInFlight = true
+        tasks.cancel(.guardShutdownFence)
+        tasks.cancel(.wakeOwnerInspect)
+        tasks.cancel(.backgroundTunnelReconnect)
+        let localDev = localDeviceIdentity
+        let expectedEpoch = localOwnedLeaseEpoch
+        let claimMode: ColabShuttleClaimMode = (mode == .keepalive) ? .parkKeepalive : .parkOffline
+        let graceSeconds: Int? = (mode == .offline) ? 7200 : nil
+
+        tasks.set(.shuttleAction, task: Task { [weak self] in
+            guard let self else { return }
+            defer { if self.shuttleOperationGeneration == gen { self.isShuttleActionInFlight = false } }
+            do {
+                let truth = try await self.backend.claimOrInspectRemoteShuttle(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    mode: claimMode,
+                    device: localDev,
+                    expectedEpoch: expectedEpoch,
+                    handoffGraceSeconds: graceSeconds
+                )
+                guard !Task.isCancelled, !self.isTerminating, self.shuttleOperationGeneration == gen,
+                      self.pipelineMachine.activeEndpoint == endpoint else { return }
+                if truth.fencedOut || (truth.owner.map { !$0.isOwned(by: localDev.deviceID) } ?? false) {
+                    self.logCompute(.info, "Shuttle park fenced out by remote owner; yielding cleanly to .handedOff")
+                    await self.handleFencedOutByRemoteOwner(owner: truth.owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                    return
+                }
+                let nextEpoch = truth.owner?.leaseEpoch ?? max(1, (expectedEpoch ?? 0) + 1)
+                self.localOwnedLeaseEpoch = nextEpoch
+                self.persistShuttleLeaseDisposition(
+                    accountID: accountID,
+                    endpoint: endpoint,
+                    sessionName: sessionName,
+                    shuttleState: (mode == .keepalive) ? .parkedKeepalive : .detachedOffline,
+                    lastKnownLeaseEpoch: nextEpoch,
+                    handedOffToDeviceName: nil
+                )
+                self.recordTimelineMilestone(stage: "shuttle_park", detail: "mode=\(mode.rawValue) epoch=\(nextEpoch)")
+                self.applyPipelineEffects(
+                    self.pipelineMachine.transition(.parkForShuttle(keepaliveActive: mode == .keepalive, leaseEpoch: nextEpoch)),
+                    deferShuttleRetainToCaller: true
+                )
+                await self.backend.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint)
+                await self.backend.closeLocalTunnel(endpoint: endpoint)
+                guard !Task.isCancelled, !self.isTerminating, self.shuttleOperationGeneration == gen else { return }
+                if case .parkedForShuttle(let parkedEP, let keepaliveActive, let parkedEpoch) = self.pipelineMachine.state, parkedEP == endpoint {
+                    if keepaliveActive {
+                        self.startShuttleKeepaliveHeartbeatLoop(endpoint: parkedEP, expectedEpoch: parkedEpoch)
+                    } else {
+                        self.stopSessionMaintenanceLoops()
+                        self.kernelHeartbeatPhase = .idle
+                    }
+                }
+                self.reconcileSystemActivityAssertion()
+                HimalayaHaptics.success()
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard !Task.isCancelled, !self.isTerminating, self.shuttleOperationGeneration == gen,
+                      self.pipelineMachine.activeEndpoint == endpoint else { return }
+                let presence = await self.backend.verifyEndpointAbsentTwice(accountID: accountID, endpoint: endpoint)
+                guard !Task.isCancelled, !self.isTerminating, self.shuttleOperationGeneration == gen,
+                      self.pipelineMachine.activeEndpoint == endpoint else { return }
+                if case .confirmedGone = presence {
+                    let runID = self.pipelineMachine.activeRunID
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                } else {
+                    self.lastErrorDetails = self.localizedBackendError(err)
+                }
+            } catch {
+                guard !Task.isCancelled, !self.isTerminating, self.shuttleOperationGeneration == gen else { return }
+                self.lastErrorDetails = self.localizedBackendError(error)
+                self.logCompute(.warning, "Shuttle park failed (GPU preserved): \(error)")
+            }
+        })
+    }
+
+    /// Pulls a parked or handed-off remote GPU back to this Mac via the 4-step atomic shuttle takeover flow.
+    public func resumeOrTakeoverFromShuttle() {
+        guard !isTerminating else { return }
+        switch pipelineMachine.state {
+        case .parkedForShuttle(let ep, _, _):
+            HimalayaHaptics.tap()
+            shuttleOperationGeneration &+= 1
+            tasks.cancel(.shuttleAction)
+            stopSessionMaintenanceLoops()
+            kernelHeartbeatPhase = .idle
+            pendingReattachForceClaim = true
+            isActiveRunHimalayaManagedShuttle = true
+            applyPipelineEffects(pipelineMachine.transition(.resumeFromShuttle(endpoint: ep)))
+        case .handedOff(let ep, _, _):
+            HimalayaHaptics.tap()
+            shuttleOperationGeneration &+= 1
+            tasks.cancel(.shuttleAction)
+            stopSessionMaintenanceLoops()
+            kernelHeartbeatPhase = .idle
+            pendingReattachForceClaim = true
+            isActiveRunHimalayaManagedShuttle = true
+            applyPipelineEffects(pipelineMachine.transition(.takeoverFromShuttle(endpoint: ep)))
+        default:
+            break
+        }
+    }
+
+    /// Non-destructively yields local control when another Mac owns the remote VM:
+    /// transitions to `.handedOff`, retains `colab-state.json` binding, closes local SSH only, stops heartbeat, and releases sleep assertion.
+    private func handleFencedOutByRemoteOwner(
+        owner: RemoteOwnerLease?,
+        endpoint: String,
+        accountID: String?,
+        sessionName: String?
+    ) async {
+        guard !isTerminating else { return }
+        let rawName = owner?.ownerDeviceName.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let deviceName = rawName.isEmpty ? (owner?.ownerDeviceID ?? "") : rawName
+        let remoteEpoch = owner?.leaseEpoch ?? max(1, (localOwnedLeaseEpoch ?? 0) + 1)
+        localOwnedLeaseEpoch = nil
+        tasks.cancel(.guardShutdownFence)
+        tasks.cancel(.wakeOwnerInspect)
+        tasks.cancel(.backgroundTunnelReconnect)
+        tasks.cancel(.sshTunnel)
+        tasks.cancel(.cloudflareExposure)
+        tasks.cancel(.reattachReconcile)
+        stopMeterTimer()
+        kernelHeartbeatPhase = .idle
+        recordTimelineMilestone(stage: "shuttle_yield_handed_off", detail: "owner=\(deviceName) epoch=\(remoteEpoch)")
+        if let accountID, !accountID.isEmpty {
+            persistShuttleLeaseDisposition(
+                accountID: accountID,
+                endpoint: endpoint,
+                sessionName: sessionName,
+                shuttleState: owner?.state,
+                lastKnownLeaseEpoch: remoteEpoch,
+                handedOffToDeviceName: deviceName.isEmpty ? "another Mac" : deviceName
+            )
+        }
+        applyPipelineEffects(
+            pipelineMachine.transition(.yieldToRemoteOwner(toDeviceName: deviceName, leaseEpoch: remoteEpoch)),
+            deferShuttleRetainToCaller: true
+        )
+        if let accountID, let sessionName, !sessionName.isEmpty {
+            await backend.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint)
+        }
+        await backend.closeLocalTunnel(endpoint: endpoint)
+        reconcileSystemActivityAssertion()
+    }
+
+    /// Starts the 8-minute keepalive kernel heartbeat loop while in `.parkedForShuttle(keepaliveActive: true)`.
+    /// Immediately yields to `.handedOff`, stops heartbeat, and releases sleep assertion as soon as another Mac claims the VM.
+    private func startShuttleKeepaliveHeartbeatLoop(endpoint: String, expectedEpoch: Int?) {
+        kernelHeartbeatGeneration &+= 1
+        let gen = kernelHeartbeatGeneration
+        tasks.cancel(.kernelHeartbeat)
+        kernelHeartbeatRunID = 0
+        guard let sessionName = activeSessionName, !sessionName.isEmpty else {
+            kernelHeartbeatPhase = .idle
+            return
+        }
+        if case .idle = kernelHeartbeatPhase {
+            kernelHeartbeatPhase = .active(lastBeatAt: nil, beatCount: 0)
+        }
+        let interval = kernelHeartbeatInterval
+        tasks.set(.kernelHeartbeat, task: Task { [weak self] in
+            defer { if let self, self.kernelHeartbeatGeneration == gen { self.tasks.cancel(.kernelHeartbeat) } }
+            guard let self, self.kernelHeartbeatGeneration == gen else { return }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, !self.isTerminating, self.kernelHeartbeatGeneration == gen,
+                      case .parkedForShuttle(let curEP, true, let curEpoch) = self.pipelineMachine.state,
+                      curEP == endpoint else { return }
+                guard let accountID = self.effectiveRunAccountID,
+                      let currentSession = self.activeSessionName, !currentSession.isEmpty else { return }
+                let localDev = self.localDeviceIdentity
+                let checkedEpoch = expectedEpoch ?? curEpoch
+                do {
+                    let owner = try await self.backend.sendKernelHeartbeatCheckingOwner(accountID: accountID, sessionName: currentSession)
+                    guard !Task.isCancelled, !self.isTerminating, self.kernelHeartbeatGeneration == gen,
+                          case .parkedForShuttle(let latestEP, true, _) = self.pipelineMachine.state,
+                          latestEP == endpoint else { return }
+                    if let owner, !owner.isOwned(by: localDev.deviceID) || owner.leaseEpoch > checkedEpoch {
+                        self.logCompute(.info, "Shuttle keepalive heartbeat detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (epoch \(owner.leaseEpoch)); auto-yielding to .handedOff")
+                        await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: currentSession)
+                        return
+                    }
+                    let nextCount = self.kernelHeartbeatPhase.beatCount + 1
+                    self.kernelHeartbeatPhase = .active(lastBeatAt: self.clockProvider(), beatCount: nextCount)
+                } catch let err as ComputeBackendError where err == .sessionLost404 {
+                    guard !Task.isCancelled, !self.isTerminating, self.kernelHeartbeatGeneration == gen else { return }
+                    let presence = await self.backend.verifyEndpointAbsentTwice(accountID: accountID, endpoint: endpoint)
+                    guard !Task.isCancelled, !self.isTerminating, self.kernelHeartbeatGeneration == gen,
+                          case .parkedForShuttle(let latestEP, true, _) = self.pipelineMachine.state,
+                          latestEP == endpoint else { return }
+                    if case .confirmedGone = presence {
+                        self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: 0, costCU: self.liveBilledCostCU)))
+                        return
+                    }
+                    self.kernelHeartbeatPhase = .degraded(lastBeatAt: self.kernelHeartbeatPhase.lastBeatAt, beatCount: self.kernelHeartbeatPhase.beatCount, detail: self.localizedBackendError(err))
+                } catch {
+                    guard !Task.isCancelled, !self.isTerminating, self.kernelHeartbeatGeneration == gen else { return }
+                    self.kernelHeartbeatPhase = .degraded(lastBeatAt: self.kernelHeartbeatPhase.lastBeatAt, beatCount: self.kernelHeartbeatPhase.beatCount, detail: self.localizedBackendError(error))
+                }
+            }
+        })
     }
 
     public func confirmWindDownStop(reason: ColabWindDownReason = .manualStop) {
@@ -1623,6 +2041,10 @@ public final class ComputeViewModel {
 
     public func resetFromTerminalState() {
         cancelSniper()
+        if case .handedOff(let ep, _, _) = pipelineMachine.state {
+            if activeRunLease?.endpoint == ep { clearActiveRunLease() }
+            detachedManagedEndpoints.insert(ep)
+        }
         applyPipelineEffects(pipelineMachine.transition(.resetToIdle))
         clearActiveAllocationTelemetry()
         footerNotice = .none; lastErrorDetails = nil; lastSSHErrorDetails = nil; lastCloudflareErrorDetails = nil
@@ -1659,6 +2081,7 @@ public final class ComputeViewModel {
     }
 
     private func validateSniperLaunchGate(confirmUnknownVRAM: Bool, pendingAction: PendingUnknownVRAMAction) -> Bool {
+        guard draftConfig.isExtraLlamaArgsValid else { return false }
         let verdict = launchGateVerdict(for: draftConfig)
         switch verdict {
         case .blocked(let reason):
@@ -1793,11 +2216,17 @@ public final class ComputeViewModel {
 
     private func clearActiveAllocationTelemetry() {
         activeAllocationAccelerator = nil; activeMeasuredVRAMGB = nil; activeExecutionConfig = nil
+        activeRuntimeRegion = nil; activeMeasuredTokPerSec = nil; activeActualContextWindow = nil; activeMMProjFile = nil
+        activeRemoteAuth = nil; activeRemoteDisplayName = nil; localOwnedLeaseEpoch = nil
+        burnRateCalibrationBaseline = nil; pendingAllocationNotebookHash = nil
+        isActiveRunHimalayaManagedShuttle = false; pendingAttachRemoteSwapdAlive = false; pendingAttachRemoteSwapTarget = nil; pendingReattachForceClaim = false
+        isShuttleActionInFlight = false
         activeRunAccountID = nil; pendingReleaseToken = nil; usageSnapshotBilledBaselineCU = 0.0
         isBalanceFloorWarningActive = false; localPortInUseRetryCount = 0
         activeRunMaxRunMinutesOverride = nil; activeRunInitialMaxRunMinutes = nil; activeRunOriginatesFromSniper = false
-        activeTakeoverOriginSession = nil; lastPublishedCodingAgentDescriptor = nil
+        activeTakeoverOriginSession = nil; lastPublishedCodingAgentDescriptor = nil; inFlightCodingAgentDescriptor = nil
         tasks.cancel(.backgroundTunnelReconnect); tasks.cancel(.reattachReconcile)
+        tasks.cancel(.guardShutdownFence); tasks.cancel(.shuttleAction); tasks.cancel(.wakeOwnerInspect)
         // CE #8 & CE #10: always clear renewalPhase and artifactSyncPhase on telemetry teardown
         renewalPhase = .idle; tasks.cancel(.renewalConfirm); tasks.cancel(.extendWatchdog)
         artifactSyncPhase = .idle; isArtifactSyncInFlight = false
@@ -1837,8 +2266,11 @@ public final class ComputeViewModel {
         tasks.cancel(.backgroundTunnelReconnect)
         recordTimelineMilestone(stage: "user_force_reconnect", detail: "endpoint=\(endpoint)")
         Task { [backend] in await backend.resetAssignWorkerPool() }
-        // If Cloudflare is currently serving live while SSH is down, reconnect SSH in place without dropping `.ready`.
-        if case .ready = pipelineMachine.state, tunnelMachine.isCloudflareActive, !tunnelMachine.isSSHConnected {
+        // Defensive Dual-FSM convergence before dispatching reconnect (aligns with handleConnectivityTopologyChange).
+        _ = reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
+        // If Cloudflare is currently serving live, reconnect SSH in place without dropping `.ready`
+        // (even if SSH is still half-open `.connected`, never downgrade a live Cloudflare-backed pipeline to `.recoveringTunnel`).
+        if case .ready = pipelineMachine.state, tunnelMachine.isCloudflareActive {
             openOrTransitionTunnel(endpoint: endpoint, runID: runID, enableSSH: true, enableCF: false) {
                 tunnelMachine.transition(.forceReconnectNow)
             }
@@ -1881,7 +2313,7 @@ public final class ComputeViewModel {
         if tunnelMachine.isSSHConnected {
             let ev: ColabTunnelMachine.Event = manual ? .requestManualReconnect : .connectionDropped(generation: tunnelMachine.activeGeneration)
             applyTunnelEffects(tunnelMachine.transition(ev), pipelineRunID: runID)
-        } else {
+        } else if !tunnelMachine.isCloudflareActive {
             applyPipelineEffects(pipelineMachine.transition(.tunnelDropped(runID: runID, manual: manual)))
         }
     }
@@ -2252,6 +2684,8 @@ public final class ComputeViewModel {
         case .channelUnavailable(let id, _): "channelUnavailable (run=\(id), gpuPreserved=true)"; case .ready(let id, _, _): "ready (run=\(id))"
         case .recoveringTunnel(let id, _, let a): "recoveringTunnel (run=\(id), attempt=\(a))"
         case .reattaching(let id, _, let o): "reattaching (run=\(id), origin=\(o.rawValue))"
+        case .parkedForShuttle(_, let keepalive, let epoch): "parkedForShuttle (keepalive=\(keepalive), epoch=\(epoch))"
+        case .handedOff(_, let dev, let epoch): "handedOff (to=\(dev), epoch=\(epoch))"
         case .windingDown(let id, _, let s): "windingDown (run=\(id), saveToDrive=\(s))"; case .canceling(let id, _): "canceling (run=\(id))"
         case .receipt(_, let dur, let cu, _): String(format: "receipt (%ds, %.2f CU)", dur, cu)
         case .sessionLost(_, let r, _): "sessionLost (\(r.rawValue))"; case .failed(let r): "failed (\(r))"
@@ -2346,20 +2780,29 @@ public final class ComputeViewModel {
         if resetStopCount { lastStopCleanedAgentCount = 0 }
         guard !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.isRunning,
               !modelSwapMachine.isBusy,
-              effectiveExecutionConfig.recipe == .llm, activeCodingAgentDescriptor != nil else { return }
+              effectiveExecutionConfig.recipe == .llm,
+              let requestedDescriptor = activeCodingAgentDescriptor else { return }
         codingAgentAutoSyncGeneration &+= 1
         let gen = codingAgentAutoSyncGeneration
+        inFlightCodingAgentDescriptor = requestedDescriptor
         tasks.set(.codingAgentAutoSync, task: Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.codingAgentAutoSyncGeneration == gen {
+                    self.inFlightCodingAgentDescriptor = nil
+                }
+            }
             guard !self.isTerminating, self.pipelineMachine.activeRunID == runID, !self.modelSwapMachine.isBusy,
-                  let liveDescriptor = self.activeCodingAgentDescriptor else { return }
-            let current = await self.codingAgentManager.currentStatuses(activeEndpointID: liveDescriptor.endpointID)
+                  let initialDescriptor = self.activeCodingAgentDescriptor else { return }
+            let current = await self.codingAgentManager.currentStatuses(activeEndpointID: initialDescriptor.endpointID)
             guard !Task.isCancelled, !self.isTerminating, self.codingAgentAutoSyncGeneration == gen,
-                  self.pipelineMachine.activeRunID == runID, !self.modelSwapMachine.isBusy else { return }
+                  self.pipelineMachine.activeRunID == runID, !self.modelSwapMachine.isBusy,
+                  let liveDescriptor = self.activeCodingAgentDescriptor else { return }
+            self.inFlightCodingAgentDescriptor = liveDescriptor
             self.applyDetectedCodingAgentStatuses(current)
 
             var targets = Set(current.values.filter { $0.phase == .imported }.map(\.agent))
-            if self.agentPreferences.autoImportOnReady && !self.isActiveRunExternalTakeover {
+            if self.agentPreferences.autoImportOnReady && (!self.isActiveRunExternalTakeover || self.isActiveRunHimalayaManagedShuttle) {
                 targets.formUnion(self.agentPreferences.enabledAgents.filter { current[$0]?.isInstalled == true })
             }
             guard !targets.isEmpty else {
@@ -2371,6 +2814,9 @@ public final class ComputeViewModel {
                   self.pipelineMachine.activeRunID == runID else { return }
             self.lastPublishedCodingAgentDescriptor = liveDescriptor
             self.applyDetectedCodingAgentStatuses(updated)
+            if let latest = self.activeCodingAgentDescriptor, latest != liveDescriptor {
+                self.syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
+            }
         })
     }
 
@@ -2395,7 +2841,10 @@ public final class ComputeViewModel {
         guard !isTerminating, case .ready(let activeID, _, _) = pipelineMachine.state, activeID == runID,
               !modelSwapMachine.isBusy,
               effectiveExecutionConfig.recipe == .llm, tunnelMachine.isAnyChannelUsable,
-              let descriptor = activeCodingAgentDescriptor, lastPublishedCodingAgentDescriptor != descriptor else { return }
+              let descriptor = activeCodingAgentDescriptor else { return }
+        let alreadyPublishedAndNotInFlight = (lastPublishedCodingAgentDescriptor == descriptor && inFlightCodingAgentDescriptor == nil)
+        let alreadyInFlightForSame = (inFlightCodingAgentDescriptor == descriptor)
+        guard !alreadyPublishedAndNotInFlight, !alreadyInFlightForSame else { return }
         syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
     }
 
@@ -2565,6 +3014,9 @@ public final class ComputeViewModel {
         } else if pipelineMachine.isBilling {
             desired = .preventAppNap
             reason = "Himalaya Active Colab Session (preventAppNap)"
+        } else if case .parkedForShuttle(_, let keepaliveActive, _) = pipelineMachine.state, keepaliveActive {
+            desired = .preventAppNap
+            reason = "Himalaya Colab Shuttle Keepalive (preventAppNap)"
         } else if sniperRequestedActivityMode == .preventAppNap {
             desired = .preventAppNap
             reason = "Himalaya GPU Sniper (preventAppNap)"
@@ -2580,7 +3032,7 @@ public final class ComputeViewModel {
 
     // MARK: - Pipeline Effect Execution
 
-    private func applyPipelineEffects(_ effects: [ColabPipelineMachine.Effect]) {
+    private func applyPipelineEffects(_ effects: [ColabPipelineMachine.Effect], deferShuttleRetainToCaller: Bool = false) {
         for effect in effects {
             switch effect {
             case .detachLocalOnlyForTermination(let ep):
@@ -2629,6 +3081,38 @@ public final class ComputeViewModel {
                 tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.backgroundTunnelReconnect)
                 let te = tunnelMachine.transition(.lockForShutdown); applyTunnelEffects(te, explicitCloseEndpoint: ep)
                 if !te.contains(.terminateLocalSSHForward) { Task { [backend] in await backend.closeLocalTunnel(endpoint: ep) } }
+            case .detachLocalTunnelForShuttle(let ep):
+                tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.backgroundTunnelReconnect)
+                tasks.cancel(.guardShutdownFence); tasks.cancel(.wakeOwnerInspect); tasks.cancel(.reattachReconcile)
+                tasks.cancel(.codingAgentAutoSync)
+                codingAgentAutoSyncGeneration &+= 1
+                lastPublishedCodingAgentDescriptor = nil
+                inFlightCodingAgentDescriptor = nil
+                _ = tunnelMachine.transition(.suspendForShuttle)
+                activeTunnelHandle = nil
+                activePublicExposure = nil
+                meterTimerGeneration &+= 1
+                tasks.cancel(.meterTimer)
+                tasks.cancel(.artifactSyncLoop)
+                tasks.cancel(.manualArtifactSync)
+                isArtifactSyncInFlight = false
+                let keepHeartbeat: Bool = if case .parkedForShuttle(_, true, _) = pipelineMachine.state { true } else { false }
+                if !keepHeartbeat {
+                    kernelHeartbeatGeneration &+= 1
+                    kernelHeartbeatRunID = 0
+                    tasks.cancel(.kernelHeartbeat)
+                    kernelHeartbeatPhase = .idle
+                }
+                if !deferShuttleRetainToCaller {
+                    let acctID = effectiveRunAccountID
+                    let sessName = activeSessionName
+                    Task { [backend] in
+                        if let acctID, let sessName, !sessName.isEmpty {
+                            await backend.retainLocalSessionBinding(accountID: acctID, sessionName: sessName, endpoint: ep)
+                        }
+                        await backend.closeLocalTunnel(endpoint: ep)
+                    }
+                }
             case .scheduleReadyConfirmationHitstop(let id):
                 guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
@@ -2922,39 +3406,67 @@ public final class ComputeViewModel {
         recordTimelineMilestone(stage: "model_swap_reconcile_start", detail: "swap=\(swapID) endpoint=\(endpoint)")
         tasks.set(.modelSwapReconcile, task: Task { [weak self] in
             guard let self else { return }
+            let inFlightPhases: Set<String> = ["downloading", "switching", "starting", "restarting", "swapping", "installing_llama", "warming_up"]
+            let maxPolls = 180
             do {
-                let snapshot = try await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName)
-                guard !Task.isCancelled, !self.isTerminating,
-                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
-                if let snapshot {
-                    if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
-                        self.activeMeasuredVRAMGB = measured
-                    }
-                    let outcome = snapshot.toModelSwapReconcileOutcome(target: target, previousConfig: previousConfig)
-                    if case .previousModelLive = outcome {
-                        if let serving = snapshot.serving {
-                            self.applyRemoteServingInfoToActiveConfig(serving)
-                        } else {
-                            self.activeExecutionConfig = previousConfig
-                        }
-                    }
-                    if let err = snapshot.error, !err.isEmpty {
-                        self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(err)
-                    }
-                    self.recordTimelineMilestone(stage: "model_swap_reconcile_done", detail: "phase=\(snapshot.phase) rolledBack=\(snapshot.rolledBack)")
-                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: outcome)))
-                    return
-                }
-                // Fallback: if workload.json is unavailable but local SSH tunnel is live, probe `/v1/models` to read serving alias.
-                if let fallbackOutcome = await self.probeLocalTunnelModelsForReconcile(target: target, previousConfig: previousConfig) {
+                for pollIndex in 0..<maxPolls {
+                    let snapshot = try await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName)
                     guard !Task.isCancelled, !self.isTerminating,
                           self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
-                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: fallbackOutcome)))
+                    if let snapshot {
+                        if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
+                            self.activeMeasuredVRAMGB = measured
+                        }
+                        self.applyWorkloadSnapshotTelemetry(snapshot)
+                        if inFlightPhases.contains(snapshot.phase.lowercased()), !snapshot.rolledBack, pollIndex + 1 < maxPolls {
+                            let mappedStage: ComputeWorkloadStage = switch snapshot.stage?.lowercased() {
+                            case "starting_server", "restarting": .startingServer
+                            case "health_checking", "warming_up": .healthChecking
+                            default: .pullingModel
+                            }
+                            self.telemetry.modelSwapProgress = ComputeWorkloadProgress(
+                                stage: mappedStage,
+                                fractionCompleted: snapshot.progress,
+                                downloadedGB: snapshot.downloadedGB,
+                                totalGB: snapshot.totalGB,
+                                measuredVRAMGB: snapshot.measuredVRAMGB,
+                                oldServerStopped: snapshot.oldServerStopped
+                            )
+                            let pollDelay: Duration = self.enableIO ? .seconds(2) : .milliseconds(25)
+                            try? await Task.sleep(for: pollDelay)
+                            guard !Task.isCancelled, !self.isTerminating,
+                                  self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                            continue
+                        }
+                        let outcome = snapshot.toModelSwapReconcileOutcome(target: target, previousConfig: previousConfig)
+                        if case .previousModelLive = outcome {
+                            if let serving = snapshot.serving {
+                                self.applyRemoteServingInfoToActiveConfig(serving)
+                            } else {
+                                self.activeExecutionConfig = previousConfig
+                            }
+                        } else if case .targetLive = outcome, let serving = snapshot.serving {
+                            self.applyRemoteServingInfoToActiveConfig(serving)
+                        }
+                        if let err = snapshot.error, !err.isEmpty {
+                            self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(err)
+                        }
+                        self.recordTimelineMilestone(stage: "model_swap_reconcile_done", detail: "phase=\(snapshot.phase) rolledBack=\(snapshot.rolledBack)")
+                        self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: outcome)))
+                        return
+                    }
+                    // Fallback: if workload.json is unavailable but local SSH tunnel is live, probe `/v1/models` to read serving alias.
+                    if let fallbackOutcome = await self.probeLocalTunnelModelsForReconcile(target: target, previousConfig: previousConfig) {
+                        guard !Task.isCancelled, !self.isTerminating,
+                              self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                        self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: fallbackOutcome)))
+                        return
+                    }
+                    guard !Task.isCancelled, !self.isTerminating,
+                          self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
                     return
                 }
-                guard !Task.isCancelled, !self.isTerminating,
-                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
-                self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
             } catch let err as ComputeBackendError where err == .sessionLost404 {
                 guard !Task.isCancelled, !self.isTerminating,
                       self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
@@ -2998,45 +3510,179 @@ public final class ComputeViewModel {
         return nil
     }
 
+    private static func matchBuiltInModel(
+        recipe: ComputeRecipe,
+        alias: String?,
+        repo: String?,
+        modelID: String?
+    ) -> ComputeModelSpec? {
+        let catalog = ComputeModelCatalog.models(for: recipe)
+        if let rawAlias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAlias.isEmpty {
+            if let byAlias = catalog.first(where: { spec in
+                CodingAgentEndpointDescriptor.makeModelAlias(modelID: spec.id, customModelRepoID: nil) == rawAlias
+            }) {
+                return byAlias
+            }
+        }
+        if let repo, let canonical = CanonicalHFRepoID(repo) {
+            if let byRepo = catalog.first(where: { spec in
+                guard let hf = spec.hfRepoID, let builtKey = CanonicalHFRepoID.cacheKey(hf) else { return false }
+                return builtKey == canonical.normalizedKey
+            }) {
+                return byRepo
+            }
+        }
+        if let modelID = modelID?.trimmingCharacters(in: .whitespacesAndNewlines), !modelID.isEmpty,
+           let byID = catalog.first(where: { $0.id == modelID }) {
+            // Only treat top-level modelID as built-in when repo/alias doesn't contradict it with a custom repo alias.
+            if let rawAlias = alias?.trimmingCharacters(in: .whitespacesAndNewlines), !rawAlias.isEmpty {
+                let expected = CodingAgentEndpointDescriptor.makeModelAlias(modelID: byID.id, customModelRepoID: nil)
+                if rawAlias == expected { return byID }
+            } else if repo == nil {
+                return byID
+            }
+        }
+        return nil
+    }
+
+    private static func parseQuantizationPreset(_ raw: String?) -> QuantizationPreset? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        if let exact = QuantizationPreset(rawValue: trimmed) { return exact }
+        return QuantizationPreset.allCases.first { $0.rawValue.caseInsensitiveCompare(trimmed) == .orderedSame }
+    }
+
     private func applyRemoteServingInfoToActiveConfig(_ serving: RemoteWorkloadServingInfo) {
         if let measured = serving.measuredVRAMGB, measured.isFinite, measured > 0 {
             activeMeasuredVRAMGB = measured
         }
         var cfg = effectiveExecutionConfig
         if let recipeRaw = serving.recipe, let r = ComputeRecipe(rawValue: recipeRaw) { cfg.recipe = r }
-        if let quantRaw = serving.quant, let q = QuantizationPreset(rawValue: quantRaw) { cfg.quantization = q }
+        if let q = Self.parseQuantizationPreset(serving.quant) { cfg.quantization = q }
         if let port = serving.port, ComputeDraftConfig.validatePort(port) == nil { cfg.localPort = port }
-        if let repo = serving.repo, let canonical = CanonicalHFRepoID(repo) {
-            if let builtIn = ComputeModelCatalog.models(for: cfg.recipe).first(where: { spec in
-                guard let hf = spec.hfRepoID, let builtKey = CanonicalHFRepoID.cacheKey(hf) else { return false }
-                return builtKey == canonical.normalizedKey
-            }) {
-                cfg.modelID = builtIn.id
-                cfg.customModelRepoID = nil
-            } else {
-                cfg.customModelRepoID = canonical.value
-                ensureCustomModelMetadataLoaded(repoID: canonical.value, recipe: cfg.recipe)
-            }
+        if let builtIn = Self.matchBuiltInModel(recipe: cfg.recipe, alias: serving.alias, repo: serving.repo, modelID: nil) {
+            cfg.modelID = builtIn.id
+            cfg.customModelRepoID = nil
+        } else if let repo = serving.repo, let canonical = CanonicalHFRepoID(repo) {
+            cfg.customModelRepoID = canonical.value
+            ensureCustomModelMetadataLoaded(repoID: canonical.value, recipe: cfg.recipe)
         }
         activeExecutionConfig = cfg
     }
 
+    private func applyWorkloadSnapshotTelemetry(_ snapshot: RemoteWorkloadSnapshot) {
+        if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
+            activeMeasuredVRAMGB = measured
+        }
+        if let tok = snapshot.measuredTokPerSec, tok.isFinite, tok > 0 {
+            activeMeasuredTokPerSec = tok
+        }
+        if let ctx = snapshot.actualContextWindow ?? snapshot.serving?.contextWindow, ctx > 0 {
+            activeActualContextWindow = ctx
+        }
+        if let mmproj = snapshot.mmprojFile, !mmproj.isEmpty {
+            activeMMProjFile = mmproj
+        }
+        if let display = snapshot.displayName, !display.isEmpty {
+            activeRemoteDisplayName = display
+        } else {
+            activeRemoteDisplayName = nil
+        }
+    }
+
+    private static let remoteSwapInFlightPhases: Set<String> = [
+        "downloading", "switching", "starting", "restarting", "swapping", "installing_llama", "warming_up"
+    ]
+
+    private func buildRemoteSwapTarget(from wl: RemoteWorkloadSnapshot, fallbackBase: ComputeDraftConfig) -> ComputeModelSwapTarget {
+        let recipe = wl.candidate?.recipe.flatMap(ComputeRecipe.init(rawValue:)) ?? fallbackBase.recipe
+        let quant = Self.parseQuantizationPreset(wl.candidate?.quant)
+            ?? Self.parseQuantizationPreset(wl.quantPref)
+            ?? fallbackBase.quantization
+        var resolvedModelID = fallbackBase.modelID
+        var resolvedCustomRepo: String? = nil
+
+        if let builtIn = Self.matchBuiltInModel(
+            recipe: recipe,
+            alias: wl.candidate?.alias,
+            repo: wl.candidate?.repo,
+            modelID: wl.modelID
+        ) {
+            resolvedModelID = builtIn.id
+            resolvedCustomRepo = nil
+        } else if let candRepo = wl.candidate?.repo, let canonical = CanonicalHFRepoID(candRepo) {
+            resolvedCustomRepo = canonical.value
+            if let topID = wl.modelID, let builtIn = ComputeModelCatalog.model(id: topID) {
+                resolvedModelID = builtIn.id
+            }
+        } else if let topID = wl.modelID, !topID.isEmpty {
+            if let builtIn = ComputeModelCatalog.model(id: topID) {
+                resolvedModelID = builtIn.id
+                resolvedCustomRepo = nil
+            } else if topID.contains("/") {
+                resolvedCustomRepo = CanonicalHFRepoID.normalize(topID) ?? topID
+            }
+        }
+
+        return ComputeModelSwapTarget(
+            recipe: recipe,
+            modelID: resolvedModelID,
+            customModelRepoID: resolvedCustomRepo,
+            quantization: quant,
+            displayName: wl.displayName ?? ""
+        )
+    }
+
+    private func persistShuttleLeaseDisposition(
+        accountID: String,
+        endpoint: String,
+        sessionName: String?,
+        shuttleState: RemoteOwnerLeaseState?,
+        lastKnownLeaseEpoch: Int?,
+        handedOffToDeviceName: String?
+    ) {
+        let resolvedExec = effectiveExecutionConfig
+        let accelerator = activeAllocationAccelerator ?? activeRunLease?.accelerator ?? resolvedExec.accelerator
+        let acquiredAt = billingStartedAt
+            ?? (activeRunLease?.endpoint == endpoint ? (activeRunLease?.acquiredAt ?? clockProvider()) : clockProvider())
+        persistActiveRunLease(ActiveRunLease(
+            accountID: accountID,
+            endpoint: endpoint,
+            sessionName: sessionName ?? activeSessionName ?? activeRunLease?.sessionName,
+            accelerator: accelerator,
+            localPort: resolvedExec.localPort,
+            recipe: resolvedExec.recipe,
+            enableCloudflare: resolvedExec.enableCloudflareTunnel,
+            acquiredAt: acquiredAt,
+            shuttleState: shuttleState,
+            lastKnownLeaseEpoch: lastKnownLeaseEpoch,
+            handedOffToDeviceName: handedOffToDeviceName
+        ))
+    }
+
     private func reconcileRemoteWorkloadAfterReattach(runID: UInt64, endpoint: String) {
         guard !isTerminating, let accountID = effectiveRunAccountID, let sessionName = activeSessionName else { return }
+        let hadRemoteSwapdAlive = pendingAttachRemoteSwapdAlive
+        let attachSwapTarget = pendingAttachRemoteSwapTarget
+        pendingAttachRemoteSwapdAlive = false
+        pendingAttachRemoteSwapTarget = nil
+        if hadRemoteSwapdAlive, modelSwapMachine.state == .idle, effectiveExecutionConfig.recipe.supportsModelHotSwap {
+            let target = attachSwapTarget ?? ComputeModelSwapTarget.fromConfig(effectiveExecutionConfig)
+            applyModelSwapEffects(modelSwapMachine.transition(.startReconcileAfterRestart(
+                runID: runID, target: target, previousConfig: effectiveExecutionConfig, pipelineIsRunning: pipelineMachine.isRunning
+            )))
+            return
+        }
         tasks.set(.reattachReconcile, task: Task { [weak self] in
             guard let self else { return }
             guard let snapshot = try? await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName) else { return }
             guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
-            if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
-                self.activeMeasuredVRAMGB = measured
-            }
+            self.applyWorkloadSnapshotTelemetry(snapshot)
             if let serving = snapshot.serving {
                 self.applyRemoteServingInfoToActiveConfig(serving)
             }
-            let inFlightPhases: Set<String> = ["downloading", "switching", "starting", "restarting", "swapping"]
-            if inFlightPhases.contains(snapshot.phase.lowercased()), self.modelSwapMachine.state == .idle,
+            if Self.remoteSwapInFlightPhases.contains(snapshot.phase.lowercased()), self.modelSwapMachine.state == .idle,
                self.effectiveExecutionConfig.recipe.supportsModelHotSwap {
-                let target = ComputeModelSwapTarget.fromConfig(self.effectiveExecutionConfig)
+                let target = self.buildRemoteSwapTarget(from: snapshot, fallbackBase: self.effectiveExecutionConfig)
                 self.applyModelSwapEffects(self.modelSwapMachine.transition(.startReconcileAfterRestart(
                     runID: runID, target: target, previousConfig: self.effectiveExecutionConfig, pipelineIsRunning: self.pipelineMachine.isRunning
                 )))
@@ -3241,6 +3887,8 @@ public final class ComputeViewModel {
                 logCompute(.info, "GPU capacity unavailable; immediate sniper armed (cadence=\(sniperScheduleConfig.cadence.rawValue))")
             }
         case .preflight, .allocating, .canceling: break
+        case .parkedForShuttle, .handedOff:
+            if _sniperMachine.state.isActive { cancelSniper() }
         case .idle, .sessionLost, .windingDown, .receipt:
             if _sniperMachine.state.isProbing { cancelSniper() }
             else if pipelineMachine.state == .idle, case .stopped(.acquired) = _sniperMachine.state { applySniperEffects(transitionSniper(.dismissToIdle)) }
@@ -3264,6 +3912,10 @@ public final class ComputeViewModel {
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 verdict = self.launchGateVerdict(for: configToValidate)
             }
+            if !configToValidate.isExtraLlamaArgsValid {
+                self.applyPipelineEffects(self.pipelineMachine.transition(.preflightFailed(runID: runID)))
+                return
+            }
             if case .blocked(let reason) = verdict {
                 self.lastPreflightBlockedReason = reason
                 self.applyPipelineEffects(self.pipelineMachine.transition(.preflightFailed(runID: runID)))
@@ -3281,9 +3933,11 @@ public final class ComputeViewModel {
             return
         }
         let execConfig = effectiveExecutionConfig
-        let sessionName = "himalaya-\(execConfig.recipe.rawValue)-\(runID)"
+        let deviceTag = Self.shortDeviceTag(from: localDeviceIdentity.deviceID)
+        let sessionName = "himalaya-\(execConfig.recipe.rawValue)-\(deviceTag)-\(runID)"
         pendingAllocationSessionName = sessionName
-        // CE #3: Snapshot known live session endpoints, baseline scan flag, and requested accelerator BEFORE allocateSession.
+        pendingAllocationNotebookHash = nil
+        // Snapshot known live session endpoints and baseline scan flag BEFORE allocateSession.
         preAllocationKnownEndpoints = Set(externalSessionsByEndpoint.keys)
             .union(managedSessionCacheByEndpoint.keys)
             .union(orphanBannerMachine.endpoints)
@@ -3326,6 +3980,7 @@ public final class ComputeViewModel {
                 self.activeSessionName = result.sessionName
                 self.activeMeasuredVRAMGB = result.measuredVRAMGB
                 self.activeAllocationAccelerator = result.accelerator
+                self.activeRuntimeRegion = result.runtimeRegion
                 self.lastAllocationError = nil
                 self.billingStartedAt = acquiredAt
                 let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
@@ -3394,6 +4049,33 @@ public final class ComputeViewModel {
                     }
                 }
                 guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                // Stamp initial Mode A owner lease on the newly booted VM and harvest warmup tok/s, actual context window & mmproj truth.
+                let localDev = self.localDeviceIdentity
+                if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    mode: .claimActive,
+                    device: localDev,
+                    expectedEpoch: nil,
+                    handoffGraceSeconds: nil
+                ) {
+                    guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                    if let owner = truth.owner, owner.isOwned(by: localDev.deviceID) {
+                        self.localOwnedLeaseEpoch = owner.leaseEpoch
+                        self.persistShuttleLeaseDisposition(
+                            accountID: accountID,
+                            endpoint: endpoint,
+                            sessionName: sessionName,
+                            shuttleState: .active,
+                            lastKnownLeaseEpoch: owner.leaseEpoch,
+                            handedOffToDeviceName: nil
+                        )
+                    }
+                    if let wl = truth.workload {
+                        self.applyWorkloadSnapshotTelemetry(wl)
+                    }
+                }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.applyPipelineEffects(self.pipelineMachine.transition(.bootstrapSucceeded(runID: runID)))
             } catch {
                 // Phase 0 Red Line (RG-P0-3): NEVER emit `.bootstrapFailed` when cancelled or terminating!
@@ -3421,6 +4103,136 @@ public final class ComputeViewModel {
         })
     }
 
+    private nonisolated static func shortDeviceTag(from deviceID: String) -> String {
+        let trimmed = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stripped = trimmed.hasPrefix("dev-") ? String(trimmed.dropFirst(4)) : trimmed
+        let clean = stripped.filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.lowercased()
+        if clean.isEmpty { return "local" }
+        return String(clean.suffix(6))
+    }
+
+    /// Applies the 5-in-1 remote shuttle truth snapshot to ViewModel and `activeExecutionConfig` BEFORE opening SSH.
+    /// Carbon P0-1 & P1-1: Never applies local `guardsConfig.maxRunMinutes`; remote `truth.watchdog` is the sole watchdog truth.
+    private func applyRemoteShuttleTruth(
+        _ truth: RemoteShuttleTruthSnapshot,
+        endpoint: String,
+        origin: ColabReattachOrigin
+    ) -> Bool {
+        let localDev = localDeviceIdentity
+        if let owner = truth.owner, owner.isOwned(by: localDev.deviceID) {
+            localOwnedLeaseEpoch = owner.leaseEpoch
+            isActiveRunHimalayaManagedShuttle = true
+        }
+        if let session = activeTakeoverOriginSession ?? managedSessionCacheByEndpoint[endpoint] ?? externalSessionsByEndpoint[endpoint] {
+            if let region = session.runtimeRegion { activeRuntimeRegion = region }
+            if session.origin == .managedByHimalaya || (session.sessionName?.hasPrefix("himalaya-") == true) {
+                isActiveRunHimalayaManagedShuttle = true
+            }
+        }
+        if origin == .appRestartRecovery {
+            isActiveRunHimalayaManagedShuttle = true
+        }
+
+        let now = clockProvider()
+        let serverNow = truth.owner?.serverNowEpoch ?? now.timeIntervalSince1970
+
+        let isSwapInFlight = (truth.swapd?.isAlive == true)
+            || (truth.workload.map { Self.remoteSwapInFlightPhases.contains($0.phase.lowercased()) } ?? false)
+        if let wl = truth.workload {
+            isActiveRunHimalayaManagedShuttle = true
+            applyWorkloadSnapshotTelemetry(wl)
+            if let serving = wl.serving {
+                applyRemoteServingInfoToActiveConfig(serving)
+            }
+            if isSwapInFlight {
+                // Carbon P1-2: While a remote hot-swap is in flight, keep `activeExecutionConfig` aligned to `wl.serving` (old M1)
+                // and derive the exact incoming hot-swap target (new M2) from `wl.candidate` + top-level fields.
+                pendingAttachRemoteSwapTarget = buildRemoteSwapTarget(from: wl, fallbackBase: effectiveExecutionConfig)
+                pendingAttachRemoteSwapdAlive = true
+            } else {
+                var cfg = effectiveExecutionConfig
+                if let builtIn = Self.matchBuiltInModel(
+                    recipe: cfg.recipe,
+                    alias: wl.serving?.alias,
+                    repo: wl.serving?.repo,
+                    modelID: wl.modelID
+                ) {
+                    cfg.modelID = builtIn.id
+                    cfg.customModelRepoID = nil
+                } else if let modelID = wl.modelID, !modelID.isEmpty {
+                    if let builtIn = ComputeModelCatalog.model(id: modelID), wl.serving?.repo == nil {
+                        cfg.modelID = builtIn.id
+                        cfg.customModelRepoID = nil
+                    } else if modelID.contains("/") {
+                        cfg.customModelRepoID = modelID
+                        ensureCustomModelMetadataLoaded(repoID: modelID, recipe: cfg.recipe)
+                    }
+                }
+                if wl.serving?.quant == nil, let q = Self.parseQuantizationPreset(wl.quantPref) {
+                    cfg.quantization = q
+                }
+                activeExecutionConfig = cfg
+            }
+        } else if truth.swapd?.isAlive == true {
+            pendingAttachRemoteSwapdAlive = true
+        }
+
+        // Carbon P0-1: Remote watchdog truth is authoritative; NEVER impose local guardsConfig.maxRunMinutes!
+        activeRunInitialMaxRunMinutes = ComputeGuardsConfig.unlimitedMaxRunMinutes
+        if let wd = truth.watchdog {
+            if wd.unlimited {
+                watchdogDeadlineAt = nil
+                activeRunMaxRunMinutesOverride = ComputeGuardsConfig.unlimitedMaxRunMinutes
+            } else if let remoteDeadline = wd.deadlineEpoch {
+                let remaining = remoteDeadline - serverNow
+                watchdogDeadlineAt = now.addingTimeInterval(remaining)
+                activeRunMaxRunMinutesOverride = nil
+            } else {
+                watchdogDeadlineAt = nil
+                activeRunMaxRunMinutesOverride = ComputeGuardsConfig.unlimitedMaxRunMinutes
+            }
+        } else {
+            watchdogDeadlineAt = nil
+            activeRunMaxRunMinutesOverride = ComputeGuardsConfig.unlimitedMaxRunMinutes
+        }
+
+        if let drive = truth.drive, drive.isVerifiedMounted {
+            var cfg = effectiveExecutionConfig
+            cfg.mountDrive = true
+            activeExecutionConfig = cfg
+            if _driveConsentMachine.state != .mounted {
+                _driveConsentMachine = ColabDriveConsentMachine(state: .mounted, nextGeneration: _driveConsentMachine.nextGeneration)
+                driveConsentPhaseRevision &+= 1
+            }
+        }
+
+        if let auth = truth.auth {
+            activeRemoteAuth = auth
+        }
+
+        if let billingEpoch = truth.billingStartedAtEpoch ?? truth.workload?.billingStartedAtEpoch ?? truth.vmBootAtEpoch ?? truth.workload?.vmBootAtEpoch {
+            let ageSeconds = max(0, serverNow - billingEpoch)
+            let remoteStartedAt = now.addingTimeInterval(-ageSeconds)
+            billingStartedAt = remoteStartedAt
+            runStartedAt = remoteStartedAt
+        }
+
+        var hasLiveRemoteCloudflare = false
+        if let cf = truth.cloudflare, cf.active, let urlStr = cf.publicURL, let url = URL(string: urlStr) {
+            let expiresAt: Date? = cf.expiresAtEpoch.map { now.addingTimeInterval($0 - serverNow) }
+            activePublicExposure = ComputePublicExposureHandle(
+                publicURL: url,
+                expiresAt: expiresAt,
+                hasQuickAccessKey: !cf.isNamed
+            )
+            var cfg = effectiveExecutionConfig
+            cfg.enableCloudflareTunnel = true
+            activeExecutionConfig = cfg
+            hasLiveRemoteCloudflare = true
+        }
+        return hasLiveRemoteCloudflare
+    }
+
     private func executeReattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
         guard !isTerminating else { return }
         guard let accountID = effectiveRunAccountID else {
@@ -3431,21 +4243,40 @@ public final class ComputeViewModel {
         activeRunAccountID = accountID
         activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
         isActiveRunExternalTakeover = (origin == .externalTakeover)
-        // CE #7: Preserve accelerator already resolved from live ColabServerSession / ActiveRunLease during `.appRestartRecovery`.
+        lastPublishedCodingAgentDescriptor = nil
+        inFlightCodingAgentDescriptor = nil
+        let forceClaim = pendingReattachForceClaim || (origin == .externalTakeover)
+        let persistedLease = (activeRunLease?.endpoint == endpoint) ? activeRunLease : nil
+        pendingReattachForceClaim = false
+        pendingAttachRemoteSwapdAlive = false
+        pendingAttachRemoteSwapTarget = nil
+        if origin == .appRestartRecovery {
+            isActiveRunHimalayaManagedShuttle = true
+        } else {
+            let extOrigin = activeTakeoverOriginSession?.origin
+            let extName = activeTakeoverOriginSession?.sessionName
+            isActiveRunHimalayaManagedShuttle = (extOrigin == .managedByHimalaya) || (extName?.hasPrefix("himalaya-") == true)
+        }
+        // CE #7: Preserve accelerator & runtimeRegion already resolved from live ColabServerSession / ActiveRunLease.
         let resolvedAccelerator: ColabAccelerator = if origin == .appRestartRecovery {
             activeAllocationAccelerator ?? activeRunLease?.accelerator ?? managedSessionCacheByEndpoint[endpoint]?.accelerator ?? draftConfig.accelerator
         } else {
             activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
         }
         activeAllocationAccelerator = resolvedAccelerator
+        if let resolvedRegion = activeTakeoverOriginSession?.runtimeRegion ?? managedSessionCacheByEndpoint[endpoint]?.runtimeRegion ?? externalSessionsByEndpoint[endpoint]?.runtimeRegion {
+            activeRuntimeRegion = resolvedRegion
+        }
         var reattachedExec = activeExecutionConfig ?? draftConfig
         reattachedExec.accelerator = resolvedAccelerator
         if !resolvedAccelerator.supports80GBStrictFilter { reattachedExec.require80GB = false }
         activeExecutionConfig = reattachedExec
-        if activeRunInitialMaxRunMinutes == nil {
-            activeRunInitialMaxRunMinutes = guardsConfig.maxRunMinutes
-        }
+        // Carbon P0-1: NEVER apply local guardsConfig.maxRunMinutes to a reattached/taken-over remote VM!
+        activeRunInitialMaxRunMinutes = ComputeGuardsConfig.unlimitedMaxRunMinutes
+        activeRunMaxRunMinutesOverride = ComputeGuardsConfig.unlimitedMaxRunMinutes
+        watchdogDeadlineAt = nil
         localPortInUseRetryCount = 0
+        let localDev = localDeviceIdentity
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self else { return }
             do {
@@ -3466,15 +4297,183 @@ public final class ComputeViewModel {
                 }
                 guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.activeSessionName = adoptedName
-                let leaseAcquiredAt = self.activeRunLease?.endpoint == endpoint ? (self.activeRunLease?.acquiredAt ?? self.clockProvider()) : (self.billingStartedAt ?? self.clockProvider())
+
+                // Step 1 (P1-1 + Carbon P0-1): Atomic remote shuttle inspect/claim & 5-in-1 truth read BEFORE opening SSH.
+                // On passive app-restart recovery (forceClaim == false):
+                //   a. Any remote owner != localDeviceID (whether .active, .parkedKeepalive, or .detachedOffline) -> yield .handedOff (0 claimActive, 0 SSH).
+                //   b. Remote owner == localDeviceID && state != .active -> restore .parkedForShuttle (0 claimActive, 0 SSH).
+                //   c. Transient inspectOnly error -> NEVER fall through to blind claimActive; restore persisted shuttle state or fail closed.
+                //   d. Unowned VM (owner == nil) -> CAS claimActive(expectedEpoch: 0) to prevent concurrent hijack.
+                var remoteTruth: RemoteShuttleTruthSnapshot?
+                var passiveClaimExpectedEpoch: Int? = nil
+                if !forceClaim {
+                    do {
+                        let inspected = try await self.backend.claimOrInspectRemoteShuttle(
+                            accountID: accountID,
+                            sessionName: adoptedName,
+                            mode: .inspectOnly,
+                            device: localDev,
+                            expectedEpoch: nil,
+                            handoffGraceSeconds: nil
+                        )
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                        if let owner = inspected.owner {
+                            if !owner.isOwned(by: localDev.deviceID) {
+                                self.logCompute(.info, "Cold-start recovery detected VM \(endpoint) owned by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (state=\(owner.state.rawValue)); yielding to .handedOff without claimActive/SSH")
+                                _ = self.applyRemoteShuttleTruth(inspected, endpoint: endpoint, origin: origin)
+                                await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: adoptedName)
+                                return
+                            }
+                            if owner.state != .active {
+                                let keepaliveActive = (owner.state == .parkedKeepalive)
+                                self.logCompute(.info, "Cold-start recovery faithfully restoring local parked state (\(owner.state.rawValue), epoch=\(owner.leaseEpoch)) for \(endpoint) with 0 claimActive and 0 SSH")
+                                _ = self.applyRemoteShuttleTruth(inspected, endpoint: endpoint, origin: origin)
+                                self.localOwnedLeaseEpoch = owner.leaseEpoch
+                                self.persistShuttleLeaseDisposition(
+                                    accountID: accountID,
+                                    endpoint: endpoint,
+                                    sessionName: adoptedName,
+                                    shuttleState: owner.state,
+                                    lastKnownLeaseEpoch: owner.leaseEpoch,
+                                    handedOffToDeviceName: nil
+                                )
+                                self.applyPipelineEffects(
+                                    self.pipelineMachine.transition(.parkForShuttle(keepaliveActive: keepaliveActive, leaseEpoch: owner.leaseEpoch)),
+                                    deferShuttleRetainToCaller: true
+                                )
+                                await self.backend.retainLocalSessionBinding(accountID: accountID, sessionName: adoptedName, endpoint: endpoint)
+                                await self.backend.closeLocalTunnel(endpoint: endpoint)
+                                guard !Task.isCancelled, !self.isTerminating else { return }
+                                if case .parkedForShuttle(let parkedEP, true, let parkedEpoch) = self.pipelineMachine.state, parkedEP == endpoint {
+                                    self.startShuttleKeepaliveHeartbeatLoop(endpoint: parkedEP, expectedEpoch: parkedEpoch)
+                                } else {
+                                    self.stopSessionMaintenanceLoops()
+                                    self.kernelHeartbeatPhase = .idle
+                                }
+                                self.reconcileSystemActivityAssertion()
+                                return
+                            }
+                            passiveClaimExpectedEpoch = owner.leaseEpoch
+                        } else {
+                            passiveClaimExpectedEpoch = 0
+                        }
+                    } catch let err as ComputeBackendError where err == .sessionLost404 || err == .proxyGuardBlockedAssign {
+                        throw err
+                    } catch {
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                        if let handedOffTo = persistedLease?.handedOffToDeviceName, !handedOffTo.isEmpty {
+                            self.logCompute(.warning, "Cold-start inspect failed transiently (\(error)); restoring persisted .handedOff(\(handedOffTo)) with 0 claimActive and 0 SSH")
+                            let persistedOwner = RemoteOwnerLease(
+                                ownerDeviceID: "remote-persisted",
+                                ownerDeviceName: handedOffTo,
+                                leaseEpoch: persistedLease?.lastKnownLeaseEpoch ?? 1,
+                                state: .active,
+                                updatedAtEpoch: 0,
+                                serverNowEpoch: 0
+                            )
+                            await self.handleFencedOutByRemoteOwner(owner: persistedOwner, endpoint: endpoint, accountID: accountID, sessionName: adoptedName)
+                            return
+                        }
+                        if let persistedState = persistedLease?.shuttleState, persistedState != .active {
+                            let keepaliveActive = (persistedState == .parkedKeepalive)
+                            let restoredEpoch = persistedLease?.lastKnownLeaseEpoch ?? 1
+                            self.logCompute(.warning, "Cold-start inspect failed transiently (\(error)); restoring persisted .parkedForShuttle(\(persistedState.rawValue)) with 0 claimActive and 0 SSH")
+                            self.localOwnedLeaseEpoch = restoredEpoch
+                            self.applyPipelineEffects(
+                                self.pipelineMachine.transition(.parkForShuttle(keepaliveActive: keepaliveActive, leaseEpoch: restoredEpoch)),
+                                deferShuttleRetainToCaller: true
+                            )
+                            await self.backend.retainLocalSessionBinding(accountID: accountID, sessionName: adoptedName, endpoint: endpoint)
+                            await self.backend.closeLocalTunnel(endpoint: endpoint)
+                            guard !Task.isCancelled, !self.isTerminating else { return }
+                            if case .parkedForShuttle(let parkedEP, true, let parkedEpoch) = self.pipelineMachine.state, parkedEP == endpoint {
+                                self.startShuttleKeepaliveHeartbeatLoop(endpoint: parkedEP, expectedEpoch: parkedEpoch)
+                            } else {
+                                self.stopSessionMaintenanceLoops()
+                                self.kernelHeartbeatPhase = .idle
+                            }
+                            self.reconcileSystemActivityAssertion()
+                            return
+                        }
+                        self.logCompute(.warning, "Cold-start shuttle inspect failed transiently (fail-closed: refusing blind claimActive): \(error)")
+                        throw error
+                    }
+                }
+
+                do {
+                    let claimed = try await self.backend.claimOrInspectRemoteShuttle(
+                        accountID: accountID,
+                        sessionName: adoptedName,
+                        mode: .claimActive,
+                        device: localDev,
+                        expectedEpoch: forceClaim ? nil : passiveClaimExpectedEpoch,
+                        handoffGraceSeconds: nil
+                    )
+                    guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                    if claimed.fencedOut, let owner = claimed.owner, !owner.isOwned(by: localDev.deviceID) {
+                        await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: adoptedName)
+                        return
+                    }
+                    if claimed.fencedOut {
+                        throw ComputeBackendError.backendFailure(code: "shuttle_claim_fenced_out")
+                    }
+                    remoteTruth = claimed
+                } catch let err as ComputeBackendError where err == .sessionLost404 || err == .proxyGuardBlockedAssign {
+                    throw err
+                } catch {
+                    if !forceClaim {
+                        self.logCompute(.warning, "Cold-start shuttle claimActive failed (fail-closed): \(error)")
+                        throw error
+                    }
+                    self.logCompute(.warning, "Remote shuttle claimActive failed transiently (continuing with tunnel open): \(error)")
+                }
+
+                // Step 2 (P1-1): Backfill ViewModel & activeExecutionConfig (including real remote serving.port & watchdog truth).
+                let hasLiveRemoteCF: Bool
+                if let remoteTruth {
+                    hasLiveRemoteCF = self.applyRemoteShuttleTruth(remoteTruth, endpoint: endpoint, origin: origin)
+                } else {
+                    hasLiveRemoteCF = false
+                }
+
+                let resolvedExecAfterTruth = self.effectiveExecutionConfig
+                let leaseAcquiredAt = self.billingStartedAt
+                    ?? (self.activeRunLease?.endpoint == endpoint ? (self.activeRunLease?.acquiredAt ?? self.clockProvider()) : self.clockProvider())
                 self.persistActiveRunLease(ActiveRunLease(
                     accountID: accountID, endpoint: endpoint, sessionName: adoptedName,
-                    accelerator: resolvedAccelerator, localPort: reattachedExec.localPort,
-                    recipe: reattachedExec.recipe, enableCloudflare: reattachedExec.enableCloudflareTunnel,
-                    acquiredAt: leaseAcquiredAt
+                    accelerator: resolvedAccelerator, localPort: resolvedExecAfterTruth.localPort,
+                    recipe: resolvedExecAfterTruth.recipe, enableCloudflare: resolvedExecAfterTruth.enableCloudflareTunnel,
+                    acquiredAt: leaseAcquiredAt,
+                    shuttleState: .active,
+                    lastKnownLeaseEpoch: self.localOwnedLeaseEpoch,
+                    handedOffToDeviceName: nil
                 ))
-                self.applyTunnelEffects(self.tunnelMachine.transition(.resetForNewSession), pipelineRunID: runID)
-                self.applyTunnelEffects(self.tunnelMachine.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: false)), pipelineRunID: runID)
+
+                // Step 3 (P1-1): Open local SSH tunnel on the remote real serving.port, preserving active Cloudflare continuity.
+                let restoredPublicExposure = hasLiveRemoteCF ? self.activePublicExposure : nil
+                let resetEffects = self.tunnelMachine.transition(.resetForNewSession).filter { effect in
+                    if hasLiveRemoteCF, case .closeCloudflareTunnel = effect { return false }
+                    return true
+                }
+                self.applyTunnelEffects(resetEffects, pipelineRunID: runID)
+                if let restoredPublicExposure {
+                    self.activePublicExposure = restoredPublicExposure
+                }
+                if hasLiveRemoteCF {
+                    let openEffects = self.tunnelMachine.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: true))
+                    let filteredOpenEffects = openEffects.filter { effect in
+                        if case .startCloudflareTunnel = effect { return false }
+                        return true
+                    }
+                    self.applyTunnelEffects(filteredOpenEffects, pipelineRunID: runID)
+                    let cfGen = self.tunnelMachine.activeCloudflareGeneration
+                    if cfGen != 0 {
+                        self.applyTunnelEffects(self.tunnelMachine.transition(.cloudflareReady(generation: cfGen)), pipelineRunID: runID)
+                        _ = self.reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
+                    }
+                } else {
+                    self.applyTunnelEffects(self.tunnelMachine.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: false)), pipelineRunID: runID)
+                }
             } catch let err as ComputeBackendError where err == .sessionLost404 {
                 guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "reattach") { [weak self] in
@@ -3520,8 +4519,9 @@ public final class ComputeViewModel {
         }
     }
 
-    /// CE #3: Fail-closed in-flight allocation cancel — NEVER swallow `listServerSessions` errors as `[]`,
-    /// and detect late-landed orphans by exact name, collision-suffix prefix (`pendingName-`), or newly appeared endpoint.
+    /// Carbon P0-4 & CE #3: Fail-closed in-flight allocation cancel — NEVER swallow `listServerSessions` errors as `[]`,
+    /// and ONLY stop orphans strictly matching this Mac's `pendingAllocationSessionName` prefix or `pendingAllocationNotebookHash`.
+    /// NEVER match broadly by `accelerator == expectedAccelerator` (prevents killing another Mac's concurrent allocation!).
     private func executeAbortAllocationAndReconcile(runID: UInt64) {
         guard !isTerminating else { return }
         func failCancel(_ detail: String, event: ColabPipelineMachine.Event) {
@@ -3530,9 +4530,9 @@ public final class ComputeViewModel {
         guard let accountID = effectiveRunAccountID else {
             failCancel(localizedBackendError(ComputeBackendError.activeAccountNotAdopted), event: .cancelUnverified(runID: runID)); return
         }
-        let pendingName = pendingAllocationSessionName, knownBefore = preAllocationKnownEndpoints
-        let hadBaselineScan = preAllocationHadBaselineSessionScan, expectedAccelerator = pendingAllocationAccelerator
-        pendingAllocationSessionName = nil; pendingAllocationAccelerator = nil; preAllocationHadBaselineSessionScan = false
+        let pendingName = pendingAllocationSessionName, pendingHash = pendingAllocationNotebookHash, knownBefore = preAllocationKnownEndpoints
+        let hadBaselineScan = preAllocationHadBaselineSessionScan
+        pendingAllocationSessionName = nil; pendingAllocationNotebookHash = nil; pendingAllocationAccelerator = nil; preAllocationHadBaselineSessionScan = false
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self, !self.isTerminating else { return }
             let liveSessions: [ColabServerSession]
@@ -3541,24 +4541,24 @@ public final class ComputeViewModel {
                 failCancel(self.localizedBackendError(error), event: .cancelUnverified(runID: runID)); return
             }
             guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
-            let isPrefixMatch: (ColabServerSession) -> Bool = { s in
-                guard let pendingName else { return false }
-                return s.sessionName == pendingName || (s.sessionName?.hasPrefix("\(pendingName)-") == true)
-            }
-            let prefixOrphans = liveSessions.filter(isPrefixMatch)
-            let nonPrefixSessions = liveSessions.filter { !isPrefixMatch($0) }
-            let orphans: [ColabServerSession]
-            let unexplainedWithoutBaseline: [ColabServerSession]
-            if hadBaselineScan {
-                let extraOrphans = nonPrefixSessions.filter { s in
-                    !knownBefore.contains(s.endpoint) && (s.accelerator == nil || expectedAccelerator == nil || s.accelerator == expectedAccelerator)
+            let isOwnedAllocationMatch: (ColabServerSession) -> Bool = { s in
+                if let pendingName, !pendingName.isEmpty {
+                    if s.sessionName == pendingName || (s.sessionName?.hasPrefix("\(pendingName)-") == true) {
+                        return true
+                    }
                 }
-                orphans = prefixOrphans + extraOrphans
-                unexplainedWithoutBaseline = []
-            } else {
-                orphans = prefixOrphans
-                unexplainedWithoutBaseline = nonPrefixSessions.filter { !knownBefore.contains($0.endpoint) }
+                if let pendingHash, !pendingHash.isEmpty {
+                    if s.sessionName == pendingHash || s.endpoint == pendingHash || (s.sessionName?.contains(pendingHash) == true) {
+                        return true
+                    }
+                }
+                return false
             }
+            let orphans = liveSessions.filter(isOwnedAllocationMatch)
+            let nonOwnedSessions = liveSessions.filter { !isOwnedAllocationMatch($0) }
+            let unexplainedWithoutBaseline: [ColabServerSession] = hadBaselineScan
+                ? []
+                : nonOwnedSessions.filter { !knownBefore.contains($0.endpoint) }
             for orphan in orphans {
                 guard !self.isTerminating else { return }
                 do {
@@ -3575,8 +4575,8 @@ public final class ComputeViewModel {
             }
             if !unexplainedWithoutBaseline.isEmpty {
                 self.hasCompletedInitialSessionScan = true
-                for s in nonPrefixSessions { self.externalSessionsByEndpoint[s.endpoint] = s }
-                self.applyOrphanEffects(self.orphanBannerMachine.transition(.sessionsRefreshed(endpoints: nonPrefixSessions.map(\.endpoint))))
+                for s in nonOwnedSessions { self.externalSessionsByEndpoint[s.endpoint] = s }
+                self.applyOrphanEffects(self.orphanBannerMachine.transition(.sessionsRefreshed(endpoints: nonOwnedSessions.map(\.endpoint))))
                 failCancel(self.l10nProvider().computeStopUnverifiedSummary, event: .cancelUnverified(runID: runID))
                 return
             }
@@ -3794,6 +4794,41 @@ public final class ComputeViewModel {
         }
     }
 
+    /// Dual-FSM convergence safeguard: whenever `tunnelMachine.isAnyChannelUsable` is true for `endpoint`
+    /// and `pipelineMachine` is still in `.exposing`, `.channelUnavailable`, `.recoveringTunnel`, or `.reattaching`,
+    /// force-converge `pipelineMachine` to `.ready`, cancel `.backgroundTunnelReconnect`, ensure meter/heartbeat
+    /// loops are running, and synchronize Coding Agents — even when another channel (e.g. Cloudflare) was already
+    /// `.active` so `ColabTunnelMachine` did not emit a fresh `.notifyTunnelReady` edge.
+    @discardableResult
+    private func reconcilePipelineWhenChannelUsable(runID: UInt64, endpoint: String) -> Bool {
+        guard !isTerminating, tunnelMachine.isAnyChannelUsable else { return false }
+        if let tunnelEP = tunnelMachine.state.endpoint, tunnelEP != endpoint { return false }
+        switch pipelineMachine.state {
+        case .exposing(let activeID, _) where activeID == runID,
+             .channelUnavailable(let activeID, _) where activeID == runID:
+            tasks.cancel(.backgroundTunnelReconnect)
+            recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
+            applyPipelineEffects(pipelineMachine.transition(.exposeSucceeded(runID: runID)))
+            return true
+        case .recoveringTunnel(let activeID, let ep, _) where activeID == runID:
+            tasks.cancel(.backgroundTunnelReconnect)
+            recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
+            applyPipelineEffects(pipelineMachine.transition(.tunnelRecovered(runID: runID)))
+            if !tasks.has(.meterTimer) { startMeterTimer() }
+            ensureKernelHeartbeatRunning(runID: runID, endpoint: ep)
+            syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
+            return true
+        case .reattaching(let activeID, _, _) where activeID == runID:
+            tasks.cancel(.backgroundTunnelReconnect)
+            recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
+            applyPipelineEffects(pipelineMachine.transition(.reattachSucceeded(runID: runID)))
+            reconcileRemoteWorkloadAfterReattach(runID: runID, endpoint: endpoint)
+            return true
+        default:
+            return false
+        }
+    }
+
     private func applyTunnelEffects(
         _ effects: [ColabTunnelMachine.Effect],
         pipelineRunID: UInt64? = nil,
@@ -3842,12 +4877,15 @@ public final class ComputeViewModel {
                             if self.billingStartedAt == nil {
                                 self.billingStartedAt = self.activeRunLease?.endpoint == endpoint ? (self.activeRunLease?.acquiredAt ?? now) : now
                             }
-                            let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
-                            let baseStart = self.billingStartedAt ?? now
-                            self.watchdogDeadlineAt = effectiveMaxRun > 0 ? baseStart.addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
+                            // Carbon P0-1: NEVER clobber remote watchdogDeadlineAt with local guardsConfig.maxRunMinutes!
                         }
                         self.recordTimelineMilestone(stage: "ssh_connected", detail: "port=\(handle.localPort) attempt=\(attempt)")
+                        let wasAlreadyReady: Bool = if case .ready(let activeID, _, _) = self.pipelineMachine.state, activeID == runID { true } else { false }
                         self.applyTunnelEffects(self.tunnelMachine.transition(.connectionEstablished(generation: generation)), pipelineRunID: runID)
+                        let reconciled = self.reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
+                        if !reconciled, wasAlreadyReady, case .ready(let activeID, _, _) = self.pipelineMachine.state, activeID == runID, self.tunnelMachine.isSSHConnected {
+                            self.syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
+                        }
                     } catch {
                         self.handleTunnelChannelError(error, channel: .ssh, runID: runID, generation: generation, attempt: attempt)
                     }
@@ -3861,7 +4899,7 @@ public final class ComputeViewModel {
                     Task { [backend] in await backend.closeLocalTunnel(endpoint: ep) }
                 }
 
-            case .startCloudflareTunnel(let generation, _):
+            case .startCloudflareTunnel(let generation, let endpoint):
                 guard !isTerminating else { continue }
                 guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
                     lastCloudflareErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
@@ -3877,6 +4915,7 @@ public final class ComputeViewModel {
                         self.activePublicExposure = pub; self.lastCloudflareErrorDetails = nil
                         self.recordTimelineMilestone(stage: "cloudflare_active", detail: "sessionLifetime=\(pub.isSessionLifetime) port=\(port)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.cloudflareReady(generation: generation)), pipelineRunID: runID)
+                        _ = self.reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint)
                     } catch {
                         self.handleTunnelChannelError(error, channel: .cloudflare, runID: runID, generation: generation, attempt: 0)
                     }
@@ -3898,7 +4937,27 @@ public final class ComputeViewModel {
                 tasks.set(.backgroundTunnelReconnect, task: Task { [weak self] in
                     try? await Task.sleep(for: delay)
                     guard !Task.isCancelled, let self, !self.isTerminating,
+                          self.pipelineMachine.state.allowsAutoTunnelReconnect,
                           self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+                    if let accountID = self.effectiveRunAccountID, let sessionName = self.activeSessionName, !sessionName.isEmpty {
+                        let localDev = self.localDeviceIdentity
+                        let expectedEpoch = self.localOwnedLeaseEpoch
+                        if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
+                            accountID: accountID,
+                            sessionName: sessionName,
+                            mode: .inspectOnly,
+                            device: localDev,
+                            expectedEpoch: nil,
+                            handoffGraceSeconds: nil
+                        ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                            guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                            await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                            return
+                        }
+                        guard !Task.isCancelled, !self.isTerminating,
+                              self.pipelineMachine.state.allowsAutoTunnelReconnect,
+                              self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+                    }
                     self.recordTimelineMilestone(stage: "background_reconnect_tick", detail: "attempt=\(attempt) endpoint=\(endpoint)")
                     self.applyTunnelEffects(self.tunnelMachine.transition(.backgroundReconnectTick), pipelineRunID: runID)
                     if case .channelUnavailable(let curRun, _) = self.pipelineMachine.state, curRun == runID {
@@ -3911,19 +4970,8 @@ public final class ComputeViewModel {
 
             case .notifyTunnelReady(let endpoint):
                 tasks.cancel(.backgroundTunnelReconnect)
-                recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
-                switch pipelineMachine.state {
-                case .exposing(let activeID, _) where activeID == runID, .channelUnavailable(let activeID, _) where activeID == runID:
-                    applyPipelineEffects(pipelineMachine.transition(.exposeSucceeded(runID: runID)))
-                case .recoveringTunnel(let activeID, let ep, _) where activeID == runID:
-                    applyPipelineEffects(pipelineMachine.transition(.tunnelRecovered(runID: runID)))
-                    if !tasks.has(.meterTimer) { startMeterTimer() }
-                    ensureKernelHeartbeatRunning(runID: runID, endpoint: ep)
-                    syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
-                case .reattaching(let activeID, _, _) where activeID == runID:
-                    applyPipelineEffects(pipelineMachine.transition(.reattachSucceeded(runID: runID)))
-                    reconcileRemoteWorkloadAfterReattach(runID: runID, endpoint: endpoint)
-                default: break
+                if !reconcilePipelineWhenChannelUsable(runID: runID, endpoint: endpoint) {
+                    recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
                 }
 
             case .notifyAllChannelsRecovering:
@@ -4185,15 +5233,38 @@ public final class ComputeViewModel {
                 self.telemetry.liveElapsedSeconds = elapsed
                 self.telemetry.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
                 if let pub = self.activePublicExposure, let expiresAt = pub.expiresAt, now >= expiresAt { self.closeActivePublicExposure(expired: true) }
-                if self.evaluateRunningCostGuards(now: now) { return }
+                _ = self.evaluateRunningCostGuards(now: now)
+                guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen, self.shouldKeepBillingMaintenanceAlive else { return }
                 patrolTicks += 1
-                if patrolTicks % 2 == 0, self.tunnelMachine.isSSHConnected, case .ready(let runID, let endpoint, _) = self.pipelineMachine.state {
+                if patrolTicks % 2 == 0, self.pipelineMachine.state.allowsAutoTunnelReconnect, self.tunnelMachine.isSSHConnected, case .ready(let runID, let endpoint, _) = self.pipelineMachine.state {
                     let expectedSSHGen = self.tunnelMachine.activeGeneration
                     let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
                     let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
-                    guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen else { return }
+                    guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen, self.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
                     if !alive, self.tunnelMachine.isSSHConnected, self.tunnelMachine.activeGeneration == expectedSSHGen,
                        case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint {
+                        // Carbon P0-2: Before auto-reconnecting SSH, verify remote owner has not shifted to another Mac.
+                        if let accountID = self.effectiveRunAccountID, let sessionName = self.activeSessionName, !sessionName.isEmpty {
+                            let localDev = self.localDeviceIdentity
+                            let expectedEpoch = self.localOwnedLeaseEpoch
+                            if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
+                                accountID: accountID,
+                                sessionName: sessionName,
+                                mode: .inspectOnly,
+                                device: localDev,
+                                expectedEpoch: nil,
+                                handoffGraceSeconds: nil
+                            ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                                guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen else { return }
+                                self.logCompute(.info, "SSH liveness patrol detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff without reconnecting")
+                                await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                                return
+                            }
+                            guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen,
+                                  self.pipelineMachine.state.allowsAutoTunnelReconnect,
+                                  self.tunnelMachine.isSSHConnected, self.tunnelMachine.activeGeneration == expectedSSHGen,
+                                  case .ready(let latestRun, let latestEP, _) = self.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
+                        }
                         self.logCompute(.warning, invalidated ? "ControlMaster tunnel invalidation signal received; rebuilding SSH tunnel" : "Local SSH tunnel liveness check failed; entering automatic SSH reconnect")
                         self.recordTimelineMilestone(stage: invalidated ? "ssh_mux_invalidated" : "ssh_patrol_drop", detail: "endpoint=\(endpoint)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.connectionDropped(generation: expectedSSHGen)), pipelineRunID: runID)
@@ -4207,22 +5278,24 @@ public final class ComputeViewModel {
 
     @discardableResult
     public func evaluateRunningCostGuards(now: Date = Date()) -> Bool {
-        guard !isTerminating, shouldKeepBillingMaintenanceAlive else { return false }
+        // Carbon P0-1: Strictly refuse guard evaluation outside active owner states (`.parkedForShuttle`, `.handedOff`, `.reattaching`, etc.).
+        guard !isTerminating, pipelineMachine.state.allowsGuardShutdown, shouldKeepBillingMaintenanceAlive else { return false }
+        var deadlineReached = false
         if let deadline = watchdogDeadlineAt {
             if now >= deadline {
-                logCompute(.warning, "Explicit max run duration guard reached; winding down with guard token")
-                let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: pipelineMachine.activeEndpoint)
-                requestExplicitStop(token: token, reason: .maxRunLimitReached)
-                return true
+                deadlineReached = true
             }
         } else {
             let effectiveMaxRunMinutes = effectiveActiveMaxRunMinutes
             if effectiveMaxRunMinutes > 0, liveElapsedSeconds >= effectiveMaxRunMinutes * 60 {
-                logCompute(.warning, "Explicit max run minutes (\(effectiveMaxRunMinutes)m) reached; winding down with guard token")
-                let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: pipelineMachine.activeEndpoint)
-                requestExplicitStop(token: token, reason: .maxRunLimitReached)
-                return true
+                deadlineReached = true
             }
+        }
+        if deadlineReached {
+            if !tasks.has(.guardShutdownFence) {
+                initiateFencedGuardShutdown(reason: .maxRunLimitReached)
+            }
+            return true
         }
         // Phase 0: Delta-based remaining balance calculation prevents double-deduction after mid-run usage snapshots,
         // and alerts the user instead of silently terminating their GPU!
@@ -4246,6 +5319,90 @@ public final class ComputeViewModel {
         return false
     }
 
+    /// Carbon P0-1 & P0-2: Mandatory fail-closed positive-authorization remote `inspectOnly` fence BEFORE issuing any `.explicitGuardShutdown` / `stopAndVerifySession`.
+    /// Aborts shutdown unless `accountID`/`sessionName` are present, ownership is intact, AND the remote VM explicitly reports an expired finite watchdog deadline.
+    private func initiateFencedGuardShutdown(reason: ColabWindDownReason) {
+        guard !isTerminating, pipelineMachine.state.allowsGuardShutdown,
+              let endpoint = pipelineMachine.activeEndpoint else { return }
+        let runID = pipelineMachine.activeRunID
+        guard let accountID = effectiveRunAccountID,
+              let sessionName = activeSessionName, !sessionName.isEmpty else {
+            logCompute(.warning, "Carbon P0-2 guard fence aborted: missing accountID or sessionName; preserving live GPU \(endpoint)")
+            return
+        }
+        let localDev = localDeviceIdentity
+        let expectedEpoch = localOwnedLeaseEpoch
+        guardFenceGeneration &+= 1
+        let gen = guardFenceGeneration
+
+        tasks.set(.guardShutdownFence, task: Task { [weak self] in
+            guard let self else { return }
+            defer { if self.guardFenceGeneration == gen { self.tasks.cancel(.guardShutdownFence) } }
+            do {
+                let truth = try await self.backend.claimOrInspectRemoteShuttle(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    mode: .inspectOnly,
+                    device: localDev,
+                    expectedEpoch: nil,
+                    handoffGraceSeconds: nil
+                )
+                guard !Task.isCancelled, !self.isTerminating, self.guardFenceGeneration == gen,
+                      self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint,
+                      self.pipelineMachine.state.allowsGuardShutdown else { return }
+
+                // 1. Owner lease check (fail-closed if fenced out OR expected lease unexpectedly vanished).
+                if let owner = truth.owner {
+                    if self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                        self.logCompute(.warning, "Carbon P0-1/P0-2 guard fence blocked remote shutdown: VM \(endpoint) now owned by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (epoch \(owner.leaseEpoch))")
+                        await self.handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                        return
+                    }
+                } else if let expectedEpoch {
+                    self.logCompute(.warning, "Carbon P0-2 guard fence aborted: expected lease epoch \(expectedEpoch) but remote owner.json is missing; preserving live GPU \(endpoint)")
+                    return
+                }
+
+                // 2. Strict positive authorization on remote watchdog truth (fail-closed when missing, unlimited, or future).
+                guard let wd = truth.watchdog else {
+                    self.logCompute(.warning, "Carbon P0-2 guard fence aborted: remote watchdog snapshot unavailable (nil); preserving live GPU \(endpoint)")
+                    return
+                }
+                if wd.unlimited || wd.deadlineEpoch == nil {
+                    self.watchdogDeadlineAt = nil
+                    self.activeRunMaxRunMinutesOverride = ComputeGuardsConfig.unlimitedMaxRunMinutes
+                    self.activeRunInitialMaxRunMinutes = ComputeGuardsConfig.unlimitedMaxRunMinutes
+                    self.logCompute(.info, "Carbon P0-2 guard fence blocked shutdown: remote watchdog has no finite deadline (unlimited=\(wd.unlimited)); synced local deadline to nil")
+                    return
+                }
+                let serverNow = truth.owner?.serverNowEpoch ?? self.clockProvider().timeIntervalSince1970
+                guard let remoteDeadline = wd.deadlineEpoch, remoteDeadline <= serverNow else {
+                    if let remoteDeadline = wd.deadlineEpoch {
+                        let synced = self.clockProvider().addingTimeInterval(remoteDeadline - serverNow)
+                        self.watchdogDeadlineAt = synced
+                        self.logCompute(.info, "Carbon P0-2 guard fence blocked shutdown: remote watchdog deadline is in the future (+\(Int(remoteDeadline - serverNow))s); synced local deadline")
+                    }
+                    return
+                }
+
+                // 3. Positively authorized: still owned by this Mac AND remote finite watchdog deadline <= serverNow.
+                self.logCompute(.warning, "Explicit max run duration guard positively verified by remote fence; winding down with guard token")
+                let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: endpoint)
+                self.requestExplicitStop(token: token, reason: reason)
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard !Task.isCancelled, !self.isTerminating, self.guardFenceGeneration == gen,
+                      self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+                self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "guard_fence") { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                } onStillPresentOrInconclusive: { _ in }
+            } catch {
+                // Fail-closed against false cross-machine GPU kills on transient network/inspect errors!
+                self.logCompute(.warning, "Carbon P0-2 guard fence inspect failed transiently (aborting automated stop to protect live GPU): \(error)")
+            }
+        })
+    }
+
     internal func setMeterTelemetryForTesting(elapsedSeconds: Int, billedCostCU: Double, deadline: Date? = nil) {
         telemetry.liveElapsedSeconds = elapsedSeconds; telemetry.liveBilledCostCU = billedCostCU
         if let deadline { watchdogDeadlineAt = deadline }
@@ -4266,6 +5423,13 @@ public final class ComputeViewModel {
 
     internal func applyDriveConsentEventForTesting(_ event: ColabDriveConsentMachine.Event) {
         applyDriveConsentEffects(transitionDriveConsent(event))
+    }
+
+    internal func applyPipelineEventForTesting(_ event: ColabPipelineMachine.Event, applyEffects: Bool = false) {
+        let effects = pipelineMachine.transition(event)
+        if applyEffects {
+            applyPipelineEffects(effects)
+        }
     }
 
     private func stopMeterTimer() {
@@ -4433,11 +5597,18 @@ public final class ComputeViewModel {
               let accountID = effectiveRunAccountID, let currentSession = activeSessionName, !currentSession.isEmpty else {
             return !isTerminating && shouldKeepBillingMaintenanceAlive && pipelineMachine.activeRunID == runID
         }
+        let localDev = localDeviceIdentity
+        let expectedEpoch = localOwnedLeaseEpoch
         do {
-            let result = try await backend.sendKernelHeartbeat(accountID: accountID, sessionName: currentSession, endpoint: endpoint)
+            let owner = try await backend.sendKernelHeartbeatCheckingOwner(accountID: accountID, sessionName: currentSession)
             guard !Task.isCancelled, !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else { return false }
+            if let owner, isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                logCompute(.info, "Active kernel heartbeat detected remote takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff")
+                await handleFencedOutByRemoteOwner(owner: owner, endpoint: endpoint, accountID: accountID, sessionName: currentSession)
+                return false
+            }
             let nextCount = kernelHeartbeatPhase.beatCount + 1
-            kernelHeartbeatPhase = .active(lastBeatAt: result.timestamp, beatCount: nextCount)
+            kernelHeartbeatPhase = .active(lastBeatAt: clockProvider(), beatCount: nextCount)
             if nextCount == 1 { logCompute(.info, "Guarded Colab kernel heartbeat verified (interval \(interval))") }
             return true
         } catch {

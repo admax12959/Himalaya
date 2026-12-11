@@ -56,6 +56,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         public var isReconnecting: Bool { sshPhase.isReconnecting }
         public var isLockedClosed: Bool { self == .lockedClosed }
         public var isSessionLost: Bool { if case .sessionLost = self { true } else { false } }
+        public var allowsAutoReconnect: Bool { if case .active(_, let ssh, _) = self { ssh != .disabled } else { false } }
         public var reconnectAttempt: Int? { sshPhase.reconnectAttempt }
     }
 
@@ -69,7 +70,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         case remoteNotFound404(generation: UInt64, channel: ColabTunnelChannel = .ssh)
         case requestCloudflareEnable, cloudflareReady(generation: UInt64), cloudflareFailed(generation: UInt64)
         case cloudflareExpired(generation: UInt64? = nil), closeCloudflare
-        case detachLocalOnly, lockForShutdown, resetForNewSession
+        case detachLocalOnly, suspendForShuttle, lockForShutdown, resetForNewSession
     }
 
     public enum Effect: Sendable, Equatable, Hashable {
@@ -124,6 +125,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
     public var areAllChannelsUnavailable: Bool { state.areAllChannelsUnavailable }
     public var isReconnecting: Bool { state.isReconnecting }
     public var isSessionLost: Bool { state.isSessionLost }
+    public var allowsAutoReconnect: Bool { state.allowsAutoReconnect }
 
     private func matchesGeneration(_ gen: UInt64, channel: ColabTunnelChannel) -> Bool {
         channel == .ssh ? (activeGeneration != 0 && gen == activeGeneration) : (activeCloudflareGeneration != 0 && gen == activeCloudflareGeneration)
@@ -190,6 +192,17 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
     public mutating func transition(_ event: Event) -> [Effect] {
         if case .lockForShutdown = event { return teardownAllChannels(to: .lockedClosed, sshFirst: false) }
+        if case .suspendForShuttle = event {
+            // Non-destructive shuttle park/handoff: terminates local SSH & cancels background reconnect ONLY,
+            // NEVER closes remote Cloudflare tunnel, and locks closed until explicit `.resetForNewSession`.
+            let hadSSH = activeGeneration != 0
+            let hadBackground = backgroundReconnectAttempt > 0
+            state = .lockedClosed; activeGeneration = 0; activeCloudflareGeneration = 0; backgroundReconnectAttempt = 0
+            var effects: [Effect] = []
+            if hadBackground { effects.append(.cancelBackgroundReconnect) }
+            if hadSSH { effects.append(.terminateLocalSSHForward) }
+            return effects
+        }
         if case .detachLocalOnly = event {
             // Safe app-termination detach: closes local SSH forward only, NEVER tears down remote Cloudflare tunnel.
             let hadSSH = activeGeneration != 0

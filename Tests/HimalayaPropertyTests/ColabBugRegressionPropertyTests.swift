@@ -117,6 +117,14 @@ private actor WatchdogFaultInjectingBackend: ComputeBackendService {
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult { try await base.allocateSession(request: request) }
     func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await base.adoptExternalSession(accountID: accountID, endpoint: endpoint) }
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async { await base.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint) }
+    func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async { await base.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint) }
+    nonisolated func localDeviceIdentity() -> ColabDeviceIdentity { base.localDeviceIdentity() }
+    func claimOrInspectRemoteShuttle(accountID: String, sessionName: String, mode: ColabShuttleClaimMode, device: ColabDeviceIdentity, expectedEpoch: Int?, handoffGraceSeconds: Int?) async throws -> RemoteShuttleTruthSnapshot {
+        try await base.claimOrInspectRemoteShuttle(accountID: accountID, sessionName: sessionName, mode: mode, device: device, expectedEpoch: expectedEpoch, handoffGraceSeconds: handoffGraceSeconds)
+    }
+    func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease? {
+        try await base.sendKernelHeartbeatCheckingOwner(accountID: accountID, sessionName: sessionName)
+    }
     func unlockEndpointForReattach(_ endpoint: String) async { await base.unlockEndpointForReattach(endpoint) }
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult { try await base.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive) }
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge { try await base.requestDriveMount(accountID: accountID, sessionName: sessionName) }
@@ -921,16 +929,17 @@ struct ColabBugRegressionPropertyTests {
             let ep = "m-s-ce3-\(mode)-\(trial)"
 
             if mode == 1 {
-                // Unnamed `[?]` orphan session (sessionName == nil, origin == .unnamedExternal)
+                // Carbon P0-4: Unnamed foreign session with the SAME accelerator MUST NOT be blindly killed by accelerator match.
                 await backend.setCustomOrphanSessionOnAllocateStart(ColabServerSession(
                     endpoint: ep, sessionName: nil, accelerator: gpu, hardwareLabel: gpu.cliFlagValue,
                     isHighMem: false, origin: .unnamedExternal, estimatedCUPerHour: gpu.estimatedCUPerHour,
                     ageMinutes: 0, accountID: "preview-acct-1"
                 ))
             } else if mode == 2 {
-                // Collision-suffixed `-2` orphan session
+                // Collision-suffixed `-2` orphan matching THIS Mac's exact pendingAllocationSessionName prefix MUST be stopped & verified.
+                let devTag = String(backend.localDeviceIdentity().deviceID.dropFirst(4).suffix(6)).lowercased()
                 await backend.setCustomOrphanSessionOnAllocateStart(ColabServerSession(
-                    endpoint: ep, sessionName: "himalaya-llm-collision-2", accelerator: gpu, hardwareLabel: gpu.cliFlagValue,
+                    endpoint: ep, sessionName: "himalaya-llm-\(devTag)-1-2", accelerator: gpu, hardwareLabel: gpu.cliFlagValue,
                     isHighMem: false, origin: .managedByHimalaya, estimatedCUPerHour: gpu.estimatedCUPerHour,
                     ageMinutes: 0, accountID: "preview-acct-1"
                 ))
@@ -967,8 +976,16 @@ struct ColabBugRegressionPropertyTests {
                     Issue.record("CE #3 trial=\(trial) expected .failed(.stopUnverified), got \(vm.pipelineMachine.state)")
                 }
                 #expect(vm.footerNotice != .cancelledNoCharge, "CE #3 MUST NEVER report .cancelledNoCharge on list failure")
+            } else if mode == 1 {
+                // Carbon P0-4: Unnamed/foreign same-accelerator VM MUST be preserved (never blindly stopped) and surfaced.
+                vm.requestCancelActiveRun()
+                let settled = await waitUntil(timeoutMs: 2_000, pollMs: 10) { vm.pipelineMachine.state == .idle }
+                #expect(settled, "Carbon P0-4 trial=\(trial) did not settle to .idle after cancel")
+                let stopped = await backend.recordedStoppedEndpoints()
+                #expect(!stopped.contains(ep), "Carbon P0-4 trial=\(trial) MUST NOT blindly stop foreign unnamed same-accelerator VM \(ep)")
+                #expect(vm.orphanBannerMachine.endpoints.contains(ep), "Carbon P0-4 trial=\(trial) must surface foreign VM \(ep)")
             } else {
-                // Randomly test both verified stop and unverified stop for unnamed / `-2` orphans
+                // Randomly test both verified stop and unverified stop for owned `-2` collision-suffixed orphans
                 let verifyOK = (trial / 3) % 2 == 0
                 await backend.setStopVerificationShouldSucceed(verifyOK)
                 vm.requestCancelActiveRun()
@@ -977,7 +994,7 @@ struct ColabBugRegressionPropertyTests {
                 }
                 #expect(settled, "CE #3 trial=\(trial) did not settle after cancel")
                 let stopped = await backend.recordedStoppedEndpoints()
-                #expect(stopped.contains(ep), "CE #3 trial=\(trial) MUST detect & stop orphan \(ep) (mode=\(mode))")
+                #expect(stopped.contains(ep), "CE #3 trial=\(trial) MUST detect & stop owned collision orphan \(ep) (mode=\(mode))")
                 if verifyOK {
                     #expect(vm.pipelineMachine.state == .idle)
                 } else {

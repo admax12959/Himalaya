@@ -529,7 +529,12 @@ struct ArchitectureAndSafetyContractTests {
                     launchdAndKillViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
                 }
                 if indiscriminateKillRegex.firstMatch(in: line, range: nsRange) != nil {
-                    launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
+                    let isNegativeSafetyAssertionInTest = rel.hasPrefix("Tests/")
+                        && line.contains("#expect(!")
+                        && line.contains(".contains(")
+                    if !isNegativeSafetyAssertionInTest {
+                        launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
+                    }
                 }
             }
         }
@@ -544,7 +549,12 @@ struct ArchitectureAndSafetyContractTests {
                     launchdAndKillViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
                 }
                 if indiscriminateKillRegex.firstMatch(in: line, range: nsRange) != nil {
-                    launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
+                    let isNegativeSafetyAssertionInTest = rel.hasPrefix("Tests/")
+                        && line.contains("#expect(!")
+                        && line.contains(".contains(")
+                    if !isNegativeSafetyAssertionInTest {
+                        launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
+                    }
                 }
                 if line.contains(hostRootAppPath) || line.contains(hostHomeAppPath) || line.contains(hostRelAppPath) {
                     scriptSafetyViolations.append("\(rel):\(lineNo): shell script touches host Antigravity.app path")
@@ -777,6 +787,7 @@ struct ArchitectureAndSafetyContractTests {
 
         let dupRevealRegex = try NSRegularExpression(pattern: #"\benum\s+[A-Za-z0-9_]*RevealPhase\b"#)
         let icuFormatterRegex = try NSRegularExpression(pattern: #"\b(NumberFormatter|DateFormatter)\b"#)
+        let inlineBindingRegex = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])Binding\("#)
         let motionTokens = [
             ".snappy(", ".smooth(", ".spring(",
             ".easeOut(", ".easeInOut(", ".linear(",
@@ -823,7 +834,7 @@ struct ArchitectureAndSafetyContractTests {
                     if icuFormatterRegex.firstMatch(in: line, range: nsRange) != nil {
                         violations.append("\(rel):\(lineNo): forbidden NumberFormatter/DateFormatter in HimalayaApp")
                     }
-                    if line.contains("Binding(") {
+                    if inlineBindingRegex.firstMatch(in: line, range: nsRange) != nil {
                         violations.append("\(rel):\(lineNo): forbidden inline Binding(get:set:)")
                     }
                 }

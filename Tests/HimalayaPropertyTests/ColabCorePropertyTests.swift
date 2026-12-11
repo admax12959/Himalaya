@@ -299,7 +299,7 @@ struct ColabCorePropertyTests {
             )
         )
         if case .ready(let rate, let runnable) = unknownBalanceZeroFloor {
-            #expect(rate == 11.8)
+            #expect(rate == ColabAccelerator.a100.estimatedCUPerHour)
             #expect(runnable == nil)
         } else {
             Issue.record("Expected ready with nil runnableSeconds when floorCU == 0, got \(unknownBalanceZeroFloor)")
@@ -326,7 +326,7 @@ struct ColabCorePropertyTests {
         #expect(unknownVerdict.requiresConfirmation)
         #expect(!unknownVerdict.isBlocked)
 
-        // 9. Happy path ready with usable CU = 50 - 5 = 45 CU at 11.8 CU/h
+        // 9. Happy path ready with usable CU = 50 - 5 = 45 CU at A100 rate (13.10 CU/h -> ~12,366s)
         let ok = ComputeLaunchGateEvaluator.evaluate(
             ComputeGateInput(
                 config: validLLM, model: qwen, guards: guards, activeAccount: activeAccount,
@@ -337,9 +337,9 @@ struct ColabCorePropertyTests {
             Issue.record("Expected ready verdict, got \(ok)")
             return
         }
-        #expect(rate == 11.8)
+        #expect(rate == ColabAccelerator.a100.estimatedCUPerHour)
         let seconds = try #require(runnableSec)
-        #expect(seconds > 13_000 && seconds < 14_000)
+        #expect(seconds > 12_000 && seconds < 13_000)
     }
 
     // MARK: - 5. Session Provenance, History Takeover Flag & TLA+ Spec Contract

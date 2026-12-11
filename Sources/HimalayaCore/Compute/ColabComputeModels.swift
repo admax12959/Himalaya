@@ -51,7 +51,8 @@ public enum ColabAccelerator: String, Sendable, Equatable, Hashable, Codable, Ca
     }
     /// Conservative usable VRAM in GiB when A100 80GB strict filter is not locked (40GB A100 yields ~39.5 GiB usable).
     public var conservativeUsableVRAMGiB: Double { self == .a100 ? 39.5 : usableVRAMGiB }
-    public var estimatedCUPerHour: Double { switch self { case .t4: 1.9; case .l4: 4.8; case .a100: 11.8; case .h100: 18.5; case .g4: 9.6 } }
+    /// Calibrated Colab static CU/hour burn rates (A100 80GB: 13.10, G4: 11.20).
+    public var estimatedCUPerHour: Double { switch self { case .t4: 1.9; case .l4: 4.8; case .a100: 13.10; case .h100: 18.5; case .g4: 11.20 } }
     public var supportsHighMem: Bool { self == .t4 || self == .a100 }
     public var supports80GBStrictFilter: Bool { self == .a100 }
     public func effectiveHighMemFlag(requested: Bool) -> Bool { requested && supportsHighMem }
@@ -695,13 +696,15 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public var cloudflareExposureMinutes: Int { didSet { cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes) } }
     public var idleShutdownMinutes: Int { didSet { idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes) } }
     public var saveBeforeShutdown: Bool
+    public var extraLlamaArgs: String
 
     public init(
         recipe: ComputeRecipe, accelerator: ColabAccelerator, require80GB: Bool, requestHighMem: Bool = false,
         modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto,
         mountDrive: Bool = true, localPort: Int, enableCloudflareTunnel: Bool = true,
         cloudflareExposureMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
-        idleShutdownMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, saveBeforeShutdown: Bool = true
+        idleShutdownMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, saveBeforeShutdown: Bool = true,
+        extraLlamaArgs: String = ""
     ) {
         self.recipe = recipe; self.accelerator = accelerator; self.require80GB = require80GB; self.requestHighMem = requestHighMem
         self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID); self.quantization = quantization
@@ -709,11 +712,13 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         self.cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes)
         self.idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes)
         self.saveBeforeShutdown = saveBeforeShutdown
+        self.extraLlamaArgs = extraLlamaArgs
     }
 
     private enum CodingKeys: String, CodingKey {
         case recipe, accelerator, require80GB, requestHighMem, modelID, customModelRepoID, quantization
         case mountDrive, localPort, enableCloudflareTunnel, cloudflareExposureMinutes, idleShutdownMinutes, saveBeforeShutdown
+        case extraLlamaArgs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -730,9 +735,13 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
             enableCloudflareTunnel: try c.opt(.enableCloudflareTunnel, true),
             cloudflareExposureMinutes: try c.opt(.cloudflareExposureMinutes, ComputeGuardsConfig.sessionLifetimeCloudflareMinutes),
             idleShutdownMinutes: try c.opt(.idleShutdownMinutes, ComputeGuardsConfig.neverIdleShutdownMinutes),
-            saveBeforeShutdown: try c.opt(.saveBeforeShutdown, true)
+            saveBeforeShutdown: try c.opt(.saveBeforeShutdown, true),
+            extraLlamaArgs: try c.opt(.extraLlamaArgs, "")
         )
     }
+
+    public var extraLlamaArgsValidationError: ColabLlamaArgsValidationError? { ColabLlamaArgsSanitizer.validate(extraLlamaArgs) }
+    public var isExtraLlamaArgsValid: Bool { extraLlamaArgsValidationError == nil }
 
     public var isCloudflareSessionLifetime: Bool { cloudflareExposureMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes }
 
@@ -794,6 +803,9 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
     public let recipe: ComputeRecipe
     public let enableCloudflare: Bool
     public let acquiredAt: Date
+    public let shuttleState: RemoteOwnerLeaseState?
+    public let lastKnownLeaseEpoch: Int?
+    public let handedOffToDeviceName: String?
 
     public init(
         accountID: String,
@@ -803,7 +815,10 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         localPort: Int,
         recipe: ComputeRecipe,
         enableCloudflare: Bool = true,
-        acquiredAt: Date = Date()
+        acquiredAt: Date = Date(),
+        shuttleState: RemoteOwnerLeaseState? = nil,
+        lastKnownLeaseEpoch: Int? = nil,
+        handedOffToDeviceName: String? = nil
     ) {
         self.accountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -813,6 +828,9 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         self.recipe = recipe
         self.enableCloudflare = enableCloudflare
         self.acquiredAt = acquiredAt
+        self.shuttleState = shuttleState
+        self.lastKnownLeaseEpoch = lastKnownLeaseEpoch.flatMap { $0 >= 0 ? $0 : nil }
+        self.handedOffToDeviceName = nonEmptyTrimmed(handedOffToDeviceName)
     }
 
     public var isValid: Bool {
@@ -821,6 +839,7 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case accountID, endpoint, sessionName, accelerator, localPort, recipe, enableCloudflare, acquiredAt
+        case shuttleState, lastKnownLeaseEpoch, handedOffToDeviceName
     }
 
     public init(from decoder: any Decoder) throws {
@@ -844,7 +863,10 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
             localPort: port,
             recipe: recipe,
             enableCloudflare: try c.opt(.enableCloudflare, true),
-            acquiredAt: try c.opt(.acquiredAt, Date())
+            acquiredAt: try c.opt(.acquiredAt, Date()),
+            shuttleState: try c.decodeIfPresent(RemoteOwnerLeaseState.self, forKey: .shuttleState),
+            lastKnownLeaseEpoch: try c.decodeIfPresent(Int.self, forKey: .lastKnownLeaseEpoch),
+            handedOffToDeviceName: try c.decodeIfPresent(String.self, forKey: .handedOffToDeviceName)
         )
     }
 }
@@ -877,10 +899,12 @@ public struct ColabServerSession: Sendable, Equatable, Hashable, Codable, Identi
     public var id: String { endpoint }
     public let endpoint: String, sessionName: String?, accelerator: ColabAccelerator?, hardwareLabel: String
     public let isHighMem: Bool, origin: ColabSessionOrigin, estimatedCUPerHour: Double, ageMinutes: Int?, accountID: String
+    public let runtimeRegion: ColabRuntimeRegion?
 
-    public init(endpoint: String, sessionName: String?, accelerator: ColabAccelerator?, hardwareLabel: String, isHighMem: Bool, origin: ColabSessionOrigin, estimatedCUPerHour: Double, ageMinutes: Int?, accountID: String) {
+    public init(endpoint: String, sessionName: String?, accelerator: ColabAccelerator?, hardwareLabel: String, isHighMem: Bool, origin: ColabSessionOrigin, estimatedCUPerHour: Double, ageMinutes: Int?, accountID: String, runtimeRegion: ColabRuntimeRegion? = nil) {
         self.endpoint = endpoint; self.sessionName = sessionName; self.accelerator = accelerator; self.hardwareLabel = hardwareLabel
         self.isHighMem = isHighMem; self.origin = origin; self.estimatedCUPerHour = estimatedCUPerHour; self.ageMinutes = ageMinutes; self.accountID = accountID
+        self.runtimeRegion = runtimeRegion
     }
 
     public var isExternal: Bool { origin != .managedByHimalaya }
@@ -1412,8 +1436,10 @@ public struct ComputeAllocationRequest: Sendable, Equatable, Hashable, Codable {
 
 public struct ComputeAllocationResult: Sendable, Equatable, Hashable, Codable {
     public let endpoint: String, sessionName: String, accelerator: ColabAccelerator, measuredVRAMGB: Double, isHighMem: Bool
-    public init(endpoint: String, sessionName: String, accelerator: ColabAccelerator, measuredVRAMGB: Double, isHighMem: Bool) {
+    public let runtimeRegion: ColabRuntimeRegion?
+    public init(endpoint: String, sessionName: String, accelerator: ColabAccelerator, measuredVRAMGB: Double, isHighMem: Bool, runtimeRegion: ColabRuntimeRegion? = nil) {
         self.endpoint = endpoint; self.sessionName = sessionName; self.accelerator = accelerator; self.measuredVRAMGB = measuredVRAMGB; self.isHighMem = isHighMem
+        self.runtimeRegion = runtimeRegion
     }
 }
 
@@ -1878,6 +1904,14 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
     public let isProcessAlive: Bool?
     public let isHealthy: Bool?
     public let updatedAtEpoch: Double?
+    public let modelID: String?
+    public let displayName: String?
+    public let quantPref: String?
+    public let measuredTokPerSec: Double?
+    public let actualContextWindow: Int?
+    public let mmprojFile: String?
+    public let vmBootAtEpoch: TimeInterval?
+    public let billingStartedAtEpoch: TimeInterval?
 
     public init(
         epoch: Int,
@@ -1894,7 +1928,15 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
         rolledBack: Bool = false,
         isProcessAlive: Bool? = nil,
         isHealthy: Bool? = nil,
-        updatedAtEpoch: Double? = nil
+        updatedAtEpoch: Double? = nil,
+        modelID: String? = nil,
+        displayName: String? = nil,
+        quantPref: String? = nil,
+        measuredTokPerSec: Double? = nil,
+        actualContextWindow: Int? = nil,
+        mmprojFile: String? = nil,
+        vmBootAtEpoch: TimeInterval? = nil,
+        billingStartedAtEpoch: TimeInterval? = nil
     ) {
         self.epoch = epoch
         self.phase = phase
@@ -1911,10 +1953,52 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
         self.isProcessAlive = isProcessAlive
         self.isHealthy = isHealthy
         self.updatedAtEpoch = updatedAtEpoch
+        self.modelID = nonEmptyTrimmed(modelID)
+        self.displayName = nonEmptyTrimmed(displayName)
+        self.quantPref = nonEmptyTrimmed(quantPref)
+        self.measuredTokPerSec = measuredTokPerSec.flatMap { $0.isFinite && $0 >= 0 ? $0 : nil }
+        self.actualContextWindow = actualContextWindow.flatMap { $0 > 0 ? $0 : nil }
+        self.mmprojFile = nonEmptyTrimmed(mmprojFile)
+        self.vmBootAtEpoch = vmBootAtEpoch.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        self.billingStartedAtEpoch = billingStartedAtEpoch.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 
     public static func parse(fromJSONObject obj: [String: Any]) -> RemoteWorkloadSnapshot? {
         guard let phase = (obj["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !phase.isEmpty else {
+            return nil
+        }
+        let servingDict = obj["serving"] as? [String: Any]
+        func strField(_ keys: [String], fallbackServing: Bool = false) -> String? {
+            for k in keys {
+                if let s = nonEmptyTrimmed(obj[k] as? String) { return s }
+            }
+            if fallbackServing, let servingDict {
+                for k in keys {
+                    if let s = nonEmptyTrimmed(servingDict[k] as? String) { return s }
+                }
+            }
+            return nil
+        }
+        func dblField(_ keys: [String], fallbackServing: Bool = false) -> Double? {
+            for k in keys {
+                if let v = (obj[k] as? NSNumber)?.doubleValue, v.isFinite { return v }
+            }
+            if fallbackServing, let servingDict {
+                for k in keys {
+                    if let v = (servingDict[k] as? NSNumber)?.doubleValue, v.isFinite { return v }
+                }
+            }
+            return nil
+        }
+        func intField(_ keys: [String], fallbackServing: Bool = false) -> Int? {
+            for k in keys {
+                if let v = (obj[k] as? NSNumber)?.intValue { return v }
+            }
+            if fallbackServing, let servingDict {
+                for k in keys {
+                    if let v = (servingDict[k] as? NSNumber)?.intValue { return v }
+                }
+            }
             return nil
         }
         func parseServing(_ raw: Any?) -> RemoteWorkloadServingInfo? {
@@ -1947,7 +2031,15 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
             rolledBack: (obj["rolled_back"] as? Bool) ?? false,
             isProcessAlive: obj["is_process_alive"] as? Bool,
             isHealthy: obj["is_healthy"] as? Bool,
-            updatedAtEpoch: (obj["updated_at"] as? NSNumber)?.doubleValue
+            updatedAtEpoch: (obj["updated_at"] as? NSNumber)?.doubleValue,
+            modelID: strField(["model_id", "modelID"], fallbackServing: true),
+            displayName: strField(["display_name", "displayName"], fallbackServing: true),
+            quantPref: strField(["quant_pref", "quantPref"], fallbackServing: true),
+            measuredTokPerSec: dblField(["measured_tok_per_sec", "measuredTokPerSec"], fallbackServing: true),
+            actualContextWindow: intField(["actual_context_window", "actualContextWindow"], fallbackServing: true),
+            mmprojFile: strField(["mmproj_file", "mmprojFile"], fallbackServing: true),
+            vmBootAtEpoch: dblField(["vm_boot_at_epoch", "vmBootAtEpoch"]),
+            billingStartedAtEpoch: dblField(["billing_started_at_epoch", "billingStartedAtEpoch"])
         )
     }
 
@@ -2010,6 +2102,12 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
             if phase == "ready" && aliasUnambiguousForReady {
                 return .targetLive(target)
             }
+            if phase == "ready" && targetAlias == prevAlias {
+                // Passive recovery where `target` and `previousConfig` share the same alias:
+                // the remote server is alive, healthy, and ready; resolve the live serving target
+                // instead of misreporting `.noServerRunning(.backendError)` when `oldServerStopped == true`.
+                return .targetLive(resolvedLiveTarget(from: serving, fallback: target))
+            }
             if !oldServerStopped {
                 return .previousModelLive(rolledBack: false)
             }
@@ -2028,6 +2126,69 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
             reason = .backendError
         }
         return .noServerRunning(reason: reason)
+    }
+
+    private func resolvedLiveTarget(
+        from serving: RemoteWorkloadServingInfo,
+        fallback: ComputeModelSwapTarget
+    ) -> ComputeModelSwapTarget {
+        let recipe = serving.recipe.flatMap(ComputeRecipe.init(rawValue:)) ?? fallback.recipe
+        let resolvedQuant: QuantizationPreset = {
+            for candidate in [quantPref, serving.quant] {
+                if let raw = nonEmptyTrimmed(candidate),
+                   let preset = QuantizationPreset.allCases.first(where: { $0.rawValue.caseInsensitiveCompare(raw) == .orderedSame }) {
+                    return preset
+                }
+            }
+            return fallback.quantization
+        }()
+        let servingRepoKey = serving.repo.flatMap { CanonicalHFRepoID.cacheKey($0) }
+        if let modelID, let spec = ComputeModelCatalog.model(id: modelID), spec.recipe == recipe {
+            let specRepoKey = spec.hfRepoID.flatMap { CanonicalHFRepoID.cacheKey($0) }
+            if servingRepoKey == nil || specRepoKey == servingRepoKey {
+                return ComputeModelSwapTarget(
+                    recipe: recipe,
+                    modelID: spec.id,
+                    customModelRepoID: nil,
+                    quantization: resolvedQuant,
+                    displayName: displayName ?? spec.displayName
+                )
+            }
+        }
+        if let servingRepoKey,
+           let matched = ComputeModelCatalog.models(for: recipe).first(where: {
+               $0.hfRepoID.flatMap { CanonicalHFRepoID.cacheKey($0) } == servingRepoKey
+           }) {
+            return ComputeModelSwapTarget(
+                recipe: recipe,
+                modelID: matched.id,
+                customModelRepoID: nil,
+                quantization: resolvedQuant,
+                displayName: displayName ?? matched.displayName
+            )
+        }
+        if let repo = nonEmptyTrimmed(serving.repo) {
+            return ComputeModelSwapTarget(
+                recipe: recipe,
+                modelID: modelID ?? fallback.modelID,
+                customModelRepoID: repo,
+                quantization: resolvedQuant,
+                displayName: displayName ?? ""
+            )
+        }
+        if let alias = nonEmptyTrimmed(serving.alias),
+           let matched = ComputeModelCatalog.models(for: recipe).first(where: {
+               CodingAgentEndpointDescriptor.makeModelAlias(modelID: $0.id, customModelRepoID: nil) == alias
+           }) {
+            return ComputeModelSwapTarget(
+                recipe: recipe,
+                modelID: matched.id,
+                customModelRepoID: nil,
+                quantization: resolvedQuant,
+                displayName: displayName ?? matched.displayName
+            )
+        }
+        return fallback
     }
 }
 
@@ -2051,6 +2212,9 @@ public protocol ComputeBackendService: Sendable {
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
     func adoptExternalSession(accountID: String, endpoint: String) async throws -> String
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
+    /// Closes only the local SSH forward while retaining the session entry in `colab-state.json`
+    /// so subsequent heartbeats or reattaches reuse the existing remote Jupyter kernel without leaking a new one.
+    func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async
     func unlockEndpointForReattach(_ endpoint: String) async
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult
@@ -2067,6 +2231,16 @@ public protocol ComputeBackendService: Sendable {
     func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws
     func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult
+    func localDeviceIdentity() -> ColabDeviceIdentity
+    func claimOrInspectRemoteShuttle(
+        accountID: String,
+        sessionName: String,
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?,
+        handoffGraceSeconds: Int?
+    ) async throws -> RemoteShuttleTruthSnapshot
+    func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease?
     func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
 
     func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
@@ -2130,6 +2304,26 @@ public extension ComputeBackendService {
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
 
     func unlockEndpointForReattach(_ endpoint: String) async {}
+    func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async {
+        await closeLocalTunnel(endpoint: endpoint)
+    }
+    func localDeviceIdentity() -> ColabDeviceIdentity {
+        ColabDeviceIdentity(deviceID: "dev-unknown000000", deviceName: Host.current().localizedName ?? "Mac")
+    }
+    func claimOrInspectRemoteShuttle(
+        accountID: String,
+        sessionName: String,
+        mode: ColabShuttleClaimMode,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?,
+        handoffGraceSeconds: Int?
+    ) async throws -> RemoteShuttleTruthSnapshot {
+        RemoteShuttleTruthSnapshot()
+    }
+    func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease? {
+        _ = try await sendKernelHeartbeat(accountID: accountID, sessionName: sessionName, endpoint: "")
+        return nil
+    }
     func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport { try await inspectToolchain(requiresPySocks: requiresPySocks) }
     func invalidateToolchainCache() async {}
     func currentCustomColabPath() async -> String? { nil }

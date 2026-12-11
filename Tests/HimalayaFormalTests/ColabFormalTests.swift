@@ -51,6 +51,18 @@ struct ColabFormalTests {
             normalizedState = .recoveringTunnel(runID: normalizeGen(runID), endpoint: endpoint, attempt: attempt)
         case .reattaching(let runID, let endpoint, let origin):
             normalizedState = .reattaching(runID: normalizeGen(runID), endpoint: endpoint, origin: origin)
+        case .parkedForShuttle(let endpoint, let keepaliveActive, let leaseEpoch):
+            normalizedState = .parkedForShuttle(
+                endpoint: endpoint,
+                keepaliveActive: keepaliveActive,
+                leaseEpoch: min(max(leaseEpoch, 0), 2)
+            )
+        case .handedOff(let endpoint, let toDeviceName, let leaseEpoch):
+            normalizedState = .handedOff(
+                endpoint: endpoint,
+                toDeviceName: toDeviceName,
+                leaseEpoch: min(max(leaseEpoch, 0), 2)
+            )
         case .windingDown(let runID, let endpoint, let save):
             normalizedState = .windingDown(runID: normalizeGen(runID), endpoint: endpoint, saveToDrive: save)
         case .canceling(let runID, let kind):
@@ -164,19 +176,28 @@ struct ColabFormalTests {
         )
     }
 
-    // MARK: - 1. ColabPipelineMachine Exhaustive BFS (16 States + Preserve-GPU-First + HA Phase 0/1)
+    // MARK: - 1. ColabPipelineMachine Exhaustive BFS (18 States + Preserve-GPU-First + HA Phase 0/1 + Mode A Shuttle)
 
-    @Test("BFS 1: ColabPipelineMachine reaches all 16 states, proves Preserve-GPU-First (.workloadFailed & .channelUnavailable never auto-stop, billed plain cancel blocked, termination local-only), anti-double-open, cancel-reattach safety, ready-hitstop preemption, no-orphan-billing, stale-runID immunity, deadlock freedom & reverse-BFS liveness")
+    @Test("BFS 1: ColabPipelineMachine reaches all 18 states, proves Preserve-GPU-First, Mode A shuttle non-destructive park/handoff fencing (zero guard stop, zero handedOff stop, zero auto-reconnect), anti-double-open, cancel-reattach safety, ready-hitstop preemption, no-orphan-billing, stale-runID immunity, deadlock freedom & reverse-BFS liveness")
     func verifyColabPipelineMachineExhaustiveBFS() {
         let ep = "m-s-ep1"
         let validStopToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep)
+        let guardStopToken = UserReleaseToken(source: .explicitGuardShutdown, endpoint: ep)
         let wrongEndpointToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: "m-s-other")
         let runIDs: [UInt64] = [1, 2]
         var events: [ColabPipelineMachine.Event] = [
             .startNewRun,
             .startReattach(endpoint: ep, origin: .externalTakeover),
             .startReattach(endpoint: ep, origin: .appRestartRecovery),
+            .parkForShuttle(keepaliveActive: true, leaseEpoch: 1),
+            .parkForShuttle(keepaliveActive: false, leaseEpoch: 2),
+            .yieldToRemoteOwner(toDeviceName: "Mac-B", leaseEpoch: 2),
+            .yieldToRemoteOwner(toDeviceName: "Mac-Stale", leaseEpoch: 1),
+            .resumeFromShuttle(endpoint: ep),
+            .takeoverFromShuttle(endpoint: ep),
+            .remoteSessionLost404(runID: 0, costCU: 1.0),
             .requestExplicitStop(token: validStopToken, reason: .manualStop, saveToDrive: true),
+            .requestExplicitStop(token: guardStopToken, reason: .maxRunLimitReached, saveToDrive: false),
             .requestExplicitStop(token: wrongEndpointToken, reason: .manualStop, saveToDrive: false),
             .requestWindDown(reason: .balanceFloorReached, saveToDrive: false),
             .requestWindDown(reason: .errorCleanup, saveToDrive: false),
@@ -272,6 +293,15 @@ struct ColabFormalTests {
         var exposingWindDownWitnesses = 0
         var recoveringExposeSucceededWitnesses = 0
         var readySoleChannelUnavailableWitnesses = 0
+        var parkForShuttleWitnesses = 0
+        var reattachingParkForShuttleWitnesses = 0
+        var yieldToRemoteOwnerWitnesses = 0
+        var staleShuttleEpochBlockedWitnesses = 0
+        var shuttleGuardShutdownBlockedWitnesses = 0
+        var handedOffManualStopBlockedWitnesses = 0
+        var shuttleResumeWitnesses = 0
+        var shuttleTakeoverWitnesses = 0
+        var handedOffResetWitnesses = 0
 
         func stateTag(_ s: ColabPipelineMachine.State) -> String {
             switch s {
@@ -286,6 +316,8 @@ struct ColabFormalTests {
             case .ready: return "ready"
             case .recoveringTunnel: return "recoveringTunnel"
             case .reattaching: return "reattaching"
+            case .parkedForShuttle: return "parkedForShuttle"
+            case .handedOff: return "handedOff"
             case .windingDown: return "windingDown"
             case .canceling: return "canceling"
             case .receipt: return "receipt"
@@ -325,6 +357,22 @@ struct ColabFormalTests {
                 }
             } else if current.isCanceling {
                 violations += 1
+            }
+
+            // Mode A shuttle states: non-billing, zero auto-reconnect, zero guard shutdown, activeRunID == 0, non-nil endpoint.
+            if current.isParkedForShuttle || current.isHandedOff {
+                if current.isBilling
+                    || current.isRemoteBilled
+                    || current.allowsAutoTunnelReconnect
+                    || current.allowsGuardShutdown
+                    || current.isStarting
+                    || current.isRunning
+                    || !current.isBusy
+                    || current.activeRunID != 0
+                    || current.activeEndpoint != ep
+                {
+                    violations += 1
+                }
             }
 
             for event in events {
@@ -841,6 +889,106 @@ struct ColabFormalTests {
                     }
                 }
 
+                // Mode A shuttle invariants: guard shutdown strictly rejected when `!allowsGuardShutdown`,
+                // `.handedOff` rejects EVEN explicit manual stop, and park/yield never emit stop or lockTunnelClosed.
+                if !current.allowsGuardShutdown {
+                    let isGuardEvent: Bool = switch event {
+                    case .requestWindDown: true
+                    case .requestExplicitStop(let tok, let reason, _) where tok.source == .explicitGuardShutdown || reason == .maxRunLimitReached || reason == .balanceFloorReached || reason == .idleTimeout: true
+                    default: false
+                    }
+                    if isGuardEvent {
+                        if current.isParkedForShuttle || current.isHandedOff || current.state.activeEndpoint != nil {
+                            shuttleGuardShutdownBlockedWitnesses += 1
+                        }
+                        if nextMachine.state != current.state || !effects.isEmpty {
+                            violations += 1
+                        }
+                    }
+                }
+                if current.isHandedOff, case .requestExplicitStop = event {
+                    handedOffManualStopBlockedWitnesses += 1
+                    if nextMachine.state != current.state || !effects.isEmpty {
+                        violations += 1
+                    }
+                }
+                if case .parkForShuttle = event {
+                    switch current.state {
+                    case .ready(_, let activeEP, let hadConf):
+                        parkForShuttleWitnesses += 1
+                        let expected: [ColabPipelineMachine.Effect] = hadConf
+                            ? [.clearReadyConfirmation, .detachLocalTunnelForShuttle(endpoint: activeEP)]
+                            : [.detachLocalTunnelForShuttle(endpoint: activeEP)]
+                        if !nextMachine.isParkedForShuttle || effects != expected { violations += 1 }
+                    case .reattaching(_, let activeEP, let origin):
+                        parkForShuttleWitnesses += 1
+                        reattachingParkForShuttleWitnesses += 1
+                        var expected: [ColabPipelineMachine.Effect] = [.detachLocalTunnelForShuttle(endpoint: activeEP)]
+                        if origin == .externalTakeover { expected.append(.markExternalSessionTakenOver(endpoint: activeEP)) }
+                        if !nextMachine.isParkedForShuttle || effects != expected { violations += 1 }
+                    case .channelUnavailable(_, let activeEP), .recoveringTunnel(_, let activeEP, _):
+                        parkForShuttleWitnesses += 1
+                        if !nextMachine.isParkedForShuttle || effects != [.detachLocalTunnelForShuttle(endpoint: activeEP)] { violations += 1 }
+                    default:
+                        break
+                    }
+                }
+                if case .yieldToRemoteOwner(_, let incomingEpoch) = event {
+                    switch current.state {
+                    case .ready(_, let activeEP, let hadConf):
+                        yieldToRemoteOwnerWitnesses += 1
+                        let expected: [ColabPipelineMachine.Effect] = hadConf
+                            ? [.clearReadyConfirmation, .detachLocalTunnelForShuttle(endpoint: activeEP)]
+                            : [.detachLocalTunnelForShuttle(endpoint: activeEP)]
+                        if !nextMachine.isHandedOff || effects != expected { violations += 1 }
+                    case .reattaching(_, let activeEP, let origin):
+                        yieldToRemoteOwnerWitnesses += 1
+                        var expected: [ColabPipelineMachine.Effect] = [.detachLocalTunnelForShuttle(endpoint: activeEP)]
+                        if origin == .externalTakeover { expected.append(.markExternalSessionTakenOver(endpoint: activeEP)) }
+                        if !nextMachine.isHandedOff || effects != expected { violations += 1 }
+                    case .channelUnavailable(_, let activeEP), .recoveringTunnel(_, let activeEP, _), .exposing(_, let activeEP):
+                        yieldToRemoteOwnerWitnesses += 1
+                        if !nextMachine.isHandedOff || effects != [.detachLocalTunnelForShuttle(endpoint: activeEP)] { violations += 1 }
+                    case .parkedForShuttle(_, _, let curEpoch):
+                        if incomingEpoch < curEpoch {
+                            staleShuttleEpochBlockedWitnesses += 1
+                            if nextMachine.state != current.state || !effects.isEmpty { violations += 1 }
+                        } else {
+                            yieldToRemoteOwnerWitnesses += 1
+                            if !nextMachine.isHandedOff || effects != [.detachLocalTunnelForShuttle(endpoint: ep)] { violations += 1 }
+                        }
+                    case .handedOff(_, _, let curEpoch):
+                        if incomingEpoch <= curEpoch {
+                            staleShuttleEpochBlockedWitnesses += 1
+                            if nextMachine.state != current.state || !effects.isEmpty { violations += 1 }
+                        }
+                    default:
+                        break
+                    }
+                }
+                if case .parkedForShuttle = current.state, case .resumeFromShuttle(let targetEP) = event, targetEP == ep {
+                    shuttleResumeWitnesses += 1
+                    if case .reattaching(let rid, ep, .appRestartRecovery) = nextMachine.state,
+                       effects == [.reattachTunnel(runID: rid, endpoint: ep, origin: .appRestartRecovery)] {
+                        // skips assign & bootstrap cleanly
+                    } else {
+                        violations += 1
+                    }
+                }
+                if case .handedOff = current.state, case .takeoverFromShuttle(let targetEP) = event, targetEP == ep {
+                    shuttleTakeoverWitnesses += 1
+                    if case .reattaching(let rid, ep, .appRestartRecovery) = nextMachine.state,
+                       effects == [.reattachTunnel(runID: rid, endpoint: ep, origin: .appRestartRecovery)] {
+                        // skips assign & bootstrap cleanly
+                    } else {
+                        violations += 1
+                    }
+                }
+                if case .handedOff = current.state, event == .resetToIdle {
+                    handedOffResetWitnesses += 1
+                    if nextMachine.state != .idle || !effects.isEmpty { violations += 1 }
+                }
+
                 // Invariant 5: Stale runID isolation (with anti-orphan late-allocation release!)
                 if current.activeRunID > 0 {
                     let staleID: UInt64 = current.activeRunID == 1 ? 2 : 1
@@ -886,10 +1034,18 @@ struct ColabFormalTests {
                         }
                     }
                 } else if case .allocationSucceeded(_, let allocEP, _, _) = event, !allocEP.isEmpty {
-                    // Late allocation arriving after returning to `.idle` / `.receipt` / `.failed` / `.sessionLost`
-                    staleAllocationCleanedUpWitnesses += 1
-                    if nextMachine.state != current.state || effects != [.releaseRejectedEndpoint(endpoint: allocEP)] {
-                        violations += 1
+                    // Late allocation arriving when activeRunID == 0 (`.idle` / `.receipt` / `.failed` / `.sessionLost` / `.parkedForShuttle` / `.handedOff`).
+                    // Never release an endpoint currently held by `.parkedForShuttle` / `.handedOff`!
+                    if allocEP != current.activeEndpoint {
+                        staleAllocationCleanedUpWitnesses += 1
+                        if nextMachine.state != current.state || effects != [.releaseRejectedEndpoint(endpoint: allocEP)] {
+                            violations += 1
+                        }
+                    } else {
+                        staleCallbacksDropped += 1
+                        if nextMachine.state != current.state || !effects.isEmpty {
+                            violations += 1
+                        }
                     }
                 }
 
@@ -981,9 +1137,18 @@ struct ColabFormalTests {
         #expect(deadlocks == 0)
         #expect(canReachIdle.count == queue.count, "Every reachable ColabPipelineMachine state must have a bounded path back to .idle")
         #expect(recoveringStatesChecked > 0)
-        #expect(reachedTags.count == 16, "All 16 explicit states must be reachable (found \(reachedTags.count))")
-        #expect(queue.count >= 40)
+        #expect(reachedTags.count == 18, "All 18 explicit states must be reachable (found \(reachedTags.count))")
+        #expect(queue.count >= 45)
         #expect(edges >= 2000)
+        #expect(parkForShuttleWitnesses > 0)
+        #expect(reattachingParkForShuttleWitnesses > 0)
+        #expect(yieldToRemoteOwnerWitnesses > 0)
+        #expect(staleShuttleEpochBlockedWitnesses > 0)
+        #expect(shuttleGuardShutdownBlockedWitnesses > 0)
+        #expect(handedOffManualStopBlockedWitnesses > 0)
+        #expect(shuttleResumeWitnesses > 0)
+        #expect(shuttleTakeoverWitnesses > 0)
+        #expect(handedOffResetWitnesses > 0)
         #expect(staleCallbacksDropped > 0)
         #expect(staleAllocationCleanedUpWitnesses > 0)
         #expect(cancelInFlightAllocWitnesses > 0)
@@ -1043,6 +1208,7 @@ struct ColabFormalTests {
             .cloudflareExpired(generation: nil),
             .closeCloudflare,
             .detachLocalOnly,
+            .suspendForShuttle,
             .lockForShutdown,
             .resetForNewSession
         ]
@@ -1089,6 +1255,7 @@ struct ColabFormalTests {
         var networkBecameAvailableResetWitnesses = 0
         var unavailableNotifyRecoveringSyncWitnesses = 0
         var detachLocalOnlyPreservedCFWitnesses = 0
+        var suspendForShuttlePreservedCFWitnesses = 0
 
         func tag(_ s: ColabTunnelMachine.State) -> String {
             switch s {
@@ -1113,8 +1280,8 @@ struct ColabFormalTests {
                 let norm = Self.normalizeTunnel(next)
                 if norm.state != current.state { hasProgress = true }
 
-                // Invariant 1: lockedClosed ignores EVERYTHING except resetForNewSession, lockForShutdown, detachLocalOnly
-                if current.isLockedClosed && event != .resetForNewSession && event != .lockForShutdown && event != .detachLocalOnly {
+                // Invariant 1: lockedClosed ignores EVERYTHING except resetForNewSession, lockForShutdown, detachLocalOnly, suspendForShuttle
+                if current.isLockedClosed && event != .resetForNewSession && event != .lockForShutdown && event != .detachLocalOnly && event != .suspendForShuttle {
                     lockedClosedEventsBlocked += 1
                     if next.state != .lockedClosed || !effects.isEmpty {
                         violations += 1
@@ -1125,6 +1292,14 @@ struct ColabFormalTests {
                 if event == .detachLocalOnly {
                     if current.isCloudflareActive { detachLocalOnlyPreservedCFWitnesses += 1 }
                     if next.state != .disconnected || effects.contains(.closeCloudflareTunnel) {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 1c: suspendForShuttle locks closed, disables auto-reconnect, and NEVER closes remote Cloudflare tunnel
+                if event == .suspendForShuttle {
+                    if current.isCloudflareActive { suspendForShuttlePreservedCFWitnesses += 1 }
+                    if next.state != .lockedClosed || next.allowsAutoReconnect || effects.contains(.closeCloudflareTunnel) {
                         violations += 1
                     }
                 }
@@ -1353,6 +1528,7 @@ struct ColabFormalTests {
         #expect(retryFromUnavailableRecoveredWitnesses > 0)
         #expect(exhaustedSSHToFailedWitnesses > 0)
         #expect(http404SSHWitnesses > 0)
+        #expect(suspendForShuttlePreservedCFWitnesses > 0)
         #expect(http404CFWitnesses > 0)
         #expect(reopenFromActiveUnavailableWitnesses > 0)
         #expect(staleOrStartingCFExpiredBlockedWitnesses > 0)
@@ -1800,6 +1976,7 @@ struct ColabFormalTests {
         case readyDropSSHWhileCFActive
         case readyDropCFWhileSSHConnected
         case readyRestartSSHWhileCFActive
+        case readyForceReconnectNow
         case readyEnableCFWhileSSHConnected
         case readyRecoverSSHWhileCFActive
         case readyRecoverCFWhileSSHConnected
@@ -1873,6 +2050,10 @@ struct ColabFormalTests {
             case .ready(_, let ep, let conf): pTag = 7; pEp = epCode(ep); pAux = conf ? 1 : 0
             case .recoveringTunnel(_, let ep, let att): pTag = 8; pEp = epCode(ep); pAux = UInt64(att)
             case .reattaching(_, let ep, let orig): pTag = 9; pEp = epCode(ep); pAux = orig == .externalTakeover ? 0 : 1
+            case .parkedForShuttle(let ep, let ka, let epoch):
+                pTag = 16; pEp = epCode(ep); pAux = (ka ? 1 : 0) | (UInt64(min(max(epoch, 0), 3)) << 1)
+            case .handedOff(let ep, _, let epoch):
+                pTag = 17; pEp = epCode(ep); pAux = UInt64(min(max(epoch, 0), 3))
             case .windingDown(_, let ep, let save): pTag = 10; pEp = epCode(ep); pAux = save ? 1 : 0
             case .canceling(_, let kind):
                 pTag = 11
@@ -1909,9 +2090,9 @@ struct ColabFormalTests {
                 default: pEp = 0; pAux = 7
                 }
             }
-            var lo: UInt64 = pTag | (s.pipeline.activeRunID << 4) | (s.pipeline.nextRunID << 6) | (pEp << 8) | (pAux << 11)
+            var lo: UInt64 = pTag | (s.pipeline.activeRunID << 5) | (s.pipeline.nextRunID << 7) | (pEp << 9) | (pAux << 12)
 
-            // Tunnel (16 bits at offset 16)
+            // Tunnel (16 bits at offset 17)
             let tTag: UInt64
             let tEp: UInt64
             let tSSH: UInt64
@@ -1943,9 +2124,9 @@ struct ColabFormalTests {
             let tBits: UInt64 = tTag | (tEp << 2) | (tSSH << 5) | (tCF << 9) | (tLost << 12)
                 | ((s.tunnel.activeGeneration > 0 ? 1 : 0) << 14)
                 | ((s.tunnel.activeCloudflareGeneration > 0 ? 1 : 0) << 15)
-            lo |= (tBits << 16)
+            lo |= (tBits << 17)
 
-            // Drive (10 bits at offset 32)
+            // Drive (10 bits at offset 33)
             let dTag: UInt64
             switch s.drive.state {
             case .idle: dTag = 0
@@ -1960,7 +2141,7 @@ struct ColabFormalTests {
             }
             let dRem: UInt64 = UInt64(min(2, max(0, s.drive.remainingSeconds)))
             let dBits: UInt64 = dTag | (s.drive.activeGeneration << 4) | (s.drive.nextGeneration << 6) | (dRem << 8)
-            lo |= (dBits << 32)
+            lo |= (dBits << 33)
 
             // Orphan (47 bits in hi)
             let o = s.orphan
@@ -2033,6 +2214,8 @@ struct ColabFormalTests {
             case .ready(_, let ep, let conf): .ready(runID: 1, endpoint: ep, readyConfirmationActive: conf)
             case .recoveringTunnel(_, let ep, let a): .recoveringTunnel(runID: 1, endpoint: ep, attempt: a)
             case .reattaching(_, let ep, let o): .reattaching(runID: 1, endpoint: ep, origin: o)
+            case .parkedForShuttle(let ep, let ka, let epoch): .parkedForShuttle(endpoint: ep, keepaliveActive: ka, leaseEpoch: min(max(epoch, 0), 2))
+            case .handedOff(let ep, let dev, let epoch): .handedOff(endpoint: ep, toDeviceName: dev, leaseEpoch: min(max(epoch, 0), 2))
             case .windingDown(_, let ep, let s): .windingDown(runID: 1, endpoint: ep, saveToDrive: s)
             case .canceling(_, let k): .canceling(runID: 1, kind: k)
             case .receipt, .sessionLost, .failed: machine.state
@@ -2117,6 +2300,8 @@ struct ColabFormalTests {
         var coupledChannelUnavailableExplicitStopWitnesses = 0
         var coupledReadyDualChannelIsolationWitnesses = 0
         var coupledReadyChannelRestartWitnesses = 0
+        var coupledReadyForceReconnectWhileBothActiveWitnesses = 0
+        var coupledReadyForceReconnectSSHOnlyWitnesses = 0
         var coupledReadySoleChannelToUnavailableWitnesses = 0
         var coupledRetryExposeWithoutResetWitnesses = 0
         var coupledOrphanRefreshPreservesAttachingWitnesses = 0
@@ -2142,6 +2327,8 @@ struct ColabFormalTests {
                     _ = t.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: false))
                 case .lockTunnelClosed:
                     _ = t.transition(.lockForShutdown)
+                case .detachLocalTunnelForShuttle:
+                    _ = t.transition(.suspendForShuttle)
                 case .detachLocalOnlyForTermination:
                     _ = t.transition(.detachLocalOnly)
                     if let attachingEP = o.attachingEndpoint {
@@ -2223,6 +2410,7 @@ struct ColabFormalTests {
                     if state.tunnel.state.cloudflarePhase == .starting { list.append(.readyRecoverCFWhileSSHConnected) }
                     if !state.tunnel.isCloudflareActive && state.tunnel.state.cloudflarePhase != .starting { list.append(.tunnelDrop) }
                 }
+                list.append(.readyForceReconnectNow)
                 list.append(.readyLoseSoleChannel)
                 list.append(.ready404); list.append(.readyProxyGuardBlocked); list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .recoveringTunnel:
@@ -2235,6 +2423,11 @@ struct ColabFormalTests {
                 // CE #1: simulate intermediate session refreshes while `.reattaching`!
                 list.append(.orphanRefreshExcludingActive)
                 list.append(.orphanRefreshEmpty)
+            case .parkedForShuttle:
+                list.append(.prepareForAppTermination)
+            case .handedOff:
+                list.append(.resetFromTerminal)
+                list.append(.prepareForAppTermination)
             case .windingDown:
                 list.append(.windDownVerified); list.append(.windDownUnverified)
             case .canceling:
@@ -2442,6 +2635,20 @@ struct ColabFormalTests {
             case .readyRestartSSHWhileCFActive:
                 if case .ready = p.state, t.isCloudflareActive {
                     _ = t.transition(.requestManualReconnect)
+                }
+
+            case .readyForceReconnectNow:
+                // Models `ComputeViewModel.forceReconnectNow()` faithfully:
+                // - When Cloudflare is `.active`, reconnect SSH in place WITHOUT downgrading `.ready` -> `.recoveringTunnel`
+                //   (even when SSH is still `.connected`!).
+                // - Otherwise advance pipeline & tunnel in lockstep.
+                if case .ready = p.state {
+                    if t.isCloudflareActive {
+                        _ = t.transition(.forceReconnectNow)
+                    } else if t.state.cloudflarePhase != .starting {
+                        _ = p.transition(.forceReconnectNow(runID: rid))
+                        _ = t.transition(.forceReconnectNow)
+                    }
                 }
 
             case .readyEnableCFWhileSSHConnected:
@@ -2746,9 +2953,31 @@ struct ColabFormalTests {
                     } else { violations += 1 }
                 }
 
-                // Joint Invariant 1c (Dual-Channel Independence, Channel Restart while Ready, & Preserve-GPU-First):
+                // Joint Invariant 1c (Dual-Channel Independence, Channel Restart while Ready, Dual-FSM Biconditional, & Preserve-GPU-First):
                 if case .ready = next.pipeline.state, !next.tunnel.isAnyChannelUsable {
                     violations += 1
+                }
+                // Converse Dual-FSM invariant: recoveringTunnel / channelUnavailable MUST NEVER coexist with a usable channel!
+                if case .recoveringTunnel = next.pipeline.state, next.tunnel.isAnyChannelUsable {
+                    violations += 1
+                }
+                if case .channelUnavailable = next.pipeline.state, next.tunnel.isAnyChannelUsable {
+                    violations += 1
+                }
+                if event == .readyForceReconnectNow, case .ready = current.pipeline.state {
+                    if current.tunnel.isCloudflareActive && current.tunnel.isSSHConnected {
+                        coupledReadyForceReconnectWhileBothActiveWitnesses += 1
+                        if case .ready = next.pipeline.state,
+                           next.tunnel.isCloudflareActive,
+                           next.tunnel.state.sshPhase.isInFlight {
+                        } else { violations += 1 }
+                    } else if !current.tunnel.isCloudflareActive && current.tunnel.isSSHConnected && current.tunnel.state.cloudflarePhase != .starting {
+                        coupledReadyForceReconnectSSHOnlyWitnesses += 1
+                        if case .recoveringTunnel(_, _, 1) = next.pipeline.state,
+                           !next.tunnel.isAnyChannelUsable,
+                           next.tunnel.state.sshPhase.isInFlight {
+                        } else { violations += 1 }
+                    }
                 }
                 if (event == .readyRestartSSHWhileCFActive || event == .readyEnableCFWhileSSHConnected),
                    case .ready = current.pipeline.state, nextID != currentID {
@@ -2929,6 +3158,8 @@ struct ColabFormalTests {
         #expect(coupledChannelUnavailableExplicitStopWitnesses > 0)
         #expect(coupledReadyDualChannelIsolationWitnesses > 0)
         #expect(coupledReadyChannelRestartWitnesses > 0)
+        #expect(coupledReadyForceReconnectWhileBothActiveWitnesses > 0)
+        #expect(coupledReadyForceReconnectSSHOnlyWitnesses > 0)
         #expect(coupledReadySoleChannelToUnavailableWitnesses > 0)
         #expect(coupledRetryExposeWithoutResetWitnesses > 0)
         #expect(coupledOrphanRefreshPreservesAttachingWitnesses > 0)
@@ -3895,6 +4126,10 @@ struct ColabFormalTests {
                     _ = pClean.transition(.cancelVerified(runID: rid, failureAfterCleanup: nil))
                 case .receipt:
                     _ = pClean.transition(.receiptDismissed)
+                case .parkedForShuttle:
+                    _ = pClean.transition(.prepareForAppTermination)
+                case .handedOff:
+                    _ = pClean.transition(.resetToIdle)
                 case .idle, .sessionLost, .failed:
                     break
                 }
@@ -4665,5 +4900,1254 @@ struct ColabFormalTests {
         #expect(abortOnWindDownWitnesses > 0)
         #expect(abortOnSessionLostWitnesses > 0)
         #expect(unexpectedCancelWhileSwappingCoupledWitnesses > 0)
+    }
+
+    // MARK: - 13. Dual-Node Mode A Cross-Machine Shuttle Coupled BFS (Node A x Node B x Remote VM)
+
+    @Test("BFS 13: Dual-node Mode A shuttle coupled BFS (Node A x Node B x Remote VM) proves 100% vmAlive (zero accidental unassign), non-owner/parked zero SSH hijack across DarkWake/network/429/1Hz-stale-guard, epoch fencing, and deterministic convergence")
+    func testDualNodeShuttleCoupledBFS() {
+        let ep = "m-s-shuttle-gpu"
+        let guardToken = UserReleaseToken(source: .explicitGuardShutdown, endpoint: ep)
+        let manualToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep)
+
+        enum NodeID: Int, Hashable {
+            case a = 0
+            case b = 1
+            var other: NodeID { self == .a ? .b : .a }
+            var displayName: String { self == .a ? "Mac-A" : "Mac-B" }
+        }
+
+        enum WatchdogDeadlinePhase: Int, Hashable {
+            case healthy = 0
+            case handoffGrace = 1
+            case staleLocalExpired = 2
+        }
+
+        struct NodeState: Hashable {
+            var pipeline: ColabPipelineMachine
+            var tunnel: ColabTunnelMachine
+            var knownEpoch: Int
+            var online: Bool
+        }
+
+        struct RemoteVMState: Hashable {
+            var owner: NodeID
+            var ownerState: RemoteOwnerLeaseState
+            var ownerEpoch: Int
+            var sshHolder: NodeID?
+            var vmAlive: Bool
+            var watchdogDeadline: WatchdogDeadlinePhase
+            var rateLimited429: Bool
+        }
+
+        struct DualNodeShuttleState: Hashable {
+            var nodeA: NodeState
+            var nodeB: NodeState
+            var remote: RemoteVMState
+
+            subscript(_ id: NodeID) -> NodeState {
+                get { id == .a ? nodeA : nodeB }
+                set { if id == .a { nodeA = newValue } else { nodeB = newValue } }
+            }
+        }
+
+        func compressEpoch(_ value: Int, map: [Int: Int]) -> Int {
+            value > 0 ? (map[value] ?? 1) : 0
+        }
+
+        func normalizePipelineForShuttle(_ m: ColabPipelineMachine, epochMap: [Int: Int]) -> ColabPipelineMachine {
+            let normState: ColabPipelineMachine.State = switch m.state {
+            case .idle: .idle
+            case .reattaching(_, let endpoint, let origin):
+                .reattaching(runID: 1, endpoint: endpoint, origin: origin)
+            case .ready(_, let endpoint, _):
+                .ready(runID: 1, endpoint: endpoint, readyConfirmationActive: false)
+            case .recoveringTunnel(_, let endpoint, _):
+                .recoveringTunnel(runID: 1, endpoint: endpoint, attempt: 1)
+            case .channelUnavailable(_, let endpoint):
+                .channelUnavailable(runID: 1, endpoint: endpoint)
+            case .parkedForShuttle(let endpoint, let keepalive, let epoch):
+                .parkedForShuttle(endpoint: endpoint, keepaliveActive: keepalive, leaseEpoch: compressEpoch(epoch, map: epochMap))
+            case .handedOff(let endpoint, let dev, let epoch):
+                .handedOff(endpoint: endpoint, toDeviceName: dev, leaseEpoch: compressEpoch(epoch, map: epochMap))
+            case .windingDown(_, let endpoint, let save):
+                .windingDown(runID: 1, endpoint: endpoint, saveToDrive: save)
+            default:
+                m.state
+            }
+            return ColabPipelineMachine(state: normState, nextRunID: normState.activeRunID == 1 ? 2 : 1)
+        }
+
+        func normalizeTunnelForShuttle(_ t: ColabTunnelMachine) -> ColabTunnelMachine {
+            let normState: ColabTunnelMachine.State = switch t.state {
+            case .disconnected: .disconnected
+            case .lockedClosed: .lockedClosed
+            case .sessionLost(let endpoint, let reason): .sessionLost(endpoint: endpoint, reason: reason)
+            case .active(let endpoint, let ssh, let cf):
+                .active(endpoint: endpoint, ssh: ssh.isReconnecting ? .reconnecting(attempt: 1) : ssh, cloudflare: cf)
+            }
+            let sshGen: UInt64 = (normState.sshPhase == .connected || normState.sshPhase.isInFlight) ? 1 : 0
+            let cfGen: UInt64 = (normState.cloudflarePhase == .starting || normState.cloudflarePhase == .active) ? 1 : 0
+            return ColabTunnelMachine(
+                state: normState,
+                activeGeneration: sshGen,
+                nextGeneration: sshGen == 1 ? 2 : 1,
+                activeCloudflareGeneration: cfGen,
+                nextCloudflareGeneration: cfGen == 1 ? 2 : 1,
+                backgroundReconnectAttempt: min(1, t.backgroundReconnectAttempt)
+            )
+        }
+
+        func normalizeJoint(_ raw: DualNodeShuttleState) -> DualNodeShuttleState {
+            // Order-preserving rank compression over all positive epochs preserves every <, ==, > relation
+            // while bounding epochs to {0, 1, 2, 3} for exact bisimulation with unlimited A <-> B shuttles.
+            var positiveEpochs = Set<Int>()
+            for e in [
+                raw.remote.ownerEpoch,
+                raw.nodeA.knownEpoch,
+                raw.nodeB.knownEpoch,
+                raw.nodeA.pipeline.shuttleLeaseEpoch ?? 0,
+                raw.nodeB.pipeline.shuttleLeaseEpoch ?? 0
+            ] where e > 0 {
+                positiveEpochs.insert(e)
+            }
+            let sorted = positiveEpochs.sorted()
+            var epochMap: [Int: Int] = [:]
+            for (idx, val) in sorted.enumerated() {
+                epochMap[val] = idx + 1
+            }
+
+            var out = raw
+            out.remote.ownerEpoch = compressEpoch(raw.remote.ownerEpoch, map: epochMap)
+            out.nodeA.knownEpoch = compressEpoch(raw.nodeA.knownEpoch, map: epochMap)
+            out.nodeB.knownEpoch = compressEpoch(raw.nodeB.knownEpoch, map: epochMap)
+            out.nodeA.pipeline = normalizePipelineForShuttle(raw.nodeA.pipeline, epochMap: epochMap)
+            out.nodeB.pipeline = normalizePipelineForShuttle(raw.nodeB.pipeline, epochMap: epochMap)
+            out.nodeA.tunnel = normalizeTunnelForShuttle(raw.nodeA.tunnel)
+            out.nodeB.tunnel = normalizeTunnelForShuttle(raw.nodeB.tunnel)
+            return out
+        }
+
+        func hasStopEffect(_ effects: [ColabPipelineMachine.Effect]) -> Bool {
+            effects.contains {
+                if case .stopAndVerifySession = $0 { return true }
+                return false
+            }
+        }
+
+        func hasSpawnSSHEffect(_ effects: [ColabTunnelMachine.Effect]) -> Bool {
+            effects.contains {
+                if case .spawnLocalSSHForward = $0 { return true }
+                return false
+            }
+        }
+
+        func applyShuttlePipelineEffects(
+            _ effects: [ColabPipelineMachine.Effect],
+            node: inout NodeState,
+            remote: inout RemoteVMState,
+            nodeID: NodeID
+        ) {
+            for eff in effects {
+                switch eff {
+                case .detachLocalTunnelForShuttle:
+                    let tEffs = node.tunnel.transition(.suspendForShuttle)
+                    if tEffs.contains(.closeCloudflareTunnel) {
+                        // Remote Cloudflare MUST survive shuttle detach.
+                        remote.vmAlive = false
+                    }
+                    if remote.sshHolder == nodeID {
+                        remote.sshHolder = nil
+                    }
+                case .stopAndVerifySession:
+                    remote.vmAlive = false
+                default:
+                    break
+                }
+            }
+        }
+
+        // Initial state: Node A actively owns the live GPU (epoch 1, SSH connected, CF active); Node B is idle.
+        let initA = NodeState(
+            pipeline: ColabPipelineMachine(state: .ready(runID: 1, endpoint: ep, readyConfirmationActive: false), nextRunID: 2),
+            tunnel: ColabTunnelMachine(
+                state: .active(endpoint: ep, ssh: .connected, cloudflare: .active),
+                activeGeneration: 1,
+                nextGeneration: 2,
+                activeCloudflareGeneration: 1,
+                nextCloudflareGeneration: 2
+            ),
+            knownEpoch: 1,
+            online: true
+        )
+        let initB = NodeState(
+            pipeline: ColabPipelineMachine(state: .idle, nextRunID: 1),
+            tunnel: ColabTunnelMachine(state: .disconnected),
+            knownEpoch: 0,
+            online: true
+        )
+        let initRemote = RemoteVMState(
+            owner: .a,
+            ownerState: .active,
+            ownerEpoch: 1,
+            sshHolder: .a,
+            vmAlive: true,
+            watchdogDeadline: .healthy,
+            rateLimited429: false
+        )
+        let initial = normalizeJoint(DualNodeShuttleState(nodeA: initA, nodeB: initB, remote: initRemote))
+
+        var stateToID: [DualNodeShuttleState: Int] = [initial: 0]
+        var queue: [DualNodeShuttleState] = [initial]
+        var reverseAdj: [[Int]] = [[]]
+
+        var edges = 0
+        var violations = 0
+        var deadlocks = 0
+
+        // Anti-vacuous-truth witnesses
+        var parkKeepaliveWitnesses = 0
+        var parkOfflineWitnesses = 0
+        var takeoverAtoBWitnesses = 0
+        var takeoverBtoAWitnesses = 0
+        var resumeFromParkedWitnesses = 0
+        var yieldToRemoteOwnerWitnesses = 0
+        var staleEpochRejectedWitnesses = 0
+        var darkWakeBlockedWitnesses = 0
+        var networkRecoverBlockedWitnesses = 0
+        var stale1HzGuardBlockedWitnesses = 0
+        var handedOffManualStopBlockedWitnesses = 0
+        var rateLimit429Witnesses = 0
+        var handoffGraceWitnesses = 0
+        var dismissHandedOffWitnesses = 0
+        var passiveReattachRestoredParkedWitnesses = 0
+        var passiveReattachBlockedStealingOtherParkedWitnesses = 0
+
+        var cursor = 0
+        while cursor < queue.count {
+            let currentID = cursor
+            let cur = queue[cursor]
+            cursor += 1
+            var hasProgress = false
+
+            // Global safety invariants on every reachable state
+            if !cur.remote.vmAlive {
+                violations += 1
+            }
+            for nid in [NodeID.a, NodeID.b] {
+                let n = cur[nid]
+                if n.pipeline.isParkedForShuttle || n.pipeline.isHandedOff {
+                    if n.pipeline.isBilling
+                        || n.pipeline.allowsAutoTunnelReconnect
+                        || n.pipeline.allowsGuardShutdown
+                        || n.tunnel.isSSHConnected
+                        || n.tunnel.isAnyChannelInFlight
+                        || n.tunnel.allowsAutoReconnect
+                        || cur.remote.sshHolder == nid
+                    {
+                        violations += 1
+                    }
+
+                    // Side-probes: DarkWake / network recovery / background tick NEVER spawn SSH;
+                    // 1Hz stale guard ticks NEVER stop VM; handedOff blocks EVEN manual UserReleaseToken stop;
+                    // stale epochs are rejected.
+                    var tProbe = n.tunnel
+                    if hasSpawnSSHEffect(tProbe.transition(.forceReconnectNow)) { violations += 1 } else { darkWakeBlockedWitnesses += 1 }
+                    if hasSpawnSSHEffect(tProbe.transition(.networkBecameAvailable)) { violations += 1 } else { networkRecoverBlockedWitnesses += 1 }
+                    if hasSpawnSSHEffect(tProbe.transition(.backgroundReconnectTick)) { violations += 1 }
+
+                    var pProbe = n.pipeline
+                    if hasStopEffect(pProbe.transition(.requestWindDown(reason: .maxRunLimitReached, saveToDrive: false)))
+                        || hasStopEffect(pProbe.transition(.requestWindDown(reason: .balanceFloorReached, saveToDrive: false)))
+                        || hasStopEffect(pProbe.transition(.requestWindDown(reason: .idleTimeout, saveToDrive: false)))
+                        || hasStopEffect(pProbe.transition(.requestExplicitStop(token: guardToken, reason: .maxRunLimitReached, saveToDrive: false)))
+                    {
+                        violations += 1
+                    } else {
+                        stale1HzGuardBlockedWitnesses += 1
+                    }
+
+                    if n.pipeline.isHandedOff {
+                        var mProbe = n.pipeline
+                        let mEffs = mProbe.transition(.requestExplicitStop(token: manualToken, reason: .manualStop, saveToDrive: false))
+                        if !mEffs.isEmpty || mProbe.state != n.pipeline.state {
+                            violations += 1
+                        } else {
+                            handedOffManualStopBlockedWitnesses += 1
+                        }
+                    }
+
+                    if let curEpoch = n.pipeline.shuttleLeaseEpoch, curEpoch > 0 {
+                        var sProbe = n.pipeline
+                        let sEffs = sProbe.transition(.yieldToRemoteOwner(toDeviceName: "Stale-Mac", leaseEpoch: curEpoch - 1))
+                        if !sEffs.isEmpty || sProbe.state != n.pipeline.state {
+                            violations += 1
+                        } else {
+                            staleEpochRejectedWitnesses += 1
+                        }
+                    }
+                }
+            }
+
+            func emitNext(_ rawNext: DualNodeShuttleState) {
+                edges += 1
+                let norm = normalizeJoint(rawNext)
+                if !norm.remote.vmAlive {
+                    violations += 1
+                }
+                if norm != cur { hasProgress = true }
+                let nextID: Int
+                if let existing = stateToID[norm] {
+                    nextID = existing
+                } else {
+                    nextID = queue.count
+                    stateToID[norm] = nextID
+                    queue.append(norm)
+                    reverseAdj.append([])
+                }
+                reverseAdj[nextID].append(currentID)
+            }
+
+            // Symmetric per-node shuttle transitions
+            for nid in [NodeID.a, NodeID.b] {
+                let n = cur[nid]
+
+                // 1. Park Keepalive (active owner only, CAS on knownEpoch == remote.ownerEpoch)
+                if n.online,
+                   cur.remote.owner == nid,
+                   n.knownEpoch == cur.remote.ownerEpoch,
+                   (n.pipeline.state.isRunning)
+                {
+                    var next = cur
+                    var node = next[nid]
+                    let effs = node.pipeline.transition(.parkForShuttle(keepaliveActive: true, leaseEpoch: next.remote.ownerEpoch))
+                    if hasStopEffect(effs) { violations += 1 }
+                    applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                    next[nid] = node
+                    next.remote.ownerState = .parkedKeepalive
+                    parkKeepaliveWitnesses += 1
+                    emitNext(next)
+                }
+
+                // 2. Park Offline (active owner or keepalive-parked owner -> extends watchdog handoffGrace & goes offline)
+                if n.online,
+                   cur.remote.owner == nid,
+                   n.knownEpoch == cur.remote.ownerEpoch,
+                   (n.pipeline.state.isRunning || {
+                       if case .parkedForShuttle(_, true, _) = n.pipeline.state { return true }
+                       return false
+                   }())
+                {
+                    var next = cur
+                    var node = next[nid]
+                    let effs = node.pipeline.transition(.parkForShuttle(keepaliveActive: false, leaseEpoch: next.remote.ownerEpoch))
+                    if hasStopEffect(effs) { violations += 1 }
+                    applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                    node.online = false
+                    next[nid] = node
+                    next.remote.ownerState = .detachedOffline
+                    next.remote.watchdogDeadline = .handoffGrace
+                    parkOfflineWitnesses += 1
+                    handoffGraceWitnesses += 1
+                    emitNext(next)
+                }
+
+                // 3. Start Resume / Takeover (skips assign & bootstrap, enters .reattaching)
+                if n.online {
+                    switch n.pipeline.state {
+                    case .idle:
+                        var next = cur
+                        var node = next[nid]
+                        let effs = node.pipeline.transition(.startReattach(endpoint: ep, origin: .appRestartRecovery))
+                        if hasStopEffect(effs) { violations += 1 }
+                        next[nid] = node
+                        emitNext(next)
+                    case .parkedForShuttle:
+                        var next = cur
+                        var node = next[nid]
+                        let effs = node.pipeline.transition(.resumeFromShuttle(endpoint: ep))
+                        if hasStopEffect(effs) { violations += 1 }
+                        next[nid] = node
+                        resumeFromParkedWitnesses += 1
+                        emitNext(next)
+                    case .handedOff:
+                        var next = cur
+                        var node = next[nid]
+                        let effs = node.pipeline.transition(.takeoverFromShuttle(endpoint: ep))
+                        if hasStopEffect(effs) { violations += 1 }
+                        next[nid] = node
+                        emitNext(next)
+                    default:
+                        break
+                    }
+                }
+
+                // 4a. Passive Cold-Start Reattach observing own remote parked lease restores `.parkedForShuttle` without `claimActive` or SSH (P0-1)
+                if n.online,
+                   case .reattaching = n.pipeline.state,
+                   cur.remote.owner == nid,
+                   cur.remote.ownerState != .active
+                {
+                    var next = cur
+                    var node = next[nid]
+                    let keepalive = next.remote.ownerState == .parkedKeepalive
+                    let effs = node.pipeline.transition(.parkForShuttle(keepaliveActive: keepalive, leaseEpoch: next.remote.ownerEpoch))
+                    if hasStopEffect(effs) || !node.pipeline.isParkedForShuttle { violations += 1 }
+                    applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                    node.knownEpoch = next.remote.ownerEpoch
+                    next[nid] = node
+                    passiveReattachRestoredParkedWitnesses += 1
+                    emitNext(next)
+                }
+
+                // 4b. Complete Atomic Claim & Reattach SSH (handles both normal claim and Colab 429 throttle)
+                if n.online, case .reattaching(let rid, _, _) = n.pipeline.state {
+                    var next = cur
+                    var node = next[nid]
+                    if next.remote.rateLimited429 {
+                        rateLimit429Witnesses += 1
+                        let effs = node.pipeline.transition(.reattachFailed(runID: rid, isNotFound404: false))
+                        if hasStopEffect(effs) { violations += 1 }
+                        next[nid] = node
+                        emitNext(next)
+                    } else {
+                        let prevOwner = next.remote.owner
+                        if prevOwner == .a && nid == .b { takeoverAtoBWitnesses += 1 }
+                        if prevOwner == .b && nid == .a { takeoverBtoAWitnesses += 1 }
+
+                        next.remote.owner = nid
+                        next.remote.ownerState = .active
+                        next.remote.ownerEpoch += 1
+                        next.remote.watchdogDeadline = .healthy
+                        node.knownEpoch = next.remote.ownerEpoch
+
+                        let effs = node.pipeline.transition(.reattachSucceeded(runID: rid))
+                        if hasStopEffect(effs) { violations += 1 }
+                        _ = node.pipeline.transition(.readyConfirmationElapsed(runID: rid))
+                        _ = node.tunnel.transition(.resetForNewSession)
+                        _ = node.tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+                        _ = node.tunnel.transition(.connectionEstablished(generation: node.tunnel.activeGeneration))
+                        _ = node.tunnel.transition(.cloudflareReady(generation: node.tunnel.activeCloudflareGeneration))
+                        next.remote.sshHolder = nid
+                        next[nid] = node
+
+                        // If the previous owner still held a live SSH forward, remote VM takeover drops its SSH forward.
+                        var other = next[nid.other]
+                        if other.tunnel.isSSHConnected {
+                            _ = other.tunnel.transition(.suspendForShuttle)
+                            next[nid.other] = other
+                        }
+                        emitNext(next)
+                    }
+                }
+
+                // 5. Heartbeat / Owner Check Fencing -> immediate convergence to .handedOff
+                if n.online,
+                   cur.remote.owner != nid,
+                   (n.pipeline.state.isRunning || n.pipeline.isParkedForShuttle || {
+                       if case .reattaching = n.pipeline.state { return true }
+                       return false
+                   }())
+                {
+                    var next = cur
+                    var node = next[nid]
+                    let effs = node.pipeline.transition(
+                        .yieldToRemoteOwner(toDeviceName: next.remote.owner.displayName, leaseEpoch: next.remote.ownerEpoch)
+                    )
+                    if hasStopEffect(effs) { violations += 1 }
+                    applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                    node.knownEpoch = next.remote.ownerEpoch
+                    next[nid] = node
+                    yieldToRemoteOwnerWitnesses += 1
+                    if case .reattaching = n.pipeline.state, cur.remote.ownerState != .active {
+                        passiveReattachBlockedStealingOtherParkedWitnesses += 1
+                    }
+                    emitNext(next)
+                }
+
+                // 6. Network drop (offline flap)
+                if n.online {
+                    var next = cur
+                    var node = next[nid]
+                    node.online = false
+                    if case .ready(let rid, _, _) = node.pipeline.state {
+                        let effs = node.pipeline.transition(.tunnelDropped(runID: rid, manual: false))
+                        if hasStopEffect(effs) { violations += 1 }
+                        if node.tunnel.isSSHConnected {
+                            _ = node.tunnel.transition(.connectionDropped(generation: node.tunnel.activeGeneration))
+                        }
+                        if next.remote.sshHolder == nid {
+                            next.remote.sshHolder = nil
+                        }
+                    }
+                    next[nid] = node
+                    emitNext(next)
+                }
+
+                // 7. DarkWake / Network recovery (non-owner/parked NEVER spawn SSH; split-brain wakes yield!)
+                if !n.online {
+                    var next = cur
+                    var node = next[nid]
+                    node.online = true
+                    if node.pipeline.isParkedForShuttle || node.pipeline.isHandedOff || node.pipeline.state == .idle {
+                        // Pipeline & tunnel fencing strictly block auto-reconnect on DarkWake / network recovery.
+                        let tEffs = node.tunnel.transition(.networkBecameAvailable)
+                        if hasSpawnSSHEffect(tEffs) || node.pipeline.allowsAutoTunnelReconnect {
+                            violations += 1
+                        }
+                    } else if next.remote.owner != nid {
+                        let effs = node.pipeline.transition(
+                            .yieldToRemoteOwner(toDeviceName: next.remote.owner.displayName, leaseEpoch: next.remote.ownerEpoch)
+                        )
+                        if hasStopEffect(effs) { violations += 1 }
+                        applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                        node.knownEpoch = next.remote.ownerEpoch
+                    } else if case .recoveringTunnel(let rid, _, _) = node.pipeline.state {
+                        if next.remote.rateLimited429 {
+                            rateLimit429Witnesses += 1
+                            let effs = node.pipeline.transition(.exposeFailed(runID: rid))
+                            if hasStopEffect(effs) { violations += 1 }
+                        } else {
+                            let effs = node.pipeline.transition(.tunnelRecovered(runID: rid))
+                            if hasStopEffect(effs) { violations += 1 }
+                            if node.tunnel.isLockedClosed || node.tunnel.state == .disconnected {
+                                _ = node.tunnel.transition(.resetForNewSession)
+                                _ = node.tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+                            }
+                            _ = node.tunnel.transition(.connectionEstablished(generation: node.tunnel.activeGeneration))
+                            _ = node.tunnel.transition(.cloudflareReady(generation: node.tunnel.activeCloudflareGeneration))
+                            next.remote.sshHolder = nid
+                        }
+                    } else if case .channelUnavailable(let rid, _) = node.pipeline.state {
+                        if !next.remote.rateLimited429 {
+                            let effs = node.pipeline.transition(.tunnelRecovered(runID: rid))
+                            if hasStopEffect(effs) { violations += 1 }
+                            if node.tunnel.isLockedClosed || node.tunnel.state == .disconnected {
+                                _ = node.tunnel.transition(.resetForNewSession)
+                                _ = node.tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+                            }
+                            _ = node.tunnel.transition(.connectionEstablished(generation: node.tunnel.activeGeneration))
+                            _ = node.tunnel.transition(.cloudflareReady(generation: node.tunnel.activeCloudflareGeneration))
+                            next.remote.sshHolder = nid
+                        }
+                    }
+                    next[nid] = node
+                    emitNext(next)
+                }
+
+                // 8. Online owner recovery from channelUnavailable / recoveringTunnel (when 429 clears)
+                if n.online, cur.remote.owner == nid, !cur.remote.rateLimited429 {
+                    if case .channelUnavailable(let rid, _) = n.pipeline.state {
+                        var next = cur
+                        var node = next[nid]
+                        let effs = node.pipeline.transition(.tunnelRecovered(runID: rid))
+                        if hasStopEffect(effs) { violations += 1 }
+                        _ = node.tunnel.transition(.resetForNewSession)
+                        _ = node.tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+                        _ = node.tunnel.transition(.connectionEstablished(generation: node.tunnel.activeGeneration))
+                        _ = node.tunnel.transition(.cloudflareReady(generation: node.tunnel.activeCloudflareGeneration))
+                        next.remote.sshHolder = nid
+                        next[nid] = node
+                        emitNext(next)
+                    } else if case .recoveringTunnel(let rid, _, _) = n.pipeline.state {
+                        var next = cur
+                        var node = next[nid]
+                        let effs = node.pipeline.transition(.tunnelRecovered(runID: rid))
+                        if hasStopEffect(effs) { violations += 1 }
+                        _ = node.tunnel.transition(.resetForNewSession)
+                        _ = node.tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+                        _ = node.tunnel.transition(.connectionEstablished(generation: node.tunnel.activeGeneration))
+                        _ = node.tunnel.transition(.cloudflareReady(generation: node.tunnel.activeCloudflareGeneration))
+                        next.remote.sshHolder = nid
+                        next[nid] = node
+                        emitNext(next)
+                    }
+                }
+
+                // 9. 1Hz Stale Local Guard Tick (on staleLocalExpired or non-owner/parked/handedOff)
+                if cur.remote.watchdogDeadline == .staleLocalExpired || cur.remote.owner != nid || !n.pipeline.allowsGuardShutdown {
+                    var next = cur
+                    var node = next[nid]
+                    if !node.pipeline.allowsGuardShutdown {
+                        let eff1 = node.pipeline.transition(.requestWindDown(reason: .maxRunLimitReached, saveToDrive: false))
+                        let eff2 = node.pipeline.transition(.requestExplicitStop(token: guardToken, reason: .balanceFloorReached, saveToDrive: false))
+                        if hasStopEffect(eff1) || hasStopEffect(eff2) { violations += 1 }
+                    } else if next.remote.owner != nid {
+                        // Fenced guard check sees epoch mismatch -> yields immediately instead of destroying the other Mac's GPU!
+                        let effs = node.pipeline.transition(
+                            .yieldToRemoteOwner(toDeviceName: next.remote.owner.displayName, leaseEpoch: next.remote.ownerEpoch)
+                        )
+                        if hasStopEffect(effs) { violations += 1 }
+                        applyShuttlePipelineEffects(effs, node: &node, remote: &next.remote, nodeID: nid)
+                        node.knownEpoch = next.remote.ownerEpoch
+                    }
+                    next[nid] = node
+                    stale1HzGuardBlockedWitnesses += 1
+                    emitNext(next)
+                }
+
+                // 10. Dismiss .handedOff back to .idle (pure local reset, zero unassign)
+                if n.pipeline.isHandedOff {
+                    var next = cur
+                    var node = next[nid]
+                    let effs = node.pipeline.transition(.resetToIdle)
+                    if !effs.isEmpty || node.pipeline.state != .idle { violations += 1 }
+                    node.knownEpoch = 0
+                    next[nid] = node
+                    dismissHandedOffWitnesses += 1
+                    emitNext(next)
+                }
+            }
+
+            // Environment perturbations: Colab 429 toggle & stale local watchdog deadline trigger
+            do {
+                var next429 = cur
+                next429.remote.rateLimited429.toggle()
+                emitNext(next429)
+            }
+            if cur.remote.watchdogDeadline != .staleLocalExpired {
+                var nextStale = cur
+                nextStale.remote.watchdogDeadline = .staleLocalExpired
+                emitNext(nextStale)
+            }
+
+            if !hasProgress { deadlocks += 1 }
+        }
+
+        // Reverse-BFS convergence liveness: EVERY reachable state has a bounded path to a clean converged single-owner `.ready` state
+        // where the active owner holds SSH, the peer is `.idle` or `.handedOff` with zero SSH, and `vmAlive == true`.
+        func isCleanConverged(_ s: DualNodeShuttleState) -> Bool {
+            guard s.remote.vmAlive, !s.remote.rateLimited429 else { return false }
+            let owner = s[s.remote.owner]
+            let peer = s[s.remote.owner.other]
+            let ownerReady: Bool
+            if case .ready = owner.pipeline.state { ownerReady = true } else { ownerReady = false }
+            let peerClean = (peer.pipeline.state == .idle || peer.pipeline.isHandedOff) && !peer.tunnel.isSSHConnected
+            return ownerReady && owner.tunnel.isSSHConnected && s.remote.sshHolder == s.remote.owner && peerClean
+        }
+
+        var canConverge = Set<Int>()
+        var revQueue: [Int] = []
+        for (idx, st) in queue.enumerated() where isCleanConverged(st) {
+            canConverge.insert(idx)
+            revQueue.append(idx)
+        }
+        var revCursor = 0
+        while revCursor < revQueue.count {
+            let target = revQueue[revCursor]
+            revCursor += 1
+            for pred in reverseAdj[target] where !canConverge.contains(pred) {
+                canConverge.insert(pred)
+                revQueue.append(pred)
+            }
+        }
+
+        #expect(violations == 0)
+        #expect(deadlocks == 0)
+        #expect(canConverge.count == queue.count, "Every reachable dual-node shuttle state must deterministically converge to a clean single-owner state")
+        #expect(queue.count >= 200, "Dual-node shuttle state space must be non-trivial (found \(queue.count))")
+        #expect(edges >= 2000)
+        #expect(parkKeepaliveWitnesses > 0)
+        #expect(parkOfflineWitnesses > 0)
+        #expect(takeoverAtoBWitnesses > 0)
+        #expect(takeoverBtoAWitnesses > 0)
+        #expect(resumeFromParkedWitnesses > 0)
+        #expect(yieldToRemoteOwnerWitnesses > 0)
+        #expect(staleEpochRejectedWitnesses > 0)
+        #expect(darkWakeBlockedWitnesses > 0)
+        #expect(networkRecoverBlockedWitnesses > 0)
+        #expect(stale1HzGuardBlockedWitnesses > 0)
+        #expect(handedOffManualStopBlockedWitnesses > 0)
+        #expect(rateLimit429Witnesses > 0)
+        #expect(handoffGraceWitnesses > 0)
+        #expect(dismissHandedOffWitnesses > 0)
+        #expect(passiveReattachRestoredParkedWitnesses > 0)
+        #expect(passiveReattachBlockedStealingOtherParkedWitnesses > 0)
+    }
+
+    // MARK: - 14. P0 Control-Plane Models, Sanitizer, Region Parser & Shuttle Schema Compatibility
+
+    @Test("ColabRuntimeRegion parses all 43 GCP regions from runtime_proxy_url, handles unknown regions, and rejects zones/invalid hosts")
+    func testColabRuntimeRegionParsingAndMapping() throws {
+        // Full URL, bare host, uppercase, port, path
+        let usWest = try #require(ColabRuntimeRegion.parse(runtimeProxyURL: "https://8080-m-s-usw1b11-1xg80oa3u7s0b-b.us-west1.prod.r.colab.dev/"))
+        #expect(usWest.code == "us-west1")
+        #expect(usWest.country == .unitedStates)
+        #expect(usWest.countryEnglishName == "United States")
+        #expect(usWest.countryChineseName == "美国")
+        #expect(usWest.isoCountryCode == "US")
+        #expect(usWest.displayLabel == "United States (us-west1)")
+        #expect(usWest.displayLabel(preferChinese: true) == "美国 (us-west1)")
+
+        let bareUpper = try #require(ColabRuntimeRegion.parse(runtimeProxyURL: "  8080-m-s-x-b.EUROPE-WEST10.prod.r.colab.dev:443  "))
+        #expect(bareUpper.code == "europe-west10")
+        #expect(bareUpper.country == .germany)
+        #expect(bareUpper.displayLabel(preferChinese: true) == "德国 (europe-west10)")
+
+        // Exhaustive check of all 43 known GCP Compute Engine regions
+        let all43: [(String, ColabRegionCountry)] = [
+            ("africa-south1", .southAfrica),
+            ("asia-east1", .taiwan),
+            ("asia-east2", .hongKong),
+            ("asia-northeast1", .japan),
+            ("asia-northeast2", .japan),
+            ("asia-northeast3", .southKorea),
+            ("asia-south1", .india),
+            ("asia-south2", .india),
+            ("asia-southeast1", .singapore),
+            ("asia-southeast2", .indonesia),
+            ("asia-southeast3", .thailand),
+            ("australia-southeast1", .australia),
+            ("australia-southeast2", .australia),
+            ("europe-central2", .poland),
+            ("europe-north1", .finland),
+            ("europe-north2", .sweden),
+            ("europe-southwest1", .spain),
+            ("europe-west1", .belgium),
+            ("europe-west2", .unitedKingdom),
+            ("europe-west3", .germany),
+            ("europe-west4", .netherlands),
+            ("europe-west6", .switzerland),
+            ("europe-west8", .italy),
+            ("europe-west9", .france),
+            ("europe-west10", .germany),
+            ("europe-west12", .italy),
+            ("me-central1", .qatar),
+            ("me-central2", .saudiArabia),
+            ("me-west1", .israel),
+            ("northamerica-northeast1", .canada),
+            ("northamerica-northeast2", .canada),
+            ("northamerica-south1", .mexico),
+            ("southamerica-east1", .brazil),
+            ("southamerica-west1", .chile),
+            ("us-central1", .unitedStates),
+            ("us-east1", .unitedStates),
+            ("us-east4", .unitedStates),
+            ("us-east5", .unitedStates),
+            ("us-south1", .unitedStates),
+            ("us-west1", .unitedStates),
+            ("us-west2", .unitedStates),
+            ("us-west3", .unitedStates),
+            ("us-west4", .unitedStates)
+        ]
+        #expect(all43.count == 43)
+        for (regionCode, expectedCountry) in all43 {
+            let parsed = try #require(ColabRuntimeRegion.parse(runtimeProxyURL: "https://8080-m-s-x-b.\(regionCode).prod.r.colab.dev"))
+            #expect(parsed.code == regionCode)
+            #expect(parsed.country == expectedCountry)
+            #expect(!parsed.displayLabel.isEmpty)
+            #expect(!parsed.displayLabel(preferChinese: true).isEmpty)
+        }
+
+        // Future unknown region shaped like a GCP region returns code with nil country
+        let futureRegion = try #require(ColabRuntimeRegion.parse(runtimeProxyURL: "https://8080-m-s-x-b.europe-west99.prod.r.colab.dev"))
+        #expect(futureRegion.code == "europe-west99")
+        #expect(futureRegion.country == nil)
+        #expect(futureRegion.displayLabel == "europe-west99")
+        #expect(futureRegion.displayLabel(preferChinese: true) == "europe-west99")
+
+        // Zones and non-region hosts MUST return nil
+        for invalid in [
+            nil,
+            "",
+            "   ",
+            "https://abc-foo.colab.googleusercontent.com",
+            "https://8080-m-s-x-b.us-west1-b.prod.r.colab.dev",
+            "https://8080-m-s-x-b.us-1.prod.r.colab.dev",
+            "proxy.invalid",
+            "localhost"
+        ] as [String?] {
+            #expect(ColabRuntimeRegion.parse(runtimeProxyURL: invalid) == nil)
+        }
+
+        // Codable round-trip
+        let encoded = try JSONEncoder().encode(usWest)
+        let decoded = try JSONDecoder().decode(ColabRuntimeRegion.self, from: encoded)
+        #expect(decoded == usWest)
+    }
+
+    @Test("ColabLlamaArgsSanitizer rejects shell injection metacharacters and reserved flags, supports quoted flags, and ComputeDraftConfig decodes legacy JSON cleanly")
+    func testColabLlamaArgsSanitizerAndConfigBackwardCompat() throws {
+        // Valid cases (non-reserved flags with quotes and escapes)
+        #expect(try ColabLlamaArgsSanitizer.tokenize("") == [])
+        #expect(try ColabLlamaArgsSanitizer.tokenize("   \t  ") == [])
+        #expect(try ColabLlamaArgsSanitizer.tokenize("--flash-attn on --temp 0.6 --top-p 0.95") == ["--flash-attn", "on", "--temp", "0.6", "--top-p", "0.95"])
+        #expect(
+            try ColabLlamaArgsSanitizer.tokenize(#"--reasoning-format deepseek --chat-template-kwargs '{"enable_thinking":false}' --stop "</think>""#)
+                == ["--reasoning-format", "deepseek", "--chat-template-kwargs", #"{"enable_thinking":false}"#, "--stop", "</think>"]
+        )
+        #expect(try ColabLlamaArgsSanitizer.tokenize(#"--stop "a \"quoted\" val" --empty """#) == ["--stop", #"a "quoted" val"#, "--empty", ""])
+
+        // Forbidden shell-injection metacharacters (both unquoted and inside quotes — fail-closed)
+        let forbiddenCases: [(String, ColabLlamaArgsValidationError)] = [
+            ("--temp 0.6; rm -rf /", .forbiddenMetacharacter(";")),
+            ("--temp 0.6 | cat /etc/passwd", .forbiddenMetacharacter("|")),
+            ("--temp 0.6 && id", .forbiddenMetacharacter("&")),
+            ("--stop `whoami`", .forbiddenMetacharacter("`")),
+            ("--stop $(whoami)", .forbiddenMetacharacter("$()")),
+            (#"--stop "$(id)""#, .forbiddenMetacharacter("$()")),
+            ("--stop ${IFS}id", .forbiddenMetacharacter("${}")),
+            ("--temp 0.6\nid", .forbiddenControlCharacter),
+            ("--temp 0.6\rid", .forbiddenControlCharacter),
+            ("--temp 0.6\u{0000}id", .forbiddenControlCharacter),
+            (#"--stop "unclosed"#, .unclosedQuote),
+            ("--stop 'unclosed", .unclosedQuote),
+            ("--stop trailing\\", .danglingEscape)
+        ]
+        for (input, expectedError) in forbiddenCases {
+            #expect(ColabLlamaArgsSanitizer.validate(input) == expectedError, "Input \(input) must fail with \(expectedError)")
+            if case .success = ColabLlamaArgsSanitizer.sanitize(input) {
+                Issue.record("Sanitizer unexpectedly accepted dangerous input: \(input)")
+            }
+        }
+
+        // P1-1: Managed / one-shot exit CLI flags MUST be rejected (including `--flag=value` and uppercase variants)
+        let reservedInputs: [(String, String)] = [
+            ("--host 0.0.0.0", "--host"),
+            ("--host=0.0.0.0", "--host"),
+            ("--HOST=0.0.0.0", "--host"),
+            ("--port 8080", "--port"),
+            ("--port=9090", "--port"),
+            ("-m /tmp/other.gguf", "-m"),
+            ("--model /tmp/other.gguf", "--model"),
+            ("--model-url https://example.com/m.gguf", "--model-url"),
+            ("-mu https://example.com/m.gguf", "-mu"),
+            ("-hf org/repo", "-hf"),
+            ("--hf-repo=org/repo", "--hf-repo"),
+            ("-hff file.gguf", "-hff"),
+            ("--hf-file file.gguf", "--hf-file"),
+            ("--mmproj /tmp/mm.gguf", "--mmproj"),
+            ("-mmu https://example.com/mm.gguf", "-mmu"),
+            ("--mmproj-url=https://example.com/mm.gguf", "--mmproj-url"),
+            ("--no-mmproj", "--no-mmproj"),
+            ("-a custom", "-a"),
+            ("--alias=custom", "--alias"),
+            ("--api-key secret", "--api-key"),
+            ("--api-key-file /tmp/k", "--api-key-file"),
+            ("--ssl-key-file /tmp/k.pem", "--ssl-key-file"),
+            ("--ssl-cert-file /tmp/c.pem", "--ssl-cert-file"),
+            ("-h", "-h"),
+            ("--help", "--help"),
+            ("--usage", "--usage"),
+            ("--version", "--version"),
+            ("--temp 0.6 --list-devices", "--list-devices")
+        ]
+        #expect(ColabLlamaArgsSanitizer.reservedFlags.count == 25)
+        for (input, expectedFlag) in reservedInputs {
+            #expect(ColabLlamaArgsSanitizer.validate(input) == .reservedFlag(expectedFlag), "Input \(input) must fail with .reservedFlag(\(expectedFlag))")
+            if case .success = ColabLlamaArgsSanitizer.sanitize(input) {
+                Issue.record("Sanitizer unexpectedly accepted reserved flag input: \(input)")
+            }
+        }
+
+        // ComputeDraftConfig backward compatibility when `extraLlamaArgs` is missing from persisted JSON
+        let legacyDraftJSON = #"""
+        {
+          "recipe": "llm",
+          "accelerator": "a100",
+          "require80GB": true,
+          "requestHighMem": false,
+          "modelID": "qwen3-32b",
+          "quantization": "auto",
+          "mountDrive": true,
+          "localPort": 8000,
+          "enableCloudflareTunnel": true,
+          "cloudflareExposureMinutes": 0,
+          "idleShutdownMinutes": 0,
+          "saveBeforeShutdown": true
+        }
+        """#
+        let decodedLegacy = try JSONDecoder().decode(ComputeDraftConfig.self, from: Data(legacyDraftJSON.utf8))
+        #expect(decodedLegacy.extraLlamaArgs == "")
+        #expect(decodedLegacy.isExtraLlamaArgsValid)
+
+        var updatedDraft = decodedLegacy
+        updatedDraft.extraLlamaArgs = "--flash-attn on --reasoning-budget 0"
+        let reencoded = try JSONEncoder().encode(updatedDraft)
+        let redecoded = try JSONDecoder().decode(ComputeDraftConfig.self, from: reencoded)
+        #expect(redecoded.extraLlamaArgs == "--flash-attn on --reasoning-budget 0")
+        #expect(redecoded.isExtraLlamaArgsValid)
+    }
+
+    @Test("RemoteShuttleTruthSnapshot and RemoteWorkloadSnapshot Codable round-trip, snake_case parsing, and backward compatibility")
+    func testRemoteShuttleTruthAndWorkloadBackwardCompat() throws {
+        // ColabDeviceIdentity validation & generation
+        let generated = ColabDeviceIdentity.generateDeviceID()
+        #expect(ColabDeviceIdentity.isValidDeviceID(generated))
+        #expect(ColabDeviceIdentity.isValidDeviceID("dev-0123456789ab"))
+        #expect(!ColabDeviceIdentity.isValidDeviceID("dev-12345"))
+        #expect(!ColabDeviceIdentity.isValidDeviceID("mac-0123456789ab"))
+        #expect(!ColabDeviceIdentity.isValidDeviceID("dev-0123456789zz"))
+
+        // Full snake_case remote shuttle payload parsing (as produced by remote Python bridge)
+        let rawShuttleJSON = #"""
+        {
+          "owner": {
+            "owner_device_id": "dev-a1b2c3d4e5f6",
+            "owner_device_name": "MacBook Pro",
+            "lease_epoch": 4,
+            "state": "parked_keepalive",
+            "updated_at_epoch": 1765432100.5,
+            "server_now_epoch": 1765432130.5
+          },
+          "workload": {
+            "epoch": 3,
+            "phase": "ready",
+            "progress": 1.0,
+            "measured_vram_gb": 79.3,
+            "is_process_alive": true,
+            "is_healthy": true,
+            "model_id": "qwen3-32b",
+            "display_name": "Qwen3 32B",
+            "quant_pref": "Q6_K",
+            "measured_tok_per_sec": 42.75,
+            "actual_context_window": 65536,
+            "mmproj_file": "mmproj-F16.gguf",
+            "vm_boot_at_epoch": 1765430000.0,
+            "billing_started_at_epoch": 1765430012.0,
+            "serving": {
+              "recipe": "llm",
+              "repo": "unsloth/Qwen3-32B-GGUF",
+              "quant": "Q6_K",
+              "alias": "qwen3-32b",
+              "pid": 12345,
+              "port": 8000,
+              "context_window": 65536
+            }
+          },
+          "watchdog": {
+            "alive": true,
+            "deadline_epoch": 1765440000.0,
+            "unlimited": false,
+            "idle_timeout_seconds": 1800,
+            "handoff_grace_until_epoch": 1765435700.0
+          },
+          "drive": {
+            "mounted": true,
+            "mount_point": "/content/drive",
+            "my_drive_present": true
+          },
+          "cloudflare": {
+            "active": true,
+            "pid": 23456,
+            "public_url": "https://example.trycloudflare.com",
+            "is_named": false,
+            "expires_at_epoch": 1765445000.0
+          },
+          "swapd": {
+            "pid": 34567,
+            "is_alive": true
+          },
+          "auth": {
+            "requires_api_key": true,
+            "bearer_token": "tok-secret-123"
+          },
+          "vm_boot_at_epoch": 1765430000.0,
+          "billing_started_at_epoch": 1765430012.0,
+          "claimed": true,
+          "fenced_out": false
+        }
+        """#
+
+        let parsed = try #require(RemoteShuttleTruthSnapshot.parse(fromJSONData: Data(rawShuttleJSON.utf8)))
+        #expect(parsed.claimed == true)
+        #expect(parsed.fencedOut == false)
+        #expect(parsed.owner?.ownerDeviceID == "dev-a1b2c3d4e5f6")
+        #expect(parsed.owner?.ownerDeviceName == "MacBook Pro")
+        #expect(parsed.owner?.leaseEpoch == 4)
+        #expect(parsed.owner?.state == .parkedKeepalive)
+        #expect(parsed.owner?.leaseAgeSeconds == 30.0)
+        #expect(parsed.workload?.modelID == "qwen3-32b")
+        #expect(parsed.workload?.displayName == "Qwen3 32B")
+        #expect(parsed.workload?.quantPref == "Q6_K")
+        #expect(parsed.workload?.measuredTokPerSec == 42.75)
+        #expect(parsed.workload?.actualContextWindow == 65536)
+        #expect(parsed.workload?.mmprojFile == "mmproj-F16.gguf")
+        #expect(parsed.workload?.vmBootAtEpoch == 1765430000.0)
+        #expect(parsed.workload?.billingStartedAtEpoch == 1765430012.0)
+        #expect(parsed.watchdog?.alive == true)
+        #expect(parsed.watchdog?.idleTimeoutSeconds == 1800)
+        #expect(parsed.watchdog?.handoffGraceUntilEpoch == 1765435700.0)
+        #expect(parsed.drive?.isVerifiedMounted == true)
+        #expect(parsed.cloudflare?.active == true)
+        #expect(parsed.cloudflare?.publicURL == "https://example.trycloudflare.com")
+        #expect(parsed.swapd?.isAlive == true)
+        #expect(parsed.swapd?.pid == 34567)
+        #expect(parsed.auth?.requiresAPIKey == true)
+        #expect(parsed.auth?.bearerToken == "tok-secret-123")
+        #expect(parsed.vmBootAtEpoch == 1765430000.0)
+        #expect(parsed.billingStartedAtEpoch == 1765430012.0)
+
+        // Codable round-trip of full RemoteShuttleTruthSnapshot
+        let encodedShuttle = try JSONEncoder().encode(parsed)
+        let decodedShuttle = try JSONDecoder().decode(RemoteShuttleTruthSnapshot.self, from: encodedShuttle)
+        #expect(decodedShuttle == parsed)
+
+        // Empty / minimal JSON backward compatibility for RemoteShuttleTruthSnapshot
+        let minimalShuttle = try JSONDecoder().decode(RemoteShuttleTruthSnapshot.self, from: Data("{}".utf8))
+        #expect(minimalShuttle.owner == nil)
+        #expect(minimalShuttle.workload == nil)
+        #expect(minimalShuttle.claimed == false)
+        #expect(minimalShuttle.fencedOut == false)
+
+        // Backward compatibility for RemoteWorkloadSnapshot missing all 8 new optional fields
+        let legacyWorkloadJSON = #"""
+        {
+          "epoch": 2,
+          "phase": "ready",
+          "progress": 1.0,
+          "oldServerStopped": false,
+          "rolledBack": false
+        }
+        """#
+        let legacyWorkload = try JSONDecoder().decode(RemoteWorkloadSnapshot.self, from: Data(legacyWorkloadJSON.utf8))
+        #expect(legacyWorkload.epoch == 2)
+        #expect(legacyWorkload.phase == "ready")
+        #expect(legacyWorkload.modelID == nil)
+        #expect(legacyWorkload.displayName == nil)
+        #expect(legacyWorkload.quantPref == nil)
+        #expect(legacyWorkload.measuredTokPerSec == nil)
+        #expect(legacyWorkload.actualContextWindow == nil)
+        #expect(legacyWorkload.mmprojFile == nil)
+        #expect(legacyWorkload.vmBootAtEpoch == nil)
+        #expect(legacyWorkload.billingStartedAtEpoch == nil)
+
+        // Legacy ColabServerSession & ComputeAllocationResult without runtimeRegion still decode cleanly
+        let session = ColabServerSession(
+            endpoint: "m-s-1",
+            sessionName: "s1",
+            accelerator: .a100,
+            hardwareLabel: "A100",
+            isHighMem: true,
+            origin: .managedByHimalaya,
+            estimatedCUPerHour: ColabAccelerator.a100.estimatedCUPerHour,
+            ageMinutes: 5,
+            accountID: "acct-1"
+        )
+        #expect(session.runtimeRegion == nil)
+        let alloc = ComputeAllocationResult(endpoint: "m-s-1", sessionName: "s1", accelerator: .g4, measuredVRAMGB: 95.0, isHighMem: false)
+        #expect(alloc.runtimeRegion == nil)
+
+        // P0-1: ActiveRunLease legacy JSON backward compatibility (missing shuttleState/lastKnownLeaseEpoch/handedOffToDeviceName)
+        let legacyLeaseJSON = #"""
+        {
+          "accountID": "acct-1",
+          "endpoint": "m-s-legacy",
+          "sessionName": "himalaya-llm",
+          "accelerator": "a100",
+          "localPort": 8000,
+          "recipe": "llm",
+          "enableCloudflare": true,
+          "acquiredAt": 1765432100
+        }
+        """#
+        let legacyLease = try JSONDecoder().decode(ActiveRunLease.self, from: Data(legacyLeaseJSON.utf8))
+        #expect(legacyLease.endpoint == "m-s-legacy")
+        #expect(legacyLease.shuttleState == nil)
+        #expect(legacyLease.lastKnownLeaseEpoch == nil)
+        #expect(legacyLease.handedOffToDeviceName == nil)
+
+        // ActiveRunLease with Mode A shuttle persistence fields round-trips cleanly
+        let shuttleLease = ActiveRunLease(
+            accountID: "acct-1",
+            endpoint: "m-s-shuttle",
+            sessionName: "himalaya-llm",
+            accelerator: .a100,
+            localPort: 8000,
+            recipe: .llm,
+            enableCloudflare: true,
+            acquiredAt: Date(timeIntervalSince1970: 1_765_432_100),
+            shuttleState: .parkedKeepalive,
+            lastKnownLeaseEpoch: 5,
+            handedOffToDeviceName: "MacBook Pro"
+        )
+        let encodedLease = try JSONEncoder().encode(shuttleLease)
+        let decodedLease = try JSONDecoder().decode(ActiveRunLease.self, from: encodedLease)
+        #expect(decodedLease == shuttleLease)
+        #expect(decodedLease.shuttleState == .parkedKeepalive)
+        #expect(decodedLease.lastKnownLeaseEpoch == 5)
+        #expect(decodedLease.handedOffToDeviceName == "MacBook Pro")
+    }
+
+    @Test("P0-1 & P1-2 regressions: .reattaching -> .parkForShuttle transition and toModelSwapReconcileOutcome passive ready recovery")
+    func testAuditP01AndP12Regressions() {
+        // P0-1: `.reattaching(.appRestartRecovery)` and `.reattaching(.externalTakeover)` cleanly accept `.parkForShuttle`
+        var mRestart = ColabPipelineMachine()
+        _ = mRestart.transition(.startReattach(endpoint: "m-s-ep1", origin: .appRestartRecovery))
+        let restartEffs = mRestart.transition(.parkForShuttle(keepaliveActive: true, leaseEpoch: 3))
+        #expect(mRestart.state == .parkedForShuttle(endpoint: "m-s-ep1", keepaliveActive: true, leaseEpoch: 3))
+        #expect(restartEffs == [.detachLocalTunnelForShuttle(endpoint: "m-s-ep1")])
+        #expect(!mRestart.isBilling && !mRestart.allowsAutoTunnelReconnect && !mRestart.allowsGuardShutdown)
+
+        var mTakeover = ColabPipelineMachine()
+        _ = mTakeover.transition(.startReattach(endpoint: "m-s-ep2", origin: .externalTakeover))
+        let takeoverEffs = mTakeover.transition(.parkForShuttle(keepaliveActive: false, leaseEpoch: 4))
+        #expect(mTakeover.state == .parkedForShuttle(endpoint: "m-s-ep2", keepaliveActive: false, leaseEpoch: 4))
+        #expect(takeoverEffs == [.detachLocalTunnelForShuttle(endpoint: "m-s-ep2"), .markExternalSessionTakenOver(endpoint: "m-s-ep2")])
+
+        // P1-2: Passive recovery where targetAlias == prevAlias (both M1) and swapd finishes M2 with `oldServerStopped == true`
+        // MUST resolve `.targetLive` (and derive the live M2 target), NEVER `.noServerRunning(.backendError)`!
+        let m1Config = ComputeDraftConfig(
+            recipe: .llm,
+            accelerator: .a100,
+            require80GB: true,
+            modelID: "qwen3-32b",
+            quantization: .auto,
+            localPort: 8000
+        )
+        let sameAliasTarget = ComputeModelSwapTarget.fromConfig(m1Config)
+        let readyM2Snapshot = RemoteWorkloadSnapshot(
+            epoch: 2,
+            phase: "ready",
+            progress: 1.0,
+            oldServerStopped: true,
+            serving: RemoteWorkloadServingInfo(
+                recipe: "llm",
+                repo: "meta-llama/Llama-3.1-8B-Instruct",
+                quant: "Q6_K",
+                alias: "himalaya-llama31-8b",
+                pid: 4321,
+                port: 8000,
+                contextWindow: 65536
+            ),
+            isProcessAlive: true,
+            isHealthy: true,
+            modelID: "llama31-8b",
+            displayName: "Llama 3.1 8B",
+            quantPref: "Q6_K"
+        )
+        let outcome = readyM2Snapshot.toModelSwapReconcileOutcome(target: sameAliasTarget, previousConfig: m1Config)
+        if case .targetLive(let resolved) = outcome {
+            #expect(resolved.modelID == "llama31-8b")
+            #expect(resolved.customModelRepoID == nil)
+            #expect(resolved.quantization == .q6_K)
+            #expect(CodingAgentEndpointDescriptor.makeModelAlias(for: resolved.applying(to: m1Config)) == "himalaya-llama31-8b")
+        } else {
+            Issue.record("Expected .targetLive for healthy ready passive recovery with oldServerStopped=true, got \(outcome)")
+        }
+
+        // Verify explicit swap mismatch (`targetAlias != prevAlias`) where serving alias matches neither M1 nor M2
+        // still fails closed when `oldServerStopped == true`.
+        let explicitM2Target = ComputeModelSwapTarget(recipe: .llm, modelID: "llama31-8b", quantization: .q6_K)
+        let unrelatedServingSnapshot = RemoteWorkloadSnapshot(
+            epoch: 2,
+            phase: "ready",
+            progress: 1.0,
+            oldServerStopped: true,
+            serving: RemoteWorkloadServingInfo(
+                recipe: "llm",
+                repo: "unknown/unexpected-model",
+                quant: "Q4_K_M",
+                alias: "unexpected-model",
+                pid: 9999,
+                port: 8000
+            ),
+            isProcessAlive: true,
+            isHealthy: true
+        )
+        #expect(unrelatedServingSnapshot.toModelSwapReconcileOutcome(target: explicitM2Target, previousConfig: m1Config) == .noServerRunning(reason: .backendError))
+    }
+
+    @Test("Static CU burn rates, MeasuredBurnRateSnapshot single-card calibration, and ColabToolchainPolicy 0.8.1 + 0.8.0 compatibility")
+    func testBurnRateCalibrationAndToolchainPolicy081() throws {
+        // Updated static rates
+        #expect(ColabAccelerator.a100.estimatedCUPerHour == 13.10)
+        #expect(ColabAccelerator.g4.estimatedCUPerHour == 11.20)
+        #expect(ColabAccelerator.t4.estimatedCUPerHour == 1.9)
+        #expect(ColabAccelerator.l4.estimatedCUPerHour == 4.8)
+        #expect(ColabAccelerator.h100.estimatedCUPerHour == 18.5)
+
+        // MeasuredBurnRateSnapshot single-card valid calibration (30 min = 0.5h, burned 6.50 CU -> 13.0 CU/h)
+        let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let baseSingle = ComputeUsageSnapshot(balanceCU: 100.0, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0)
+        let curSingle = ComputeUsageSnapshot(balanceCU: 93.5, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0.addingTimeInterval(1800))
+        let calibrated = try #require(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: curSingle))
+        #expect(abs(calibrated.measuredCUPerHour - 13.0) < 0.001)
+        #expect(MeasuredBurnRateSnapshot.effectiveRateCUPerHour(for: .a100, measured: calibrated) == calibrated.measuredCUPerHour)
+        // Mismatched accelerator falls back to static rate
+        #expect(MeasuredBurnRateSnapshot.effectiveRateCUPerHour(for: .g4, measured: calibrated) == ColabAccelerator.g4.estimatedCUPerHour)
+        #expect(MeasuredBurnRateSnapshot.effectiveRateCUPerHour(for: .a100, measured: nil) == 13.10)
+
+        // Multi-card (activeAssignments != 1), too-short window (<180s), balance top-up, and extreme outlier MUST be rejected
+        let multiCard = ComputeUsageSnapshot(balanceCU: 90.0, usageRateCUPerHour: 26.0, activeAssignments: 2, fetchedAt: t0.addingTimeInterval(1800))
+        #expect(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: multiCard) == nil)
+        let tooShort = ComputeUsageSnapshot(balanceCU: 99.6, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0.addingTimeInterval(120))
+        #expect(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: tooShort) == nil)
+        let topUp = ComputeUsageSnapshot(balanceCU: 150.0, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0.addingTimeInterval(1800))
+        #expect(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: topUp) == nil)
+        let tinyDelta = ComputeUsageSnapshot(balanceCU: 99.99, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0.addingTimeInterval(1800))
+        #expect(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: tinyDelta) == nil)
+        let extremeOutlier = ComputeUsageSnapshot(balanceCU: 10.0, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: t0.addingTimeInterval(600))
+        #expect(MeasuredBurnRateSnapshot.calibrate(accelerator: .a100, baseline: baseSingle, current: extremeOutlier) == nil)
+
+        // ColabToolchainPolicy: 0.8.1 tested, 0.8.0 remains compatible, 0.7.0 updateAvailable, 0.8.2 compatibleUnverified, 0.9.0 incompatible
+        #expect(ColabToolchainPolicy.testedCLIVersion == "0.8.1")
+        #expect(ColabToolchainPolicy.compatibleCLIVersions.contains("0.8.0"))
+        #expect(ColabToolchainPolicy.compatibleCLIVersions.contains("0.8.1"))
+
+        let c081 = ColabToolchainCompatibility.evaluate(hasExecutable: true, hasPython: true, version: "0.8.1", missingSymbols: [], hasPySocks: true, requiresPySocks: false)
+        #expect(c081 == .compatible(version: "0.8.1"))
+        #expect(c081.allowsLaunch && c081.isHealthy && c081.recommendedOperation == nil)
+
+        let c080 = ColabToolchainCompatibility.evaluate(hasExecutable: true, hasPython: true, version: "0.8.0", missingSymbols: [], hasPySocks: true, requiresPySocks: false)
+        #expect(c080 == .compatible(version: "0.8.0"))
+        #expect(c080.allowsLaunch && c080.isHealthy && c080.recommendedOperation == nil)
+
+        let c070 = ColabToolchainCompatibility.evaluate(hasExecutable: true, hasPython: true, version: "0.7.0", missingSymbols: [], hasPySocks: true, requiresPySocks: false)
+        #expect(c070 == .updateAvailable(installed: "0.7.0", recommended: "0.8.1"))
+        #expect(c070.allowsLaunch && !c070.isHealthy)
+
+        let c082 = ColabToolchainCompatibility.evaluate(hasExecutable: true, hasPython: true, version: "0.8.2", missingSymbols: [], hasPySocks: true, requiresPySocks: false)
+        #expect(c082 == .compatibleUnverified(version: "0.8.2"))
+        #expect(c082.allowsLaunch && c082.isHealthy)
+
+        let c090 = ColabToolchainCompatibility.evaluate(hasExecutable: true, hasPython: true, version: "0.9.0", missingSymbols: [], hasPySocks: true, requiresPySocks: false)
+        #expect(c090 == .incompatible(version: "0.9.0", missingSymbols: []))
+        #expect(!c090.allowsLaunch && !c090.isHealthy)
+
+        // Mutation gate fail-closed on Mode A shuttle states
+        let parkedGate = ComputeToolchainMutationGate.blockReason(
+            pipelineState: .parkedForShuttle(endpoint: "m-s-1", keepaliveActive: true, leaseEpoch: 1),
+            isSniperActive: false, isModelSwapBusy: false, isOAuthActive: false, isDriveConsentActive: false,
+            operation: .upgrade(targetVersion: "0.8.1")
+        )
+        #expect(parkedGate == .pipelineActive)
+        let handedOffGate = ComputeToolchainMutationGate.blockReason(
+            pipelineState: .handedOff(endpoint: "m-s-1", toDeviceName: "Mac-B", leaseEpoch: 2),
+            isSniperActive: false, isModelSwapBusy: false, isOAuthActive: false, isDriveConsentActive: false,
+            operation: .uninstall(purgeAccounts: false)
+        )
+        #expect(handedOffGate == .pipelineActive)
+    }
+
+    @Test("v0.16.0 Dual-FSM convergence invariant: when Cloudflare is already .active, .connectionEstablished omits .notifyTunnelReady and reconciliation converges all 4 pre-ready/recovering pipeline states to .ready")
+    func testDualFSMDesyncConvergenceInvariantWhenCloudflareAlreadyActive() {
+        let ep = "m-s-dual-fsm"
+        var tunnel = ColabTunnelMachine()
+        _ = tunnel.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: true))
+        let cfReadyEffs = tunnel.transition(.cloudflareReady(generation: tunnel.activeCloudflareGeneration))
+        #expect(cfReadyEffs.contains(.notifyTunnelReady(endpoint: ep)))
+        #expect(tunnel.isCloudflareActive)
+        #expect(tunnel.state.sshPhase == .connecting)
+
+        // When SSH establishes while Cloudflare is ALREADY `.active`, `ColabTunnelMachine` intentionally does not emit
+        // a second `.notifyTunnelReady` edge (prev.isAnyChannelUsable == true).
+        let sshEstablishedEffs = tunnel.transition(.connectionEstablished(generation: tunnel.activeGeneration))
+        #expect(!sshEstablishedEffs.contains(.notifyTunnelReady(endpoint: ep)), "Anti-vacuous check: raw tunnel edge omits .notifyTunnelReady when CF is already active")
+        #expect(tunnel.isSSHConnected && tunnel.isCloudflareActive && tunnel.isAnyChannelUsable)
+
+        // Therefore ViewModel's `reconcilePipelineWhenChannelUsable` MUST converge all 4 non-ready channel states to `.ready` in 1 step!
+        let desyncedPipelines: [(ColabPipelineMachine.State, ColabPipelineMachine.Event)] = [
+            (.recoveringTunnel(runID: 1, endpoint: ep, attempt: 1), .tunnelRecovered(runID: 1)),
+            (.channelUnavailable(runID: 1, endpoint: ep), .exposeSucceeded(runID: 1)),
+            (.exposing(runID: 1, endpoint: ep), .exposeSucceeded(runID: 1)),
+            (.reattaching(runID: 1, endpoint: ep, origin: .appRestartRecovery), .reattachSucceeded(runID: 1))
+        ]
+        for (startState, reconcileEvent) in desyncedPipelines {
+            var p = ColabPipelineMachine(state: startState, nextRunID: 2)
+            _ = p.transition(reconcileEvent)
+            let isReady: Bool = if case .ready(1, ep, _) = p.state { true } else { false }
+            #expect(isReady, "Expected \(startState) + \(reconcileEvent) to converge to .ready(1, \(ep))")
+        }
     }
 }
