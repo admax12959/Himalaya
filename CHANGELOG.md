@@ -2,6 +2,19 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.17.1] - 2026-12-11
+
+### 新增 / Added
+- **统一 Spotlight 级模型探索弹窗（Unified Spotlight-Style Model Browser Sheet）**：
+  - 新增基于 `HimalayaSheetChrome` 的 `ComputeModelBrowserSheet`，接入 Hugging Face `/api/models` 分类、趋势与排序发现 API，支持按代理/密钥代际隔离的缓存指纹、部分 `429` 限流防脏缓存与引用计数取消传播，并补齐 5 语言 L10n。
+- **SSH HTTP 429 远端僵尸 `sshd` 安全清理自愈与余额保护开关（SSH 429 Zombie `sshd` Reaper & Balance Floor Toggle）**：
+  - 新增基于远端 `owner.lock` 与 `starttime` 校验的僵尸 `sshd` 安全回收自愈（支持 `.handedOff` 优雅让渡零误杀），在通道遭遇 HTTP 429 时自动恢复；同步清晰化余额保护底线 UI/L10n 并新增「关闭」开关。
+
+### 修复与优化 / Fixed & Improved
+- **GGUF/`IQ*` 显存双端对齐、`llama.cpp` 自适应刷新、脱敏错误透传与日志隔离（GGUF/`IQ*` Alignment, `llama.cpp` Auto-Refresh, Redacted Error Propagation & Log Isolation）**：
+  - Swift/Python 双端统一过滤 `DFlash2`、`refusal-direction`、`*-vocab.gguf` 等辅助文件并增加相对体积护栏，对齐 `IQ*` 多档候选与 `mmproj` 显存估算，严禁显式量化静默升降级；新增 `llama.cpp` 新架构单次自适应刷新（`b13190`）、远端错误详情全链路脱敏透传与 `0o600` 落盘，以及 `AppLogCenter` 测试环境（含 symlink 解析）防污染宿主日志。
+  - 集成 POSIX `SIGPIPE` 唤醒管道、Socket 与应用启动防崩加固；通过双边 Carbon 对抗性审计（0 P0 / 0 P1 / 0 P2），全量 725 项测试与 `arm64 + x86_64` DisplayLink 形式化安全门禁 100% 通过。
+
 ## [v0.17.0] - 2026-12-11
 
 ### 新增 / Added
