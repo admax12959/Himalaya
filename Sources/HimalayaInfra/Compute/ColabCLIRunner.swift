@@ -2254,15 +2254,17 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let proxyConfig = proxyConfigProvider()
         if proxyConfig.usesExternalProxy {
             let proxyHost = proxyConfig.normalizedHost.isEmpty ? "127.0.0.1" : proxyConfig.normalizedHost
-            let proxyPort = proxyConfig.portMode == .split && proxyConfig.supportsHTTPProxy
-                ? proxyConfig.effectiveHttpsPort
-                : proxyConfig.effectiveSocksPort
-            let reachable = await Task.detached(priority: .userInitiated) {
-                ComputeInfraHelpers.isTCPPortReachable(host: proxyHost, port: proxyPort, timeoutMs: 500)
-            }.value
-            guard reachable else {
-                logCenter?.warning(category: logCategory, source: "ComputeTunnel", "External proxy \(proxyHost):\(proxyPort) failed 500ms TCP preflight; failing fast with proxyOffline")
-                throw ComputeBackendError.proxyOffline
+            if Self.isLoopbackProxyHost(proxyHost) {
+                let proxyPort = proxyConfig.portMode == .split && proxyConfig.supportsHTTPProxy
+                    ? proxyConfig.effectiveHttpsPort
+                    : proxyConfig.effectiveSocksPort
+                let reachable = await Task.detached(priority: .userInitiated) {
+                    ComputeInfraHelpers.isTCPPortReachable(host: proxyHost, port: proxyPort, timeoutMs: 500)
+                }.value
+                guard reachable else {
+                    logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Local loopback proxy failed 500ms TCP preflight (\(Self.formatTunnelRoutingSummary(proxyConfig))); failing fast with proxyOffline")
+                    throw ComputeBackendError.proxyOffline
+                }
             }
         }
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
@@ -2901,6 +2903,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     private static func formatDurationSeconds(_ d: Duration) -> String {
         let s = durationSeconds(d)
         return abs(s - s.rounded()) < 0.005 ? "\(Int(s.rounded()))s" : String(format: "%.2fs", s)
+    }
+
+    static func isLoopbackProxyHost(_ host: String) -> Bool {
+        let lower = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.isEmpty || lower == "127.0.0.1" || lower == "localhost" || lower == "::1" || lower == "[::1]" || lower.hasPrefix("127.")
     }
 
     private static func formatTunnelRoutingSummary(_ cfg: ProxyConfig) -> String {

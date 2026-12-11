@@ -6792,7 +6792,14 @@ struct ColabInfraContractTests {
         #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "worker exited pid 404 after 404 bytes", exitCode: 1) != .sessionLost404)
         #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "HTTP 404 Not Found for /tun/m/m-s-123", exitCode: 1) == .sessionLost404)
 
-        // 7. 500ms external proxy TCP preflight in openLocalTunnel fails fast (<3s) with `.proxyOffline`
+        // 7. 500ms loopback external proxy TCP preflight in openLocalTunnel fails fast (<3s) with `.proxyOffline`,
+        // while non-loopback WAN/DNS proxy hosts bypass the 500ms loopback check (no false-positive `.proxyOffline` on >500ms WAN RTT or bare CI runners without TUN).
+        #expect(ColabCLIRunner.isLoopbackProxyHost("127.0.0.1") == true)
+        #expect(ColabCLIRunner.isLoopbackProxyHost("localhost") == true)
+        #expect(ColabCLIRunner.isLoopbackProxyHost("::1") == true)
+        #expect(ColabCLIRunner.isLoopbackProxyHost("[::1]") == true)
+        #expect(ColabCLIRunner.isLoopbackProxyHost("203.0.113.45") == false)
+        #expect(ColabCLIRunner.isLoopbackProxyHost("proxy.corp.example") == false)
         let closedPort = try reserveFreeLoopbackPort()
         proxyModeBox.withLock { $0 = ProxyConfig(routingMode: .externalProxy, portMode: .mixed, host: "127.0.0.1", mixedPort: closedPort) }
         let startInstant = ContinuousClock.now
