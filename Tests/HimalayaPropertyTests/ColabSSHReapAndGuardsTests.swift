@@ -195,13 +195,15 @@ private func writeSyntheticProcEntry(
     try Data(stat.utf8).write(to: tmpStat)
     _ = Darwin.rename(tmpStat.path, dir.appendingPathComponent("stat").path)
     let cmdData = Data((cmdlineTokens.joined(separator: "\0") + "\0").utf8)
-    try cmdData.write(to: dir.appendingPathComponent("cmdline"))
+    let tmpCmd = dir.appendingPathComponent("cmdline.tmp")
+    try cmdData.write(to: tmpCmd)
+    _ = Darwin.rename(tmpCmd.path, dir.appendingPathComponent("cmdline").path)
 }
 
 private func spawnSleepProcess() throws -> Process {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/bin/sleep")
-    p.arguments = ["15"]
+    p.arguments = ["45"]
     p.standardOutput = Pipe()
     p.standardError = Pipe()
     try p.run()
@@ -213,7 +215,7 @@ private func spawnSignalingIgnoreSigtermProcess() throws -> (process: Process, s
     p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
     p.arguments = [
         "-c",
-        "import signal, sys, time\ndef _h(_s, _f): sys.stdout.write('GOT_SIGTERM\\n'); sys.stdout.flush()\nsignal.signal(signal.SIGTERM, _h)\nsys.stdout.write('READY\\n'); sys.stdout.flush()\nend = time.monotonic() + 15\nwhile time.monotonic() < end: time.sleep(0.05)"
+        "import os, signal, time\ndef _h(_s, _f):\n    try:\n        os.write(1, b'GOT_SIGTERM\\n')\n    except OSError:\n        pass\nsignal.signal(signal.SIGTERM, _h)\nos.write(1, b'READY\\n')\nend = time.monotonic() + 45\nwhile time.monotonic() < end: time.sleep(0.05)"
     ]
     let outPipe = Pipe()
     p.standardOutput = outPipe
@@ -229,13 +231,30 @@ private func spawnSignalingIgnoreSigtermProcess() throws -> (process: Process, s
     return (p, handle)
 }
 
-private func waitForToken(_ token: String, on handle: FileHandle) {
+@discardableResult
+private func waitForToken(_ token: String, on handle: FileHandle) -> Bool {
     let target = Data(token.utf8)
     var buf = Data()
     while buf.range(of: target) == nil {
         let chunk = handle.availableData
-        if chunk.isEmpty { break }
+        if chunk.isEmpty { return false }
         buf.append(chunk)
+    }
+    return true
+}
+
+/// Runs blocking POSIX/subprocess I/O on a GCD worker thread so Swift's cooperative pool (3 threads on 3-vCPU CI) is never starved.
+private func runBlocking<T: Sendable>(
+    _ work: @escaping @Sendable () throws -> T
+) async throws -> T {
+    try await withCheckedThrowingContinuation { continuation in
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                continuation.resume(returning: try work())
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
     }
 }
 
@@ -303,9 +322,9 @@ struct ColabSSHReapAndGuardsTests {
         defer { cleanupProcesses(allProcs) }
 
         let expectedTargets = [zombieDirect, zombieGrandchild, zombieReExec, zombieSession98, zombieReparented, zombieStubborn]
-        // Detached background reapers ensure killed children clear Darwin's process table without blocking test assertions.
+        // Off-pool GCD reapers ensure killed children clear Darwin's process table immediately without starving Swift's cooperative pool on 3-vCPU runners.
         for target in expectedTargets {
-            Task.detached { target.waitUntilExit() }
+            DispatchQueue.global(qos: .userInitiated).async { target.waitUntilExit() }
         }
 
         try writeSyntheticProcEntry(procRoot: procRoot, pid: listenerMain.processIdentifier, comm: "sshd", ppid: 1, starttime: 10, cmdlineTokens: ["sshd:", "/usr/sbin/sshd", "-D", "-e", "[listener]", "0", "of", "1-1", "startups"])
@@ -335,7 +354,9 @@ struct ColabSSHReapAndGuardsTests {
             expectedEpoch: 3,
             graceSeconds: 0.25
         )
-        let run = try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot)
+        let run = try await runBlocking {
+            try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot)
+        }
 
         #expect(run.exitCode == 0, "stderr: \(run.stderr)")
         let parsed = try #require(RemoteSSHReapResult.parse(stdout: run.stdout), "Unparsed stdout: \(run.stdout)")
@@ -454,9 +475,13 @@ struct ColabSSHReapAndGuardsTests {
         }
 
         let script = ColabPythonBridgeScripts.remoteReapStaleSSHSessionsScript(device: macA, expectedEpoch: 3, graceSeconds: 0.25)
-        let reapTask = Task.detached { try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot) }
+        let reapTask = Task {
+            try await runBlocking {
+                try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot)
+            }
+        }
 
-        try await Task.sleep(for: .milliseconds(200))
+        try await Task.sleep(for: .milliseconds(300))
         // While Mac B holds lock, reap MUST still be waiting and activeChildProc MUST be untouched.
         #expect(activeChildProc.isRunning && Darwin.kill(activeChildProc.processIdentifier, 0) == 0)
 
@@ -464,7 +489,7 @@ struct ColabSSHReapAndGuardsTests {
         try JSONSerialization.data(withJSONObject: [
             "owner_device_id": "dev-mac-beta", "owner_device_name": "Beta Mac",
             "lease_epoch": 4, "state": "active", "updated_at_epoch": 1_700_000_001.0
-        ]).write(to: ownerFile)
+        ]).write(to: ownerFile, options: .atomic)
         _ = posixFlock(lockFD, LOCK_UN)
 
         let run = try await reapTask.value
@@ -498,13 +523,32 @@ struct ColabSSHReapAndGuardsTests {
             "lease_epoch": 3, "state": "active", "updated_at_epoch": 1_700_000_000.0
         ]).write(to: stateDir.appendingPathComponent("owner.json"))
 
-        let script = ColabPythonBridgeScripts.remoteReapStaleSSHSessionsScript(device: macA, expectedEpoch: 3, graceSeconds: 1.0)
-        let reapTask = Task.detached { try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot) }
+        let script = ColabPythonBridgeScripts.remoteReapStaleSSHSessionsScript(device: macA, expectedEpoch: 3, graceSeconds: 4.5)
+        let reapTask = Task {
+            try await runBlocking {
+                try runPythonReapScript(script: script, stateDir: stateDir, procRoot: procRoot)
+            }
+        }
 
         // Deterministic handshake: wait until SIGTERM actually arrived, then immediately rewrite PID's starttime to 999
-        // (simulating target exit + kernel PID reuse to llama-server before SIGKILL fires).
-        await Task.detached { waitForToken("GOT_SIGTERM\n", on: recycledStdout) }.value
-        try writeSyntheticProcEntry(procRoot: procRoot, pid: recycledProc.processIdentifier, comm: "llama-server", ppid: 1, starttime: 999, cmdlineTokens: ["/content/llama-bin/llama-server", "--port", "8000"])
+        // synchronously on the same worker thread (eliminating cooperative-pool rescheduling latency on 3-vCPU runners)
+        // to simulate target exit + kernel PID reuse to llama-server before SIGKILL fires.
+        let recycledPID = recycledProc.processIdentifier
+        let gotSigterm = try await runBlocking {
+            let received = waitForToken("GOT_SIGTERM\n", on: recycledStdout)
+            if received {
+                try writeSyntheticProcEntry(
+                    procRoot: procRoot,
+                    pid: recycledPID,
+                    comm: "llama-server",
+                    ppid: 1,
+                    starttime: 999,
+                    cmdlineTokens: ["/content/llama-bin/llama-server", "--port", "8000"]
+                )
+            }
+            return received
+        }
+        #expect(gotSigterm, "Recycled target process must report GOT_SIGTERM before PID reuse rewrite")
 
         let run = try await reapTask.value
         #expect(run.exitCode == 0, "stderr: \(run.stderr)")
@@ -544,7 +588,7 @@ struct ColabSSHReapAndGuardsTests {
         vm.requestStartRun()
 
         var reachedReady = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, vm.tunnelMachine.isCloudflareActive {
                 reachedReady = true; break
             }
@@ -556,7 +600,7 @@ struct ColabSSHReapAndGuardsTests {
         await spy.setQueuedOpenErrors([.sshConcurrencyLimit429, .proxyOffline, .sshConcurrencyLimit429, nil])
         vm.forceReconnectNow()
         var recoveredNoReap = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, await spy.getSSHOpenCallCount() >= 5 {
                 recoveredNoReap = true; break
             }
@@ -569,7 +613,7 @@ struct ColabSSHReapAndGuardsTests {
         await spy.setZombieWedged(true)
         vm.forceReconnectNow()
         var recovered = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, await spy.getReapCallCount() == 1 {
                 recovered = true; break
             }
@@ -586,7 +630,7 @@ struct ColabSSHReapAndGuardsTests {
         await spy.setQueuedOpenErrors([.sshConcurrencyLimit429, .sshConcurrencyLimit429, nil])
         vm.forceReconnectNow()
         var recoveredCooldown = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, await spy.getSSHOpenCallCount() >= opensBeforeCooldownWave + 3 {
                 recoveredCooldown = true; break
             }
@@ -596,12 +640,13 @@ struct ColabSSHReapAndGuardsTests {
         #expect(await spy.getReapCallCount() == 1, "Cooldown MUST prevent repeat reap within 30s")
 
         // 4. Double-click forceReconnectNow() while 429 is active MUST keep pending reap armed (Carbon P1-4)
-        vm.fastReconnectDelayOverride = .milliseconds(40)
+        // Use a wide reconnect backoff window (500ms) so the automatic retry stays parked until our explicit double-click cancels it.
+        vm.fastReconnectDelayOverride = .milliseconds(500)
         await spy.setZombieWedged(true)
         let failedBeforeStep4 = vm.diagnosticTimeline.filter({ $0.stage == "ssh_attempt_failed" }).count
         vm.forceReconnectNow()
         var sawFirst429 = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if vm.diagnosticTimeline.filter({ $0.stage == "ssh_attempt_failed" }).count >= failedBeforeStep4 + 1 {
                 sawFirst429 = true; break
             }
@@ -610,10 +655,11 @@ struct ColabSSHReapAndGuardsTests {
         #expect(sawFirst429)
         // Rapid double click: 1st arms reap + clears cooldown; 2nd MUST NOT wipe needsRemoteSSHReapBeforeNextOpen
         let opensBeforeDoubleForce = await spy.getSSHOpenCallCount()
+        vm.fastReconnectDelayOverride = .milliseconds(5)
         vm.forceReconnectNow()
         vm.forceReconnectNow()
         var recoveredAfterDoubleForce = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, await spy.getReapCallCount() == 2 {
                 recoveredAfterDoubleForce = true; break
             }
@@ -659,7 +705,7 @@ struct ColabSSHReapAndGuardsTests {
             vm.requestStartRun()
 
             var reachedReady = false
-            for _ in 0..<250 {
+            for _ in 0..<500 {
                 if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected { reachedReady = true; break }
                 try await Task.sleep(for: .milliseconds(10))
             }
@@ -669,7 +715,7 @@ struct ColabSSHReapAndGuardsTests {
             vm.forceReconnectNow()
 
             var yielded = false
-            for _ in 0..<250 {
+            for _ in 0..<500 {
                 if case .handedOff(_, let ownerName, _) = vm.pipelineMachine.state {
                     #expect(ownerName == expectedLabel, "\(label) unexpected ownerName=\(ownerName)")
                     yielded = true; break
@@ -717,7 +763,7 @@ struct ColabSSHReapAndGuardsTests {
         vm.requestStartRun()
 
         var reachedReady = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected { reachedReady = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -727,7 +773,7 @@ struct ColabSSHReapAndGuardsTests {
         vm.forceReconnectNow()
 
         var sawOAuthMilestone = false
-        for _ in 0..<250 {
+        for _ in 0..<500 {
             if vm.diagnosticTimeline.contains(where: { $0.stage == "ssh_oauth_required" }) {
                 sawOAuthMilestone = true; break
             }
