@@ -30,32 +30,13 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                 let urlStr = req.url?.absoluteString ?? ""
                 requestedPathsA.withLock { $0.append(urlStr) }
 
-                if urlStr == "https://huggingface.co/api/models/bartowski/Qwen3-32B-GGUF" {
+                if urlStr == "https://huggingface.co/api/models/bartowski/Qwen3-32B-GGUF?blobs=true" {
                     let body = """
                     {
                       "gated": false,
                       "cardData": { "base_model": ["Qwen/Qwen3-32B"] },
                       "siblings": [
-                        {"rfilename": ".gitattributes"},
-                        {"rfilename": "README.md"},
-                        {"rfilename": "Qwen3-32B-Q8_0.gguf"},
-                        {"rfilename": "Qwen3-32B-Q6_K.gguf"},
-                        {"rfilename": "Qwen3-32B-Q6_K_L.gguf"},
-                        {"rfilename": "Qwen3-32B-Q4_K_M-00001-of-00002.gguf"},
-                        {"rfilename": "Qwen3-32B-Q4_K_M-00002-of-00002.gguf"},
-                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00001-of-00003.gguf"},
-                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00002-of-00003.gguf"},
-                        {"rfilename": "alt/Qwen3-32B-Q4_K_M-00003-of-00003.gguf"}
-                      ]
-                    }
-                    """
-                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-a1\"", data: Data(body.utf8))
-                }
-                if urlStr == "https://huggingface.co/api/models/bartowski/Qwen3-32B-GGUF?blobs=true" {
-                    let body = """
-                    {
-                      "gated": false,
-                      "siblings": [
+                        {"rfilename": ".gitattributes", "size": 512},
                         {"rfilename": "README.md", "size": 1024},
                         {"rfilename": "Qwen3-32B-Q8_0.gguf", "lfs": {"size": 37580963840}},
                         {"rfilename": "Qwen3-32B-Q6_K.gguf", "lfs": {"size": 28991029248}},
@@ -68,7 +49,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                       ]
                     }
                     """
-                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-a1\"", data: Data(body.utf8))
                 }
                 if urlStr == "https://huggingface.co/Qwen/Qwen3-32B/raw/main/config.json" {
                     let cfg = """
@@ -96,7 +77,11 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         #expect(metaA.weightsGBByQuant?[.q4_K_M] == 21.0)
         // Q8_0 KV at 65536 ctx (since minWeight 21.0 >= 20 GiB): 2 * 64 * (8*128) * 1.0625 * 65536 / GiB = 8.5 GiB
         #expect(metaA.kvCacheGB == 8.5)
+        #expect(metaA.hasGGUFFiles == true)
+        #expect(metaA.maxContextTokens == 131_072)
+        #expect((metaA.kvBytesPerToken ?? 0) > 130_000)
         let urlsA = requestedPathsA.withLock { $0 }
+        #expect(urlsA.count == 2, "First-hop ?blobs=true should resolve weights + base config in 2 total requests")
         #expect(!urlsA.contains("https://huggingface.co/bartowski/Qwen3-32B-GGUF/raw/main/config.json"),
                 "Must never fire guaranteed-404 own config.json request on GGUF repo")
 
@@ -105,7 +90,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let clientB = HuggingFaceCatalogClient(
             httpTransport: { req, _, _, _, _ in
                 callCountB.withLock { $0 += 1 }
-                #expect(req.url?.absoluteString == "https://huggingface.co/api/models/unsloth/Qwen2.5-7B-GGUF")
+                #expect(req.url?.absoluteString == "https://huggingface.co/api/models/unsloth/Qwen2.5-7B-GGUF?blobs=true")
                 let body = """
                 {
                   "gated": false,
@@ -135,7 +120,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let clientC = HuggingFaceCatalogClient(
             httpTransport: { req, _, _, _, _ in
                 let urlStr = req.url?.absoluteString ?? ""
-                if urlStr == "https://huggingface.co/api/models/community/Custom-Single-Q4-GGUF" {
+                if urlStr == "https://huggingface.co/api/models/community/Custom-Single-Q4-GGUF?blobs=true" {
                     let body = """
                     {
                       "gated": false,
@@ -153,14 +138,15 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let metaC = await clientC.fetchModelMetadata(repoID: "community/Custom-Single-Q4-GGUF", proxyConfig: proxy)
         #expect(metaC.weightsGBByQuant == [.q4_K_M: 8.0], "Single-quant weights must not be discarded when kvCacheGB is nil")
         #expect(metaC.kvCacheGB == nil)
+        #expect(metaC.hasGGUFFiles == true)
 
-        // Case D: Oversized repo (>400 siblings) skips `?blobs=true` 4 MiB truncation and falls back to `/tree/main`
-        let sawBlobsD = OSAllocatedUnfairLock<Bool>(initialState: false)
+        // Case D: Oversized >4 MiB repo hits responseTooLarge on ?blobs=true and falls back to compact metadata + /tree/{sha}?recursive=true
+        let recordedURLsD = OSAllocatedUnfairLock<[String]>(initialState: [])
         let clientD = HuggingFaceCatalogClient(
             httpTransport: { req, _, _, _, _ in
                 let urlStr = req.url?.absoluteString ?? ""
-                if urlStr.contains("blobs=true") {
-                    sawBlobsD.withLock { $0 = true }
+                recordedURLsD.withLock { $0.append(urlStr) }
+                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF?blobs=true" {
                     throw HTTPClientError.responseTooLarge(limit: HuggingFaceCatalogClient.maxMetadataResponseBytes)
                 }
                 if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF" {
@@ -168,10 +154,10 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                     for idx in 0..<410 {
                         siblings.append(["rfilename": "sub/extra-\(idx).bin"])
                     }
-                    let data = try JSONSerialization.data(withJSONObject: ["gated": false, "siblings": siblings])
+                    let data = try JSONSerialization.data(withJSONObject: ["gated": false, "sha": "abc123def456", "siblings": siblings])
                     return HTTPByteResponse(statusCode: 200, etag: nil, data: data)
                 }
-                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/main?recursive=true" {
+                if urlStr == "https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/abc123def456?recursive=true" {
                     let tree: [[String: Any]] = [
                         ["type": "file", "path": "Q8_0/Model-Q8_0.gguf", "lfs": ["size": 10_737_418_240]]
                     ]
@@ -182,8 +168,9 @@ struct HuggingFaceCatalogAndSecretStoreTests {
             }
         )
         let metaD = await clientD.fetchModelMetadata(repoID: "giant/Monorepo-GGUF", proxyConfig: proxy)
-        #expect(sawBlobsD.withLock { $0 } == false, "Oversized >400-sibling repo must avoid unconditional ?blobs=true")
+        #expect(recordedURLsD.withLock { $0 }.contains("https://huggingface.co/api/models/giant/Monorepo-GGUF/tree/abc123def456?recursive=true"))
         #expect(metaD.weightsGBByQuant == [.q8_0: 10.0])
+        #expect(metaD.hasGGUFFiles == true)
     }
 
     // MARK: - 2. 100x LRU Cache, ETag 304 Revalidation, Singleflight Coalescing & clearCache()
@@ -313,7 +300,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                     return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
                 }
 
-                if urlStr == "https://huggingface.co/api/models/Qwen/Public-Model-GGUF" {
+                if urlStr == "https://huggingface.co/api/models/Qwen/Public-Model-GGUF?blobs=true" {
                     let body = """
                     {
                       "gated": false,
@@ -842,5 +829,502 @@ struct HuggingFaceCatalogAndSecretStoreTests {
             try await Task.sleep(for: .milliseconds(20))
         }
         #expect(tcCleaned, "inspectToolchain cold start must scrub residual history files without blocking")
+    }
+
+    // MARK: - 9. SharedProxyHTTPTransport: SOCKS5h 3-Hop Same-Host Redirects & Header Forwarding
+
+    @Test("SharedProxyHTTPTransport follows up to 3 same-host redirects (301/302/307/308), forwards If-None-Match/Authorization/ETag, and blocks cross-host or >3 hops")
+    func sharedProxyTransportRedirectsAndHeaders() async throws {
+        let proxy = ProxyConfig(routingMode: .externalProxy, portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080)
+        var initialReq = URLRequest(url: URL(string: "https://huggingface.co/api/models/old/repo?blobs=true")!)
+        initialReq.setValue("Bearer hf_secret_token", forHTTPHeaderField: "Authorization")
+        initialReq.setValue("\"etag-v1\"", forHTTPHeaderField: "If-None-Match")
+
+        // Verify wire encoding preserves both Authorization and If-None-Match
+        let validated = try Socks5hHTTPSClient.validateTargetURL(initialReq.url, allowedHosts: HuggingFaceCatalogClient.allowedHosts)
+        let wireData = try Socks5hHTTPSClient.buildHTTPRequestData(
+            request: initialReq,
+            targetHost: validated.host,
+            targetPort: validated.port,
+            requestTarget: validated.requestTarget
+        )
+        let wireText = String(decoding: wireData, as: UTF8.self)
+        #expect(wireText.contains("Authorization: Bearer hf_secret_token\r\n"))
+        #expect(wireText.contains("If-None-Match: \"etag-v1\"\r\n"))
+
+        // Verify Location extraction helper
+        let rawRedirectHead = Data("HTTP/1.1 307 Temporary Redirect\r\nLocation: /api/models/new/repo?blobs=true\r\nETag: \"r1\"\r\n\r\n".utf8)
+        #expect(SharedProxyHTTPTransport.extractLocationHeader(from: rawRedirectHead) == "/api/models/new/repo?blobs=true")
+
+        // 1. Exactly 3 same-host redirects (301 -> 302 -> 308 -> 200) succeed with headers preserved
+        let seenHops = OSAllocatedUnfairLock<[(url: String, auth: String?, inm: String?)]>(initialState: [])
+        let response3Hops = try await SharedProxyHTTPTransport.fetchOverSocks5hWithRedirects(
+            request: initialReq,
+            proxyConfig: proxy,
+            allowedHosts: HuggingFaceCatalogClient.allowedHosts,
+            maxBytes: 1024 * 1024,
+            requestTimeout: 5.0
+        ) { req, _, _, _, _ in
+            let u = req.url?.absoluteString ?? ""
+            seenHops.withLock {
+                $0.append((u, req.value(forHTTPHeaderField: "Authorization"), req.value(forHTTPHeaderField: "If-None-Match")))
+            }
+            switch u {
+            case "https://huggingface.co/api/models/old/repo?blobs=true":
+                return SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 301, etag: nil, data: Data()),
+                    locationHeader: "/api/models/mid1/repo?blobs=true"
+                )
+            case "https://huggingface.co/api/models/mid1/repo?blobs=true":
+                return SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 302, etag: nil, data: Data()),
+                    locationHeader: "https://huggingface.co/api/models/mid2/repo?blobs=true"
+                )
+            case "https://huggingface.co/api/models/mid2/repo?blobs=true":
+                return SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 308, etag: nil, data: Data()),
+                    locationHeader: "/api/models/final/repo?blobs=true"
+                )
+            default:
+                return SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 200, etag: "\"etag-final\"", data: Data(#"{"ok":true}"#.utf8)),
+                    locationHeader: nil
+                )
+            }
+        }
+        #expect(response3Hops.statusCode == 200)
+        #expect(response3Hops.etag == "\"etag-final\"")
+        #expect(String(decoding: response3Hops.data, as: UTF8.self) == #"{"ok":true}"#)
+        let hops = seenHops.withLock { $0 }
+        #expect(hops.count == 4)
+        #expect(hops.allSatisfy { $0.auth == "Bearer hf_secret_token" && $0.inm == "\"etag-v1\"" })
+
+        // 2. Exceeding 3 redirects fails closed
+        await #expect(throws: HTTPClientError.networkFailed("Exceeded maximum same-host redirects (3)")) {
+            _ = try await SharedProxyHTTPTransport.fetchOverSocks5hWithRedirects(
+                request: initialReq,
+                proxyConfig: proxy,
+                allowedHosts: HuggingFaceCatalogClient.allowedHosts
+            ) { req, _, _, _, _ in
+                SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 307, etag: nil, data: Data()),
+                    locationHeader: "\(req.url?.path ?? "/")/next"
+                )
+            }
+        }
+
+        // 3. Cross-host redirect and http:// downgrade are rejected fail-closed before touching external host
+        await #expect(throws: HTTPClientError.self) {
+            _ = try await SharedProxyHTTPTransport.fetchOverSocks5hWithRedirects(
+                request: initialReq,
+                proxyConfig: proxy,
+                allowedHosts: HuggingFaceCatalogClient.allowedHosts
+            ) { _, _, _, _, _ in
+                SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 302, etag: nil, data: Data()),
+                    locationHeader: "https://evil.example/steal-bearer"
+                )
+            }
+        }
+        await #expect(throws: HTTPClientError.self) {
+            _ = try await SharedProxyHTTPTransport.fetchOverSocks5hWithRedirects(
+                request: initialReq,
+                proxyConfig: proxy,
+                allowedHosts: HuggingFaceCatalogClient.allowedHosts
+            ) { _, _, _, _, _ in
+                SharedProxyHTTPTransport.SingleHopResponse(
+                    response: HTTPByteResponse(statusCode: 302, etag: nil, data: Data()),
+                    locationHeader: "http://huggingface.co/api/models/downgraded"
+                )
+            }
+        }
+    }
+
+    // MARK: - 10. End-to-End HF Catalog -> ComputeModelSpec.fromHFMetadata -> ComputeVRAMEstimator.estimate
+
+    @Test("E2E Phase 3: Gated 403 base, Unsloth/IQ4/MXFP4/Q5/BF16 GGUF, AWQ I32, DeepSeek MLA, SWA, Multimodal/GLM, ComfyUI single safetensors, tiny KV floor, and safetensors-in-LLM hard block")
+    func endToEndPhase3MetadataToVRAMEstimation() async throws {
+        let proxy = ProxyConfig(routingMode: .direct)
+        let gib: Int64 = 1_073_741_824
+
+        // 1. Public GGUF repo whose base_model is gated (403) -> kvCacheGB == nil, weights intact -> NEVER .unknown!
+        let gatedBaseClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/bartowski/Llama-3.3-70B-GGUF?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "cardData": { "base_model": "meta-llama/Llama-3.3-70B-Instruct" },
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 512},
+                    {"rfilename": "Llama-3.3-70B-Instruct-Q4_K_M.gguf", "lfs": {"size": \(42 * gib)}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: "\"gated-base-1\"", data: Data(body.utf8))
+            }
+            if url == "https://huggingface.co/meta-llama/Llama-3.3-70B-Instruct/raw/main/config.json" {
+                return HTTPByteResponse(statusCode: 403, etag: nil, data: Data())
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let gatedBaseMeta = await gatedBaseClient.fetchModelMetadata(repoID: "bartowski/Llama-3.3-70B-GGUF", proxyConfig: proxy)
+        #expect(gatedBaseMeta.hasGGUFFiles == true)
+        #expect(gatedBaseMeta.weightsGBByQuant == [.q4_K_M: 42.0])
+        #expect(gatedBaseMeta.kvCacheGB == nil)
+        let gatedBaseSpec = ComputeModelSpec.fromHFMetadata(gatedBaseMeta, recipe: .llm)
+        var a100Config = ComputeDraftConfig.defaultConfig(for: .llm)
+        a100Config.accelerator = .a100
+        a100Config.require80GB = true
+        let gatedBaseEstimate = ComputeVRAMEstimator.estimate(config: a100Config, model: gatedBaseSpec)
+        #expect(!gatedBaseEstimate.isUnknown, "Gated 403 base_model with valid GGUF weights MUST NEVER degrade to .unknown")
+        #expect(gatedBaseEstimate.breakdown?.weightsGB == 42.0)
+        #expect(gatedBaseEstimate.breakdown?.fits == true)
+
+        // 2. Unsloth UD-Q4_K_XL / IQ4_XS / MXFP4 / Q5_K_M / Q4_0 / BF16 / unlabelled GGUF aliases
+        let udEntries: [[String: Any]] = [
+            ["rfilename": "Qwen3-30B-A3B-UD-Q4_K_XL.gguf", "lfs": ["size": 18 * gib]],
+            ["rfilename": "Qwen3-30B-A3B-IQ4_XS.gguf", "lfs": ["size": 16 * gib]],
+            ["rfilename": "Qwen3-30B-A3B-Q5_K_M.gguf", "lfs": ["size": 21 * gib]],
+            ["rfilename": "Qwen3-30B-A3B-BF16.gguf", "lfs": ["size": 57 * gib]]
+        ]
+        let udWeights = HuggingFaceCatalogClient.extractGGUFWeights(from: udEntries)
+        #expect(udWeights?[.q4_K_M] == 18.0, "UD-Q4_K_XL should map to .q4_K_M tier")
+        #expect(udWeights?[.q6_K] == 21.0, "Q5_K_M should map to .q6_K tier when no Q6_K exists")
+        #expect(udWeights?[.q8_0] == 57.0, "BF16 should map to .q8_0 tier when no Q8_0 exists")
+
+        #expect(HuggingFaceCatalogClient.extractGGUFWeights(from: [
+            ["rfilename": "DeepSeek-R1-IQ4_XS.gguf", "lfs": ["size": 14 * gib]]
+        ]) == [.q4_K_M: 14.0])
+        #expect(HuggingFaceCatalogClient.extractGGUFWeights(from: [
+            ["rfilename": "gpt-oss-20b-MXFP4.gguf", "lfs": ["size": 12 * gib]]
+        ]) == [.q4_K_M: 12.0])
+        #expect(HuggingFaceCatalogClient.extractGGUFWeights(from: [
+            ["rfilename": "Llama-3-8B-Q4_0.gguf", "lfs": ["size": 5 * gib]],
+            ["rfilename": "Llama-3-8B-Q5_K_S.gguf", "lfs": ["size": 6 * gib]],
+            ["rfilename": "Llama-3-8B-F16.gguf", "lfs": ["size": 15 * gib]]
+        ]) == [.q4_K_M: 5.0, .q6_K: 6.0, .q8_0: 15.0])
+        #expect(HuggingFaceCatalogClient.extractGGUFWeights(from: [
+            ["rfilename": "bespoke-custom-quant-00001-of-00002.gguf", "lfs": ["size": 4 * gib]],
+            ["rfilename": "bespoke-custom-quant-00002-of-00002.gguf", "lfs": ["size": 3 * gib]]
+        ]) == [.q4_K_M: 7.0], "Valid non-auxiliary GGUF with unknown custom label must fall back to stem grouping instead of nil")
+
+        // 3. AWQ / GPTQ packed I32 safetensors weights (eliminates 7.4x underestimate bug!) + pure safetensors blocked in .llm
+        let awqClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/Qwen/Qwen2.5-32B-Instruct-AWQ?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "config": {
+                    "num_hidden_layers": 64,
+                    "hidden_size": 5120,
+                    "num_attention_heads": 40,
+                    "num_key_value_heads": 8,
+                    "max_position_embeddings": 32768,
+                    "quantization_config": { "quant_method": "awq", "bits": 4 }
+                  },
+                  "safetensors": {
+                    "parameters": { "I32": 4000000000, "F16": 1500000000 },
+                    "total": 5500000000
+                  },
+                  "siblings": [
+                    {"rfilename": "config.json", "size": 1024},
+                    {"rfilename": "model-00001-of-00005.safetensors", "lfs": {"size": 3800000000}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let awqMeta = await awqClient.fetchModelMetadata(repoID: "Qwen/Qwen2.5-32B-Instruct-AWQ", proxyConfig: proxy)
+        // Exact packed bytes: 4e9 * 4 + 1.5e9 * 2 = 19e9 bytes = 17.7 GiB (previously wildly underestimated as 3.1 GiB!)
+        #expect(awqMeta.weightsGBByQuant?[.q4_K_M] == 17.7)
+        #expect(awqMeta.hasGGUFFiles == false)
+        // Pure safetensors repo selected for `.llm` MUST fail-closed as `.incompatibleFormat(.missingGGUFForLLM)`!
+        let awqLLMSpec = ComputeModelSpec.fromHFMetadata(awqMeta, recipe: .llm)
+        let awqLLMEstimate = ComputeVRAMEstimator.estimate(config: a100Config, model: awqLLMSpec)
+        #expect(awqLLMEstimate.isIncompatibleFormat)
+        #expect(awqLLMEstimate.incompatibilityReason == .missingGGUFForLLM)
+
+        // Also verify safetensors.total-only fallback with AWQ quantization_config does NOT underestimate
+        let awqTotalOnlyJSON: [String: Any] = [
+            "config": ["quantization_config": ["quant_method": "awq", "bits": 4]],
+            "safetensors": ["total": 4_000_000_000]
+        ]
+        #expect(HuggingFaceCatalogClient.extractWeightsGBByQuant(from: awqTotalOnlyJSON)?[.q4_K_M] == 14.9)
+
+        // 4. DeepSeek MLA (`kv_lora_rank` + `qk_rope_head_dim`) eliminates 25x KV overestimate!
+        let mlaClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/unsloth/DeepSeek-R1-GGUF?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "cardData": { "base_model": "deepseek-ai/DeepSeek-R1" },
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 512},
+                    {"rfilename": "DeepSeek-R1-UD-Q4_K_XL.gguf", "lfs": {"size": \(40 * gib)}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+            if url == "https://huggingface.co/deepseek-ai/DeepSeek-R1/raw/main/config.json" {
+                let cfg = """
+                {
+                  "num_hidden_layers": 61,
+                  "hidden_size": 7168,
+                  "num_attention_heads": 128,
+                  "num_key_value_heads": 128,
+                  "kv_lora_rank": 512,
+                  "qk_rope_head_dim": 64,
+                  "max_position_embeddings": 163840
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(cfg.utf8))
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let mlaMeta = await mlaClient.fetchModelMetadata(repoID: "unsloth/DeepSeek-R1-GGUF", proxyConfig: proxy)
+        // MLA bytes/token: 61 * (512 + 64) * (34/32) = 37,332 bytes/token -> at 64K ctx: 2.3 GiB (NOT 57+ GiB!)
+        #expect(mlaMeta.kvBytesPerToken == 37_332.0)
+        #expect(mlaMeta.kvCacheGB == 2.3)
+        #expect(mlaMeta.maxContextTokens == 163_840)
+        let mlaSpec = ComputeModelSpec.fromHFMetadata(mlaMeta, recipe: .llm)
+        let mlaEst = ComputeVRAMEstimator.estimate(config: a100Config, model: mlaSpec)
+        #expect(mlaEst.breakdown != nil)
+        #expect((mlaEst.breakdown?.kvCacheGB ?? 99.0) <= 5.0, "MLA KV must remain compressed (~2.3 GiB, never 25x overestimated)")
+
+        // 5. SWA (`sliding_window`) caps effective context unless `use_sliding_window == false`
+        let swaConfig: [String: Any] = [
+            "num_hidden_layers": 32, "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "max_position_embeddings": 32768, "sliding_window": 4096
+        ]
+        let swaDisabledConfig: [String: Any] = [
+            "num_hidden_layers": 32, "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8,
+            "max_position_embeddings": 32768, "sliding_window": 4096, "use_sliding_window": false
+        ]
+        #expect(HuggingFaceCatalogClient.estimateKVCacheGB(from: swaConfig) == 0.3)
+        #expect(HuggingFaceCatalogClient.estimateKVCacheGB(from: swaDisabledConfig) == 2.1)
+
+        // 6. Multimodal nested configs (`language_config`, `llm_config`, `thinker_config.text_config`) + GLM keys
+        let langConfig: [String: Any] = [
+            "language_config": [
+                "num_hidden_layers": 32, "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 8,
+                "max_position_embeddings": 32768
+            ]
+        ]
+        let thinkerConfig: [String: Any] = [
+            "thinker_config": [
+                "text_config": [
+                    "num_hidden_layers": 28, "hidden_size": 3584, "num_attention_heads": 28, "num_key_value_heads": 4,
+                    "max_position_embeddings": 32768
+                ]
+            ]
+        ]
+        let glmConfig: [String: Any] = [
+            "num_layers": 40, "multi_query_group_num": 2, "kv_channels": 128, "seq_length": 131072
+        ]
+        #expect(HuggingFaceCatalogClient.estimateKVCacheGB(from: langConfig) == 2.1)
+        #expect(HuggingFaceCatalogClient.estimateKVCacheGB(from: thinkerConfig) == 0.9)
+        #expect(HuggingFaceCatalogClient.estimateKVCacheGB(from: glmConfig) == 0.7)
+
+        // 7. Custom ComfyUI single `.safetensors` repo (no safetensors metadata object, no config.json) -> NEVER .unknown!
+        let comfyClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/artist/Custom-Flux-Checkpoint?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 256},
+                    {"rfilename": "my-custom-flux.safetensors", "lfs": {"size": 23837073408}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let comfyMeta = await comfyClient.fetchModelMetadata(repoID: "artist/Custom-Flux-Checkpoint", proxyConfig: proxy)
+        #expect(comfyMeta.hasGGUFFiles == false)
+        #expect(comfyMeta.weightsGBByQuant?[.q4_K_M] == 22.2)
+        let comfySpec = ComputeModelSpec.fromHFMetadata(comfyMeta, recipe: .comfyui)
+        var comfyA100 = ComputeDraftConfig.defaultConfig(for: .comfyui)
+        comfyA100.accelerator = .a100
+        let comfyEstimate = ComputeVRAMEstimator.estimate(config: comfyA100, model: comfySpec)
+        #expect(!comfyEstimate.isUnknown, "Custom ComfyUI single .safetensors repo must produce concrete VRAM estimate")
+        #expect(comfyEstimate.breakdown?.weightsGB == 22.2)
+        #expect(comfyEstimate.breakdown?.fits == true)
+
+        // 8. Tiny model (<0.05 GiB KV) clamps to 0.1 GiB floor and NEVER becomes nil!
+        let tinyClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/Qwen/Qwen2.5-0.5B-GGUF?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "config": {
+                    "num_hidden_layers": 24,
+                    "hidden_size": 896,
+                    "num_attention_heads": 14,
+                    "num_key_value_heads": 2,
+                    "head_dim": 64,
+                    "max_position_embeddings": 4096
+                  },
+                  "siblings": [
+                    {"rfilename": "Qwen2.5-0.5B-Q4_K_M.gguf", "lfs": {"size": 419430400}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let tinyMeta = await tinyClient.fetchModelMetadata(repoID: "Qwen/Qwen2.5-0.5B-GGUF", proxyConfig: proxy)
+        #expect(tinyMeta.kvCacheGB == 0.1, "Small model KV <0.05 GiB must floor at 0.1 GiB, never nil")
+        #expect(tinyMeta.weightsGBByQuant?[.q4_K_M] == 0.4)
+        #expect(tinyMeta.maxContextTokens == 4096)
+        let tinySpec = ComputeModelSpec.fromHFMetadata(tinyMeta, recipe: .llm)
+        var t4Config = ComputeDraftConfig.defaultConfig(for: .llm)
+        t4Config.accelerator = .t4
+        let tinyEst = ComputeVRAMEstimator.estimate(config: t4Config, model: tinySpec)
+        #expect(tinyEst.breakdown?.kvCacheGB == 0.1)
+        #expect(tinyEst.breakdown?.fits == true)
+    }
+
+    // MARK: - 11. Cache Hardening: No Negative/Subrequest-Failure Cache, Route Isolation, 304 Safety & 403 Anon Fallback
+
+    @Test("Cache hardening: subrequest failure never caches, weightless 304 never renews, proxy switch isolates cache, 403 triggers anon fallback, and CanonicalHFRepoID normalizes URLs")
+    func cacheHardeningProxyIsolationAnd403AnonFallback() async throws {
+        let proxyA = ProxyConfig(routingMode: .externalProxy, portMode: .mixed, host: "127.0.0.1", mixedPort: 7897)
+        let proxyB = ProxyConfig(routingMode: .externalProxy, portMode: .mixed, host: "127.0.0.1", mixedPort: 7898)
+        let direct = ProxyConfig(routingMode: .direct)
+        let gib: Int64 = 1_073_741_824
+
+        // 1. Subrequest (config.json) transient failure must NOT cache incomplete metadata; retry immediately resolves full KV!
+        let configAttempt = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let subfailClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            if url == "https://huggingface.co/api/models/org/Subfail-GGUF?blobs=true" {
+                let body = """
+                {
+                  "gated": false,
+                  "cardData": { "base_model": "org/Subfail-Base" },
+                  "siblings": [
+                    {"rfilename": "README.md", "size": 128},
+                    {"rfilename": "Subfail-Q4_K_M.gguf", "lfs": {"size": \(6 * gib)}}
+                  ]
+                }
+                """
+                return HTTPByteResponse(statusCode: 200, etag: "\"subfail-etag\"", data: Data(body.utf8))
+            }
+            if url == "https://huggingface.co/org/Subfail-Base/raw/main/config.json" {
+                let n = configAttempt.withLock { v -> Int in v += 1; return v }
+                if n == 1 {
+                    throw HTTPClientError.networkFailed("simulated proxy glitch on config.json")
+                }
+                let cfg = #"{"num_hidden_layers":32,"hidden_size":4096,"num_attention_heads":32,"num_key_value_heads":8,"max_position_embeddings":32768}"#
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(cfg.utf8))
+            }
+            return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+        })
+        let firstMeta = await subfailClient.fetchModelMetadata(repoID: "org/Subfail-GGUF", proxyConfig: proxyA)
+        #expect(firstMeta.weightsGBByQuant == [.q4_K_M: 6.0])
+        #expect(firstMeta.kvCacheGB == nil)
+        let secondMeta = await subfailClient.fetchModelMetadata(repoID: "org/Subfail-GGUF", proxyConfig: proxyA)
+        #expect(secondMeta.weightsGBByQuant == [.q4_K_M: 6.0])
+        #expect(secondMeta.kvCacheGB == 2.1, "Second call must penetrate cache after transient subrequest failure")
+        #expect(configAttempt.withLock { $0 } == 2)
+
+        // 2. Weightless response (even with 200 + ETag) is NEVER cached and NEVER sends If-None-Match or renews via 304
+        let weightlessCalls = OSAllocatedUnfairLock<[(inm: String?, call: Int)]>(initialState: [])
+        let weightlessClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let url = req.url?.absoluteString ?? ""
+            guard url.contains("/api/models/") else {
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            }
+            let inm = req.value(forHTTPHeaderField: "If-None-Match")
+            let callNum = weightlessCalls.withLock { arr -> Int in
+                let next = arr.count + 1
+                arr.append((inm, next))
+                return next
+            }
+            if callNum == 1 {
+                // Incomplete payload with no weight files and an ETag
+                return HTTPByteResponse(statusCode: 200, etag: "\"empty-etag\"", data: Data(#"{"gated":false,"siblings":[{"rfilename":"README.md","size":64}]}"#.utf8))
+            }
+            if callNum == 2 {
+                // Even if server erroneously replies 304, client must never cache/renew a weightless entry
+                return HTTPByteResponse(statusCode: 304, etag: "\"empty-etag\"", data: Data())
+            }
+            let validBody = """
+            {"gated":false,"siblings":[{"rfilename":"README.md","size":64},{"rfilename":"model-Q4_K_M.gguf","lfs":{"size":\(5 * gib)}}]}
+            """
+            return HTTPByteResponse(statusCode: 200, etag: "\"valid-etag\"", data: Data(validBody.utf8))
+        })
+        let w1 = await weightlessClient.fetchModelMetadata(repoID: "org/Empty-Then-Populated", proxyConfig: direct)
+        #expect(w1.weightsGBByQuant == nil)
+        let w2 = await weightlessClient.fetchModelMetadata(repoID: "org/Empty-Then-Populated", proxyConfig: direct)
+        #expect(w2.weightsGBByQuant == nil)
+        let w3 = await weightlessClient.fetchModelMetadata(repoID: "org/Empty-Then-Populated", proxyConfig: direct)
+        #expect(w3.weightsGBByQuant == [.q4_K_M: 5.0])
+        let recordedW = weightlessCalls.withLock { $0 }
+        #expect(recordedW.count == 3, "Weightless responses and 304 without valid cached weights must never be cached")
+        #expect(recordedW.allSatisfy { $0.inm == nil }, "If-None-Match must never be sent for weightless entries")
+
+        // 3. Proxy route isolation for BOTH metadata and search caches + CanonicalHFRepoID URL/case cache-key sharing
+        let routeCalls = OSAllocatedUnfairLock<[HTTPProxyRoute]>(initialState: [])
+        let routeClient = HuggingFaceCatalogClient(httpTransport: { req, route, _, _, _ in
+            routeCalls.withLock { $0.append(route) }
+            let url = req.url?.absoluteString ?? ""
+            if url.contains("search=") {
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"[{"id":"Qwen/Qwen3-32B-GGUF","downloads":100,"likes":5,"gated":false}]"#.utf8))
+            }
+            let body = #"{"gated":false,"siblings":[{"rfilename":"README.md","size":64},{"rfilename":"m-Q8_0.gguf","lfs":{"size":\#(10 * gib)}}]}"#
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+        })
+        // Canonical URL + :quant + case variants on SAME route share 1 cached fetch
+        _ = await routeClient.fetchModelMetadata(repoID: "https://huggingface.co/Qwen/Qwen3-32B-GGUF/tree/main", proxyConfig: proxyA)
+        _ = await routeClient.fetchModelMetadata(repoID: "qwen/qwen3-32b-gguf:Q8_0", proxyConfig: proxyA)
+        #expect(routeCalls.withLock { $0.count } == 1)
+        // Switching proxy port isolates cache -> triggers fresh fetch on proxyB!
+        _ = await routeClient.fetchModelMetadata(repoID: "Qwen/Qwen3-32B-GGUF", proxyConfig: proxyB)
+        #expect(routeCalls.withLock { $0.count } == 2)
+        // Search cache also isolates by proxy route
+        _ = try await routeClient.searchGGUFModels(query: "qwen3", proxyConfig: proxyA, limit: 5)
+        _ = try await routeClient.searchGGUFModels(query: "qwen3", proxyConfig: proxyA, limit: 5)
+        _ = try await routeClient.searchGGUFModels(query: "qwen3", proxyConfig: proxyB, limit: 5)
+        #expect(routeCalls.withLock { $0.count } == 4)
+
+        // 4. Fine-grained token returning HTTP 403 on public repo falls back anonymously once; clearCache() resets
+        let authAttempts = OSAllocatedUnfairLock<[String?]>(initialState: [])
+        let fallback403Client = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            let auth = req.value(forHTTPHeaderField: "Authorization")
+            authAttempts.withLock { $0.append(auth) }
+            if auth == "Bearer hf_scoped_403" {
+                return HTTPByteResponse(statusCode: 403, etag: nil, data: Data())
+            }
+            let body = #"{"gated":false,"siblings":[{"rfilename":"README.md","size":64},{"rfilename":"pub-Q4_K_M.gguf","lfs":{"size":\#(7 * gib)}}]}"#
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+        })
+        let meta403Fallback = await fallback403Client.fetchModelMetadata(
+            repoID: "public/Model-GGUF",
+            proxyConfig: direct,
+            hfToken: "hf_scoped_403"
+        )
+        #expect(meta403Fallback.isGated == false)
+        #expect(meta403Fallback.weightsGBByQuant == [.q4_K_M: 7.0])
+        #expect(authAttempts.withLock { $0 } == ["Bearer hf_scoped_403", nil])
+
+        await fallback403Client.clearCache()
+        _ = await fallback403Client.fetchModelMetadata(
+            repoID: "public/Model-GGUF",
+            proxyConfig: direct,
+            hfToken: "hf_scoped_403"
+        )
+        #expect(authAttempts.withLock { $0.count } == 4, "clearCache() must evict cached entry and trigger fresh lookup")
     }
 }

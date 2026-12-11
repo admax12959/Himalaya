@@ -1,5 +1,8 @@
 public import Foundation
 public import HimalayaCore
+import Darwin
+import Network
+import Security
 import os
 
 /// Immutable input context for a 5-probe Antigravity network environment diagnostic run.
@@ -185,22 +188,12 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     }
 
     public static let defaultHTTPTransport: HTTPTransport = { request, route, allowedHosts, maxBytes, requestTimeout in
-        if case .appProxy(let proxyConfig, let transport) = route, transport == .socks5 {
-            return try await Socks5hHTTPSClient.fetchBytesLimited(
-                request: request,
-                proxyConfig: proxyConfig,
-                allowedHosts: allowedHosts,
-                maxBytes: maxBytes,
-                requestTimeout: requestTimeout
-            )
-        }
-        return try await ProxyAwareHTTPClient.fetchBytesLimited(
+        try await SharedProxyHTTPTransport.fetchBytesLimited(
             request: request,
             route: route,
             allowedHosts: allowedHosts,
             maxBytes: maxBytes,
-            requestTimeout: requestTimeout,
-            resourceTimeout: max(requestTimeout + 2.0, 10.0)
+            requestTimeout: requestTimeout
         )
     }
 
@@ -1678,5 +1671,708 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         let secondsMs = max(0, elapsed.components.seconds) * 1_000
         let subsecMs = max(0, elapsed.components.attoseconds) / 1_000_000_000_000_000
         return max(1, Int(secondsMs + subsecMs))
+    }
+}
+
+// MARK: - Shared External Proxy HTTPS Transport (SOCKS5h + Same-Host Redirects / HTTP CONNECT)
+
+/// Shared reusable HTTPS transport for `HimalayaInfra` services (`NetworkDiagnosticsService`,
+/// `HuggingFaceCatalogClient`, etc.).
+///
+/// - `.appProxy(config, transport: .socks5)`: routes fail-closed through raw RFC 1928 SOCKS5h
+///   (`ATYP=0x03` remote DNS) + TLS (SNI) + HTTP/1.1, bypassing macOS `URLSession` SOCKS5 quirks
+///   when system proxy is disabled, while supporting up to `maxSameHostRedirects` (3) strictly
+///   same-origin redirects (`301/302/307/308`) and preserving `If-None-Match`, `Authorization`,
+///   and `ETag` headers.
+/// - `.appProxy(config, transport: .httpConnect)`, `.direct`, `.systemProxy`: delegates to
+///   `ProxyAwareHTTPClient.fetchBytesLimited`.
+public enum SharedProxyHTTPTransport {
+    public static let maxSameHostRedirects: Int = 3
+    public static let redirectStatusCodes: Set<Int> = [301, 302, 307, 308]
+
+    public struct SingleHopResponse: Sendable, Equatable {
+        public let response: HTTPByteResponse
+        public let locationHeader: String?
+
+        public init(response: HTTPByteResponse, locationHeader: String? = nil) {
+            self.response = response
+            self.locationHeader = locationHeader
+        }
+    }
+
+    public typealias Socks5hHopExecutor = @Sendable (
+        _ request: URLRequest,
+        _ proxyConfig: ProxyConfig,
+        _ allowedHosts: Set<String>?,
+        _ maxBytes: Int64,
+        _ requestTimeout: TimeInterval
+    ) async throws -> SingleHopResponse
+
+    private static let ioQueue = DispatchQueue(
+        label: "dev.himalaya.infra.network.shared-socks5h",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
+    public static func fetchBytesLimited(
+        request: URLRequest,
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        maxBytes: Int64 = ProxyAwareHTTPClient.defaultMaxResponseBytes,
+        requestTimeout: TimeInterval = 10.0,
+        maxRedirects: Int = maxSameHostRedirects
+    ) async throws -> HTTPByteResponse {
+        if case .appProxy(let proxyConfig, let transport) = route, transport == .socks5 {
+            return try await fetchOverSocks5hWithRedirects(
+                request: request,
+                proxyConfig: proxyConfig,
+                allowedHosts: allowedHosts,
+                maxBytes: maxBytes,
+                requestTimeout: requestTimeout,
+                maxRedirects: maxRedirects
+            )
+        }
+        return try await ProxyAwareHTTPClient.fetchBytesLimited(
+            request: request,
+            route: route,
+            allowedHosts: allowedHosts,
+            maxBytes: maxBytes,
+            requestTimeout: requestTimeout,
+            resourceTimeout: max(requestTimeout + 2.0, 15.0)
+        )
+    }
+
+    public static func fetchOverSocks5hWithRedirects(
+        request: URLRequest,
+        proxyConfig: ProxyConfig,
+        allowedHosts: Set<String>? = nil,
+        maxBytes: Int64 = ProxyAwareHTTPClient.defaultMaxResponseBytes,
+        requestTimeout: TimeInterval = 10.0,
+        maxRedirects: Int = maxSameHostRedirects,
+        hopExecutor: Socks5hHopExecutor = liveSocks5hHopExecutor
+    ) async throws -> HTTPByteResponse {
+        let originTarget = try Socks5hHTTPSClient.validateTargetURL(request.url, allowedHosts: allowedHosts)
+        let allowedHops = max(0, maxRedirects)
+        var currentRequest = request
+
+        for hop in 0...allowedHops {
+            try Task.checkCancellation()
+            let hopResult = try await hopExecutor(
+                currentRequest,
+                proxyConfig,
+                allowedHosts,
+                maxBytes,
+                requestTimeout
+            )
+            guard redirectStatusCodes.contains(hopResult.response.statusCode),
+                  let rawLocation = hopResult.locationHeader?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawLocation.isEmpty
+            else {
+                return hopResult.response
+            }
+
+            guard hop < allowedHops else {
+                throw HTTPClientError.networkFailed("Exceeded maximum same-host redirects (\(allowedHops))")
+            }
+
+            let nextURL = try resolveSameHostRedirectURL(
+                from: currentRequest.url,
+                location: rawLocation,
+                origin: originTarget,
+                allowedHosts: allowedHosts
+            )
+            var nextRequest = currentRequest
+            nextRequest.url = nextURL
+            nextRequest.httpMethod = "GET"
+            currentRequest = nextRequest
+        }
+
+        throw HTTPClientError.networkFailed("Exceeded maximum same-host redirects (\(allowedHops))")
+    }
+
+    /// Resolves a `Location` header against `currentURL`, enforcing HTTPS, `allowedHosts`,
+    /// and strict same-origin (`host` + `port`) so `Authorization` and `If-None-Match` never leak cross-host.
+    public static func resolveSameHostRedirectURL(
+        from currentURL: URL?,
+        location rawLocation: String,
+        origin: Socks5hHTTPSClient.ValidatedHTTPSTarget,
+        allowedHosts: Set<String>? = nil
+    ) throws -> URL {
+        let trimmed = rawLocation.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let currentURL,
+              let resolved = URL(string: trimmed, relativeTo: currentURL)?.absoluteURL
+        else {
+            throw HTTPClientError.insecureURL(rawLocation)
+        }
+        let target = try Socks5hHTTPSClient.validateTargetURL(resolved, allowedHosts: allowedHosts)
+        guard target.host == origin.host && target.port == origin.port else {
+            throw HTTPClientError.insecureURL(resolved.absoluteString)
+        }
+        return resolved
+    }
+
+    /// Extracts the HTTP `Location` response header (case-insensitive) from a raw HTTP/1.x response buffer.
+    public static func extractLocationHeader(from buffer: Data) -> String? {
+        let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        guard let range = buffer.range(of: delimiter),
+              let headerText = String(data: buffer[buffer.startIndex..<range.lowerBound], encoding: .isoLatin1)
+        else {
+            return nil
+        }
+        for line in headerText.components(separatedBy: "\r\n").dropFirst() {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if key == "location" {
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    public static let liveSocks5hHopExecutor: Socks5hHopExecutor = { request, proxyConfig, allowedHosts, maxBytes, requestTimeout in
+        try Task.checkCancellation()
+        let validatedTarget = try Socks5hHTTPSClient.validateTargetURL(request.url, allowedHosts: allowedHosts)
+        do {
+            try proxyConfig.validate()
+        } catch {
+            throw HTTPClientError.invalidProxyConfiguration("Invalid proxy configuration: \(error)")
+        }
+
+        let rawProxyHost = proxyConfig.normalizedHost
+        let effectiveProxyHost = (rawProxyHost.lowercased() == "localhost") ? "127.0.0.1" : rawProxyHost
+        let socksPort = proxyConfig.effectiveSocksPort
+        guard (1...65535).contains(socksPort) else {
+            throw HTTPClientError.invalidProxyConfiguration("Invalid SOCKS5 proxy port \(socksPort)")
+        }
+
+        let wireRequest = try Socks5hHTTPSClient.buildHTTPRequestData(
+            request: request,
+            targetHost: validatedTarget.host,
+            targetPort: validatedTarget.port,
+            requestTarget: validatedTarget.requestTarget
+        )
+
+        let operation = Socks5hRedirectAwareHopOperation(
+            proxyHost: effectiveProxyHost,
+            proxyPort: UInt16(socksPort),
+            targetHost: validatedTarget.host,
+            targetPort: validatedTarget.port,
+            requestData: wireRequest,
+            maxBytes: max(0, maxBytes),
+            timeout: max(0.5, requestTimeout)
+        )
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                operation.start(on: ioQueue, continuation: continuation)
+            }
+        } onCancel: {
+            operation.cancel()
+        }
+    }
+}
+
+private final class Socks5hRedirectAwareHopOperation: @unchecked Sendable {
+    private enum LifecycleState { case idle, running, finished }
+    private enum FramerState {
+        case awaitingGreetingReply, awaitingConnectHeader, awaitingDomainLength
+        case awaitingAddressTail(remaining: Int)
+        case passedThrough, failed
+    }
+
+    private struct SharedState {
+        var lifecycle: LifecycleState = .idle
+        var continuation: CheckedContinuation<SharedProxyHTTPTransport.SingleHopResponse, any Error>?
+        var connection: nw_connection_t?
+        var timeoutItem: DispatchWorkItem?
+        var framerFailureReason: String?
+        var receiveBuffer = Data()
+        var parsedHead: Socks5hHTTPSClient.ParsedHTTPHead?
+        var locationHeader: String?
+        var requestSent: Bool = false
+    }
+
+    private let proxyHost: String
+    private let proxyPort: UInt16
+    private let targetHost: String
+    private let targetPort: UInt16
+    private let requestData: Data
+    private let maxBytes: Int64
+    private let timeout: TimeInterval
+    private let lock = NSLock()
+    private var shared = SharedState()
+
+    init(
+        proxyHost: String,
+        proxyPort: UInt16,
+        targetHost: String,
+        targetPort: UInt16,
+        requestData: Data,
+        maxBytes: Int64,
+        timeout: TimeInterval
+    ) {
+        self.proxyHost = proxyHost
+        self.proxyPort = proxyPort
+        self.targetHost = targetHost
+        self.targetPort = targetPort
+        self.requestData = requestData
+        self.maxBytes = maxBytes
+        self.timeout = timeout
+    }
+
+    func start(
+        on queue: DispatchQueue,
+        continuation: CheckedContinuation<SharedProxyHTTPTransport.SingleHopResponse, any Error>
+    ) {
+        lock.lock()
+        guard shared.lifecycle == .idle else {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        shared.lifecycle = .running
+        shared.continuation = continuation
+        lock.unlock()
+
+        let endpoint = nw_endpoint_create_host(proxyHost, String(proxyPort))
+        let connection = nw_connection_create(endpoint, makeParameters())
+        let timeoutItem = DispatchWorkItem { [weak self] in
+            self?.finish(with: .failure(HTTPClientError.networkFailed("SOCKS5h request timed out")))
+        }
+
+        lock.lock()
+        guard shared.lifecycle == .running else {
+            lock.unlock()
+            nw_connection_cancel(connection)
+            return
+        }
+        shared.connection = connection
+        shared.timeoutItem = timeoutItem
+        lock.unlock()
+
+        queue.asyncAfter(deadline: .now() + timeout, execute: timeoutItem)
+        nw_connection_set_queue(connection, queue)
+        nw_connection_set_state_changed_handler(connection) { [weak self] newState, nwError in
+            guard let self else { return }
+            switch newState {
+            case nw_connection_state_ready:
+                self.sendHTTPRequestAndRead(on: connection)
+            case nw_connection_state_waiting, nw_connection_state_failed:
+                self.finish(with: .failure(HTTPClientError.networkFailed(self.describeFailure(nwError: nwError))))
+            case nw_connection_state_cancelled:
+                self.finish(with: .failure(CancellationError()))
+            default:
+                break
+            }
+        }
+        nw_connection_start(connection)
+    }
+
+    func cancel() {
+        finish(with: .failure(CancellationError()))
+    }
+
+    private func makeParameters() -> nw_parameters_t {
+        let parameters = nw_parameters_create()
+        let stack = nw_parameters_copy_default_protocol_stack(parameters)
+        let tcpOptions = nw_tcp_create_options()
+        nw_tcp_options_set_no_delay(tcpOptions, true)
+        nw_protocol_stack_set_transport_protocol(stack, tcpOptions)
+        nw_protocol_stack_prepend_application_protocol(stack, makeSocks5hFramerOptions())
+        return parameters
+    }
+
+    private func makeSocks5hFramerOptions() -> nw_protocol_options_t {
+        let capturedHost = targetHost
+        let capturedPort = targetPort
+        let definition = nw_framer_create_definition(
+            "dev.himalaya.shared.socks5h",
+            UInt32(NW_FRAMER_CREATE_FLAGS_DEFAULT)
+        ) { [weak self] framer in
+            let framerStateLock = OSAllocatedUnfairLock<FramerState>(initialState: .awaitingGreetingReply)
+
+            func failFramer(_ reason: String, posixError: Int32 = ECONNABORTED) {
+                framerStateLock.withLock { $0 = .failed }
+                self?.recordFramerFailure(reason)
+                nw_framer_mark_failed_with_error(framer, posixError)
+            }
+
+            nw_framer_set_output_handler(framer) { framer, _, messageLength, _ in
+                _ = nw_framer_write_output_no_copy(framer, messageLength)
+            }
+
+            nw_framer_set_input_handler(framer) { framer in
+                while true {
+                    switch framerStateLock.withLock({ $0 }) {
+                    case .passedThrough, .failed:
+                        return 0
+
+                    case .awaitingGreetingReply:
+                        var reply = [UInt8](repeating: 0, count: 2)
+                        var gotBytes = false
+                        let parsed = nw_framer_parse_input(framer, 2, 2, nil) { buffer, length, _ in
+                            guard let buffer, length >= 2 else { return 0 }
+                            reply[0] = buffer[0]; reply[1] = buffer[1]; gotBytes = true
+                            return 2
+                        }
+                        if !parsed || !gotBytes { return 2 }
+                        guard reply[0] == 0x05 else {
+                            failFramer("SOCKS5 greeting rejected (unexpected version byte 0x\(String(reply[0], radix: 16)))")
+                            return 0
+                        }
+                        guard reply[1] == 0x00 else {
+                            failFramer("SOCKS5 proxy requires authentication (method 0x\(String(reply[1], radix: 16)))")
+                            return 0
+                        }
+                        let connectBytes: [UInt8]
+                        do {
+                            connectBytes = try Socks5hHTTPSClient.encodeSocks5hConnectRequest(host: capturedHost, port: capturedPort)
+                        } catch {
+                            failFramer("Failed encoding SOCKS5h CONNECT frame: \(error.localizedDescription)")
+                            return 0
+                        }
+                        framerStateLock.withLock { $0 = .awaitingConnectHeader }
+                        connectBytes.withUnsafeBytes { raw in
+                            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                                nw_framer_write_output(framer, base, raw.count)
+                            }
+                        }
+
+                    case .awaitingConnectHeader:
+                        var header = [UInt8](repeating: 0, count: 4)
+                        var gotBytes = false
+                        let parsed = nw_framer_parse_input(framer, 4, 4, nil) { buffer, length, _ in
+                            guard let buffer, length >= 4 else { return 0 }
+                            for i in 0..<4 { header[i] = buffer[i] }
+                            gotBytes = true
+                            return 4
+                        }
+                        if !parsed || !gotBytes { return 4 }
+                        guard header[0] == 0x05 else {
+                            failFramer("Invalid SOCKS5 CONNECT reply version 0x\(String(header[0], radix: 16))")
+                            return 0
+                        }
+                        guard header[1] == 0x00 else {
+                            let detail = Socks5hHTTPSClient.describeSocks5ReplyCode(header[1])
+                            failFramer("SOCKS5h CONNECT to \(capturedHost):\(capturedPort) failed: \(detail)")
+                            return 0
+                        }
+                        switch header[3] {
+                        case 0x01: framerStateLock.withLock { $0 = .awaitingAddressTail(remaining: 6) }
+                        case 0x04: framerStateLock.withLock { $0 = .awaitingAddressTail(remaining: 18) }
+                        case 0x03: framerStateLock.withLock { $0 = .awaitingDomainLength }
+                        default:
+                            failFramer("Unsupported SOCKS5 reply address type 0x\(String(header[3], radix: 16))")
+                            return 0
+                        }
+
+                    case .awaitingDomainLength:
+                        var domainLen: UInt8 = 0
+                        var gotBytes = false
+                        let parsed = nw_framer_parse_input(framer, 1, 1, nil) { buffer, length, _ in
+                            guard let buffer, length >= 1 else { return 0 }
+                            domainLen = buffer[0]; gotBytes = true
+                            return 1
+                        }
+                        if !parsed || !gotBytes { return 1 }
+                        let tailLen = Int(domainLen) + 2
+                        framerStateLock.withLock { $0 = .awaitingAddressTail(remaining: tailLen) }
+
+                    case .awaitingAddressTail(let remaining):
+                        var gotBytes = false
+                        let parsed = nw_framer_parse_input(framer, remaining, remaining, nil) { buffer, length, _ in
+                            guard buffer != nil, length >= remaining else { return 0 }
+                            gotBytes = true
+                            return remaining
+                        }
+                        if !parsed || !gotBytes { return remaining }
+
+                        framerStateLock.withLock { $0 = .passedThrough }
+                        let tlsOptions = nw_tls_create_options()
+                        let secOptions = nw_tls_copy_sec_protocol_options(tlsOptions)
+                        capturedHost.withCString { sec_protocol_options_set_tls_server_name(secOptions, $0) }
+                        "http/1.1".withCString { sec_protocol_options_add_tls_application_protocol(secOptions, $0) }
+                        sec_protocol_options_set_min_tls_protocol_version(secOptions, .TLSv12)
+                        guard nw_framer_prepend_application_protocol(framer, tlsOptions) else {
+                            failFramer("Failed attaching TLS layer above SOCKS5h tunnel")
+                            return 0
+                        }
+                        nw_framer_pass_through_input(framer)
+                        nw_framer_pass_through_output(framer)
+                        nw_framer_mark_ready(framer)
+                        return 0
+                    }
+                }
+            }
+
+            let greeting: [UInt8] = [0x05, 0x01, 0x00]
+            greeting.withUnsafeBytes { raw in
+                if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                    nw_framer_write_output(framer, base, raw.count)
+                }
+            }
+            return nw_framer_start_result_will_mark_ready
+        }
+        return nw_framer_create_options(definition)
+    }
+
+    private func sendHTTPRequestAndRead(on connection: nw_connection_t) {
+        lock.lock()
+        guard shared.lifecycle == .running, !shared.requestSent else {
+            lock.unlock()
+            return
+        }
+        shared.requestSent = true
+        lock.unlock()
+
+        let dispatchData = requestData.withUnsafeBytes { DispatchData(bytes: $0) as dispatch_data_t }
+        nw_connection_send(connection, dispatchData, _nw_content_context_default_message, true) { [weak self] sendError in
+            guard let self else { return }
+            if let sendError {
+                self.finish(with: .failure(HTTPClientError.networkFailed(self.describeFailure(nwError: sendError))))
+                return
+            }
+            self.receiveNextChunk(on: connection)
+        }
+    }
+
+    private func receiveNextChunk(on connection: nw_connection_t) {
+        lock.lock()
+        let isRunning = (shared.lifecycle == .running)
+        lock.unlock()
+        guard isRunning else { return }
+
+        nw_connection_receive(connection, 1, 16_384) { [weak self] content, _, isComplete, error in
+            guard let self else { return }
+            if let content {
+                let chunk = Data(content as DispatchData)
+                if !chunk.isEmpty, let terminal = self.ingestChunk(chunk, isComplete: isComplete) {
+                    self.finish(with: terminal)
+                    return
+                }
+            }
+            if let error {
+                if let completed = self.tryFinalizeOnEOF(allowUnframedEOF: false) {
+                    self.finish(with: completed)
+                    return
+                }
+                self.finish(with: .failure(HTTPClientError.networkFailed(self.describeFailure(nwError: error))))
+                return
+            }
+            if isComplete {
+                if let finalized = self.tryFinalizeOnEOF(allowUnframedEOF: true) {
+                    self.finish(with: finalized)
+                } else {
+                    self.finish(with: .failure(HTTPClientError.invalidHTTPResponse))
+                }
+                return
+            }
+            self.receiveNextChunk(on: connection)
+        }
+    }
+
+    private func resolveFinalHead(from buffer: Data) throws -> (head: Socks5hHTTPSClient.ParsedHTTPHead, location: String?, buffer: Data)? {
+        var working = buffer
+        while true {
+            guard let parsed = try Socks5hHTTPSClient.parseHTTPResponseHead(from: working) else { return nil }
+            if (100...199).contains(parsed.statusCode) && parsed.statusCode != 101 {
+                let nextStart = working.index(working.startIndex, offsetBy: parsed.bodyStartIndex)
+                working = Data(working[nextStart...])
+                continue
+            }
+            let location = SharedProxyHTTPTransport.extractLocationHeader(from: working)
+            return (parsed, location, working)
+        }
+    }
+
+    private func makeHopResponse(head: Socks5hHTTPSClient.ParsedHTTPHead, data: Data, location: String?) -> SharedProxyHTTPTransport.SingleHopResponse {
+        SharedProxyHTTPTransport.SingleHopResponse(
+            response: HTTPByteResponse(
+                statusCode: head.statusCode,
+                etag: head.etag,
+                data: data,
+                retryAfterSeconds: head.retryAfterSeconds,
+                rateLimitResetEpoch: head.rateLimitResetEpoch
+            ),
+            locationHeader: location
+        )
+    }
+
+    private func ingestChunk(_ chunk: Data, isComplete: Bool) -> Result<SharedProxyHTTPTransport.SingleHopResponse, any Error>? {
+        lock.lock()
+        guard shared.lifecycle == .running else {
+            lock.unlock()
+            return nil
+        }
+        if let parsedHead = shared.parsedHead, parsedHead.isChunked {
+            let maxRawChunked = Socks5hHTTPSClient.maxRawChunkedBufferBytes(forMaxDecodedBytes: maxBytes)
+            let existingBody = max(0, shared.receiveBuffer.count - parsedHead.bodyStartIndex)
+            let (projected, overflow) = Int64(existingBody).addingReportingOverflow(Int64(chunk.count))
+            if overflow || projected > maxRawChunked {
+                lock.unlock()
+                return .failure(HTTPClientError.responseTooLarge(limit: maxBytes))
+            }
+        }
+        shared.receiveBuffer.append(chunk)
+        var buffer = shared.receiveBuffer
+        let existingHead = shared.parsedHead
+        var location = shared.locationHeader
+        lock.unlock()
+
+        let head: Socks5hHTTPSClient.ParsedHTTPHead
+        if let existingHead {
+            head = existingHead
+        } else {
+            do {
+                guard let resolved = try resolveFinalHead(from: buffer) else { return nil }
+                head = resolved.head
+                location = resolved.location
+                buffer = resolved.buffer
+                lock.lock()
+                shared.receiveBuffer = resolved.buffer
+                shared.parsedHead = resolved.head
+                shared.locationHeader = resolved.location
+                lock.unlock()
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        if head.statusCode == 204 || head.statusCode == 304 ||
+            (SharedProxyHTTPTransport.redirectStatusCodes.contains(head.statusCode) && location != nil)
+        {
+            return .success(makeHopResponse(head: head, data: Data(), location: location))
+        }
+
+        if let expectedLen = head.contentLength, expectedLen > maxBytes {
+            return .failure(HTTPClientError.responseTooLarge(limit: maxBytes))
+        }
+
+        let bodyStart = buffer.index(buffer.startIndex, offsetBy: head.bodyStartIndex)
+        let rawBody = Data(buffer[bodyStart...])
+
+        if head.isChunked {
+            do {
+                switch try Socks5hHTTPSClient.decodeChunkedBody(rawBody, maxBytes: maxBytes) {
+                case .incomplete: return nil
+                case .complete(let decoded): return .success(makeHopResponse(head: head, data: decoded, location: location))
+                }
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        if let expectedLen = head.contentLength {
+            if Int64(rawBody.count) >= expectedLen {
+                return .success(makeHopResponse(head: head, data: Data(rawBody.prefix(Int(expectedLen))), location: location))
+            }
+            return nil
+        }
+
+        if Int64(rawBody.count) > maxBytes {
+            return .failure(HTTPClientError.responseTooLarge(limit: maxBytes))
+        }
+        return isComplete ? .success(makeHopResponse(head: head, data: rawBody, location: location)) : nil
+    }
+
+    private func tryFinalizeOnEOF(allowUnframedEOF: Bool) -> Result<SharedProxyHTTPTransport.SingleHopResponse, any Error>? {
+        lock.lock()
+        var buffer = shared.receiveBuffer
+        let existingHead = shared.parsedHead
+        var location = shared.locationHeader
+        lock.unlock()
+        guard !buffer.isEmpty else { return nil }
+
+        let head: Socks5hHTTPSClient.ParsedHTTPHead
+        if let existingHead {
+            head = existingHead
+        } else {
+            do {
+                guard let resolved = try resolveFinalHead(from: buffer) else { return nil }
+                head = resolved.head
+                location = resolved.location
+                buffer = resolved.buffer
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        if head.statusCode == 204 || head.statusCode == 304 ||
+            (SharedProxyHTTPTransport.redirectStatusCodes.contains(head.statusCode) && location != nil)
+        {
+            return .success(makeHopResponse(head: head, data: Data(), location: location))
+        }
+
+        let bodyStart = buffer.index(buffer.startIndex, offsetBy: head.bodyStartIndex)
+        let rawBody = Data(buffer[bodyStart...])
+
+        if head.isChunked {
+            do {
+                if case .complete(let decoded) = try Socks5hHTTPSClient.decodeChunkedBody(rawBody, maxBytes: maxBytes) {
+                    return .success(makeHopResponse(head: head, data: decoded, location: location))
+                }
+                return allowUnframedEOF ? .failure(HTTPClientError.invalidHTTPResponse) : nil
+            } catch {
+                return .failure(error)
+            }
+        }
+
+        if let expectedLen = head.contentLength {
+            guard Int64(rawBody.count) >= expectedLen else {
+                return allowUnframedEOF ? .failure(HTTPClientError.networkFailed("Truncated HTTP response body")) : nil
+            }
+            return .success(makeHopResponse(head: head, data: Data(rawBody.prefix(Int(expectedLen))), location: location))
+        }
+
+        guard allowUnframedEOF else { return nil }
+        if Int64(rawBody.count) > maxBytes {
+            return .failure(HTTPClientError.responseTooLarge(limit: maxBytes))
+        }
+        return .success(makeHopResponse(head: head, data: rawBody, location: location))
+    }
+
+    private func recordFramerFailure(_ reason: String) {
+        lock.lock()
+        if shared.framerFailureReason == nil { shared.framerFailureReason = reason }
+        lock.unlock()
+    }
+
+    private func describeFailure(nwError: nw_error_t?) -> String {
+        lock.lock()
+        let framerReason = shared.framerFailureReason
+        lock.unlock()
+        if let framerReason { return framerReason }
+        guard let nwError else { return "SOCKS5h connection failed" }
+        let domain = nw_error_get_error_domain(nwError)
+        let code = nw_error_get_error_code(nwError)
+        switch domain {
+        case nw_error_domain_posix: return "SOCKS5h POSIX error (\(code)): \(String(cString: strerror(code)))"
+        case nw_error_domain_tls: return "TLS handshake error (OSStatus \(code))"
+        case nw_error_domain_dns: return "DNS error (\(code))"
+        default: return "Network error (\(code))"
+        }
+    }
+
+    private func finish(with result: Result<SharedProxyHTTPTransport.SingleHopResponse, any Error>) {
+        lock.lock()
+        guard shared.lifecycle != .finished else {
+            lock.unlock()
+            return
+        }
+        shared.lifecycle = .finished
+        let cont = shared.continuation; shared.continuation = nil
+        let conn = shared.connection; shared.connection = nil
+        let timer = shared.timeoutItem; shared.timeoutItem = nil
+        shared.receiveBuffer = Data()
+        lock.unlock()
+
+        timer?.cancel()
+        if let conn {
+            nw_connection_set_state_changed_handler(conn, nil)
+            nw_connection_cancel(conn)
+        }
+        cont?.resume(with: result)
     }
 }

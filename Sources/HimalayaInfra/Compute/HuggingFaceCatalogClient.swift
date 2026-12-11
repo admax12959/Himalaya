@@ -25,7 +25,12 @@ public struct HuggingFaceCatalogClient: Sendable {
     public static let defaultContextLengthTokens: Double = 32_768.0
     public static let largeModelContextLengthTokens: Double = 65_536.0
     public static let q8_0KVBytesPerElement: Double = 34.0 / 32.0
+    public static let minimumKVCacheGiB: Double = 0.1
     public static let maxSiblingsForBlobsExpansion: Int = 400
+
+    /// Shared external-proxy-aware transport: raw SOCKS5h (`ATYP=0x03`, up to 3 same-host redirects)
+    /// when `route` is `.appProxy(..., transport: .socks5)`, and `ProxyAwareHTTPClient` for `.httpConnect` / `.direct` / `.systemProxy`.
+    public static let defaultHTTPTransport: HTTPTransport = NetworkDiagnosticsService.defaultHTTPTransport
 
     private static let bytesPerGiB: Double = 1_073_741_824.0
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "HuggingFaceCatalogClient")
@@ -36,9 +41,7 @@ public struct HuggingFaceCatalogClient: Sendable {
     private let cache: CatalogCacheActor
 
     public init(
-        httpTransport: @escaping HTTPTransport = { req, route, hosts, maxBytes, timeout in
-            try await ProxyAwareHTTPClient.fetchBytesLimited(request: req, route: route, allowedHosts: hosts, maxBytes: maxBytes, requestTimeout: timeout, resourceTimeout: max(timeout, 15.0))
-        },
+        httpTransport: @escaping HTTPTransport = HuggingFaceCatalogClient.defaultHTTPTransport,
         requestTimeout: TimeInterval = 10.0,
         maxCacheEntries: Int = 64,
         metadataCacheTTL: TimeInterval = 300.0,
@@ -48,7 +51,11 @@ public struct HuggingFaceCatalogClient: Sendable {
         self.httpTransport = httpTransport
         self.requestTimeout = max(0.1, requestTimeout)
         self.defaultProxyConfigProvider = defaultProxyConfigProvider
-        self.cache = CatalogCacheActor(maxEntries: max(4, maxCacheEntries), metadataTTL: max(0.0, metadataCacheTTL), searchTTL: max(0.0, searchCacheTTL))
+        self.cache = CatalogCacheActor(
+            maxEntries: max(4, maxCacheEntries),
+            metadataTTL: max(0.0, metadataCacheTTL),
+            searchTTL: max(0.0, searchCacheTTL)
+        )
     }
 
     public func clearCache() async { await cache.clearAll() }
@@ -58,29 +65,30 @@ public struct HuggingFaceCatalogClient: Sendable {
     }
 
     public static func normalizedRepoID(_ raw: String) -> String? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return nil }
-        for part in parts {
-            let s = String(part)
-            guard !s.isEmpty, s != ".", s != "..", !s.contains(".."), s.count <= 128,
-                  s.unicodeScalars.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "-" || $0 == "_" || $0 == "." })
-            else { return nil }
-        }
-        return trimmed
+        CanonicalHFRepoID.normalize(raw)
     }
 
     // MARK: - 1. Model Metadata Lookup
 
     public func fetchModelMetadata(repoID: String, proxyConfig: ProxyConfig, hfToken: String? = nil) async -> ComputeHFModelMetadata {
         let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let normalized = Self.normalizedRepoID(trimmed) else { return Self.unknownMetadata(repoID: trimmed, isGated: false) }
+        guard let canonical = CanonicalHFRepoID(trimmed) else { return Self.unknownMetadata(repoID: trimmed, isGated: false) }
+        let normalized = canonical.value
         let token = Self.normalizedToken(hfToken)
-        let key = MetadataCacheKey(repoID: normalized.lowercased(), tokenFingerprint: Self.tokenFingerprint(for: token))
+        let route = Self.makeProxyRoute(for: proxyConfig)
+        let key = MetadataCacheKey(repoID: canonical.normalizedKey, tokenFingerprint: Self.tokenFingerprint(for: token), route: route)
         if let fresh = await cache.freshMetadata(for: key) { return Self.rewrappingRepoCase(fresh, requestedRepoID: normalized) }
-        let transport = httpTransport, timeout = requestTimeout, cacheRef = cache, route = Self.makeProxyRoute(for: proxyConfig)
+        let transport = httpTransport, timeout = requestTimeout, cacheRef = cache
         let outcome = await cache.coalesceMetadataFetch(for: key) { stale in
-            await Self.performMetadataFetch(normalizedRepoID: normalized, route: route, hfToken: token, staleEntry: stale, httpTransport: transport, requestTimeout: timeout, cache: cacheRef)
+            await Self.performMetadataFetch(
+                normalizedRepoID: normalized,
+                route: route,
+                hfToken: token,
+                staleEntry: stale,
+                httpTransport: transport,
+                requestTimeout: timeout,
+                cache: cacheRef
+            )
         }
         return Self.rewrappingRepoCase(outcome, requestedRepoID: normalized)
     }
@@ -94,7 +102,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         let lim = min(max(1, limit), 50)
         let token = Self.normalizedToken(hfToken)
         let route = Self.makeProxyRoute(for: proxyConfig ?? defaultProxyConfigProvider())
-        let key = SearchCacheKey(normalizedQuery: q.lowercased(), limit: lim, tokenFingerprint: Self.tokenFingerprint(for: token))
+        let key = SearchCacheKey(normalizedQuery: q.lowercased(), limit: lim, tokenFingerprint: Self.tokenFingerprint(for: token), route: route)
         if let cached = await cache.freshSearchResults(for: key) { return cached }
 
         guard var comps = URLComponents(string: "https://huggingface.co/api/models") else { throw HTTPClientError.insecureURL("https://huggingface.co/api/models") }
@@ -106,7 +114,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         let transport = httpTransport, timeout = requestTimeout
         let results = try await cache.coalesceSearchFetch(for: key) {
             try Task.checkCancellation()
-            let (resp, _) = try await Self.performWithAnon401Retry(url: searchURL, hfToken: token, route: route, httpTransport: transport, requestTimeout: timeout)
+            let (resp, _) = try await Self.performWithAnonAuthRetry(url: searchURL, hfToken: token, route: route, httpTransport: transport, requestTimeout: timeout)
             try Task.checkCancellation()
             guard (200...299).contains(resp.statusCode) else { throw HTTPClientError.networkFailed("HF GGUF search failed with HTTP \(resp.statusCode)") }
             guard let raw = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]] else { throw HTTPClientError.invalidHTTPResponse }
@@ -181,98 +189,371 @@ public struct HuggingFaceCatalogClient: Sendable {
 
     // MARK: - Core Metadata Fetch Pipeline
 
-    private static func performWithAnon401Retry(
-        url: URL, hfToken: String?, ifNoneMatch: String? = nil, route: HTTPProxyRoute, httpTransport: HTTPTransport, requestTimeout: TimeInterval
+    fileprivate static func hasValidWeights(_ weights: [QuantizationPreset: Double]?) -> Bool {
+        guard let weights, !weights.isEmpty else { return false }
+        return weights.values.contains { $0.isFinite && $0 > 0 }
+    }
+
+    private static func performWithAnonAuthRetry(
+        url: URL,
+        hfToken: String?,
+        ifNoneMatch: String? = nil,
+        route: HTTPProxyRoute,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval
     ) async throws -> (response: HTTPByteResponse, effectiveToken: String?) {
-        var resp = try await httpTransport(makeRequest(url: url, hfToken: hfToken, ifNoneMatch: ifNoneMatch), route, allowedHosts, maxMetadataResponseBytes, requestTimeout)
+        var resp = try await httpTransport(
+            makeRequest(url: url, hfToken: hfToken, ifNoneMatch: ifNoneMatch),
+            route,
+            allowedHosts,
+            maxMetadataResponseBytes,
+            requestTimeout
+        )
         var tok = hfToken
-        if resp.statusCode == 401, tok != nil {
-            tok = nil; try Task.checkCancellation()
-            if let anon = try? await httpTransport(makeRequest(url: url, hfToken: nil), route, allowedHosts, maxMetadataResponseBytes, requestTimeout) { resp = anon }
+        if (resp.statusCode == 401 || resp.statusCode == 403), tok != nil {
+            tok = nil
+            try Task.checkCancellation()
+            if let anon = try? await httpTransport(
+                makeRequest(url: url, hfToken: nil),
+                route,
+                allowedHosts,
+                maxMetadataResponseBytes,
+                requestTimeout
+            ) {
+                resp = anon
+            }
         }
         return (resp, tok)
     }
 
-    private static func performMetadataFetch(
-        normalizedRepoID: String, route: HTTPProxyRoute, hfToken: String?, staleEntry: CachedMetadataEntry?,
-        httpTransport: HTTPTransport, requestTimeout: TimeInterval, cache: CatalogCacheActor
-    ) async -> FetchPipelineOutcome {
-        guard let url = URL(string: "https://huggingface.co/api/models/\(normalizedRepoID)") else {
-            return FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
+    private struct PrimaryFetchResult {
+        let json: [String: Any]?
+        let etag: String?
+        let effectiveToken: String?
+        let forceTreeFallback: Bool
+        let earlyOutcome: FetchPipelineOutcome?
+    }
+
+    private static func fetchPrimaryModelJSON(
+        normalizedRepoID: String,
+        route: HTTPProxyRoute,
+        hfToken: String?,
+        validStale: CachedMetadataEntry?,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval
+    ) async -> PrimaryFetchResult {
+        guard let blobsURL = URL(string: "https://huggingface.co/api/models/\(normalizedRepoID)?blobs=true") else {
+            return PrimaryFetchResult(json: nil, etag: nil, effectiveToken: hfToken, forceTreeFallback: false, earlyOutcome: FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false))
         }
-        let resp: HTTPByteResponse, effTok: String?
-        do { (resp, effTok) = try await performWithAnon401Retry(url: url, hfToken: hfToken, ifNoneMatch: staleEntry?.etag, route: route, httpTransport: httpTransport, requestTimeout: requestTimeout) }
-        catch {
+        let revalidationEtag = validStale?.etag
+        do {
+            let (resp, effTok) = try await performWithAnonAuthRetry(
+                url: blobsURL,
+                hfToken: hfToken,
+                ifNoneMatch: revalidationEtag,
+                route: route,
+                httpTransport: httpTransport,
+                requestTimeout: requestTimeout
+            )
+            if resp.statusCode == 304 {
+                if let validStale, hasValidWeights(validStale.metadata.weightsGBByQuant) {
+                    return PrimaryFetchResult(
+                        json: nil, etag: resp.etag ?? validStale.etag, effectiveToken: effTok, forceTreeFallback: false,
+                        earlyOutcome: FetchPipelineOutcome(metadata: validStale.metadata, etag: resp.etag ?? validStale.etag, shouldCache: true)
+                    )
+                }
+                return PrimaryFetchResult(
+                    json: nil, etag: nil, effectiveToken: effTok, forceTreeFallback: false,
+                    earlyOutcome: FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
+                )
+            }
+            if resp.statusCode == 401 || resp.statusCode == 403 {
+                return PrimaryFetchResult(
+                    json: nil, etag: nil, effectiveToken: effTok, forceTreeFallback: false,
+                    earlyOutcome: FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: true), etag: nil, shouldCache: false)
+                )
+            }
+            guard (200...299).contains(resp.statusCode),
+                  let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any]
+            else {
+                return PrimaryFetchResult(
+                    json: nil, etag: nil, effectiveToken: effTok, forceTreeFallback: false,
+                    earlyOutcome: FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
+                )
+            }
+            return PrimaryFetchResult(json: json, etag: resp.etag, effectiveToken: effTok, forceTreeFallback: false, earlyOutcome: nil)
+        } catch HTTPClientError.responseTooLarge {
+            logger.info("HF ?blobs=true payload exceeded 4 MiB for \(normalizedRepoID, privacy: .public); degrading to compact metadata + /tree")
+            // Fallback 1: compact /api/models/{repo} (gives sha, gated, cardData.base_model, config, gguf, safetensors)
+            if let compactURL = URL(string: "https://huggingface.co/api/models/\(normalizedRepoID)") {
+                do {
+                    let (compactResp, compactTok) = try await performWithAnonAuthRetry(
+                        url: compactURL,
+                        hfToken: hfToken,
+                        route: route,
+                        httpTransport: httpTransport,
+                        requestTimeout: requestTimeout
+                    )
+                    if compactResp.statusCode == 401 || compactResp.statusCode == 403 {
+                        return PrimaryFetchResult(
+                            json: nil, etag: nil, effectiveToken: compactTok, forceTreeFallback: false,
+                            earlyOutcome: FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: true), etag: nil, shouldCache: false)
+                        )
+                    }
+                    if (200...299).contains(compactResp.statusCode),
+                       let compactJSON = try? JSONSerialization.jsonObject(with: compactResp.data) as? [String: Any]
+                    {
+                        return PrimaryFetchResult(json: compactJSON, etag: compactResp.etag, effectiveToken: compactTok, forceTreeFallback: true, earlyOutcome: nil)
+                    }
+                } catch HTTPClientError.responseTooLarge {
+                    logger.info("HF compact payload also exceeded 4 MiB for \(normalizedRepoID, privacy: .public); falling back directly to /tree/main")
+                } catch {
+                    logger.debug("HF compact fallback failed for \(normalizedRepoID, privacy: .public): \(error.localizedDescription, privacy: .private)")
+                    return PrimaryFetchResult(
+                        json: nil, etag: nil, effectiveToken: hfToken, forceTreeFallback: false,
+                        earlyOutcome: FetchPipelineOutcome(metadata: validStale?.metadata ?? unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
+                    )
+                }
+            }
+            return PrimaryFetchResult(json: nil, etag: nil, effectiveToken: hfToken, forceTreeFallback: true, earlyOutcome: nil)
+        } catch {
             logger.debug("HF model metadata fetch degraded to unknown: \(error.localizedDescription, privacy: .private)")
-            return FetchPipelineOutcome(metadata: staleEntry?.metadata ?? unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: staleEntry?.etag, shouldCache: false)
+            return PrimaryFetchResult(
+                json: nil, etag: nil, effectiveToken: hfToken, forceTreeFallback: false,
+                earlyOutcome: FetchPipelineOutcome(metadata: validStale?.metadata ?? unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
+            )
         }
-        if resp.statusCode == 304, let staleEntry { return FetchPipelineOutcome(metadata: staleEntry.metadata, etag: resp.etag ?? staleEntry.etag, shouldCache: true) }
-        if resp.statusCode == 401 || resp.statusCode == 403 { return FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: true), etag: resp.etag, shouldCache: true) }
-        guard (200...299).contains(resp.statusCode), let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] else {
-            return FetchPipelineOutcome(metadata: unknownMetadata(repoID: normalizedRepoID, isGated: false), etag: nil, shouldCache: false)
-        }
+    }
 
-        let isGated = parseGatedFlag(from: json)
-        let inlineWeights = extractWeightsGBByQuant(from: json)
-        let needRemoteWeights = (inlineWeights == nil && hasGGUFSiblingsWithoutSizes(in: json))
-        let sibCount = (json["siblings"] as? [[String: Any]])?.count ?? 0
-        let inlineDims = extractKVDimensions(from: json["config"] as? [String: Any]) ?? extractKVDimensionsFromGGUFMetadata(json["gguf"] as? [String: Any])
-        let baseRepo = extractBaseModelRepoID(from: json)
+    private struct TreeFetchOutcome: Sendable {
+        let weights: [QuantizationPreset: Double]?
+        let hasGGUFFiles: Bool?
+        let transientFailure: Bool
+    }
+
+    private enum ConfigFetchOutcome: Sendable {
+        case resolved(KVDimensions, QuantizationInfo?)
+        case absent(QuantizationInfo?)
+        case transientFailure
+    }
+
+    private static func performMetadataFetch(
+        normalizedRepoID: String,
+        route: HTTPProxyRoute,
+        hfToken: String?,
+        staleEntry: CachedMetadataEntry?,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval,
+        cache: CatalogCacheActor
+    ) async -> FetchPipelineOutcome {
+        let validStale: CachedMetadataEntry? = staleEntry.flatMap { hasValidWeights($0.metadata.weightsGBByQuant) ? $0 : nil }
+        let primary = await fetchPrimaryModelJSON(
+            normalizedRepoID: normalizedRepoID,
+            route: route,
+            hfToken: hfToken,
+            validStale: validStale,
+            httpTransport: httpTransport,
+            requestTimeout: requestTimeout
+        )
+        if let early = primary.earlyOutcome { return early }
+
+        let json = primary.json
+        let effTok = primary.effectiveToken
+        let isGated = json.map(parseGatedFlag(from:)) ?? false
+        let revision = json.flatMap(extractRevision(from:)) ?? "main"
+
+        let inlineConfig = json?["config"] as? [String: Any]
+        let inlineQuantInfo = extractQuantizationInfo(from: inlineConfig)
+        let inlineHasGGUF = json.flatMap(detectGGUFPresence(in:))
+        let inlineWeights = json.flatMap { extractWeightsGBByQuant(from: $0, quantizationInfo: inlineQuantInfo, allowTotalFallback: false) }
+        let needTreeWeights = (inlineWeights == nil) && (primary.forceTreeFallback || (json.map(hasWeightSiblingsWithoutSizes(in:)) ?? false))
+
+        let inlineDims = extractKVDimensions(from: inlineConfig) ?? extractKVDimensionsFromGGUFMetadata(json?["gguf"] as? [String: Any])
+        let baseRepo = json.flatMap(extractBaseModelRepoID(from:))
         let baseConfigRepo: String? = (inlineDims == nil && baseRepo != nil && baseRepo!.lowercased() != normalizedRepoID.lowercased()) ? baseRepo : nil
-        let canProbeOwn = (inlineDims == nil) && shouldProbeOwnConfigJSON(modelJSON: json, hadBaseModel: baseRepo != nil)
+        let canProbeOwn = (inlineDims == nil) && (json.map { shouldProbeOwnConfigJSON(modelJSON: $0, hadBaseModel: baseRepo != nil) } ?? false)
 
-        async let fetchedWeights: [QuantizationPreset: Double]? = needRemoteWeights
-            ? fetchGGUFWeightsAvoidingTruncation(repoID: normalizedRepoID, siblingCount: sibCount, route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout) : nil
-        async let fetchedDims: KVDimensions? = {
-            if let b = baseConfigRepo, let d = await fetchAndCacheKVDimensions(repoID: b, route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout, cache: cache) { return d }
-            return canProbeOwn ? await fetchAndCacheKVDimensions(repoID: normalizedRepoID, route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout, cache: cache) : nil
+        async let treeTask: TreeFetchOutcome? = needTreeWeights
+            ? fetchTreeWeights(repoID: normalizedRepoID, revision: revision, route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout)
+            : nil
+        async let configTask: ConfigFetchOutcome = {
+            if let inlineDims {
+                return .resolved(inlineDims, inlineQuantInfo)
+            }
+            var sawTransientFailure = false
+            var discoveredQuant = inlineQuantInfo
+            if let b = baseConfigRepo {
+                switch await fetchAndCacheConfigMetadata(repoID: b, revision: "main", route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout, cache: cache) {
+                case .resolved(let d, let q):
+                    return .resolved(d, discoveredQuant ?? q)
+                case .absent(let q):
+                    discoveredQuant = discoveredQuant ?? q
+                case .transientFailure:
+                    sawTransientFailure = true
+                }
+            }
+            if canProbeOwn {
+                switch await fetchAndCacheConfigMetadata(repoID: normalizedRepoID, revision: revision, route: route, hfToken: effTok, httpTransport: httpTransport, requestTimeout: requestTimeout, cache: cache) {
+                case .resolved(let d, let q):
+                    return .resolved(d, q ?? discoveredQuant)
+                case .absent(let q):
+                    discoveredQuant = q ?? discoveredQuant
+                case .transientFailure:
+                    sawTransientFailure = true
+                }
+            }
+            return sawTransientFailure ? .transientFailure : .absent(discoveredQuant)
         }()
 
-        let weightsByQuant: [QuantizationPreset: Double]? = if let inlineWeights { inlineWeights } else { await fetchedWeights }
-        let dims: KVDimensions? = if let inlineDims { inlineDims } else { await fetchedDims }
+        let treeOutcome = await treeTask
+        let configOutcome = await configTask
+
+        let dims: KVDimensions?
+        let resolvedQuantInfo: QuantizationInfo?
+        let kvTransientFailure: Bool
+        switch configOutcome {
+        case .resolved(let d, let q):
+            dims = d; resolvedQuantInfo = q ?? inlineQuantInfo; kvTransientFailure = false
+        case .absent(let q):
+            dims = nil; resolvedQuantInfo = q ?? inlineQuantInfo; kvTransientFailure = false
+        case .transientFailure:
+            dims = nil; resolvedQuantInfo = inlineQuantInfo; kvTransientFailure = true
+        }
+
+        let weightsTransientFailure = treeOutcome?.transientFailure ?? false
+        var weightsByQuant: [QuantizationPreset: Double]? = inlineWeights ?? treeOutcome?.weights
+        if weightsByQuant == nil, let json {
+            // Final fallback: safetensors.total informed by quantization_config (never 4.85/8 on AWQ/GPTQ)
+            weightsByQuant = extractWeightsGBByQuant(from: json, quantizationInfo: resolvedQuantInfo, allowTotalFallback: true)
+        }
+        let resolvedHasGGUF: Bool? = treeOutcome?.hasGGUFFiles ?? inlineHasGGUF
+
         let ctx = (weightsByQuant?.values.min() ?? 0.0) >= 20.0 ? largeModelContextLengthTokens : defaultContextLengthTokens
         let kvCacheGB = dims.flatMap { computeKVCacheGiB(dimensions: $0, contextTokens: ctx, bytesPerElement: q8_0KVBytesPerElement) }
-        return FetchPipelineOutcome(metadata: ComputeHFModelMetadata(repoID: normalizedRepoID, isGated: isGated, weightsGBByQuant: weightsByQuant, kvCacheGB: kvCacheGB), etag: resp.etag, shouldCache: true)
-    }
-
-    private static func fetchGGUFWeightsAvoidingTruncation(
-        repoID: String, siblingCount: Int, route: HTTPProxyRoute, hfToken: String?, httpTransport: HTTPTransport, requestTimeout: TimeInterval
-    ) async -> [QuantizationPreset: Double]? {
-        if siblingCount <= maxSiblingsForBlobsExpansion, let blobsURL = URL(string: "https://huggingface.co/api/models/\(repoID)?blobs=true") {
-            do {
-                let (resp, _) = try await performWithAnon401Retry(url: blobsURL, hfToken: hfToken, route: route, httpTransport: httpTransport, requestTimeout: requestTimeout)
-                if (200...299).contains(resp.statusCode), let j = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any], let w = extractWeightsGBByQuant(from: j) { return w }
-            } catch HTTPClientError.responseTooLarge { logger.info("HF blobs payload exceeded 4 MiB for \(repoID, privacy: .public); falling back to /tree/main") }
-            catch { logger.debug("HF blobs fetch failed for \(repoID, privacy: .public)") }
+        let kvBytesPerToken: Double? = dims.flatMap { d in
+            let v = d.layers * d.kvElementsPerLayerPerToken * q8_0KVBytesPerElement
+            return (v.isFinite && v > 0) ? v : nil
         }
-        guard let treeURL = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/main?recursive=true") else { return nil }
-        guard let (resp, _) = try? await performWithAnon401Retry(url: treeURL, hfToken: hfToken, route: route, httpTransport: httpTransport, requestTimeout: requestTimeout),
-              (200...299).contains(resp.statusCode), let entries = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]] else { return nil }
-        return extractGGUFWeights(from: entries)
+        let maxContextTokens: Int? = dims?.maxContext.flatMap { c in
+            (c.isFinite && c > 0 && c < Double(Int.max)) ? Int(c.rounded()) : nil
+        }
+
+        let metadata = ComputeHFModelMetadata(
+            repoID: normalizedRepoID,
+            isGated: isGated,
+            weightsGBByQuant: weightsByQuant,
+            kvCacheGB: kvCacheGB,
+            hasGGUFFiles: resolvedHasGGUF,
+            kvBytesPerToken: kvBytesPerToken,
+            maxContextTokens: maxContextTokens
+        )
+        let shouldCache = hasValidWeights(weightsByQuant) && !weightsTransientFailure && !kvTransientFailure
+        return FetchPipelineOutcome(metadata: metadata, etag: shouldCache ? primary.etag : nil, shouldCache: shouldCache)
     }
 
-    private static func fetchAndCacheKVDimensions(
-        repoID: String, route: HTTPProxyRoute, hfToken: String?, httpTransport: HTTPTransport, requestTimeout: TimeInterval, cache: CatalogCacheActor
-    ) async -> KVDimensions? {
-        let lower = repoID.lowercased(), gen = await cache.currentGeneration()
-        if let hit = await cache.cachedKVDimensions(for: lower) { return hit }
-        guard let url = URL(string: "https://huggingface.co/\(repoID)/raw/main/config.json"),
-              let (resp, _) = try? await performWithAnon401Retry(url: url, hfToken: hfToken, route: route, httpTransport: httpTransport, requestTimeout: requestTimeout),
-              (200...299).contains(resp.statusCode),
-              let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any],
-              let dims = extractKVDimensions(from: json) else { return nil }
-        await cache.storeKVDimensions(dims, for: lower, expectedGeneration: gen)
-        return dims
+    private static func fetchTreeWeights(
+        repoID: String,
+        revision: String,
+        route: HTTPProxyRoute,
+        hfToken: String?,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval
+    ) async -> TreeFetchOutcome {
+        guard let treeURL = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/\(revision)?recursive=true") else {
+            return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: false)
+        }
+        do {
+            let (resp, _) = try await performWithAnonAuthRetry(
+                url: treeURL,
+                hfToken: hfToken,
+                route: route,
+                httpTransport: httpTransport,
+                requestTimeout: requestTimeout
+            )
+            if resp.statusCode == 429 || resp.statusCode >= 500 {
+                return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: true)
+            }
+            guard (200...299).contains(resp.statusCode),
+                  let entries = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]]
+            else {
+                return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: false)
+            }
+            let hasGGUF = detectGGUFPresence(inEntries: entries)
+            if let ggufWeights = extractGGUFWeights(from: entries) {
+                return TreeFetchOutcome(weights: ggufWeights, hasGGUFFiles: true, transientFailure: false)
+            }
+            if let ckptWeights = extractNonGGUFCheckpointWeights(from: entries) {
+                return TreeFetchOutcome(weights: ckptWeights, hasGGUFFiles: hasGGUF ?? false, transientFailure: false)
+            }
+            return TreeFetchOutcome(weights: nil, hasGGUFFiles: hasGGUF, transientFailure: false)
+        } catch {
+            logger.debug("HF /tree/\(revision, privacy: .public) fetch failed for \(repoID, privacy: .public): \(error.localizedDescription, privacy: .private)")
+            return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: true)
+        }
     }
 
-    // MARK: - Strict Metadata Parsers (Zero Guessing)
+    private static func fetchAndCacheConfigMetadata(
+        repoID: String,
+        revision: String,
+        route: HTTPProxyRoute,
+        hfToken: String?,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval,
+        cache: CatalogCacheActor
+    ) async -> ConfigFetchOutcome {
+        let key = KVDimsCacheKey(repoID: repoID.lowercased(), route: route)
+        let gen = await cache.currentGeneration()
+        if let hit = await cache.cachedKVDimensions(for: key) {
+            return .resolved(hit, nil)
+        }
+        guard let url = URL(string: "https://huggingface.co/\(repoID)/raw/\(revision)/config.json") else {
+            return .absent(nil)
+        }
+        do {
+            let (resp, _) = try await performWithAnonAuthRetry(
+                url: url,
+                hfToken: hfToken,
+                route: route,
+                httpTransport: httpTransport,
+                requestTimeout: requestTimeout
+            )
+            if resp.statusCode == 429 || resp.statusCode >= 500 {
+                return .transientFailure
+            }
+            guard (200...299).contains(resp.statusCode) else {
+                return .absent(nil)
+            }
+            guard let json = try? JSONSerialization.jsonObject(with: resp.data) as? [String: Any] else {
+                return .absent(nil)
+            }
+            let qInfo = extractQuantizationInfo(from: json)
+            guard let dims = extractKVDimensions(from: json) else {
+                return .absent(qInfo)
+            }
+            await cache.storeKVDimensions(dims, for: key, expectedGeneration: gen)
+            return .resolved(dims, qInfo)
+        } catch {
+            logger.debug("HF config.json fetch failed for \(repoID, privacy: .public): \(error.localizedDescription, privacy: .private)")
+            return .transientFailure
+        }
+    }
+
+    // MARK: - Strict Metadata Parsers
 
     private static func unknownMetadata(repoID: String, isGated: Bool) -> ComputeHFModelMetadata {
         ComputeHFModelMetadata(repoID: repoID, isGated: isGated, weightsGBByQuant: nil, kvCacheGB: nil)
     }
 
     private static func rewrappingRepoCase(_ m: ComputeHFModelMetadata, requestedRepoID: String) -> ComputeHFModelMetadata {
-        m.repoID == requestedRepoID ? m : ComputeHFModelMetadata(repoID: requestedRepoID, isGated: m.isGated, weightsGBByQuant: m.weightsGBByQuant, kvCacheGB: m.kvCacheGB)
+        m.repoID == requestedRepoID ? m : ComputeHFModelMetadata(
+            repoID: requestedRepoID,
+            isGated: m.isGated,
+            weightsGBByQuant: m.weightsGBByQuant,
+            kvCacheGB: m.kvCacheGB,
+            hasGGUFFiles: m.hasGGUFFiles,
+            kvBytesPerToken: m.kvBytesPerToken,
+            maxContextTokens: m.maxContextTokens
+        )
     }
 
     private static func normalizedToken(_ t: String?) -> String? {
@@ -289,8 +570,12 @@ public struct HuggingFaceCatalogClient: Sendable {
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Himalaya/Compute", forHTTPHeaderField: "User-Agent")
-        if let etag = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !etag.isEmpty { req.setValue(etag, forHTTPHeaderField: "If-None-Match") }
-        if let tok = hfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty, url.scheme?.lowercased() == "https", url.host?.lowercased() == "huggingface.co" {
+        if let etag = ifNoneMatch?.trimmingCharacters(in: .whitespacesAndNewlines), !etag.isEmpty {
+            req.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        if let tok = hfToken?.trimmingCharacters(in: .whitespacesAndNewlines), !tok.isEmpty,
+           url.scheme?.lowercased() == "https", url.host?.lowercased() == "huggingface.co"
+        {
             req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
         }
         return req
@@ -298,8 +583,19 @@ public struct HuggingFaceCatalogClient: Sendable {
 
     private static func parseGatedFlag(from json: [String: Any]) -> Bool {
         if let b = json["gated"] as? Bool { return b }
-        if let s = json["gated"] as? String { let lo = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); return !lo.isEmpty && lo != "false" && lo != "none" }
+        if let s = json["gated"] as? String {
+            let lo = s.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !lo.isEmpty && lo != "false" && lo != "none"
+        }
         return false
+    }
+
+    private static func extractRevision(from json: [String: Any]) -> String? {
+        guard let sha = (json["sha"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sha.isEmpty, sha.count <= 128,
+              sha.unicodeScalars.allSatisfy({ ($0 >= "a" && $0 <= "z") || ($0 >= "A" && $0 <= "Z") || ($0 >= "0" && $0 <= "9") || $0 == "." || $0 == "_" || $0 == "-" })
+        else { return nil }
+        return sha
     }
 
     static func isAuxiliaryGGUFPath(_ path: String) -> Bool {
@@ -319,17 +615,57 @@ public struct HuggingFaceCatalogClient: Sendable {
         return false
     }
 
-    private static func hasGGUFSiblingsWithoutSizes(in json: [String: Any]) -> Bool {
+    private static func isAuxiliaryCheckpointPath(_ path: String) -> Bool {
+        let lo = path.lowercased().replacingOccurrences(of: "\\", with: "/")
+        let parts = lo.split(separator: "/").map(String.init)
+        let auxDirs: Set<String> = ["onnx", "flax", "tf", "openvino", "coreml", "safety_checker", "feature_extractor"]
+        if parts.dropLast().contains(where: { auxDirs.contains($0) }) { return true }
+        let base = parts.last ?? lo
+        let nonWeightBinNames: Set<String> = [
+            "training_args.bin", "optimizer.bin", "scheduler.bin", "rng_state.bin",
+            "tokenizer.bin", "vocab.bin", "added_tokens.bin", "merges.bin"
+        ]
+        if nonWeightBinNames.contains(base) { return true }
+        if base.hasPrefix("optimizer.") || base.hasPrefix("scheduler.") || base.hasPrefix("training_args.") { return true }
+        return false
+    }
+
+    private static func detectGGUFPresence(in json: [String: Any]) -> Bool? {
+        if let siblings = json["siblings"] as? [[String: Any]], !siblings.isEmpty {
+            if let detected = detectGGUFPresence(inEntries: siblings) { return detected }
+        }
+        if json["gguf"] is [String: Any] { return true }
+        if json["safetensors"] is [String: Any] { return false }
+        return nil
+    }
+
+    private static func detectGGUFPresence(inEntries entries: [[String: Any]]) -> Bool? {
+        var sawFile = false
+        for e in entries {
+            if let t = e["type"] as? String, t != "file" { continue }
+            guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
+            sawFile = true
+            let lo = name.lowercased()
+            if lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo) {
+                return true
+            }
+        }
+        return sawFile ? false : nil
+    }
+
+    private static func hasWeightSiblingsWithoutSizes(in json: [String: Any]) -> Bool {
         guard let siblings = json["siblings"] as? [[String: Any]] else { return false }
-        var saw = false
+        var sawUnsizedWeight = false
         for e in siblings {
             guard let n = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
             let lo = n.lowercased()
-            guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo) else { continue }
-            saw = true
+            let isGGUF = lo.hasSuffix(".gguf") && !isAuxiliaryGGUFPath(lo)
+            let isCheckpoint = (lo.hasSuffix(".safetensors") || lo.hasSuffix(".ckpt") || lo.hasSuffix(".bin")) && !isAuxiliaryCheckpointPath(lo)
+            guard isGGUF || isCheckpoint else { continue }
             if extractSiblingByteSize(e) != nil { return false }
+            sawUnsizedWeight = true
         }
-        return saw
+        return sawUnsizedWeight
     }
 
     private static func shouldProbeOwnConfigJSON(modelJSON: [String: Any], hadBaseModel: Bool) -> Bool {
@@ -359,63 +695,253 @@ public struct HuggingFaceCatalogClient: Sendable {
         return nil
     }
 
+    // MARK: - Weight Extraction (GGUF + Safetensors Exact Dtype + Checkpoint Shards)
+
+    fileprivate struct QuantizationInfo: Sendable, Equatable {
+        let method: String?
+        let bits: Int?
+    }
+
+    private static func extractQuantizationInfo(from config: [String: Any]?) -> QuantizationInfo? {
+        guard let config else { return nil }
+        let textConfig = unwrapPrimaryTextConfig(from: config)
+        let qcfg = (config["quantization_config"] as? [String: Any])
+            ?? (textConfig["quantization_config"] as? [String: Any])
+        guard let qcfg else { return nil }
+        let method = (qcfg["quant_method"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().nilIfEmpty
+        var bits = numericInt(qcfg["bits"] ?? qcfg["w_bit"])
+        if bits == nil {
+            if (qcfg["load_in_4bit"] as? Bool) == true { bits = 4 }
+            else if (qcfg["load_in_8bit"] as? Bool) == true { bits = 8 }
+        }
+        if method == nil && bits == nil { return nil }
+        return QuantizationInfo(method: method, bits: bits)
+    }
+
+    static func safetensorsDtypeByteWidth(_ rawDtype: String) -> Double? {
+        let d = rawDtype.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        switch d {
+        case "F64", "I64", "U64", "FLOAT64", "INT64", "UINT64":
+            return 8.0
+        case "F32", "I32", "U32", "FLOAT32", "INT32", "UINT32":
+            return 4.0
+        case "F16", "BF16", "I16", "U16", "FLOAT16", "BFLOAT16", "INT16", "UINT16":
+            return 2.0
+        case "I8", "U8", "INT8", "UINT8", "BOOL", "FP8", "F8_E4M3", "F8_E5M2", "F8_E4M3FN", "F8_E5M2FNUZ":
+            return 1.0
+        case "I4", "U4", "F4", "FP4", "NF4", "INT4", "UINT4":
+            return 0.5
+        default:
+            if d.hasPrefix("F8_") || d.hasPrefix("FLOAT8") { return 1.0 }
+            if d.hasPrefix("F4_") || d.hasPrefix("FLOAT4") { return 0.5 }
+            return nil
+        }
+    }
+
     static func extractWeightsGBByQuant(from json: [String: Any]) -> [QuantizationPreset: Double]? {
-        if let siblings = json["siblings"] as? [[String: Any]], let w = extractGGUFWeights(from: siblings) { return w }
-        if let st = json["safetensors"] as? [String: Any], let p = numericDouble(st["total"]), p > 0 {
-            let q8 = roundTenth((p * 8.5 / 8.0) / bytesPerGiB), q6 = roundTenth((p * 6.6 / 8.0) / bytesPerGiB), q4 = roundTenth((p * 4.85 / 8.0) / bytesPerGiB)
-            return (q8 > 0 && q6 > 0 && q4 > 0) ? [.q8_0: q8, .q6_K: q6, .q4_K_M: q4] : nil
+        let qInfo = extractQuantizationInfo(from: json["config"] as? [String: Any])
+        return extractWeightsGBByQuant(from: json, quantizationInfo: qInfo, allowTotalFallback: true)
+    }
+
+    private static func extractWeightsGBByQuant(
+        from json: [String: Any],
+        quantizationInfo: QuantizationInfo?,
+        allowTotalFallback: Bool
+    ) -> [QuantizationPreset: Double]? {
+        // 1. GGUF weights take strict precedence when GGUF files exist.
+        if let siblings = json["siblings"] as? [[String: Any]], let w = extractGGUFWeights(from: siblings) {
+            return w
+        }
+        // 2. Non-GGUF priority 1: exact dtype byte-width sum from `safetensors.parameters`
+        //    (accurately computes AWQ/GPTQ packed I32 * 4 bytes, FP8 * 1 byte, BF16/F16 * 2 bytes, I4/U4 * 0.5 bytes).
+        if let st = json["safetensors"] as? [String: Any],
+           let params = st["parameters"] as? [String: Any],
+           let exactBytes = computeSafetensorsParametersBytes(params)
+        {
+            let gib = max(0.1, roundTenth(exactBytes / bytesPerGiB))
+            return [.q8_0: gib, .q6_K: gib, .q4_K_M: gib]
+        }
+        // 3. Non-GGUF priority 2: shard-stem summation over `.safetensors` / `.ckpt` / `.bin` siblings.
+        if let siblings = json["siblings"] as? [[String: Any]], let w = extractNonGGUFCheckpointWeights(from: siblings) {
+            return w
+        }
+        // 4. Final fallback: `safetensors.total` informed by `config.json` `quantization_config`.
+        if allowTotalFallback,
+           let st = json["safetensors"] as? [String: Any],
+           let totalElements = numericDouble(st["total"]),
+           totalElements > 0
+        {
+            let bytesPerElement: Double
+            if let q = quantizationInfo {
+                let m = q.method ?? ""
+                if m.contains("awq") || m.contains("gptq") || m.contains("marlin") || m.contains("exl") {
+                    // AWQ/GPTQ pack 4-bit weights into int32 elements; `safetensors.total` counts packed int32 elements (~4 bytes each).
+                    bytesPerElement = 4.0
+                } else if m.contains("fp8") || m.contains("fbgemm") || m.contains("bitsandbytes") || q.bits == 8 {
+                    bytesPerElement = 1.0
+                } else {
+                    bytesPerElement = 2.0
+                }
+            } else {
+                bytesPerElement = 2.0
+            }
+            let gib = max(0.1, roundTenth((totalElements * bytesPerElement) / bytesPerGiB))
+            return [.q8_0: gib, .q6_K: gib, .q4_K_M: gib]
         }
         return nil
     }
 
-    private struct PreparedGGUFFile { let pathLower: String; let pathUpper: String; let stem: String; let stemUpper: String; let size: Int64 }
+    private static func computeSafetensorsParametersBytes(_ parameters: [String: Any]) -> Double? {
+        var totalBytes: Double = 0
+        var matchedAny = false
+        for (dtype, rawCount) in parameters {
+            guard let count = numericDouble(rawCount), count > 0,
+                  let byteWidth = safetensorsDtypeByteWidth(dtype)
+            else { continue }
+            let contribution = count * byteWidth
+            guard contribution.isFinite, contribution > 0 else { continue }
+            totalBytes += contribution
+            matchedAny = true
+        }
+        guard matchedAny, totalBytes.isFinite, totalBytes > 0 else { return nil }
+        return totalBytes
+    }
+
+    private struct PreparedWeightFile {
+        let pathLower: String
+        let pathUpper: String
+        let stem: String
+        let stemUpper: String
+        let size: Int64
+    }
+
+    /// Ordered quantization family aliases mapped to each concrete preset tier.
+    /// Priority 1 is always the exact preset token so canonical files (`Q8_0`, `Q6_K`, `Q4_K_M`) win over aliases.
+    private static let ggufAliasTiersByPreset: [QuantizationPreset: [[String]]] = [
+        .q8_0: [
+            ["Q8_0"],
+            ["UD-Q8_K_XL", "Q8_K_XL", "Q8_K", "Q8_1", "IQ8_0"],
+            ["BF16", "F16", "FP16", "F32", "FP32"]
+        ],
+        .q6_K: [
+            ["Q6_K"],
+            ["UD-Q6_K_XL", "Q6_K_XL", "Q6_K_L", "Q6_K_S", "Q6_0"],
+            ["UD-Q5_K_XL", "Q5_K_XL", "Q5_K_M", "Q5_K_L", "Q5_K_S", "Q5_K", "Q5_0", "Q5_1", "IQ5_M", "IQ5_S", "IQ5_XS"]
+        ],
+        .q4_K_M: [
+            ["Q4_K_M"],
+            [
+                "UD-Q4_K_XL", "Q4_K_XL", "UD-Q4_K_M", "Q4_K_L", "Q4_K_S", "Q4_K",
+                "MXFP4_MOE", "MXFP4", "IQ4_NL", "IQ4_XS", "UD-IQ4_NL", "UD-IQ4_XS",
+                "Q4_0", "Q4_1", "Q4_0_4_4", "Q4_0_4_8", "Q4_0_8_8"
+            ],
+            [
+                "UD-Q3_K_XL", "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S", "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS",
+                "UD-Q2_K_XL", "Q2_K_XL", "Q2_K_L", "Q2_K", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+                "UD-IQ1_M", "UD-IQ1_S", "IQ1_M", "IQ1_S", "TQ2_0", "TQ1_0"
+            ]
+        ]
+    ]
 
     static func extractGGUFWeights(from entries: [[String: Any]]) -> [QuantizationPreset: Double]? {
-        var files: [PreparedGGUFFile] = []; files.reserveCapacity(entries.count)
+        var files: [PreparedWeightFile] = []; files.reserveCapacity(entries.count)
         for e in entries {
             if let t = e["type"] as? String, t != "file" { continue }
             guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
             let lo = name.lowercased()
             guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
             let stem = ggufShardStem(name)
-            files.append(PreparedGGUFFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
+            files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
         }
         guard !files.isEmpty else { return nil }
+
         var result: [QuantizationPreset: Double] = [:]
         for preset in QuantizationPreset.concretePresets {
-            let tok = preset.rawValue.uppercased()
-            let exact = files.filter { matchesExactGGUFSuffix($0.stemUpper, token: tok) }
-            let cands = exact.isEmpty ? files.filter { matchesQuantToken($0.pathUpper, token: tok) } : exact
-            guard !cands.isEmpty else { continue }
-            var byStem: [String: [PreparedGGUFFile]] = [:]
-            for c in cands { byStem[c.stem, default: []].append(c) }
-            var totalByStem: [String: Int64] = [:]
-            for (stemKey, shards) in byStem {
-                var seen = Set<String>(), sum: Int64 = 0
-                for s in shards where seen.insert(s.pathLower).inserted { sum += s.size }
-                totalByStem[stemKey] = sum
+            let tiers = ggufAliasTiersByPreset[preset] ?? [[preset.rawValue.uppercased()]]
+            if let total = matchBestGGUFBytes(in: files, tiers: tiers) {
+                let gib = max(0.1, roundTenth(Double(total) / bytesPerGiB))
+                result[preset] = gib
             }
-            let maxTotal = totalByStem.values.max() ?? 0
-            let viableStems = maxTotal > 0 ? byStem.keys.filter { Double(totalByStem[$0] ?? 0) >= Double(maxTotal) * 0.25 } : Array(byStem.keys)
-            let pool = viableStems.isEmpty ? Array(byStem.keys) : viableStems
-            guard let best = pool.min(by: { a, b in
-                let ac = byStem[a]?.count ?? 0, bc = byStem[b]?.count ?? 0
-                return ac != bc ? ac < bc : (a.count != b.count ? a.count < b.count : a.lowercased() < b.lowercased())
-            }), let total = totalByStem[best] else { continue }
-            let gib = roundTenth(Double(total) / bytesPerGiB)
-            if gib > 0 { result[preset] = gib }
+        }
+
+        // Fallback: if valid non-auxiliary GGUF files exist but carry an unrecognized custom quant label,
+        // group by shard stem with the 25% main-model guardrail instead of discarding known weights.
+        if result.isEmpty, let fallbackTotal = pickBestMainStemBytes(from: files) {
+            let gib = max(0.1, roundTenth(Double(fallbackTotal) / bytesPerGiB))
+            result[.q4_K_M] = gib
         }
         return result.isEmpty ? nil : result
     }
 
+    private static func matchBestGGUFBytes(in files: [PreparedWeightFile], tiers: [[String]]) -> Int64? {
+        for tierTokens in tiers {
+            for tok in tierTokens {
+                let exact = files.filter { matchesExactGGUFSuffix($0.stemUpper, token: tok) }
+                let cands = exact.isEmpty ? files.filter { matchesQuantToken($0.pathUpper, token: tok) } : exact
+                if !cands.isEmpty, let total = pickBestMainStemBytes(from: cands) {
+                    return total
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func pickBestMainStemBytes(from cands: [PreparedWeightFile]) -> Int64? {
+        guard !cands.isEmpty else { return nil }
+        var byStem: [String: [PreparedWeightFile]] = [:]
+        for c in cands { byStem[c.stem, default: []].append(c) }
+        var totalByStem: [String: Int64] = [:]
+        for (stemKey, shards) in byStem {
+            var seen = Set<String>(), sum: Int64 = 0
+            for s in shards where seen.insert(s.pathLower).inserted { sum += s.size }
+            totalByStem[stemKey] = sum
+        }
+        let maxTotal = totalByStem.values.max() ?? 0
+        let viableStems = maxTotal > 0 ? byStem.keys.filter { Double(totalByStem[$0] ?? 0) >= Double(maxTotal) * 0.25 } : Array(byStem.keys)
+        let pool = viableStems.isEmpty ? Array(byStem.keys) : viableStems
+        guard let best = pool.min(by: { a, b in
+            let ac = byStem[a]?.count ?? 0, bc = byStem[b]?.count ?? 0
+            return ac != bc ? ac < bc : (a.count != b.count ? a.count < b.count : a.lowercased() < b.lowercased())
+        }) else { return nil }
+        return totalByStem[best]
+    }
+
+    static func extractNonGGUFCheckpointWeights(from entries: [[String: Any]]) -> [QuantizationPreset: Double]? {
+        let formatPriority = [".safetensors", ".ckpt", ".bin"]
+        for ext in formatPriority {
+            var files: [PreparedWeightFile] = []
+            for e in entries {
+                if let t = e["type"] as? String, t != "file" { continue }
+                guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
+                let lo = name.lowercased()
+                guard lo.hasSuffix(ext), !isAuxiliaryCheckpointPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
+                let stem = checkpointShardStem(name, extensionSuffix: ext)
+                files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
+            }
+            guard !files.isEmpty else { continue }
+            if let total = pickBestMainStemBytes(from: files), total > 0 {
+                let gib = max(0.1, roundTenth(Double(total) / bytesPerGiB))
+                return [.q8_0: gib, .q6_K: gib, .q4_K_M: gib]
+            }
+        }
+        return nil
+    }
+
     static func ggufShardStem(_ path: String) -> String {
-        guard path.lowercased().hasSuffix(".gguf"), path.count > 5 else { return path }
-        let noExt = String(path.dropLast(5))
+        checkpointShardStem(path, extensionSuffix: ".gguf")
+    }
+
+    static func checkpointShardStem(_ path: String, extensionSuffix ext: String) -> String {
+        guard path.lowercased().hasSuffix(ext), path.count > ext.count else { return path }
+        let noExt = String(path.dropLast(ext.count))
         if noExt.utf8.count > 15 {
             let s = Array(noExt.utf8.suffix(15))
             if s[0] == 0x2D && (1...5).allSatisfy({ s[$0] >= 0x30 && s[$0] <= 0x39 })
                 && s[6] == 0x2D && (s[7] == 0x6F || s[7] == 0x4F) && (s[8] == 0x66 || s[8] == 0x46) && s[9] == 0x2D
-                && (10...14).allSatisfy({ s[$0] >= 0x30 && s[$0] <= 0x39 }) { return String(noExt.dropLast(15)) }
+                && (10...14).allSatisfy({ s[$0] >= 0x30 && s[$0] <= 0x39 })
+            {
+                return String(noExt.dropLast(15))
+            }
         }
         return noExt
     }
@@ -444,6 +970,8 @@ public struct HuggingFaceCatalogClient: Sendable {
         return nil
     }
 
+    // MARK: - KV Cache Dimensions (Standard GQA/MHA, DeepSeek MLA, SWA, Multimodal, GLM)
+
     static func estimateKVCacheGB(from config: [String: Any]?, contextTokens: Double = defaultContextLengthTokens, bytesPerElement: Double = q8_0KVBytesPerElement) -> Double? {
         extractKVDimensions(from: config).flatMap { computeKVCacheGiB(dimensions: $0, contextTokens: contextTokens, bytesPerElement: bytesPerElement) }
     }
@@ -452,23 +980,73 @@ public struct HuggingFaceCatalogClient: Sendable {
         extractKVDimensionsFromGGUFMetadata(gguf).flatMap { computeKVCacheGiB(dimensions: $0, contextTokens: contextTokens, bytesPerElement: bytesPerElement) }
     }
 
-    fileprivate struct KVDimensions: Sendable { let layers: Double; let kvWidthTimesTwo: Double; let maxContext: Double? }
+    fileprivate struct KVDimensions: Sendable {
+        let layers: Double
+        /// Total KV elements stored per layer per token (`2 * num_kv_heads * head_dim` for standard attention,
+        /// or `kv_lora_rank + qk_rope_head_dim` for DeepSeek MLA).
+        let kvElementsPerLayerPerToken: Double
+        let maxContext: Double?
+    }
+
+    private static func unwrapPrimaryTextConfig(from config: [String: Any]) -> [String: Any] {
+        if let thinker = config["thinker_config"] as? [String: Any] {
+            if let text = thinker["text_config"] as? [String: Any] { return text }
+            return thinker
+        }
+        if let text = config["text_config"] as? [String: Any] { return text }
+        if let llm = config["llm_config"] as? [String: Any] { return llm }
+        if let lang = config["language_config"] as? [String: Any] { return lang }
+        return config
+    }
 
     private static func extractKVDimensions(from config: [String: Any]?) -> KVDimensions? {
         guard let config else { return nil }
-        let tc = (config["text_config"] as? [String: Any]) ?? config
-        guard let layers = numericDouble(tc["num_hidden_layers"] ?? tc["n_layer"]), layers > 0,
-              let hidden = numericDouble(tc["hidden_size"] ?? tc["n_embd"]), hidden > 0 else { return nil }
-        let kvW: Double
-        if let kvh = numericDouble(tc["num_key_value_heads"] ?? tc["n_head_kv"]), kvh > 0 {
-            if let hd = numericDouble(tc["head_dim"]), hd > 0 { kvW = kvh * hd }
-            else if let ah = numericDouble(tc["num_attention_heads"] ?? tc["n_head"]), ah > 0 { kvW = kvh * (hidden / ah) }
-            else { return nil }
-        } else if let ah = numericDouble(tc["num_attention_heads"] ?? tc["n_head"]), ah > 0 {
-            kvW = (numericDouble(tc["head_dim"]).flatMap { $0 > 0 ? ah * $0 : nil }) ?? hidden
-        } else { return nil }
-        let maxPos = numericDouble(tc["max_position_embeddings"] ?? tc["n_positions"] ?? tc["seq_length"]).flatMap { $0 > 0 ? $0 : nil }
-        return KVDimensions(layers: layers, kvWidthTimesTwo: 2.0 * kvW, maxContext: maxPos)
+        let tc = unwrapPrimaryTextConfig(from: config)
+        guard let layers = numericDouble(tc["num_hidden_layers"] ?? tc["n_layer"] ?? tc["num_layers"]), layers > 0 else { return nil }
+
+        let kvElementsPerLayer: Double
+        // 1. DeepSeek Multi-Head Latent Attention (MLA): caches compressed latent (kv_lora_rank) + decoupled RoPE key (qk_rope_head_dim).
+        if let kvLoraRank = numericDouble(tc["kv_lora_rank"]), kvLoraRank > 0 {
+            let qkRopeHeadDim = numericDouble(tc["qk_rope_head_dim"]).flatMap { $0 >= 0 ? $0 : nil } ?? 0.0
+            kvElementsPerLayer = kvLoraRank + qkRopeHeadDim
+        } else {
+            // 2. Standard GQA / MQA / MHA + GLM (`multi_query_group_num`, `kv_channels`).
+            let hidden = numericDouble(tc["hidden_size"] ?? tc["n_embd"] ?? tc["d_model"])
+            let headDim = numericDouble(tc["head_dim"] ?? tc["kv_channels"])
+            let ah = numericDouble(tc["num_attention_heads"] ?? tc["n_head"] ?? tc["num_heads"])
+            let kvh = numericDouble(tc["num_key_value_heads"] ?? tc["n_head_kv"] ?? tc["multi_query_group_num"])
+
+            let kvW: Double
+            if let kvh, kvh > 0 {
+                if let hd = headDim, hd > 0 { kvW = kvh * hd }
+                else if let hidden, hidden > 0, let ah, ah > 0 { kvW = kvh * (hidden / ah) }
+                else { return nil }
+            } else if let ah, ah > 0 {
+                if let hd = headDim, hd > 0 { kvW = ah * hd }
+                else if let hidden, hidden > 0 { kvW = hidden }
+                else { return nil }
+            } else {
+                return nil
+            }
+            kvElementsPerLayer = 2.0 * kvW
+        }
+
+        let maxPos = numericDouble(
+            tc["max_position_embeddings"] ?? tc["n_positions"] ?? tc["seq_length"]
+            ?? config["max_position_embeddings"] ?? config["n_positions"] ?? config["seq_length"]
+        ).flatMap { $0 > 0 ? $0 : nil }
+
+        // SWA (`sliding_window`): cap effective KV context unless `use_sliding_window` is explicitly false.
+        let useSlidingWindow = (tc["use_sliding_window"] as? Bool) ?? (config["use_sliding_window"] as? Bool)
+        let slidingWindow = (useSlidingWindow == false) ? nil : numericDouble(tc["sliding_window"] ?? config["sliding_window"]).flatMap { $0 > 0 ? $0 : nil }
+        let effectiveMaxContext: Double?
+        if let maxPos, let sw = slidingWindow {
+            effectiveMaxContext = min(maxPos, sw)
+        } else {
+            effectiveMaxContext = maxPos ?? slidingWindow
+        }
+
+        return KVDimensions(layers: layers, kvElementsPerLayerPerToken: kvElementsPerLayer, maxContext: effectiveMaxContext)
     }
 
     private static func extractKVDimensionsFromGGUFMetadata(_ gguf: [String: Any]?) -> KVDimensions? {
@@ -488,38 +1066,60 @@ public struct HuggingFaceCatalogClient: Sendable {
             return nil
         }
         guard let layers = lookup(["block_count", "num_hidden_layers"]), layers > 0 else { return nil }
-        let hidden = lookup(["embedding_length", "hidden_size"]), ah = lookup(["attention.head_count", "num_attention_heads"])
-        let kvh = lookup(["attention.head_count_kv", "num_key_value_heads"]), kl = lookup(["attention.key_length", "head_dim"])
-        let vl = lookup(["attention.value_length"]) ?? kl
-        let kvW2: Double
-        if let kv = kvh, kv > 0 {
-            if let k = kl, k > 0, let v = vl, v > 0 { kvW2 = kv * (k + v) }
-            else if let h = hidden, h > 0, let a = ah, a > 0 { kvW2 = 2.0 * kv * (h / a) }
-            else { return nil }
-        } else if let a = ah, a > 0 {
-            if let k = kl, k > 0, let v = vl, v > 0 { kvW2 = a * (k + v) }
-            else if let h = hidden, h > 0 { kvW2 = 2.0 * h }
-            else { return nil }
-        } else { return nil }
-        return KVDimensions(layers: layers, kvWidthTimesTwo: kvW2, maxContext: lookup(["context_length", "max_position_embeddings"]).flatMap { $0 > 0 ? $0 : nil })
+
+        let kvElementsPerLayer: Double
+        if let kvLoraRank = lookup(["attention.kv_lora_rank", "kv_lora_rank"]), kvLoraRank > 0 {
+            let ropeDim = lookup(["rope.dimension_count", "qk_rope_head_dim"]).flatMap { $0 >= 0 ? $0 : nil } ?? 0.0
+            kvElementsPerLayer = kvLoraRank + ropeDim
+        } else {
+            let hidden = lookup(["embedding_length", "hidden_size"]), ah = lookup(["attention.head_count", "num_attention_heads"])
+            let kvh = lookup(["attention.head_count_kv", "num_key_value_heads"]), kl = lookup(["attention.key_length", "head_dim"])
+            let vl = lookup(["attention.value_length"]) ?? kl
+            if let kv = kvh, kv > 0 {
+                if let k = kl, k > 0, let v = vl, v > 0 { kvElementsPerLayer = kv * (k + v) }
+                else if let h = hidden, h > 0, let a = ah, a > 0 { kvElementsPerLayer = 2.0 * kv * (h / a) }
+                else { return nil }
+            } else if let a = ah, a > 0 {
+                if let k = kl, k > 0, let v = vl, v > 0 { kvElementsPerLayer = a * (k + v) }
+                else if let h = hidden, h > 0 { kvElementsPerLayer = 2.0 * h }
+                else { return nil }
+            } else { return nil }
+        }
+
+        let maxPos = lookup(["context_length", "max_position_embeddings"]).flatMap { $0 > 0 ? $0 : nil }
+        let swa = lookup(["attention.sliding_window", "sliding_window"]).flatMap { $0 > 0 ? $0 : nil }
+        let effectiveMaxContext = (maxPos != nil && swa != nil) ? min(maxPos!, swa!) : (maxPos ?? swa)
+        return KVDimensions(layers: layers, kvElementsPerLayerPerToken: kvElementsPerLayer, maxContext: effectiveMaxContext)
     }
 
     private static func computeKVCacheGiB(dimensions d: KVDimensions, contextTokens: Double, bytesPerElement: Double) -> Double? {
         let ctx = d.maxContext.map { min($0, contextTokens) } ?? contextTokens
-        guard d.layers.isFinite, d.kvWidthTimesTwo.isFinite, ctx.isFinite, bytesPerElement.isFinite, d.layers > 0, d.kvWidthTimesTwo > 0, ctx > 0, bytesPerElement > 0 else { return nil }
-        let total = d.layers * d.kvWidthTimesTwo * bytesPerElement * ctx
+        guard d.layers.isFinite, d.kvElementsPerLayerPerToken.isFinite, ctx.isFinite, bytesPerElement.isFinite,
+              d.layers > 0, d.kvElementsPerLayerPerToken > 0, ctx > 0, bytesPerElement > 0
+        else { return nil }
+        let total = d.layers * d.kvElementsPerLayerPerToken * bytesPerElement * ctx
         guard total.isFinite, total > 0 else { return nil }
-        let gib = roundTenth(total / bytesPerGiB)
-        return gib > 0 ? gib : nil
+        return max(minimumKVCacheGiB, roundTenth(total / bytesPerGiB))
     }
 
     private static func numericDouble(_ v: Any?) -> Double? {
-        if let n = v as? NSNumber { let d = n.doubleValue; return d.isFinite ? d : nil }
+        if let b = v as? Bool { _ = b; return nil }
+        if let n = v as? NSNumber {
+            if CFGetTypeID(n) == CFBooleanGetTypeID() { return nil }
+            let d = n.doubleValue
+            return d.isFinite ? d : nil
+        }
         if let s = v as? String, let d = Double(s), d.isFinite { return d }
         return nil
     }
-    private static func numericInt64(_ v: Any?) -> Int64? { (v as? NSNumber)?.int64Value ?? (v as? String).flatMap(Int64.init) }
-    private static func numericInt(_ v: Any?) -> Int? { (v as? NSNumber)?.intValue ?? (v as? String).flatMap(Int.init) }
+    private static func numericInt64(_ v: Any?) -> Int64? {
+        if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.int64Value }
+        return (v as? String).flatMap(Int64.init)
+    }
+    private static func numericInt(_ v: Any?) -> Int? {
+        if let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() { return n.intValue }
+        return (v as? String).flatMap(Int.init)
+    }
     private static func roundTenth(_ v: Double) -> Double { (v * 10.0).rounded() / 10.0 }
 }
 
@@ -543,8 +1143,21 @@ private struct BoundedLRU<Key: Hashable, Value> {
     private mutating func promote(_ key: Key) { if let i = order.firstIndex(of: key) { order.remove(at: i) }; order.append(key) }
 }
 
-private struct MetadataCacheKey: Hashable, Sendable { let repoID: String; let tokenFingerprint: String }
-private struct SearchCacheKey: Hashable, Sendable { let normalizedQuery: String; let limit: Int; let tokenFingerprint: String }
+private struct MetadataCacheKey: Hashable, Sendable {
+    let repoID: String
+    let tokenFingerprint: String
+    let route: HTTPProxyRoute
+}
+private struct SearchCacheKey: Hashable, Sendable {
+    let normalizedQuery: String
+    let limit: Int
+    let tokenFingerprint: String
+    let route: HTTPProxyRoute
+}
+private struct KVDimsCacheKey: Hashable, Sendable {
+    let repoID: String
+    let route: HTTPProxyRoute
+}
 private struct CachedMetadataEntry: Sendable { var metadata: ComputeHFModelMetadata; var etag: String?; var expiresAt: ContinuousClock.Instant }
 private struct CachedSearchEntry: Sendable { var results: [HuggingFaceCatalogClient.HFModelSearchResult]; var expiresAt: ContinuousClock.Instant }
 private struct FetchPipelineOutcome: Sendable { let metadata: ComputeHFModelMetadata; let etag: String?; let shouldCache: Bool }
@@ -554,7 +1167,7 @@ private actor CatalogCacheActor {
     private let searchTTL: Duration
     private var metadataLRU: BoundedLRU<MetadataCacheKey, CachedMetadataEntry>
     private var inFlightMetadata: [MetadataCacheKey: Task<FetchPipelineOutcome, Never>] = [:]
-    private var kvDimsLRU: BoundedLRU<String, HuggingFaceCatalogClient.KVDimensions>
+    private var kvDimsLRU: BoundedLRU<KVDimsCacheKey, HuggingFaceCatalogClient.KVDimensions>
     private var searchLRU: BoundedLRU<SearchCacheKey, CachedSearchEntry>
     private var inFlightSearch: [SearchCacheKey: Task<[HuggingFaceCatalogClient.HFModelSearchResult], any Error>] = [:]
     private var gen: UInt64 = 1
@@ -571,27 +1184,41 @@ private actor CatalogCacheActor {
     func clearAll() { gen &+= 1; metadataLRU.removeAll(); inFlightMetadata.removeAll(); kvDimsLRU.removeAll(); searchLRU.removeAll(); inFlightSearch.removeAll() }
 
     func freshMetadata(for key: MetadataCacheKey) -> ComputeHFModelMetadata? {
-        guard let e = metadataLRU.peek(key), ContinuousClock.now < e.expiresAt else { return nil }
+        guard let e = metadataLRU.peek(key),
+              ContinuousClock.now < e.expiresAt,
+              HuggingFaceCatalogClient.hasValidWeights(e.metadata.weightsGBByQuant)
+        else { return nil }
         return metadataLRU.get(key)?.metadata
     }
 
     func coalesceMetadataFetch(for key: MetadataCacheKey, work: @escaping @Sendable (CachedMetadataEntry?) async -> FetchPipelineOutcome) async -> ComputeHFModelMetadata {
         if let fresh = freshMetadata(for: key) { return fresh }
         if let existing = inFlightMetadata[key] { return (await existing.value).metadata }
-        let stale = metadataLRU.peek(key)
+        let stale: CachedMetadataEntry? = metadataLRU.peek(key).flatMap {
+            HuggingFaceCatalogClient.hasValidWeights($0.metadata.weightsGBByQuant) ? $0 : nil
+        }
         let task = Task { await work(stale) }
         inFlightMetadata[key] = task
         let out = await task.value
         if inFlightMetadata[key] == task {
             inFlightMetadata.removeValue(forKey: key)
-            if out.shouldCache { metadataLRU.set(CachedMetadataEntry(metadata: out.metadata, etag: out.etag, expiresAt: ContinuousClock.now.advanced(by: metadataTTL)), for: key) }
+            if out.shouldCache && HuggingFaceCatalogClient.hasValidWeights(out.metadata.weightsGBByQuant) {
+                metadataLRU.set(
+                    CachedMetadataEntry(
+                        metadata: out.metadata,
+                        etag: out.etag,
+                        expiresAt: ContinuousClock.now.advanced(by: metadataTTL)
+                    ),
+                    for: key
+                )
+            }
         }
         return out.metadata
     }
 
-    func cachedKVDimensions(for lowerRepoID: String) -> HuggingFaceCatalogClient.KVDimensions? { kvDimsLRU.get(lowerRepoID) }
-    func storeKVDimensions(_ dims: HuggingFaceCatalogClient.KVDimensions, for lowerRepoID: String, expectedGeneration: UInt64) {
-        if expectedGeneration == gen { kvDimsLRU.set(dims, for: lowerRepoID) }
+    func cachedKVDimensions(for key: KVDimsCacheKey) -> HuggingFaceCatalogClient.KVDimensions? { kvDimsLRU.get(key) }
+    func storeKVDimensions(_ dims: HuggingFaceCatalogClient.KVDimensions, for key: KVDimsCacheKey, expectedGeneration: UInt64) {
+        if expectedGeneration == gen { kvDimsLRU.set(dims, for: key) }
     }
 
     func freshSearchResults(for key: SearchCacheKey) -> [HuggingFaceCatalogClient.HFModelSearchResult]? {
