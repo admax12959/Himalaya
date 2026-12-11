@@ -14,11 +14,46 @@ public struct HuggingFaceCatalogClient: Sendable {
         public let downloads: Int
         public let likes: Int
         public let isGated: Bool
+        public let pipelineTag: String?
+        public let trendingScore: Double?
+        public let architecture: String?
+        public let contextLength: Int?
+        public let tags: [String]
+        public let lastModified: String?
 
-        public init(repoID: String, downloads: Int = 0, likes: Int = 0, isGated: Bool = false) {
-            self.repoID = repoID; self.downloads = max(0, downloads); self.likes = max(0, likes); self.isGated = isGated
+        public init(
+            repoID: String,
+            downloads: Int = 0,
+            likes: Int = 0,
+            isGated: Bool = false,
+            pipelineTag: String? = nil,
+            trendingScore: Double? = nil,
+            architecture: String? = nil,
+            contextLength: Int? = nil,
+            tags: [String] = [],
+            lastModified: String? = nil
+        ) {
+            self.repoID = repoID
+            self.downloads = max(0, downloads)
+            self.likes = max(0, likes)
+            self.isGated = isGated
+            self.pipelineTag = pipelineTag?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.trendingScore = trendingScore.flatMap { $0.isFinite ? $0 : nil }
+            self.architecture = architecture?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+            self.contextLength = contextLength.flatMap { $0 > 0 ? $0 : nil }
+            var seen = Set<String>()
+            self.tags = tags.compactMap { raw in
+                guard let t = raw.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty,
+                      seen.insert(t.lowercased()).inserted else { return nil }
+                return t
+            }
+            self.lastModified = lastModified?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         }
     }
+
+    public static let trustedQuantAuthors: [String] = ["unsloth", "bartowski", "Qwen", "ISTA-DASLab", "ggml-org"]
+    private static let trustedQuantBrowseAuthors: [String] = ["unsloth", "bartowski", "Qwen"]
+    public static let maxBrowseLimit: Int = 24
 
     public static let allowedHosts: Set<String> = ["huggingface.co"]
     public static let maxMetadataResponseBytes: Int64 = 4 * 1024 * 1024
@@ -129,6 +164,279 @@ public struct HuggingFaceCatalogClient: Sendable {
         }
         try Task.checkCancellation()
         return results
+    }
+
+    // MARK: - 2b. Categorized & Sorted Model Discovery (`browseModels`)
+
+    public func browseModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort = .trending,
+        query: String = "",
+        proxyConfig: ProxyConfig? = nil,
+        hfToken: String? = nil,
+        limit: Int = 24
+    ) async throws -> [HFModelSearchResult] {
+        try Task.checkCancellation()
+        guard recipe != .notebook, !category.isLocalOnly else { return [] }
+        let lim = min(max(1, limit), Self.maxBrowseLimit)
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = Self.normalizedToken(hfToken)
+        let route = Self.makeProxyRoute(for: proxyConfig ?? defaultProxyConfigProvider())
+        let key = BrowseCacheKey(
+            recipe: recipe,
+            category: category,
+            sort: sort,
+            normalizedQuery: q.lowercased(),
+            limit: lim,
+            tokenFingerprint: Self.tokenFingerprint(for: token),
+            route: route
+        )
+        if let cached = await cache.freshBrowseResults(for: key) { return cached }
+
+        let urls = try Self.makeBrowseURLs(recipe: recipe, category: category, sort: sort, query: q, limit: lim)
+        let transport = httpTransport, timeout = requestTimeout
+        let results = try await cache.coalesceBrowseFetch(for: key) {
+            try Task.checkCancellation()
+            if urls.count == 1, let onlyURL = urls.first {
+                let items = try await Self.fetchBrowsePage(
+                    url: onlyURL,
+                    hfToken: token,
+                    route: route,
+                    httpTransport: transport,
+                    requestTimeout: timeout,
+                    limit: lim
+                )
+                try Task.checkCancellation()
+                return BrowseFetchOutcome(results: items, shouldCache: true)
+            }
+
+            // Parallel multi-author aggregation (e.g. `trustedQuants`): merge, deduplicate, sort, and clamp to `lim`.
+            // If any sub-request fails (e.g. partial HTTP 429), return what succeeded for this call WITHOUT poisoning the TTL cache.
+            let perPageLimit = min(lim, 16)
+            var mergedByKey: [String: HFModelSearchResult] = [:]
+            var firstError: (any Error)?
+            var succeededAny = false
+            var sawSubRequestFailure = false
+            try await withThrowingTaskGroup(of: Result<[HFModelSearchResult], any Error>.self) { group in
+                for url in urls {
+                    group.addTask {
+                        do {
+                            let page = try await Self.fetchBrowsePage(
+                                url: url,
+                                hfToken: token,
+                                route: route,
+                                httpTransport: transport,
+                                requestTimeout: timeout,
+                                limit: perPageLimit
+                            )
+                            return .success(page)
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            return .failure(error)
+                        }
+                    }
+                }
+                for try await outcome in group {
+                    try Task.checkCancellation()
+                    switch outcome {
+                    case .success(let page):
+                        succeededAny = true
+                        for item in page {
+                            let k = item.repoID.lowercased()
+                            if mergedByKey[k] == nil {
+                                mergedByKey[k] = item
+                            }
+                        }
+                    case .failure(let err):
+                        sawSubRequestFailure = true
+                        if firstError == nil { firstError = err }
+                    }
+                }
+            }
+            try Task.checkCancellation()
+            if !succeededAny, let firstError {
+                throw firstError
+            }
+            let sorted = Self.sortBrowseResults(Array(mergedByKey.values), by: sort)
+            return BrowseFetchOutcome(results: Array(sorted.prefix(lim)), shouldCache: !sawSubRequestFailure)
+        }
+        try Task.checkCancellation()
+        return results
+    }
+
+    private static let browseExpandFields: [String] = [
+        "gguf", "pipeline_tag", "downloads", "likes", "trendingScore", "gated", "lastModified", "tags"
+    ]
+
+    private static func makeBrowseURLs(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) throws -> [URL] {
+        func buildURL(author: String?, filter: String, pipelineTag: String?, search: String?, pageLimit: Int) throws -> URL {
+            guard var comps = URLComponents(string: "https://huggingface.co/api/models") else {
+                throw HTTPClientError.insecureURL("https://huggingface.co/api/models")
+            }
+            var items: [URLQueryItem] = []
+            if let author, !author.isEmpty {
+                items.append(URLQueryItem(name: "author", value: author))
+            }
+            items.append(URLQueryItem(name: "filter", value: filter))
+            if let pipelineTag, !pipelineTag.isEmpty {
+                items.append(URLQueryItem(name: "pipeline_tag", value: pipelineTag))
+            }
+            if let search, !search.isEmpty {
+                items.append(URLQueryItem(name: "search", value: search))
+            }
+            items.append(URLQueryItem(name: "sort", value: sort.hfAPIParamValue))
+            items.append(URLQueryItem(name: "direction", value: "-1"))
+            items.append(URLQueryItem(name: "limit", value: String(min(max(1, pageLimit), maxBrowseLimit))))
+            for field in browseExpandFields {
+                items.append(URLQueryItem(name: "expand[]", value: field))
+            }
+            comps.queryItems = items
+            guard let url = comps.url else {
+                throw HTTPClientError.insecureURL("https://huggingface.co/api/models")
+            }
+            return url
+        }
+
+        let explicitSearch = query.isEmpty ? nil : query
+        switch recipe {
+        case .llm:
+            switch category {
+            case .trending, .myModels, .flux, .sdxl:
+                return [try buildURL(author: nil, filter: "gguf", pipelineTag: nil, search: explicitSearch, pageLimit: limit)]
+            case .vision:
+                return [try buildURL(author: nil, filter: "gguf", pipelineTag: "image-text-to-text", search: explicitSearch, pageLimit: limit)]
+            case .coding:
+                return [try buildURL(author: nil, filter: "gguf", pipelineTag: nil, search: explicitSearch ?? "coder", pageLimit: limit)]
+            case .reasoning:
+                return [try buildURL(author: nil, filter: "gguf", pipelineTag: nil, search: explicitSearch ?? "thinking", pageLimit: limit)]
+            case .trustedQuants:
+                let perAuthorLimit = min(limit, 16)
+                return try trustedQuantBrowseAuthors.map { author in
+                    try buildURL(author: author, filter: "gguf", pipelineTag: nil, search: explicitSearch, pageLimit: perAuthorLimit)
+                }
+            }
+        case .comfyui:
+            switch category {
+            case .flux:
+                return [try buildURL(author: nil, filter: "safetensors", pipelineTag: "text-to-image", search: explicitSearch ?? "flux", pageLimit: limit)]
+            case .sdxl:
+                return [try buildURL(author: nil, filter: "safetensors", pipelineTag: "text-to-image", search: explicitSearch ?? "sdxl", pageLimit: limit)]
+            case .trending, .myModels, .reasoning, .coding, .vision, .trustedQuants:
+                return [try buildURL(author: nil, filter: "safetensors", pipelineTag: "text-to-image", search: explicitSearch, pageLimit: limit)]
+            }
+        case .notebook:
+            return []
+        }
+    }
+
+    private static func fetchBrowsePage(
+        url: URL,
+        hfToken: String?,
+        route: HTTPProxyRoute,
+        httpTransport: HTTPTransport,
+        requestTimeout: TimeInterval,
+        limit: Int
+    ) async throws -> [HFModelSearchResult] {
+        try Task.checkCancellation()
+        let (resp, _) = try await performWithAnonAuthRetry(
+            url: url,
+            hfToken: hfToken,
+            route: route,
+            httpTransport: httpTransport,
+            requestTimeout: requestTimeout
+        )
+        try Task.checkCancellation()
+        if resp.statusCode == 429 {
+            throw HTTPClientError.networkFailed("HF catalog browse rate-limited with HTTP 429")
+        }
+        guard (200...299).contains(resp.statusCode) else {
+            throw HTTPClientError.networkFailed("HF catalog browse failed with HTTP \(resp.statusCode)")
+        }
+        guard let raw = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]] else {
+            throw HTTPClientError.invalidHTTPResponse
+        }
+        var parsed: [HFModelSearchResult] = []
+        var seen = Set<String>()
+        parsed.reserveCapacity(min(limit, raw.count))
+        for item in raw {
+            guard let model = parseCatalogSearchResult(from: item),
+                  seen.insert(model.repoID.lowercased()).inserted else { continue }
+            parsed.append(model)
+            if parsed.count >= limit { break }
+        }
+        return parsed
+    }
+
+    private static func parseCatalogSearchResult(from item: [String: Any]) -> HFModelSearchResult? {
+        guard let repo = normalizedRepoID((item["id"] as? String) ?? (item["modelId"] as? String) ?? "") else { return nil }
+        let downloads = max(0, numericInt(item["downloads"]) ?? 0)
+        let likes = max(0, numericInt(item["likes"]) ?? 0)
+        let isGated = parseGatedFlag(from: item)
+        let pipelineTag = (item["pipeline_tag"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trendingScore = numericDouble(item["trendingScore"])
+        let lastModified = (item["lastModified"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let tags: [String] = (item["tags"] as? [Any])?.compactMap {
+            ($0 as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        } ?? []
+        // Strictly extract only non-VRAM descriptive metadata from `gguf` (never use `gguf.total` as VRAM).
+        let gguf = item["gguf"] as? [String: Any]
+        let architecture = (gguf?["architecture"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let contextLength = extractListGGUFContextLength(from: gguf, architecture: architecture)
+
+        return HFModelSearchResult(
+            repoID: repo,
+            downloads: downloads,
+            likes: likes,
+            isGated: isGated,
+            pipelineTag: pipelineTag,
+            trendingScore: trendingScore,
+            architecture: architecture,
+            contextLength: contextLength,
+            tags: tags,
+            lastModified: lastModified
+        )
+    }
+
+    private static func extractListGGUFContextLength(from gguf: [String: Any]?, architecture: String?) -> Int? {
+        guard let gguf else { return nil }
+        if let v = numericInt(gguf["context_length"]), v > 0 { return v }
+        if let arch = architecture {
+            if let v = numericInt(gguf["\(arch).context_length"]), v > 0 { return v }
+            if let nested = gguf[arch] as? [String: Any], let v = numericInt(nested["context_length"]), v > 0 { return v }
+        }
+        return nil
+    }
+
+    private static func sortBrowseResults(_ items: [HFModelSearchResult], by sort: HFModelCatalogSort) -> [HFModelSearchResult] {
+        items.sorted { lhs, rhs in
+            switch sort {
+            case .trending:
+                let lt = lhs.trendingScore ?? -Double.greatestFiniteMagnitude
+                let rt = rhs.trendingScore ?? -Double.greatestFiniteMagnitude
+                if lt != rt { return lt > rt }
+                if lhs.downloads != rhs.downloads { return lhs.downloads > rhs.downloads }
+            case .downloads:
+                if lhs.downloads != rhs.downloads { return lhs.downloads > rhs.downloads }
+                if lhs.likes != rhs.likes { return lhs.likes > rhs.likes }
+            case .likes:
+                if lhs.likes != rhs.likes { return lhs.likes > rhs.likes }
+                if lhs.downloads != rhs.downloads { return lhs.downloads > rhs.downloads }
+            case .recent:
+                let lm = lhs.lastModified ?? ""
+                let rm = rhs.lastModified ?? ""
+                if lm != rm { return lm > rm }
+                if lhs.downloads != rhs.downloads { return lhs.downloads > rhs.downloads }
+            }
+            return lhs.repoID.lowercased() < rhs.repoID.lowercased()
+        }
     }
 
     // MARK: - 3. Token Verification
@@ -327,6 +635,8 @@ public struct HuggingFaceCatalogClient: Sendable {
 
     private struct TreeFetchOutcome: Sendable {
         let weights: [QuantizationPreset: Double]?
+        let autoWeightCandidatesGB: [Double]?
+        let mmprojWeightGB: Double?
         let hasGGUFFiles: Bool?
         let transientFailure: Bool
     }
@@ -366,6 +676,9 @@ public struct HuggingFaceCatalogClient: Sendable {
         let inlineQuantInfo = extractQuantizationInfo(from: inlineConfig)
         let inlineHasGGUF = json.flatMap(detectGGUFPresence(in:))
         let inlineWeights = json.flatMap { extractWeightsGBByQuant(from: $0, quantizationInfo: inlineQuantInfo, allowTotalFallback: false) }
+        let inlineSiblings = json?["siblings"] as? [[String: Any]]
+        let inlineAutoCandidates = inlineSiblings.flatMap(extractAutoGGUFWeightCandidatesGB(from:))
+        let inlineMMProjGB = inlineSiblings.flatMap(extractMMProjWeightGB(from:))
         let needTreeWeights = (inlineWeights == nil) && (primary.forceTreeFallback || (json.map(hasWeightSiblingsWithoutSizes(in:)) ?? false))
 
         let inlineDims = extractKVDimensions(from: inlineConfig) ?? extractKVDimensionsFromGGUFMetadata(json?["gguf"] as? [String: Any])
@@ -427,8 +740,11 @@ public struct HuggingFaceCatalogClient: Sendable {
             weightsByQuant = extractWeightsGBByQuant(from: json, quantizationInfo: resolvedQuantInfo, allowTotalFallback: true)
         }
         let resolvedHasGGUF: Bool? = treeOutcome?.hasGGUFFiles ?? inlineHasGGUF
+        let resolvedAutoCandidates: [Double]? = inlineAutoCandidates ?? treeOutcome?.autoWeightCandidatesGB
+        let resolvedMMProjGB: Double? = inlineMMProjGB ?? treeOutcome?.mmprojWeightGB
 
-        let ctx = (weightsByQuant?.values.min() ?? 0.0) >= 20.0 ? largeModelContextLengthTokens : defaultContextLengthTokens
+        let minWeightGB = resolvedAutoCandidates?.min() ?? weightsByQuant?.values.min() ?? 0.0
+        let ctx = minWeightGB >= 20.0 ? largeModelContextLengthTokens : defaultContextLengthTokens
         let kvCacheGB = dims.flatMap { computeKVCacheGiB(dimensions: $0, contextTokens: ctx, bytesPerElement: q8_0KVBytesPerElement) }
         let kvBytesPerToken: Double? = dims.flatMap { d in
             let v = d.layers * d.kvElementsPerLayerPerToken * q8_0KVBytesPerElement
@@ -445,7 +761,9 @@ public struct HuggingFaceCatalogClient: Sendable {
             kvCacheGB: kvCacheGB,
             hasGGUFFiles: resolvedHasGGUF,
             kvBytesPerToken: kvBytesPerToken,
-            maxContextTokens: maxContextTokens
+            maxContextTokens: maxContextTokens,
+            autoWeightCandidatesGB: resolvedAutoCandidates,
+            mmprojWeightGB: resolvedMMProjGB
         )
         let shouldCache = hasValidWeights(weightsByQuant) && !weightsTransientFailure && !kvTransientFailure
         return FetchPipelineOutcome(metadata: metadata, etag: shouldCache ? primary.etag : nil, shouldCache: shouldCache)
@@ -460,7 +778,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         requestTimeout: TimeInterval
     ) async -> TreeFetchOutcome {
         guard let treeURL = URL(string: "https://huggingface.co/api/models/\(repoID)/tree/\(revision)?recursive=true") else {
-            return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: false)
+            return TreeFetchOutcome(weights: nil, autoWeightCandidatesGB: nil, mmprojWeightGB: nil, hasGGUFFiles: nil, transientFailure: false)
         }
         do {
             let (resp, _) = try await performWithAnonAuthRetry(
@@ -471,24 +789,32 @@ public struct HuggingFaceCatalogClient: Sendable {
                 requestTimeout: requestTimeout
             )
             if resp.statusCode == 429 || resp.statusCode >= 500 {
-                return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: true)
+                return TreeFetchOutcome(weights: nil, autoWeightCandidatesGB: nil, mmprojWeightGB: nil, hasGGUFFiles: nil, transientFailure: true)
             }
             guard (200...299).contains(resp.statusCode),
                   let entries = try? JSONSerialization.jsonObject(with: resp.data) as? [[String: Any]]
             else {
-                return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: false)
+                return TreeFetchOutcome(weights: nil, autoWeightCandidatesGB: nil, mmprojWeightGB: nil, hasGGUFFiles: nil, transientFailure: false)
             }
             let hasGGUF = detectGGUFPresence(inEntries: entries)
+            let mmprojGB = extractMMProjWeightGB(from: entries)
             if let ggufWeights = extractGGUFWeights(from: entries) {
-                return TreeFetchOutcome(weights: ggufWeights, hasGGUFFiles: true, transientFailure: false)
+                let autoCandidates = extractAutoGGUFWeightCandidatesGB(from: entries)
+                return TreeFetchOutcome(
+                    weights: ggufWeights,
+                    autoWeightCandidatesGB: autoCandidates,
+                    mmprojWeightGB: mmprojGB,
+                    hasGGUFFiles: true,
+                    transientFailure: false
+                )
             }
             if let ckptWeights = extractNonGGUFCheckpointWeights(from: entries) {
-                return TreeFetchOutcome(weights: ckptWeights, hasGGUFFiles: hasGGUF ?? false, transientFailure: false)
+                return TreeFetchOutcome(weights: ckptWeights, autoWeightCandidatesGB: nil, mmprojWeightGB: nil, hasGGUFFiles: hasGGUF ?? false, transientFailure: false)
             }
-            return TreeFetchOutcome(weights: nil, hasGGUFFiles: hasGGUF, transientFailure: false)
+            return TreeFetchOutcome(weights: nil, autoWeightCandidatesGB: nil, mmprojWeightGB: mmprojGB, hasGGUFFiles: hasGGUF, transientFailure: false)
         } catch {
             logger.debug("HF /tree/\(revision, privacy: .public) fetch failed for \(repoID, privacy: .public): \(error.localizedDescription, privacy: .private)")
-            return TreeFetchOutcome(weights: nil, hasGGUFFiles: nil, transientFailure: true)
+            return TreeFetchOutcome(weights: nil, autoWeightCandidatesGB: nil, mmprojWeightGB: nil, hasGGUFFiles: nil, transientFailure: true)
         }
     }
 
@@ -552,7 +878,9 @@ public struct HuggingFaceCatalogClient: Sendable {
             kvCacheGB: m.kvCacheGB,
             hasGGUFFiles: m.hasGGUFFiles,
             kvBytesPerToken: m.kvBytesPerToken,
-            maxContextTokens: m.maxContextTokens
+            maxContextTokens: m.maxContextTokens,
+            autoWeightCandidatesGB: m.autoWeightCandidatesGB,
+            mmprojWeightGB: m.mmprojWeightGB
         )
     }
 
@@ -598,20 +926,81 @@ public struct HuggingFaceCatalogClient: Sendable {
         return sha
     }
 
+    private static func isNumberedAuxPrefix(_ token: String, prefix: String, allowBare: Bool) -> Bool {
+        guard token.hasPrefix(prefix) else { return false }
+        let suffix = token.dropFirst(prefix.count)
+        if suffix.isEmpty { return allowBare }
+        return suffix.allSatisfy { $0.isASCII && $0.isNumber }
+    }
+
+    private static func hasDirectionOrVectorAuxCombo(_ tokens: Set<String>) -> Bool {
+        let hasDir = tokens.contains("direction") || tokens.contains("directions")
+        let hasVec = tokens.contains("vector") || tokens.contains("vectors")
+        if tokens.contains("refusal") && (hasDir || hasVec) { return true }
+        if tokens.contains("control") && hasVec { return true }
+        if (tokens.contains("abliterated") || tokens.contains("abliteration")) && (hasDir || hasVec) { return true }
+        return false
+    }
+
     static func isAuxiliaryGGUFPath(_ path: String) -> Bool {
         let lo = path.lowercased().replacingOccurrences(of: "\\", with: "/")
         if lo.contains("mmproj") { return true }
         let parts = lo.split(separator: "/").map(String.init)
-        let auxDirs: Set<String> = ["mtp", "draft", "eagle", "eagle3", "dflash", "speculative", "medusa", "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer"]
-        if parts.dropLast().contains(where: { auxDirs.contains($0) }) { return true }
+        let auxDirs: Set<String> = [
+            "mtp", "draft", "eagle", "dflash", "speculative", "medusa",
+            "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer",
+            "refusal", "refusal-direction", "refusal-directions", "refusal_direction", "refusal_directions",
+            "control-vector", "control-vectors", "control_vector", "control_vectors",
+            "eagle-head", "eagle_head"
+        ]
+        for dirSeg in parts.dropLast() {
+            if auxDirs.contains(dirSeg) { return true }
+            if dirSeg.contains("eagle-head") || dirSeg.contains("eagle_head")
+                || dirSeg.contains("refusal-direction") || dirSeg.contains("refusal_direction")
+                || dirSeg.contains("control-vector") || dirSeg.contains("control_vector") {
+                return true
+            }
+            let dirTokens = Set(dirSeg.split { $0 == "-" || $0 == "_" || $0 == "." }.map(String.init))
+            if dirTokens.contains(where: {
+                isNumberedAuxPrefix($0, prefix: "dflash", allowBare: true)
+                    || isNumberedAuxPrefix($0, prefix: "eagle", allowBare: false)
+                    || isNumberedAuxPrefix($0, prefix: "medusa", allowBare: true)
+            }) {
+                return true
+            }
+            if hasDirectionOrVectorAuxCombo(dirTokens) { return true }
+        }
         let base = parts.last ?? lo
         if base == "imatrix.gguf" || base.hasSuffix(".imatrix.gguf") { return true }
         let stem = base.hasSuffix(".gguf") ? String(base.dropLast(5)) : base
-        if stem.hasPrefix("mmproj") || stem.hasPrefix("ggml-vocab") || stem.hasPrefix("vocab-") || stem.hasPrefix("vocab_") || stem.hasPrefix("tokenizer-") || stem.hasPrefix("tokenizer_") { return true }
-        let tokens = stem.split { $0 == "-" || $0 == "_" || $0 == "." }.map(String.init)
-        let auxTokens: Set<String> = ["mmproj", "mtp", "dflash", "draft", "eagle3", "medusa", "lora", "adapter", "projector", "speculative"]
-        if tokens.contains(where: { auxTokens.contains($0) }) { return true }
-        if stem.contains("eagle-head") || stem.contains("eagle_head") { return true }
+        if stem == "refusal"
+            || stem.hasPrefix("mmproj")
+            || stem.hasPrefix("ggml-vocab")
+            || stem.hasPrefix("vocab-")
+            || stem.hasPrefix("vocab_")
+            || stem.hasPrefix("tokenizer-")
+            || stem.hasPrefix("tokenizer_") {
+            return true
+        }
+        if stem.contains("eagle-head") || stem.contains("eagle_head")
+            || stem.contains("refusal-direction") || stem.contains("refusal_direction")
+            || stem.contains("control-vector") || stem.contains("control_vector") {
+            return true
+        }
+        let tokenSet = Set(stem.split { $0 == "-" || $0 == "_" || $0 == "." }.map(String.init))
+        let auxTokens: Set<String> = [
+            "mmproj", "mtp", "draft", "speculative",
+            "lora", "adapter", "adapters", "projector", "vocab", "tokenizer"
+        ]
+        if !tokenSet.isDisjoint(with: auxTokens) { return true }
+        if tokenSet.contains(where: {
+            isNumberedAuxPrefix($0, prefix: "dflash", allowBare: true)
+                || isNumberedAuxPrefix($0, prefix: "eagle", allowBare: false)
+                || isNumberedAuxPrefix($0, prefix: "medusa", allowBare: true)
+        }) {
+            return true
+        }
+        if hasDirectionOrVectorAuxCombo(tokenSet) { return true }
         return false
     }
 
@@ -855,6 +1244,27 @@ public struct HuggingFaceCatalogClient: Sendable {
         }
         guard !files.isEmpty else { return nil }
 
+        // Cross-stem relative size guardrail (aligned with Python `_pick_gguf_files`):
+        // if max main-model stem >= 1 GiB, drop anomalous tiny stems (< 5% of max stem AND < 512 MiB).
+        var stemSeenPaths: [String: Set<String>] = [:]
+        var stemTotals: [String: Int64] = [:]
+        for f in files {
+            if stemSeenPaths[f.stem, default: []].insert(f.pathLower).inserted {
+                stemTotals[f.stem, default: 0] += f.size
+            }
+        }
+        let maxStemBytes = stemTotals.values.max() ?? 0
+        if maxStemBytes >= 1_073_741_824 {
+            let minRelative = Double(maxStemBytes) * 0.05
+            let filtered = files.filter { file in
+                let total = stemTotals[file.stem] ?? 0
+                return !(Double(total) < minRelative && total < 536_870_912)
+            }
+            if !filtered.isEmpty {
+                files = filtered
+            }
+        }
+
         var result: [QuantizationPreset: Double] = [:]
         for preset in QuantizationPreset.concretePresets {
             let tiers = ggufAliasTiersByPreset[preset] ?? [[preset.rawValue.uppercased()]]
@@ -871,6 +1281,130 @@ public struct HuggingFaceCatalogClient: Sendable {
             result[.q4_K_M] = gib
         }
         return result.isEmpty ? nil : result
+    }
+
+    /// Exact quality priority order aligned with Python `_pick_gguf_files` `auto_quant_priority`.
+    private static let autoGGUFQuantPriority: [String] = [
+        "Q8_0", "UD-Q8_K_XL", "Q6_K", "UD-Q6_K_XL",
+        "Q5_K_M", "UD-Q5_K_XL", "Q5_K_S",
+        "Q4_K_M", "UD-Q4_K_XL", "Q4_K_S",
+        "MXFP4_MOE", "MXFP4", "IQ4_NL", "IQ4_XS", "UD-IQ4_XS", "Q4_0",
+        "Q3_K_L", "Q3_K_M", "UD-Q3_K_XL", "Q3_K_S",
+        "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS",
+        "Q2_K", "UD-Q2_K_XL", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+        "IQ1_M", "IQ1_S"
+    ]
+
+    /// Extracts ordered auto-mode candidate main-model weights (GiB) across all quant tiers & multi-stem variants,
+    /// mirroring Python `_pick_gguf_files` so `.auto` selects the highest-quality fitting stem (e.g. Maya-XS 73.4 GiB on G4).
+    static func extractAutoGGUFWeightCandidatesGB(from entries: [[String: Any]]) -> [Double]? {
+        var files: [PreparedWeightFile] = []; files.reserveCapacity(entries.count)
+        for e in entries {
+            if let t = e["type"] as? String, t != "file" { continue }
+            guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
+            let lo = name.lowercased()
+            guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
+            let stem = ggufShardStem(name)
+            files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
+        }
+        guard !files.isEmpty else { return nil }
+
+        // Same cross-stem relative size guardrail as `extractGGUFWeights` / Python `_pick_gguf_files`.
+        var stemSeenPaths: [String: Set<String>] = [:]
+        var stemTotals: [String: Int64] = [:]
+        for f in files {
+            if stemSeenPaths[f.stem, default: []].insert(f.pathLower).inserted {
+                stemTotals[f.stem, default: 0] += f.size
+            }
+        }
+        let maxStemBytes = stemTotals.values.max() ?? 0
+        if maxStemBytes >= 1_073_741_824 {
+            let minRelative = Double(maxStemBytes) * 0.05
+            let filtered = files.filter { file in
+                let total = stemTotals[file.stem] ?? 0
+                return !(Double(total) < minRelative && total < 536_870_912)
+            }
+            if !filtered.isEmpty {
+                files = filtered
+            }
+        }
+
+        var orderedGiB: [Double] = []
+        var emittedStems = Set<String>()
+        var emittedGiB = Set<Double>()
+
+        func emitViableStems(from poolFiles: [PreparedWeightFile], applyQuarterFloor: Bool) {
+            guard !poolFiles.isEmpty else { return }
+            var byStem: [String: [PreparedWeightFile]] = [:]
+            for c in poolFiles { byStem[c.stem, default: []].append(c) }
+            var totalByStem: [String: Int64] = [:]
+            for (stemKey, shards) in byStem {
+                var seen = Set<String>(), sum: Int64 = 0
+                for s in shards where seen.insert(s.pathLower).inserted { sum += s.size }
+                if sum > 0 { totalByStem[stemKey] = sum }
+            }
+            let maxTotal = totalByStem.values.max() ?? 0
+            let viableKeys: [String]
+            if applyQuarterFloor && maxTotal > 0 {
+                let kept = totalByStem.keys.filter { Double(totalByStem[$0] ?? 0) >= Double(maxTotal) * 0.25 }
+                viableKeys = kept.isEmpty ? Array(totalByStem.keys) : kept
+            } else {
+                viableKeys = Array(totalByStem.keys)
+            }
+            // Within the same quant tier, sort largest viable stem first so `.auto` picks the highest-quality fitting variant.
+            let sortedKeys = viableKeys.sorted { a, b in
+                let ta = totalByStem[a] ?? 0, tb = totalByStem[b] ?? 0
+                if ta != tb { return ta > tb }
+                return a.lowercased() < b.lowercased()
+            }
+            for stemKey in sortedKeys {
+                guard emittedStems.insert(stemKey).inserted, let bytes = totalByStem[stemKey], bytes > 0 else { continue }
+                let gib = max(0.1, roundTenth(Double(bytes) / bytesPerGiB))
+                if emittedGiB.insert(gib).inserted {
+                    orderedGiB.append(gib)
+                }
+            }
+        }
+
+        for tok in autoGGUFQuantPriority {
+            let exact = files.filter { matchesExactGGUFSuffix($0.stemUpper, token: tok) }
+            let cands = exact.isEmpty ? files.filter { matchesQuantToken($0.pathUpper, token: tok) } : exact
+            emitViableStems(from: cands, applyQuarterFloor: true)
+        }
+
+        // Preserve any remaining non-auxiliary stems with custom/unrecognized quant names (descending by weight).
+        let remaining = files.filter { !emittedStems.contains($0.stem) }
+        emitViableStems(from: remaining, applyQuarterFloor: false)
+
+        return orderedGiB.isEmpty ? nil : orderedGiB
+    }
+
+    /// Selects the single primary vision `mmproj` projector GGUF weight (GiB), aligned with Python `_pick_mmproj_file`.
+    static func extractMMProjWeightGB(from entries: [[String: Any]]) -> Double? {
+        var rows: [(pathLower: String, size: Int64)] = []
+        for e in entries {
+            if let t = e["type"] as? String, t != "file" { continue }
+            guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
+            let lo = name.lowercased().replacingOccurrences(of: "\\", with: "/")
+            guard lo.hasSuffix(".gguf") else { continue }
+            let parts = lo.split(separator: "/").map(String.init)
+            let base = parts.last ?? lo
+            let isMMProj = base.contains("mmproj") || parts.dropLast().contains("mmproj")
+            guard isMMProj, let sz = extractSiblingByteSize(e), sz > 0 else { continue }
+            rows.append((lo, sz))
+        }
+        guard !rows.isEmpty else { return nil }
+        func rank(_ item: (pathLower: String, size: Int64)) -> (Int, Int, String) {
+            let up = item.pathLower.uppercased()
+            let tier: Int = if matchesQuantToken(up, token: "F16") { 0 }
+                else if matchesQuantToken(up, token: "BF16") { 1 }
+                else if matchesQuantToken(up, token: "F32") { 2 }
+                else if matchesQuantToken(up, token: "Q8_0") { 3 }
+                else { 4 }
+            return (tier, item.pathLower.count, item.pathLower)
+        }
+        guard let best = rows.min(by: { rank($0) < rank($1) }) else { return nil }
+        return max(0.1, roundTenth(Double(best.size) / bytesPerGiB))
     }
 
     private static func matchBestGGUFBytes(in files: [PreparedWeightFile], tiers: [[String]]) -> Int64? {
@@ -1154,12 +1688,22 @@ private struct SearchCacheKey: Hashable, Sendable {
     let tokenFingerprint: String
     let route: HTTPProxyRoute
 }
+private struct BrowseCacheKey: Hashable, Sendable {
+    let recipe: ComputeRecipe
+    let category: HFModelCatalogCategory
+    let sort: HFModelCatalogSort
+    let normalizedQuery: String
+    let limit: Int
+    let tokenFingerprint: String
+    let route: HTTPProxyRoute
+}
 private struct KVDimsCacheKey: Hashable, Sendable {
     let repoID: String
     let route: HTTPProxyRoute
 }
 private struct CachedMetadataEntry: Sendable { var metadata: ComputeHFModelMetadata; var etag: String?; var expiresAt: ContinuousClock.Instant }
 private struct CachedSearchEntry: Sendable { var results: [HuggingFaceCatalogClient.HFModelSearchResult]; var expiresAt: ContinuousClock.Instant }
+private struct BrowseFetchOutcome: Sendable { let results: [HuggingFaceCatalogClient.HFModelSearchResult]; let shouldCache: Bool }
 private struct FetchPipelineOutcome: Sendable { let metadata: ComputeHFModelMetadata; let etag: String?; let shouldCache: Bool }
 
 private actor CatalogCacheActor {
@@ -1170,6 +1714,13 @@ private actor CatalogCacheActor {
     private var kvDimsLRU: BoundedLRU<KVDimsCacheKey, HuggingFaceCatalogClient.KVDimensions>
     private var searchLRU: BoundedLRU<SearchCacheKey, CachedSearchEntry>
     private var inFlightSearch: [SearchCacheKey: Task<[HuggingFaceCatalogClient.HFModelSearchResult], any Error>] = [:]
+    private struct InFlightBrowseEntry {
+        let id: UUID
+        let task: Task<BrowseFetchOutcome, any Error>
+        var waiterIDs: Set<UUID>
+    }
+    private var browseLRU: BoundedLRU<BrowseCacheKey, CachedSearchEntry>
+    private var inFlightBrowse: [BrowseCacheKey: InFlightBrowseEntry] = [:]
     private var gen: UInt64 = 1
 
     init(maxEntries: Int, metadataTTL: TimeInterval, searchTTL: TimeInterval) {
@@ -1178,10 +1729,18 @@ private actor CatalogCacheActor {
         self.metadataLRU = BoundedLRU(maxEntries: maxEntries)
         self.kvDimsLRU = BoundedLRU(maxEntries: maxEntries)
         self.searchLRU = BoundedLRU(maxEntries: maxEntries)
+        self.browseLRU = BoundedLRU(maxEntries: maxEntries)
     }
 
     func currentGeneration() -> UInt64 { gen }
-    func clearAll() { gen &+= 1; metadataLRU.removeAll(); inFlightMetadata.removeAll(); kvDimsLRU.removeAll(); searchLRU.removeAll(); inFlightSearch.removeAll() }
+    func clearAll() {
+        gen &+= 1
+        metadataLRU.removeAll(); inFlightMetadata.removeAll()
+        kvDimsLRU.removeAll()
+        searchLRU.removeAll(); inFlightSearch.removeAll()
+        for entry in inFlightBrowse.values { entry.task.cancel() }
+        browseLRU.removeAll(); inFlightBrowse.removeAll()
+    }
 
     func freshMetadata(for key: MetadataCacheKey) -> ComputeHFModelMetadata? {
         guard let e = metadataLRU.peek(key),
@@ -1241,6 +1800,84 @@ private actor CatalogCacheActor {
         } catch {
             if inFlightSearch[key] == task { inFlightSearch.removeValue(forKey: key) }
             throw error
+        }
+    }
+
+    func freshBrowseResults(for key: BrowseCacheKey) -> [HuggingFaceCatalogClient.HFModelSearchResult]? {
+        guard let e = browseLRU.peek(key), ContinuousClock.now < e.expiresAt else { return nil }
+        return browseLRU.get(key)?.results
+    }
+
+    private func registerBrowseWaiter(
+        for key: BrowseCacheKey,
+        waiterID: UUID,
+        work: @escaping @Sendable () async throws -> BrowseFetchOutcome
+    ) -> (entryID: UUID, task: Task<BrowseFetchOutcome, any Error>) {
+        if var existing = inFlightBrowse[key] {
+            existing.waiterIDs.insert(waiterID)
+            inFlightBrowse[key] = existing
+            return (existing.id, existing.task)
+        }
+        let id = UUID()
+        let task = Task { try await work() }
+        inFlightBrowse[key] = InFlightBrowseEntry(id: id, task: task, waiterIDs: [waiterID])
+        return (id, task)
+    }
+
+    private func cancelBrowseWaiter(for key: BrowseCacheKey, entryID: UUID, waiterID: UUID) {
+        guard var existing = inFlightBrowse[key], existing.id == entryID else { return }
+        existing.waiterIDs.remove(waiterID)
+        if existing.waiterIDs.isEmpty {
+            inFlightBrowse.removeValue(forKey: key)
+            existing.task.cancel()
+        } else {
+            inFlightBrowse[key] = existing
+        }
+    }
+
+    private func finishBrowseWaiter(
+        for key: BrowseCacheKey,
+        entryID: UUID,
+        waiterID: UUID,
+        outcome: BrowseFetchOutcome?
+    ) {
+        guard var existing = inFlightBrowse[key], existing.id == entryID else { return }
+        existing.waiterIDs.remove(waiterID)
+        if let outcome {
+            inFlightBrowse.removeValue(forKey: key)
+            if outcome.shouldCache && !existing.task.isCancelled {
+                browseLRU.set(
+                    CachedSearchEntry(results: outcome.results, expiresAt: ContinuousClock.now.advanced(by: searchTTL)),
+                    for: key
+                )
+            }
+        } else if existing.waiterIDs.isEmpty {
+            inFlightBrowse.removeValue(forKey: key)
+        } else {
+            inFlightBrowse[key] = existing
+        }
+    }
+
+    nonisolated func coalesceBrowseFetch(
+        for key: BrowseCacheKey,
+        work: @escaping @Sendable () async throws -> BrowseFetchOutcome
+    ) async throws -> [HuggingFaceCatalogClient.HFModelSearchResult] {
+        try Task.checkCancellation()
+        if let fresh = await freshBrowseResults(for: key) { return fresh }
+        let waiterID = UUID()
+        let (entryID, task) = await registerBrowseWaiter(for: key, waiterID: waiterID, work: work)
+        return try await withTaskCancellationHandler {
+            do {
+                let outcome = try await task.value
+                await finishBrowseWaiter(for: key, entryID: entryID, waiterID: waiterID, outcome: outcome)
+                try Task.checkCancellation()
+                return outcome.results
+            } catch {
+                await finishBrowseWaiter(for: key, entryID: entryID, waiterID: waiterID, outcome: nil)
+                throw error
+            }
+        } onCancel: {
+            Task { await self.cancelBrowseWaiter(for: key, entryID: entryID, waiterID: waiterID) }
         }
     }
 }

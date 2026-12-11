@@ -18,6 +18,7 @@ struct ComputeSheetRouterView: View {
         case .switchAccount(let acct): ComputeSwitchAccountSheet(account: acct, viewModel: viewModel, l10n: l10n)
         case .removeAccount(let acct): ComputeRemoveAccountSheet(account: acct, viewModel: viewModel, l10n: l10n)
         case .toolchainManager: ComputeToolchainSheet(viewModel: viewModel, l10n: l10n, onOpenProxySettings: onOpenProxySettings)
+        case .modelBrowser(let isHotSwap): ComputeModelBrowserSheet(isHotSwap: isHotSwap, viewModel: viewModel, l10n: l10n)
         }
     }
 }

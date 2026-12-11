@@ -406,10 +406,10 @@ struct ComputeConfigCenterView: View {
             HimalayaSegmentedOption(ComputeGuardsConfig.unlimitedMaxRunMinutes, title: l10n.computeGuardUnlimitedShort)
         ]
         let floorOpts: [HimalayaSegmentedOption<Double>] = [
-            HimalayaSegmentedOption(0.0, title: "0 CU"),
             HimalayaSegmentedOption(5.0, title: "5 CU"),
             HimalayaSegmentedOption(10.0, title: "10 CU"),
-            HimalayaSegmentedOption(20.0, title: "20 CU")
+            HimalayaSegmentedOption(20.0, title: "20 CU"),
+            HimalayaSegmentedOption(0.0, title: l10n.computeGuardFloorOffShort)
         ]
         let idleOpts: [HimalayaSegmentedOption<Int>] = [
             HimalayaSegmentedOption(15, title: "15m"),
@@ -433,7 +433,14 @@ struct ComputeConfigCenterView: View {
             ConcentricCard {
                 adaptiveSegmentedRow(l10n.computeGuardMaxRunLabel, isDark: isDark) { HimalayaSegmentedControl(options: maxRunOpts, selection: $viewModel.guardsConfig.maxRunMinutes) }
                 HimalayaRowDivider()
-                adaptiveSegmentedRow(l10n.computeGuardFloorLabel, isDark: isDark) { HimalayaSegmentedControl(options: floorOpts, selection: $viewModel.guardsConfig.balanceFloorCU) }
+                adaptiveSegmentedRow(
+                    l10n.computeGuardFloorLabel,
+                    helpButtonLabel: l10n.computeGuardFloorHelpButtonLabel,
+                    helpBody: l10n.computeGuardFloorHelpText,
+                    isDark: isDark
+                ) {
+                    HimalayaSegmentedControl(options: floorOpts, selection: $viewModel.guardsConfig.balanceFloorCU)
+                }
                 HimalayaRowDivider()
                 adaptiveSegmentedRow(l10n.computeGuardDefaultIdleLabel, isDark: isDark) { HimalayaSegmentedControl(options: idleOpts, selection: $viewModel.guardsConfig.defaultIdleMinutes) }
                 HimalayaRowDivider()
@@ -493,13 +500,49 @@ struct ComputeConfigCenterView: View {
     }
 
     @ViewBuilder
-    private func adaptiveSegmentedRow<Control: View>(_ label: String, isDark: Bool, @ViewBuilder control: () -> Control) -> some View {
+    private func adaptiveSegmentedRow<Control: View>(
+        _ label: String,
+        helpButtonLabel: String? = nil,
+        helpBody: String? = nil,
+        isDark: Bool,
+        @ViewBuilder control: () -> Control
+    ) -> some View {
+        let resolvedHelpLabel = helpButtonLabel ?? label
         if isCompact {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(label).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+            VStack(alignment: .leading, spacing: (helpBody?.isEmpty == false) ? 2 : 8) {
+                HStack(spacing: 0) {
+                    Text(label).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    if let helpBody, !helpBody.isEmpty {
+                        HimalayaHelpPopoverTrigger(accessibilityLabel: resolvedHelpLabel, helpText: resolvedHelpLabel, arrowEdge: .bottom) {
+                            Text(helpBody).font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .fixedSize(horizontal: false, vertical: true).frame(width: 268, alignment: .leading).padding(12)
+                        }
+                    }
+                }
                 HimalayaScrollView(.horizontal, indicators: .hidden) { control() }
             }
             .padding(.horizontal, 4).padding(.vertical, 8).frame(minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
+        } else if let helpBody, !helpBody.isEmpty {
+            HStack(spacing: 8) {
+                HStack(spacing: 0) {
+                    Text(label)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(label)
+                    HimalayaHelpPopoverTrigger(accessibilityLabel: resolvedHelpLabel, helpText: resolvedHelpLabel, arrowEdge: .bottom) {
+                        Text(helpBody).font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true).frame(width: 268, alignment: .leading).padding(12)
+                    }
+                }
+                Spacer(minLength: 4)
+                control()
+                    .fixedSize(horizontal: true, vertical: false)
+                    .layoutPriority(1)
+            }
+            .padding(.horizontal, 4)
+            .frame(minHeight: HimalayaControlHeight.rowMin)
         } else {
             LabeledRow(label) { control() }
         }

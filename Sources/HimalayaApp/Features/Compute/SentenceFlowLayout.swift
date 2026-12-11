@@ -156,7 +156,18 @@ struct ComputeSentenceComposerView: View {
             pill(.drive, title: config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive, help: l10n.computeHelpDrive, visual: tokenVisual(for: .drive, skipped: !config.mountDrive), size: fontSize, flashing: isFlashActive)
 
             connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor)
-            pill(modelToken, title: modelTitle, help: modelHelp, visual: modelVisual, size: fontSize, flashing: isFlashActive)
+            let modelDirectTap: (@MainActor @Sendable () -> Void)? = (config.recipe != .notebook)
+                ? { @MainActor @Sendable [viewModel] in viewModel.openModelBrowser(isHotSwap: isHotSwappableReceipt) }
+                : nil
+            pill(
+                modelToken,
+                title: modelTitle,
+                help: modelHelp,
+                visual: modelVisual,
+                size: fontSize,
+                flashing: isFlashActive,
+                onDirectTap: modelDirectTap
+            )
 
             connectorText(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix, size: fontSize, color: connectorColor)
             pill(.port, title: l10n.computeTokenLocalPort(config.localPort), help: l10n.computeHelpPort, visual: tokenVisual(for: .port, skipped: false), size: fontSize, invalid: !config.isPortValid, flashing: isFlashActive)
@@ -189,8 +200,8 @@ struct ComputeSentenceComposerView: View {
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: mode)
     }
 
-    private func pill(_ token: ComputePopoverToken, title: String, help: String, visual: ComputeTokenProgressVisual, size: CGFloat, invalid: Bool = false, flashing: Bool) -> some View {
-        ComputeSentenceTokenPill(token: token, title: title, helpText: help, visual: visual, fontSize: size, isInvalid: invalid, isFlashing: flashing, viewModel: viewModel, l10n: l10n)
+    private func pill(_ token: ComputePopoverToken, title: String, help: String, visual: ComputeTokenProgressVisual, size: CGFloat, invalid: Bool = false, flashing: Bool, onDirectTap: (@MainActor @Sendable () -> Void)? = nil) -> some View {
+        ComputeSentenceTokenPill(token: token, title: title, helpText: help, visual: visual, fontSize: size, isInvalid: invalid, isFlashing: flashing, viewModel: viewModel, l10n: l10n, onDirectTap: onDirectTap)
     }
 
     private func connectorText(_ text: String, size: CGFloat, color: Color) -> some View {
@@ -282,6 +293,7 @@ private struct ComputeSentenceTokenPill: View {
     let isFlashing: Bool
     @Bindable var viewModel: ComputeViewModel
     let l10n: L10n
+    var onDirectTap: (@MainActor @Sendable () -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -293,7 +305,12 @@ private struct ComputeSentenceTokenPill: View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
 
         ComputeTokenPopoverTrigger(token: token, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { isHovered, isActive, open in
-            pillContent(isDark: isDark, accent: accent, shape: shape, isHovered: isHovered || isActive, onTap: open)
+            let tapAction: () -> Void = if let onDirectTap {
+                { HimalayaHaptics.tap(); onDirectTap() }
+            } else {
+                open
+            }
+            pillContent(isDark: isDark, accent: accent, shape: shape, isHovered: isHovered || isActive, onTap: tapAction)
         }
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: visual)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isFlashing)

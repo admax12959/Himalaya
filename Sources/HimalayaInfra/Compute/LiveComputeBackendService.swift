@@ -227,16 +227,59 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {
         do {
             return try await hfCatalogClient.searchGGUFModels(query: query, proxyConfig: proxyConfigProvider(), hfToken: try? await secretStore.tokenAsync(for: .huggingFaceToken), limit: limit)
-                .map { ComputeHFModelSearchItem(repoID: $0.repoID, downloads: $0.downloads, likes: $0.likes, isGated: $0.isGated) }
-        } catch is CancellationError { throw ComputeBackendError.cancelled }
-        catch let err as ComputeBackendError { throw err }
-        catch let err as HTTPClientError {
+                .map(Self.mapHFSearchResult)
+        } catch { throw Self.mapHFSearchError(error) }
+    }
+
+    public func browseHFModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) async throws -> [ComputeHFModelSearchItem] {
+        do {
+            return try await hfCatalogClient.browseModels(
+                recipe: recipe,
+                category: category,
+                sort: sort,
+                query: query,
+                proxyConfig: proxyConfigProvider(),
+                hfToken: try? await secretStore.tokenAsync(for: .huggingFaceToken),
+                limit: limit
+            ).map(Self.mapHFSearchResult)
+        } catch { throw Self.mapHFSearchError(error) }
+    }
+
+    private static func mapHFSearchResult(_ r: HuggingFaceCatalogClient.HFModelSearchResult) -> ComputeHFModelSearchItem {
+        ComputeHFModelSearchItem(
+            repoID: r.repoID,
+            downloads: r.downloads,
+            likes: r.likes,
+            isGated: r.isGated,
+            pipelineTag: r.pipelineTag,
+            trendingScore: r.trendingScore,
+            architecture: r.architecture,
+            contextLength: r.contextLength,
+            tags: r.tags,
+            lastModified: r.lastModified
+        )
+    }
+
+    private static func mapHFSearchError(_ error: any Error) -> ComputeBackendError {
+        if error is CancellationError { return .cancelled }
+        if let err = error as? ComputeBackendError { return err }
+        if let err = error as? HTTPClientError {
             switch err {
-            case .invalidProxyConfiguration: throw ComputeBackendError.proxyOffline
-            case .networkFailed(let d): throw d.contains("-999") ? ComputeBackendError.cancelled : .proxyOffline
-            default: throw ComputeBackendError.backendFailure(code: "hf_search_failed")
+            case .invalidProxyConfiguration: return .proxyOffline
+            case .networkFailed(let d):
+                if d.contains("-999") { return .cancelled }
+                if d.contains("HTTP 429") { return .backendFailure(code: "hf_rate_limited_429") }
+                return .proxyOffline
+            default: return .backendFailure(code: "hf_search_failed")
             }
-        } catch { throw ComputeBackendError.backendFailure(code: "hf_search_failed") }
+        }
+        return .backendFailure(code: "hf_search_failed")
     }
 
     // MARK: - Toolchain Self-Checks & Preflight Items

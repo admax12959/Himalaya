@@ -80,6 +80,18 @@ public actor MockComputeBackendService: ComputeBackendService {
     ]
     private var hfSearchDelayMsByQuery: [String: Int] = [:]
     private var hfSearchErrorToThrow: ComputeBackendError?
+    public struct HFBrowseCallRecord: Sendable, Equatable {
+        public let recipe: ComputeRecipe
+        public let category: HFModelCatalogCategory
+        public let sort: HFModelCatalogSort
+        public let query: String
+        public let limit: Int
+    }
+    private var simulatedHFBrowseResultsByCategory: [HFModelCatalogCategory: [ComputeHFModelSearchItem]] = [:]
+    private var hfBrowseDelayMsByCategory: [HFModelCatalogCategory: Int] = [:]
+    private var hfBrowseDelayMsByQuery: [String: Int] = [:]
+    private var hfBrowseErrorToThrow: ComputeBackendError?
+    private var hfBrowseCalls: [HFBrowseCallRecord] = []
     private var saveSecretErrorToThrow: ComputeBackendError?
     private var removeSecretDelayMs: Int?
     private var allocateDelayMs: Int?
@@ -307,6 +319,17 @@ public actor MockComputeBackendService: ComputeBackendService {
         hfSearchDelayMsByQuery[query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = max(0, delayMs)
     }
     public func setHFSearchError(_ error: ComputeBackendError?) { hfSearchErrorToThrow = error }
+    public func setSimulatedHFBrowseResults(_ items: [ComputeHFModelSearchItem], for category: HFModelCatalogCategory) {
+        simulatedHFBrowseResultsByCategory[category] = items
+    }
+    public func setHFBrowseDelayMs(_ delayMs: Int, forCategory category: HFModelCatalogCategory) {
+        hfBrowseDelayMsByCategory[category] = max(0, delayMs)
+    }
+    public func setHFBrowseDelayMs(_ delayMs: Int, forQuery query: String) {
+        hfBrowseDelayMsByQuery[query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = max(0, delayMs)
+    }
+    public func setHFBrowseError(_ error: ComputeBackendError?) { hfBrowseErrorToThrow = error }
+    public func recordedHFBrowseCalls() -> [HFBrowseCallRecord] { hfBrowseCalls }
     public func setSaveSecretError(_ error: ComputeBackendError?) { saveSecretErrorToThrow = error }
     public func setRemoveSecretDelayMs(_ delayMs: Int?) { removeSecretDelayMs = delayMs.map { max(0, $0) } }
     public func setAllocateDelayMs(_ delayMs: Int?) { allocateDelayMs = delayMs.map { max(0, $0) } }
@@ -813,6 +836,32 @@ public actor MockComputeBackendService: ComputeBackendService {
         if let err = hfSearchErrorToThrow { throw err }
         let clampedLimit = max(1, min(limit, 50))
         return Array(simulatedHFSearchResults.filter { $0.repoID.localizedCaseInsensitiveContains(trimmed) }.prefix(clampedLimit))
+    }
+
+    public func browseHFModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) async throws -> [ComputeHFModelSearchItem] {
+        guard recipe != .notebook, !category.isLocalOnly else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clampedLimit = max(1, min(limit, 24))
+        hfBrowseCalls.append(HFBrowseCallRecord(recipe: recipe, category: category, sort: sort, query: trimmed, limit: clampedLimit))
+        let qKey = trimmed.lowercased()
+        if let qDelay = hfBrowseDelayMsByQuery[qKey] {
+            if qDelay > 0 { try await Task.sleep(for: .milliseconds(qDelay)) }
+        } else if let catDelay = hfBrowseDelayMsByCategory[category] {
+            if catDelay > 0 { try await Task.sleep(for: .milliseconds(catDelay)) }
+        } else {
+            try await pace()
+        }
+        try Task.checkCancellation()
+        if let err = hfBrowseErrorToThrow { throw err }
+        let pool = simulatedHFBrowseResultsByCategory[category] ?? simulatedHFSearchResults
+        let filtered = trimmed.isEmpty ? pool : pool.filter { $0.repoID.localizedCaseInsensitiveContains(trimmed) }
+        return Array(filtered.prefix(clampedLimit))
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {

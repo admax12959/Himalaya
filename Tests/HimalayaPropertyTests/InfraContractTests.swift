@@ -802,9 +802,31 @@ struct InfraContractTests {
 
     @Test("16. AppLogRedactor scrubs credentials/query secrets/Bearer and AppLogCenter.shared disables disk persistence in tests")
     func appLogRedactorAndSharedTestIsolationContract() async throws {
-        // Test environment isolation: AppLogCenter.shared MUST NOT write to host himalaya.log
+        // Test environment isolation: AppLogCenter.shared AND default-path AppLogCenter MUST NOT write to host himalaya.log
         #expect(AppLogCenter.isNonInteractiveOrTestEnvironment == true)
         #expect(AppLogCenter.shared.enableDiskPersistence == false)
+        let defaultTestCenter = AppLogCenter(capacity: 32)
+        #expect(defaultTestCenter.enableDiskPersistence == false, "Default-path AppLogCenter(capacity: 32) must force enableDiskPersistence == false in tests")
+        let forcedDefaultTestCenter = AppLogCenter(capacity: 32, enableDiskPersistence: true)
+        #expect(forcedDefaultTestCenter.enableDiskPersistence == false, "Even explicit enableDiskPersistence: true on host default path must be blocked in tests")
+
+        // Symlink resolving to host default AppSupportPaths MUST also be blocked from disk persistence in tests
+        let symlinkParent = try makeTempDir("applog-symlink-host-check")
+        defer { try? FileManager.default.removeItem(at: symlinkParent) }
+        let hostSymlinkURL = symlinkParent.appendingPathComponent("host-support-link")
+        try FileManager.default.createSymbolicLink(at: hostSymlinkURL, withDestinationURL: AppSupportPaths().rootURL)
+        let symlinkHostCenter = AppLogCenter(paths: AppSupportPaths(rootURL: hostSymlinkURL), capacity: 32, enableDiskPersistence: true)
+        #expect(symlinkHostCenter.enableDiskPersistence == false, "Symlink targeting host default path must resolve symlinks and block disk persistence in tests")
+
+        // Explicit sandbox path retains full disk persistence behavior
+        let isolatedLogDir = try makeTempDir("applog-sandbox-persist")
+        defer { try? FileManager.default.removeItem(at: isolatedLogDir) }
+        let tempPaths = AppSupportPaths(rootURL: isolatedLogDir)
+        let sandboxCenter = AppLogCenter(paths: tempPaths, capacity: 32, enableDiskPersistence: true)
+        #expect(sandboxCenter.enableDiskPersistence == true)
+        sandboxCenter.info(category: .system, source: "IsolationTest", "Sandbox persistence check")
+        await sandboxCenter.flushPersistence()
+        #expect(FileManager.default.fileExists(atPath: tempPaths.appLogURL.path))
 
         // URL credentials + query parameters + Bearer token redaction
         let sensitive = "GET https://alice:s3cr3t@sub.example.com/feed?token=tok123&password=pw99&api_key=k_abc&secret=s_xyz&auth=a_777&port=7897 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"

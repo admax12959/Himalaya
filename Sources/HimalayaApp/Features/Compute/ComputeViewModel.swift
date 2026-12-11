@@ -21,6 +21,7 @@ public enum ComputeRoute: Equatable, Sendable { case stage, configCenter }
 public enum ComputeSheetPresentation: Identifiable, Equatable, Sendable {
     case oauth(reauthorizingAccountID: String?), secretEditor(ComputeSecretKind), stopConfirmation, unknownVRAMConfirmation, switchAccount(ComputeAccountSummary), removeAccount(ComputeAccountSummary)
     case toolchainManager
+    case modelBrowser(isHotSwap: Bool)
     public var id: String {
         switch self {
         case .oauth(let id): "oauth-\(id ?? "new")"
@@ -30,7 +31,36 @@ public enum ComputeSheetPresentation: Identifiable, Equatable, Sendable {
         case .switchAccount(let a): "switch-\(a.id)"
         case .removeAccount(let a): "remove-\(a.id)"
         case .toolchainManager: "toolchain-manager"
+        case .modelBrowser(let isHotSwap): "model-browser-\(isHotSwap ? "hotswap" : "draft")"
         }
+    }
+}
+
+public struct ComputeModelBrowserRequestKey: Equatable, Hashable, Sendable {
+    public let recipe: ComputeRecipe
+    public let category: HFModelCatalogCategory
+    public let sort: HFModelCatalogSort
+    public let query: String
+    public let limit: Int
+    public let proxyGeneration: UInt64
+    public let hfSecretGeneration: UInt64
+
+    public init(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int = 24,
+        proxyGeneration: UInt64 = 0,
+        hfSecretGeneration: UInt64 = 0
+    ) {
+        self.recipe = recipe
+        self.category = category
+        self.sort = sort
+        self.query = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.limit = min(max(1, limit), 24)
+        self.proxyGeneration = proxyGeneration
+        self.hfSecretGeneration = hfSecretGeneration
     }
 }
 
@@ -77,7 +107,7 @@ public final class ComputeLiveTelemetryModel {
 private final class ComputeTaskBag {
     enum Slot: Hashable {
         case pipeline, meterTimer, kernelHeartbeat, artifactSyncLoop, manualArtifactSync, driveCountdown, sniperTick
-        case driveRequest, sshTunnel, cloudflareExposure, diagnosticCopyHitstop, hfSearch, popoverTimer, balanceHoverTimer
+        case driveRequest, sshTunnel, cloudflareExposure, diagnosticCopyHitstop, hfSearch, modelBrowser, popoverTimer, balanceHoverTimer
         case hitstopTimer, receiptTimer, readyConfirmTimer, portDebounce, renewalConfirm, extendWatchdog, secretRemoveTimer
         case oauth, configSheetAction, proxyRefresh, manualUsageRefresh, persistDebounce, activeBootstrap, orphanBulkTimer
         case orphanSettledTimer, codingAgent, codingAgentAutoSync, codexCopyHitstop, activeModelSwap, modelSwapHitstop
@@ -244,6 +274,7 @@ public final class ComputeViewModel {
             tasks.cancel(.configSheetAction); configSheetActionGeneration &+= 1
             if configSheetActionPhase != .idle { configSheetActionPhase = .idle }
             if oldValue == .toolchainManager { handleToolchainSheetDismissed() }
+            if case .modelBrowser = oldValue { clearModelBrowserState() }
         }
     }
     public var oauthPhase: ComputeOAuthDialogPhase = .idle
@@ -259,6 +290,10 @@ public final class ComputeViewModel {
     public private(set) var hfSearchResults: [ComputeHFModelSearchItem] = []
     public private(set) var isSearchingHFModels: Bool = false
     public private(set) var hfSearchError: String?
+    public private(set) var modelBrowserItems: [ComputeHFModelSearchItem] = []
+    public private(set) var isLoadingModelBrowser: Bool = false
+    public private(set) var modelBrowserError: String?
+    public private(set) var modelBrowserRequestKey: ComputeModelBrowserRequestKey?
 
     public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm) {
         didSet {
@@ -382,6 +417,10 @@ public final class ComputeViewModel {
     @ObservationIgnored private var pendingReleaseToken: UserReleaseToken?
     @ObservationIgnored private var usageSnapshotBilledBaselineCU: Double = 0.0
     @ObservationIgnored private var localPortInUseRetryCount: Int = 0
+    @ObservationIgnored private var consecutiveSSH429Count: Int = 0
+    @ObservationIgnored private var needsRemoteSSHReapBeforeNextOpen: Bool = false
+    @ObservationIgnored private var lastRemoteSSHReapAt: Date?
+    @ObservationIgnored internal var ssh429ReapCooldownSeconds: TimeInterval = 30.0
     @ObservationIgnored private var codingAgentAutoSyncGeneration: UInt64 = 0
     @ObservationIgnored private var sniperRequestedActivityMode: SystemActivityAssertionMode = .none
     @ObservationIgnored private var activeSystemActivityMode: SystemActivityAssertionMode = .none
@@ -412,6 +451,9 @@ public final class ComputeViewModel {
     @ObservationIgnored private var configSheetActionGeneration: UInt64 = 0
     @ObservationIgnored private var secretMutationGeneration: [ComputeSecretKind: UInt64] = [:]
     @ObservationIgnored private var hfSearchGeneration: UInt64 = 0
+    @ObservationIgnored private var modelBrowserGeneration: UInt64 = 0
+    @ObservationIgnored private var modelBrowserSessionCache: [ComputeModelBrowserRequestKey: [ComputeHFModelSearchItem]] = [:]
+    @ObservationIgnored private var modelBrowserCacheOrder: [ComputeModelBrowserRequestKey] = []
     @ObservationIgnored private var usageRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var proxyRefreshGeneration: UInt64 = 0
@@ -541,7 +583,9 @@ public final class ComputeViewModel {
                 kvCacheGB: fetched.kvCacheGB,
                 hasGGUFFiles: fetched.hasGGUFFiles,
                 kvBytesPerToken: fetched.kvBytesPerToken,
-                maxContextTokens: fetched.maxContextTokens
+                maxContextTokens: fetched.maxContextTokens,
+                autoWeightCandidatesGB: fetched.autoWeightCandidatesGB,
+                mmprojWeightGB: fetched.mmprojWeightGB
             )
         }
         return ComputeModelSpec(id: canonicalValue, recipe: recipe, displayName: friendlyName, hfRepoID: canonicalValue, requiresHFToken: false, weightsGBByQuant: nil, kvCacheGB: nil)
@@ -814,6 +858,7 @@ public final class ComputeViewModel {
         invalidateCheckItem(.proxy); invalidateCheckItem(.cliToolchain)
         if activeSheet == .toolchainManager { refreshToolchainRoute() }
         proxyRefreshGeneration &+= 1; let gen = proxyRefreshGeneration
+        invalidateModelBrowserCache()
         tasks.set(.proxyRefresh, task: Task { [weak self] in
             guard let self else { return }
             let report = await self.inspectToolchainAndSyncCustomPath(forceRefresh: false)
@@ -1575,7 +1620,9 @@ public final class ComputeViewModel {
                 kvCacheGB: kv ?? existing?.kvCacheGB,
                 hasGGUFFiles: fetched.hasGGUFFiles ?? existing?.hasGGUFFiles,
                 kvBytesPerToken: fetched.kvBytesPerToken ?? existing?.kvBytesPerToken,
-                maxContextTokens: fetched.maxContextTokens ?? existing?.maxContextTokens
+                maxContextTokens: fetched.maxContextTokens ?? existing?.maxContextTokens,
+                autoWeightCandidatesGB: fetched.autoWeightCandidatesGB ?? existing?.autoWeightCandidatesGB,
+                mmprojWeightGB: fetched.mmprojWeightGB ?? existing?.mmprojWeightGB
             )
             if self.customModelsByID[cacheKey] != merged {
                 self.customModelsByID[cacheKey] = merged
@@ -1622,6 +1669,169 @@ public final class ComputeViewModel {
         tasks.cancel(.hfSearch)
         hfSearchGeneration &+= 1
         hfSearchQuery = ""; hfSearchResults = []; isSearchingHFModels = false; hfSearchError = nil
+    }
+
+    public func openModelBrowser(isHotSwap: Bool) {
+        if isHotSwap {
+            guard canHotSwapModelInCurrentState, !isModelHotSwapInFlight else { return }
+        } else if draftConfig.recipe == .notebook {
+            sendUXEvent(.openPopover(.model))
+            return
+        }
+        if stageUXMachine.popoverPhase.isVisible {
+            sendUXEvent(.closePopover)
+        }
+        let targetRecipe = isHotSwap ? effectiveExecutionConfig.recipe : draftConfig.recipe
+        prefetchMissingCustomModelMetadata(for: targetRecipe)
+        presentSheet(.modelBrowser(isHotSwap: isHotSwap))
+    }
+
+    public func loadModelBrowserCatalog(
+        recipe: ComputeRecipe? = nil,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort = .trending,
+        query: String = "",
+        debounceMs: Int = 250,
+        limit: Int = 24,
+        forceRefresh: Bool = false
+    ) {
+        let targetRecipe = recipe ?? draftConfig.recipe
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = ComputeModelBrowserRequestKey(
+            recipe: targetRecipe,
+            category: category,
+            sort: sort,
+            query: trimmedQuery,
+            limit: limit,
+            proxyGeneration: proxyRefreshGeneration,
+            hfSecretGeneration: secretMutationGeneration[.huggingFace] ?? 0
+        )
+        let previousKey = modelBrowserRequestKey
+        tasks.cancel(.modelBrowser)
+        modelBrowserGeneration &+= 1
+        let gen = modelBrowserGeneration
+        modelBrowserRequestKey = key
+
+        guard targetRecipe != .notebook, !category.isLocalOnly else {
+            modelBrowserItems = []
+            isLoadingModelBrowser = false
+            modelBrowserError = nil
+            return
+        }
+
+        if !forceRefresh, let cached = modelBrowserSessionCache[key] {
+            modelBrowserItems = cached
+            isLoadingModelBrowser = false
+            modelBrowserError = nil
+            return
+        }
+
+        if previousKey?.recipe != key.recipe || previousKey?.category != key.category {
+            modelBrowserItems = []
+        }
+        isLoadingModelBrowser = true
+        modelBrowserError = nil
+
+        let effectiveDebounce = max(0, debounceMs)
+        tasks.set(.modelBrowser, task: Task { [weak self] in
+            if effectiveDebounce > 0 {
+                try? await Task.sleep(for: .milliseconds(effectiveDebounce))
+            }
+            guard !Task.isCancelled, let self, self.modelBrowserGeneration == gen else { return }
+            do {
+                let items = try await self.backend.browseHFModels(
+                    recipe: key.recipe,
+                    category: key.category,
+                    sort: key.sort,
+                    query: trimmedQuery,
+                    limit: key.limit
+                )
+                guard !Task.isCancelled, self.modelBrowserGeneration == gen else { return }
+                self.storeModelBrowserCache(items, for: key)
+                self.modelBrowserItems = items
+                self.isLoadingModelBrowser = false
+                self.modelBrowserError = nil
+            } catch let err as ComputeBackendError where err == .cancelled {
+                if self.modelBrowserGeneration == gen { self.isLoadingModelBrowser = false }
+            } catch is CancellationError {
+                if self.modelBrowserGeneration == gen { self.isLoadingModelBrowser = false }
+            } catch {
+                guard !Task.isCancelled, self.modelBrowserGeneration == gen else { return }
+                self.modelBrowserItems = []
+                self.isLoadingModelBrowser = false
+                let backendErr = (error as? ComputeBackendError) ?? .backendFailure(code: "hf_search_failed")
+                if backendErr == .backendFailure(code: "hf_rate_limited_429") {
+                    self.modelBrowserError = self.l10nProvider().computeModelBrowserRateLimitError
+                } else {
+                    self.modelBrowserError = self.l10nProvider().computeBackendErrorMessage(backendErr)
+                }
+            }
+        })
+    }
+
+    public func clearModelBrowserState() {
+        tasks.cancel(.modelBrowser)
+        modelBrowserGeneration &+= 1
+        modelBrowserItems = []
+        isLoadingModelBrowser = false
+        modelBrowserError = nil
+        modelBrowserRequestKey = nil
+        invalidateModelBrowserCache()
+    }
+
+    private func invalidateModelBrowserCache() {
+        modelBrowserSessionCache.removeAll()
+        modelBrowserCacheOrder.removeAll()
+    }
+
+    private func storeModelBrowserCache(_ items: [ComputeHFModelSearchItem], for key: ComputeModelBrowserRequestKey) {
+        modelBrowserSessionCache[key] = items
+        if let idx = modelBrowserCacheOrder.firstIndex(of: key) {
+            modelBrowserCacheOrder.remove(at: idx)
+        }
+        modelBrowserCacheOrder.append(key)
+        while modelBrowserCacheOrder.count > 24 {
+            let oldest = modelBrowserCacheOrder.removeFirst()
+            modelBrowserSessionCache.removeValue(forKey: oldest)
+        }
+    }
+
+    public func evaluateDraftModelCandidate(
+        recipe: ComputeRecipe,
+        modelID: String,
+        customRepoID: String?,
+        quantization: QuantizationPreset,
+        knownGated: Bool = false
+    ) -> (spec: ComputeModelSpec?, estimate: ComputeVRAMEstimate, missingHFToken: Bool) {
+        var candidate = draftConfig
+        candidate.recipe = recipe
+        candidate.modelID = modelID
+        candidate.customModelRepoID = customRepoID
+        if recipe == .llm { candidate.quantization = quantization }
+        var resolvedSpec = modelSpec(for: candidate)
+        if knownGated {
+            if let existing = resolvedSpec {
+                if !existing.requiresHFToken {
+                    resolvedSpec = ComputeModelSpec(
+                        id: existing.id, recipe: existing.recipe, displayName: existing.displayName,
+                        hfRepoID: existing.hfRepoID, requiresHFToken: true,
+                        weightsGBByQuant: existing.weightsGBByQuant, kvCacheGB: existing.kvCacheGB,
+                        hasGGUFFiles: existing.hasGGUFFiles, kvBytesPerToken: existing.kvBytesPerToken,
+                        maxContextTokens: existing.maxContextTokens,
+                        autoWeightCandidatesGB: existing.autoWeightCandidatesGB,
+                        mmprojWeightGB: existing.mmprojWeightGB
+                    )
+                }
+            } else if let repo = customRepoID, !repo.isEmpty {
+                resolvedSpec = ComputeModelSpec(
+                    id: repo, recipe: recipe, displayName: ComputeCustomModelEntry.defaultDisplayName(for: repo),
+                    hfRepoID: repo, requiresHFToken: true, weightsGBByQuant: nil, kvCacheGB: nil
+                )
+            }
+        }
+        let estimate = ComputeVRAMEstimator.estimate(config: candidate, model: resolvedSpec, actualMeasuredVRAMGB: nil)
+        let missingToken = (resolvedSpec?.requiresHFToken ?? knownGated) && !hasHFToken
+        return (resolvedSpec, estimate, missingToken)
     }
 
     public func updatePortInputDraft(_ raw: String) {
@@ -1737,6 +1947,9 @@ public final class ComputeViewModel {
         usageSnapshotBilledBaselineCU = 0.0
         isBalanceFloorWarningActive = false
         localPortInUseRetryCount = 0
+        consecutiveSSH429Count = 0
+        needsRemoteSSHReapBeforeNextOpen = false
+        lastRemoteSSHReapAt = nil
 
         footerNotice = .none; lastErrorDetails = nil; lastSSHErrorDetails = nil; lastCloudflareErrorDetails = nil
         lastAllocationError = nil; lastPreflightBlockedReason = nil; activeMeasuredVRAMGB = nil; activeAllocationAccelerator = nil
@@ -1848,6 +2061,9 @@ public final class ComputeViewModel {
                     handedOffToDeviceName: nil
                 )
                 self.recordTimelineMilestone(stage: "shuttle_park", detail: "mode=\(mode.rawValue) epoch=\(nextEpoch)")
+                self.consecutiveSSH429Count = 0
+                self.needsRemoteSSHReapBeforeNextOpen = false
+                self.lastRemoteSSHReapAt = nil
                 self.applyPipelineEffects(
                     self.pipelineMachine.transition(.parkForShuttle(keepaliveActive: mode == .keepalive, leaseEpoch: nextEpoch)),
                     deferShuttleRetainToCaller: true
@@ -1895,6 +2111,7 @@ public final class ComputeViewModel {
             tasks.cancel(.shuttleAction)
             stopSessionMaintenanceLoops()
             kernelHeartbeatPhase = .idle
+            consecutiveSSH429Count = 0; needsRemoteSSHReapBeforeNextOpen = false; lastRemoteSSHReapAt = nil
             pendingReattachForceClaim = true
             isActiveRunHimalayaManagedShuttle = true
             applyPipelineEffects(pipelineMachine.transition(.resumeFromShuttle(endpoint: ep)))
@@ -1904,6 +2121,7 @@ public final class ComputeViewModel {
             tasks.cancel(.shuttleAction)
             stopSessionMaintenanceLoops()
             kernelHeartbeatPhase = .idle
+            consecutiveSSH429Count = 0; needsRemoteSSHReapBeforeNextOpen = false; lastRemoteSSHReapAt = nil
             pendingReattachForceClaim = true
             isActiveRunHimalayaManagedShuttle = true
             applyPipelineEffects(pipelineMachine.transition(.takeoverFromShuttle(endpoint: ep)))
@@ -1925,6 +2143,7 @@ public final class ComputeViewModel {
         let deviceName = rawName.isEmpty ? (owner?.ownerDeviceID ?? "") : rawName
         let remoteEpoch = owner?.leaseEpoch ?? max(1, (localOwnedLeaseEpoch ?? 0) + 1)
         localOwnedLeaseEpoch = nil
+        consecutiveSSH429Count = 0; needsRemoteSSHReapBeforeNextOpen = false; lastRemoteSSHReapAt = nil
         tasks.cancel(.guardShutdownFence)
         tasks.cancel(.wakeOwnerInspect)
         tasks.cancel(.backgroundTunnelReconnect)
@@ -1948,10 +2167,14 @@ public final class ComputeViewModel {
             pipelineMachine.transition(.yieldToRemoteOwner(toDeviceName: deviceName, leaseEpoch: remoteEpoch)),
             deferShuttleRetainToCaller: true
         )
-        if let accountID, let sessionName, !sessionName.isEmpty {
-            await backend.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint)
-        }
-        await backend.closeLocalTunnel(endpoint: endpoint)
+        // Carbon P1-2: isolate binding retention & local tunnel close from caller-task self-cancellation
+        // (e.g. when invoked from `.sshTunnel` / `.wakeOwnerInspect` / `.backgroundTunnelReconnect`).
+        await Task.detached(priority: .userInitiated) { [backend] in
+            if let accountID, let sessionName, !sessionName.isEmpty {
+                await backend.retainLocalSessionBinding(accountID: accountID, sessionName: sessionName, endpoint: endpoint)
+            }
+            await backend.closeLocalTunnel(endpoint: endpoint)
+        }.value
         reconcileSystemActivityAssertion()
     }
 
@@ -2223,6 +2446,7 @@ public final class ComputeViewModel {
         isShuttleActionInFlight = false
         activeRunAccountID = nil; pendingReleaseToken = nil; usageSnapshotBilledBaselineCU = 0.0
         isBalanceFloorWarningActive = false; localPortInUseRetryCount = 0
+        consecutiveSSH429Count = 0; needsRemoteSSHReapBeforeNextOpen = false; lastRemoteSSHReapAt = nil
         activeRunMaxRunMinutesOverride = nil; activeRunInitialMaxRunMinutes = nil; activeRunOriginatesFromSniper = false
         activeTakeoverOriginSession = nil; lastPublishedCodingAgentDescriptor = nil; inFlightCodingAgentDescriptor = nil
         tasks.cancel(.backgroundTunnelReconnect); tasks.cancel(.reattachReconcile)
@@ -2263,6 +2487,13 @@ public final class ComputeViewModel {
         let runID = pipelineMachine.activeRunID
         lastSSHErrorDetails = nil; lastErrorDetails = nil
         localPortInUseRetryCount = 0
+        if consecutiveSSH429Count >= 1 || needsRemoteSSHReapBeforeNextOpen {
+            needsRemoteSSHReapBeforeNextOpen = true
+            lastRemoteSSHReapAt = nil
+        } else {
+            needsRemoteSSHReapBeforeNextOpen = false
+        }
+        consecutiveSSH429Count = 0
         tasks.cancel(.backgroundTunnelReconnect)
         recordTimelineMilestone(stage: "user_force_reconnect", detail: "endpoint=\(endpoint)")
         Task { [backend] in await backend.resetAssignWorkerPool() }
@@ -2536,10 +2767,12 @@ public final class ComputeViewModel {
         // CE #12: bump per-kind generation & cancel any pending remove for this kind so stale remove never overwrites save.
         tasks.cancelKeyed(.secretRemove(kind))
         let secretGen = (secretMutationGeneration[kind] ?? 0) &+ 1; secretMutationGeneration[kind] = secretGen
+        if kind == .huggingFace { invalidateModelBrowserCache() }
         let backendRef = backend
         runConfigSheetAction(logLabel: "Save secret", operation: { try await backendRef.saveSecret(kind: kind, value: value) }) { [weak self] meta in
             guard let self, self.secretMutationGeneration[kind] == secretGen else { return }
             self.secretMetadata[kind] = meta; self.invalidateCheckItem(kind == .huggingFace ? .hfToken : .cfToken)
+            if kind == .huggingFace { self.invalidateModelBrowserCache() }
         }
     }
 
@@ -2553,12 +2786,14 @@ public final class ComputeViewModel {
         }
         resetSecretRemovePhase(); configCenterInlineError = nil
         let secretGen = (secretMutationGeneration[kind] ?? 0) &+ 1; secretMutationGeneration[kind] = secretGen
+        if kind == .huggingFace { invalidateModelBrowserCache() }
         tasks.setKeyed(.secretRemove(kind), task: Task { [weak self] in
             guard let self else { return }
             do {
                 try await self.backend.removeSecret(kind: kind)
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
                 self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
+                if kind == .huggingFace { self.invalidateModelBrowserCache() }
                 self.invalidateCheckItem(kind == .huggingFace ? .hfToken : .cfToken); self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
@@ -3183,7 +3418,8 @@ public final class ComputeViewModel {
                         id: existing.id, recipe: existing.recipe, displayName: existing.displayName,
                         hfRepoID: existing.hfRepoID, requiresHFToken: true,
                         weightsGBByQuant: existing.weightsGBByQuant, kvCacheGB: existing.kvCacheGB,
-                        hasGGUFFiles: existing.hasGGUFFiles, kvBytesPerToken: existing.kvBytesPerToken, maxContextTokens: existing.maxContextTokens
+                        hasGGUFFiles: existing.hasGGUFFiles, kvBytesPerToken: existing.kvBytesPerToken, maxContextTokens: existing.maxContextTokens,
+                        autoWeightCandidatesGB: existing.autoWeightCandidatesGB, mmprojWeightGB: existing.mmprojWeightGB
                     )
                 }
             } else if let repo = target.customModelRepoID {
@@ -3208,6 +3444,7 @@ public final class ComputeViewModel {
         guard !isTerminating, canHotSwapModelInCurrentState, !modelSwapMachine.isBusy, pipelineMachine.activeRunID > 0,
               evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM, allowReloadCurrent: allowReloadCurrent, knownGated: knownGated).isAllowed else { return false }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
+        if activeSheet == .modelBrowser(isHotSwap: true) { activeSheet = nil }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
         applyModelSwapEffects(modelSwapMachine.transition(.startSwap(
             runID: pipelineMachine.activeRunID, target: target, previousConfig: effectiveExecutionConfig, pipelineIsRunning: pipelineMachine.isRunning
@@ -3230,6 +3467,7 @@ public final class ComputeViewModel {
     public func restorePreviousModelAfterSwapFailure() {
         guard canHotSwapModelInCurrentState, modelSwapMachine.canRestorePreviousModel, pipelineMachine.activeRunID > 0 else { return }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
+        if activeSheet == .modelBrowser(isHotSwap: true) { activeSheet = nil }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
         applyModelSwapEffects(modelSwapMachine.transition(.restorePreviousModel(runID: pipelineMachine.activeRunID, pipelineIsRunning: pipelineMachine.isRunning)))
     }
@@ -3245,6 +3483,9 @@ public final class ComputeViewModel {
     }
 
     private func reconcileActivePopoverWithState() {
+        if !pipelineMachine.isRunning, activeSheet == .modelBrowser(isHotSwap: true) {
+            activeSheet = nil
+        }
         guard let token = stageUXMachine.popoverPhase.activeToken else { return }
         let pipelineIsReadyOrRecovering: Bool = switch pipelineMachine.state {
         case .ready, .recoveringTunnel: true
@@ -3390,7 +3631,10 @@ public final class ComputeViewModel {
                 self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.localizedBackendError(error))
                 self.telemetry.modelSwapProgress = nil
                 self.recordTimelineMilestone(stage: "model_swap_failed", detail: "swap=\(swapID) reason=\(reason.rawValue) oldStopped=\(finalState.oldServerStopped) rolledBack=\(rolledBack)")
-                self.logCompute(.warning, "Model hot-swap failed (GPU preserved): reason=\(reason.rawValue), oldStopped=\(finalState.oldServerStopped), rolledBack=\(rolledBack)")
+                let swapErrDetail = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.modelSwapLastErrorDetails, maxCharacters: 600)
+                    .map { $0.replacingOccurrences(of: "\n", with: " ") }
+                    .map { ", detail=\($0)" } ?? ""
+                self.logCompute(.warning, "Model hot-swap failed (GPU preserved): reason=\(reason.rawValue), oldStopped=\(finalState.oldServerStopped), rolledBack=\(rolledBack)\(swapErrDetail)")
                 self.applyModelSwapEffects(self.modelSwapMachine.transition(.swapFailed(runID: runID, swapID: swapID, reason: reason, oldServerStopped: rolledBack ? false : finalState.oldServerStopped, rolledBack: rolledBack)))
             }
         })
@@ -4718,6 +4962,10 @@ public final class ComputeViewModel {
         let msg = localizedBackendError(error)
         let prefix = (channel == .ssh) ? "ssh" : "cloudflare"
         if channel == .ssh { lastSSHErrorDetails = msg } else { lastCloudflareErrorDetails = msg }
+        if channel == .ssh, (error as? ComputeBackendError) != .sshConcurrencyLimit429 {
+            consecutiveSSH429Count = 0
+            needsRemoteSSHReapBeforeNextOpen = false
+        }
 
         if let err = error as? ComputeBackendError {
             switch err {
@@ -4779,6 +5027,11 @@ public final class ComputeViewModel {
                     applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID)
                 }
                 return
+            case .sshConcurrencyLimit429 where channel == .ssh:
+                consecutiveSSH429Count += 1
+                if consecutiveSSH429Count >= 2 || tunnelMachine.backgroundReconnectAttempt > 0 {
+                    needsRemoteSSHReapBeforeNextOpen = true
+                }
             default: break
             }
         }
@@ -4864,6 +5117,63 @@ public final class ComputeViewModel {
                         }
                         guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
                     }
+                    if self.needsRemoteSSHReapBeforeNextOpen,
+                       let activeSession = sessionName, !activeSession.isEmpty {
+                        let now = self.clockProvider()
+                        let cooldownElapsed = self.lastRemoteSSHReapAt.map { now.timeIntervalSince($0) >= self.ssh429ReapCooldownSeconds } ?? true
+                        if cooldownElapsed {
+                            if attempt == 0 {
+                                await self.backend.closeLocalTunnel(endpoint: endpoint)
+                                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                            }
+                            do {
+                                let reap = try await self.backend.reapStaleRemoteSSHSessions(
+                                    accountID: accountID,
+                                    sessionName: activeSession,
+                                    endpoint: endpoint,
+                                    device: self.localDeviceIdentity,
+                                    expectedEpoch: self.localOwnedLeaseEpoch
+                                )
+                                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                                self.needsRemoteSSHReapBeforeNextOpen = false
+                                self.lastRemoteSSHReapAt = self.clockProvider()
+                                switch reap.outcome {
+                                case .fencedOut:
+                                    if let owner = reap.remoteOwner {
+                                        self.logCompute(.warning, "Remote SSH 429 zombie reap fenced out by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (epoch \(owner.leaseEpoch)); yielding without interrupting active SSH")
+                                    } else {
+                                        self.logCompute(.warning, "Remote SSH 429 zombie reap fenced out without owner metadata; yielding to .handedOff fail-closed")
+                                    }
+                                    await self.handleFencedOutByRemoteOwner(owner: reap.remoteOwner, endpoint: endpoint, accountID: accountID, sessionName: activeSession)
+                                    return
+                                case .reaped:
+                                    self.consecutiveSSH429Count = 0
+                                    let pidList = reap.reapedPIDs.map(String.init).joined(separator: ",")
+                                    self.logCompute(.info, "Reaped stale remote sshd session(s) on \(endpoint) (pids=[\(pidList)], listenerAlive=\(reap.listenerAlive)) before SSH reconnect")
+                                    self.recordTimelineMilestone(stage: "ssh_zombie_reaped", detail: "pids=\(pidList) listenerAlive=\(reap.listenerAlive)")
+                                case .noZombieFound:
+                                    self.logCompute(.info, "Remote SSH 429 zombie scan found no orphaned sshd session on \(endpoint) (listenerAlive=\(reap.listenerAlive))")
+                                case .unsupported:
+                                    break
+                                }
+                            } catch is CancellationError {
+                                return
+                            } catch ComputeBackendError.cancelled {
+                                return
+                            } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign || err == .oauthAuthorizationRequired || err == .keyringUnavailable || err == .sessionLost404 {
+                                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                                self.needsRemoteSSHReapBeforeNextOpen = false
+                                self.lastRemoteSSHReapAt = self.clockProvider()
+                                self.handleTunnelChannelError(err, channel: .ssh, runID: runID, generation: generation, attempt: attempt)
+                                return
+                            } catch {
+                                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                                self.needsRemoteSSHReapBeforeNextOpen = false
+                                self.lastRemoteSSHReapAt = self.clockProvider()
+                                self.logCompute(.warning, "Remote SSH 429 zombie reap failed transiently (continuing SSH reconnect): \(error)")
+                            }
+                        }
+                    }
                     do {
                         let handle = try await self.backend.openLocalTunnel(accountID: accountID, sessionName: sessionName, endpoint: endpoint, localPort: port, remotePort: port)
                         guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else {
@@ -4872,6 +5182,8 @@ public final class ComputeViewModel {
                         self.activeTunnelHandle = handle
                         self.lastSSHErrorDetails = nil
                         self.localPortInUseRetryCount = 0
+                        self.consecutiveSSH429Count = 0
+                        self.needsRemoteSSHReapBeforeNextOpen = false
                         if case .reattaching = self.pipelineMachine.state {
                             let now = self.clockProvider()
                             if self.billingStartedAt == nil {

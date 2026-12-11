@@ -7,11 +7,22 @@ public enum HimalayaSheetSize: Sendable, Equatable {
     case standard
     /// Editor / arguments / preview sheet (`600 × 580` fixed height to eliminate macOS sheet resize flicker).
     case editor
+    /// Spacious master-detail catalog browser sheet (`700 × 540` fixed height, gracefully narrows to `580` on 640pt windows).
+    case browser
 
     public var width: CGFloat {
         switch self {
         case .standard: return 520
         case .editor: return 600
+        case .browser: return 700
+        }
+    }
+
+    public var minWidth: CGFloat {
+        switch self {
+        case .standard: return 520
+        case .editor: return 600
+        case .browser: return 580
         }
     }
 
@@ -19,6 +30,7 @@ public enum HimalayaSheetSize: Sendable, Equatable {
         switch self {
         case .standard: return 460
         case .editor: return 580
+        case .browser: return 540
         }
     }
 
@@ -60,6 +72,9 @@ public struct HimalayaSheetChrome<
     /// `false` hides the trailing Cancel button for pages whose footer already offers an explicit exit (Done / Back);
     /// the header close button (and its `.cancelAction` shortcut) always remains.
     public let showsCancelButton: Bool
+    /// `true` wraps body content in the standard padded `HimalayaScrollView`; set `false` for master-detail sheets
+    /// that manage their own independent split `HimalayaScrollView` panes.
+    public let scrollsBody: Bool
     public let onClose: () -> Void
 
     private let subheader: Subheader
@@ -78,6 +93,7 @@ public struct HimalayaSheetChrome<
         isCloseDisabled: Bool = false,
         showsStatusStrip: Bool = true,
         showsCancelButton: Bool = true,
+        scrollsBody: Bool = true,
         onClose: @escaping () -> Void,
         @ViewBuilder subheader: () -> Subheader,
         @ViewBuilder statusStrip: () -> StatusStrip,
@@ -94,6 +110,7 @@ public struct HimalayaSheetChrome<
         self.isCloseDisabled = isCloseDisabled
         self.showsStatusStrip = showsStatusStrip
         self.showsCancelButton = showsCancelButton
+        self.scrollsBody = scrollsBody
         self.onClose = onClose
         self.subheader = subheader()
         self.statusStrip = statusStrip()
@@ -162,15 +179,20 @@ public struct HimalayaSheetChrome<
                     .frame(height: 1)
             }
 
-            // Body (always backed by HimalayaScrollView)
-            HimalayaScrollView(.vertical, indicators: .overlay) {
-                VStack(alignment: .leading, spacing: 14) {
-                    bodyContent
+            if scrollsBody {
+                // Body (always backed by HimalayaScrollView)
+                HimalayaScrollView(.vertical, indicators: .overlay) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        bodyContent
+                    }
+                    .padding(HimalayaSheetChromeMetrics.bodyPadding)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(HimalayaSheetChromeMetrics.bodyPadding)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                bodyContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if StatusStrip.self != EmptyView.self && showsStatusStrip {
                 Rectangle()
@@ -209,7 +231,14 @@ public struct HimalayaSheetChrome<
             .padding(.horizontal, HimalayaSheetChromeMetrics.horizontalPadding)
             .frame(height: HimalayaSheetChromeMetrics.footerHeight)
         }
-        .frame(width: size.width, height: size.height)
+        .frame(
+            minWidth: size.minWidth,
+            idealWidth: size.width,
+            maxWidth: size.width,
+            minHeight: size.height,
+            idealHeight: size.height,
+            maxHeight: size.height
+        )
         .background(HimalayaColor.canvas(isDark))
     }
 
@@ -240,6 +269,7 @@ extension HimalayaSheetChrome where StatusStrip == EmptyView {
         cancelTitle: String = "Close",
         closeHelpText: String? = nil,
         isCloseDisabled: Bool = false,
+        scrollsBody: Bool = true,
         onClose: @escaping () -> Void,
         @ViewBuilder subheader: () -> Subheader,
         @ViewBuilder leadingFooter: () -> LeadingFooter,
@@ -255,6 +285,7 @@ extension HimalayaSheetChrome where StatusStrip == EmptyView {
             closeHelpText: closeHelpText,
             isCloseDisabled: isCloseDisabled,
             showsStatusStrip: false,
+            scrollsBody: scrollsBody,
             onClose: onClose,
             subheader: subheader,
             statusStrip: { EmptyView() },

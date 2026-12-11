@@ -1327,4 +1327,417 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         )
         #expect(authAttempts.withLock { $0.count } == 4, "clearCache() must evict cached entry and trigger fresh lookup")
     }
+
+    @Test("HuggingFaceCatalogClient filters GLM-5.3-Flash-Maya-GGUF DFlash2/refusal-direction/vocab sidecars and tiny probes without false positives on abliterated models")
+    func extractGGUFWeightsGLM53FlashMayaTreeAndGuardrail() throws {
+        // Positive auxiliary filters: DFlash2, numbered eagle/medusa, refusal-direction, control-vector, *-vocab.gguf, mmproj
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DFlash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DFlash2-Q4_K_M/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("refusal-direction/GLM-5.3-Flash-refusal-direction.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("refusal-directions/GLM-5.3-Flash-F16.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-refusal-direction-F32.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("control-vector/GLM-5.3-Flash-cv.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash_control_vector.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-abliteration-direction.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-vocab.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-tokenizer.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("eagle2/GLM-eagle2-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Model-eagle2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("medusa2/head-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Model-medusa2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("vision/mmproj-GLM-5.3-Flash-F16.gguf"))
+
+        // Anti-false-positive: full abliterated main models & Maya main shards MUST NOT be excluded
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-abliterated-Q4_K_M.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("abliterated/GLM-5.3-Flash-abliterated-Q8_0.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Maya-XS/GLM-5.3-Flash-Maya-XS-IQ1_S-00001-of-00002.gguf"))
+        #expect(!HuggingFaceCatalogClient.isAuxiliaryGGUFPath("Maya-XS/GLM-5.3-Flash-Maya-XS-IQ1_S-00002-of-00002.gguf"))
+
+        let gib: Int64 = 1_073_741_824
+        let mib: Int64 = 1_048_576
+        // Complete multi-variant peasantsmith/GLM-5.3-Flash-Maya-GGUF realistic tree:
+        // Maya-L (156.3 GiB), Maya-M (116.0 GiB), Maya-S-v2 (96.5 GiB), Maya-S24 (94.7 GiB), Maya-XS (73.4 GiB)
+        // + vision/mmproj-GLM-5.3-Flash-F16.gguf (1.1 GiB) + auxiliary DFlash2/refusal-direction/control-vector/vocab/probe
+        let mayaFullEntries: [[String: Any]] = [
+            ["type": "file", "path": "DFlash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf", "lfs": ["size": Int64(Double(gib) * 0.65)]],
+            ["type": "file", "path": "refusal-direction/GLM-5.3-Flash-refusal-direction.gguf", "lfs": ["size": 16 * mib]],
+            ["type": "file", "path": "control-vector/GLM-5.3-Flash-control-vector.gguf", "lfs": ["size": 12 * mib]],
+            ["type": "file", "path": "GLM-5.3-Flash-vocab.gguf", "lfs": ["size": 20 * mib]],
+            ["type": "file", "path": "vision/mmproj-GLM-5.3-Flash-F16.gguf", "lfs": ["size": Int64(Double(gib) * 1.1)]],
+            // Unnamed tiny probe (< 5% of max stem AND < 512 MiB) -> dropped by cross-stem relative size guardrail
+            ["type": "file", "path": "mystery-probe-Q4_K_M.gguf", "lfs": ["size": 120 * mib]],
+            ["type": "file", "path": "Maya-L/GLM-5.3-Flash-Maya-L-IQ3_XXS-00001-of-00003.gguf", "lfs": ["size": 60 * gib]],
+            ["type": "file", "path": "Maya-L/GLM-5.3-Flash-Maya-L-IQ3_XXS-00002-of-00003.gguf", "lfs": ["size": 60 * gib]],
+            ["type": "file", "path": "Maya-L/GLM-5.3-Flash-Maya-L-IQ3_XXS-00003-of-00003.gguf", "lfs": ["size": Int64(Double(gib) * 36.3)]],
+            ["type": "file", "path": "Maya-M/GLM-5.3-Flash-Maya-M-IQ2_XXS-00001-of-00003.gguf", "lfs": ["size": 40 * gib]],
+            ["type": "file", "path": "Maya-M/GLM-5.3-Flash-Maya-M-IQ2_XXS-00002-of-00003.gguf", "lfs": ["size": 40 * gib]],
+            ["type": "file", "path": "Maya-M/GLM-5.3-Flash-Maya-M-IQ2_XXS-00003-of-00003.gguf", "lfs": ["size": 36 * gib]],
+            ["type": "file", "path": "Maya-S-v2/GLM-5.3-Flash-Maya-S-v2-IQ1_S-00001-of-00002.gguf", "lfs": ["size": 50 * gib]],
+            ["type": "file", "path": "Maya-S-v2/GLM-5.3-Flash-Maya-S-v2-IQ1_S-00002-of-00002.gguf", "lfs": ["size": Int64(Double(gib) * 46.5)]],
+            ["type": "file", "path": "Maya-S24/GLM-5.3-Flash-Maya-S24-IQ1_S-00001-of-00002.gguf", "lfs": ["size": 50 * gib]],
+            ["type": "file", "path": "Maya-S24/GLM-5.3-Flash-Maya-S24-IQ1_S-00002-of-00002.gguf", "lfs": ["size": Int64(Double(gib) * 44.7)]],
+            ["type": "file", "path": "Maya-XS/GLM-5.3-Flash-Maya-XS-IQ1_S-00001-of-00002.gguf", "lfs": ["size": 40 * gib]],
+            ["type": "file", "path": "Maya-XS/GLM-5.3-Flash-Maya-XS-IQ1_S-00002-of-00002.gguf", "lfs": ["size": Int64(Double(gib) * 33.4)]]
+        ]
+        let weights = HuggingFaceCatalogClient.extractGGUFWeights(from: mayaFullEntries)
+        #expect(weights != nil)
+        #expect(weights?[.q4_K_M] != 0.65)
+        let autoCandidates = try #require(HuggingFaceCatalogClient.extractAutoGGUFWeightCandidatesGB(from: mayaFullEntries))
+        #expect(autoCandidates == [156.3, 116.0, 96.5, 94.7, 73.4], "Expected full priority-ordered multi-stem ladder, got \(autoCandidates)")
+        let mmprojGB = try #require(HuggingFaceCatalogClient.extractMMProjWeightGB(from: mayaFullEntries))
+        #expect(mmprojGB == 1.1)
+
+        // End-to-end Swift VRAM alignment with Python on G4 (95.0 pre-alloc & 95.6 measured) + T4 (15.0)
+        let mayaMeta = ComputeHFModelMetadata(
+            repoID: "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+            isGated: false,
+            weightsGBByQuant: weights,
+            kvCacheGB: 6.0,
+            hasGGUFFiles: true,
+            autoWeightCandidatesGB: autoCandidates,
+            mmprojWeightGB: mmprojGB
+        )
+        let mayaSpec = ComputeModelSpec.fromHFMetadata(mayaMeta, recipe: .llm)
+        var g4AutoDraft = ComputeDraftConfig.defaultConfig(for: .llm)
+        g4AutoDraft.accelerator = .g4
+        g4AutoDraft.quantization = .auto
+        g4AutoDraft.customModelRepoID = "peasantsmith/GLM-5.3-Flash-Maya-GGUF"
+
+        let g4PreAllocEst = ComputeVRAMEstimator.estimate(config: g4AutoDraft, model: mayaSpec, actualMeasuredVRAMGB: nil)
+        let g4PreAllocBreakdown = try #require(g4PreAllocEst.breakdown)
+        #expect(g4PreAllocBreakdown.fits, "G4 95.0 GB + .auto MUST fit Maya-XS (73.4 + 1.1 mmproj GiB), got \(g4PreAllocBreakdown)")
+        #expect(abs(g4PreAllocBreakdown.weightsGB - 74.5) < 0.05, "Expected 73.4 + 1.1 = 74.5 GiB weights, got \(g4PreAllocBreakdown.weightsGB)")
+
+        let g4MeasuredEst = ComputeVRAMEstimator.estimate(config: g4AutoDraft, model: mayaSpec, actualMeasuredVRAMGB: 95.6)
+        let g4MeasuredBreakdown = try #require(g4MeasuredEst.breakdown)
+        #expect(g4MeasuredBreakdown.fits, "G4 measured 95.6 GB + .auto MUST fit Maya-XS")
+        #expect(abs(g4MeasuredBreakdown.weightsGB - 74.5) < 0.05)
+
+        // T4 (16 GB) + .auto MUST fail closed (fits == false) and report smallest real candidate (74.5 GiB weights), never 0.65 GiB
+        var t4AutoDraft = g4AutoDraft
+        t4AutoDraft.accelerator = .t4
+        let t4Est = ComputeVRAMEstimator.estimate(config: t4AutoDraft, model: mayaSpec, actualMeasuredVRAMGB: 15.0)
+        let t4Breakdown = try #require(t4Est.breakdown)
+        #expect(!t4Breakdown.fits)
+        #expect(abs(t4Breakdown.weightsGB - 74.5) < 0.05)
+
+        // Explicit quant also accounts for mmproj weight
+        var explicitQ4Draft = g4AutoDraft
+        explicitQ4Draft.quantization = .q4_K_M
+        let explicitEst = ComputeVRAMEstimator.estimate(config: explicitQ4Draft, model: mayaSpec, actualMeasuredVRAMGB: 95.6)
+        let explicitBreakdown = try #require(explicitEst.breakdown)
+        let rawQ4Weight = try #require(weights?[.q4_K_M])
+        #expect(abs(explicitBreakdown.weightsGB - (rawQ4Weight + 1.1)) < 0.05)
+    }
+
+    @Test("browseModels maps LLM & ComfyUI categories, sorts, expand[] metadata, trustedQuants merge, TTL cache, and 429 degradation")
+    func browseModelsCategoriesSortsMetadataCacheAnd429() async throws {
+        let proxyA = ProxyConfig(routingMode: .externalProxy, portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080)
+        let proxyB = ProxyConfig(routingMode: .externalProxy, portMode: .socks5Only, host: "127.0.0.1", socksPort: 2080)
+        let recordedURLs = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let failWith429 = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+        let client = HuggingFaceCatalogClient(
+            httpTransport: { req, _, hosts, _, _ in
+                #expect(hosts == ["huggingface.co"])
+                let url = try #require(req.url)
+                let urlStr = url.absoluteString
+                recordedURLs.withLock { $0.append(urlStr) }
+
+                if failWith429.withLock({ $0 }) {
+                    return HTTPByteResponse(statusCode: 429, etag: nil, data: Data(#"{"error":"Too Many Requests"}"#.utf8))
+                }
+
+                let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+                let author = items.first(where: { $0.name == "author" })?.value
+                let pipeline = items.first(where: { $0.name == "pipeline_tag" })?.value
+                let search = items.first(where: { $0.name == "search" })?.value
+
+                if author == "unsloth" {
+                    let payload = """
+                    [
+                      {
+                        "id": "unsloth/Qwen3-32B-GGUF",
+                        "downloads": 250000,
+                        "likes": 910,
+                        "trendingScore": 61.5,
+                        "pipeline_tag": "text-generation",
+                        "gated": false,
+                        "lastModified": "2026-04-02T10:00:00.000Z",
+                        "tags": ["gguf", "reasoning"],
+                        "gguf": {"total": 99999999999, "architecture": "qwen3", "context_length": 40960}
+                      },
+                      {
+                        "id": "unsloth/Shared-Model-GGUF",
+                        "downloads": 12000,
+                        "likes": 80,
+                        "trendingScore": 10.0,
+                        "gated": false,
+                        "lastModified": "2026-03-01T00:00:00.000Z"
+                      }
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                if author == "bartowski" {
+                    let payload = """
+                    [
+                      {
+                        "id": "bartowski/DeepSeek-R1-GGUF",
+                        "downloads": 410000,
+                        "likes": 1250,
+                        "trendingScore": 74.0,
+                        "pipeline_tag": "text-generation",
+                        "gated": false,
+                        "lastModified": "2026-04-05T12:00:00.000Z",
+                        "tags": ["gguf", "thinking"],
+                        "gguf": {"architecture": "qwen2", "qwen2.context_length": 131072}
+                      },
+                      {
+                        "id": "UNSLOTH/shared-model-gguf",
+                        "downloads": 5,
+                        "likes": 1,
+                        "trendingScore": 1.0,
+                        "gated": false
+                      }
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                if author == "Qwen" {
+                    let payload = """
+                    [
+                      {
+                        "id": "Qwen/Qwen3-14B-GGUF",
+                        "downloads": 180000,
+                        "likes": 640,
+                        "trendingScore": 48.0,
+                        "pipeline_tag": "text-generation",
+                        "gated": false,
+                        "lastModified": "2026-04-01T08:00:00.000Z",
+                        "gguf": {"architecture": "qwen3", "context_length": 32768}
+                      }
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                if pipeline == "image-text-to-text" {
+                    let payload = """
+                    [
+                      {
+                        "id": "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+                        "downloads": 89000,
+                        "likes": 430,
+                        "trendingScore": 38.2,
+                        "pipeline_tag": "image-text-to-text",
+                        "gated": false,
+                        "lastModified": "2026-04-03T09:00:00.000Z",
+                        "tags": ["gguf", "image-text-to-text", "vision"],
+                        "gguf": {"architecture": "qwen2vl", "context_length": 32768}
+                      }
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                if pipeline == "text-to-image" {
+                    let id = (search == "sdxl") ? "stabilityai/stable-diffusion-xl-base-1.0" : "black-forest-labs/FLUX.1-dev"
+                    let payload = """
+                    [
+                      {
+                        "id": "\(id)",
+                        "downloads": 1950000,
+                        "likes": 8200,
+                        "trendingScore": 91.0,
+                        "pipeline_tag": "text-to-image",
+                        "gated": true,
+                        "lastModified": "2026-04-04T00:00:00.000Z",
+                        "tags": ["safetensors", "text-to-image"]
+                      }
+                    ]
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+                }
+
+                let payload = """
+                [
+                  {
+                    "id": "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
+                    "downloads": 310000,
+                    "likes": 1020,
+                    "trendingScore": 52.5,
+                    "pipeline_tag": "text-generation",
+                    "gated": false,
+                    "lastModified": "2026-04-02T18:30:00.000Z",
+                    "tags": ["gguf", "coding"],
+                    "gguf": {"architecture": "qwen2", "context_length": 32768}
+                  }
+                ]
+                """
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(payload.utf8))
+            },
+            defaultProxyConfigProvider: { proxyA }
+        )
+
+        // 1. Local-only `.myModels` & `.notebook` never touch network
+        #expect(try await client.browseModels(recipe: .llm, category: .myModels).isEmpty)
+        #expect(try await client.browseModels(recipe: .notebook, category: .trending).isEmpty)
+        #expect(recordedURLs.withLock { $0.isEmpty })
+
+        // 2. LLM trending verifies expand[], sort=trendingScore, direction=-1, limit clamped <= 24, metadata parsing
+        let trending = try await client.browseModels(recipe: .llm, category: .trending, sort: .trending, limit: 99)
+        #expect(trending.count == 1)
+        #expect(trending[0].repoID == "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF")
+        #expect(trending[0].pipelineTag == "text-generation")
+        #expect(trending[0].trendingScore == 52.5)
+        #expect(trending[0].architecture == "qwen2")
+        #expect(trending[0].contextLength == 32_768)
+        #expect(trending[0].lastModified == "2026-04-02T18:30:00.000Z")
+        #expect(trending[0].tags.contains("coding"))
+
+        let firstURL = try #require(recordedURLs.withLock { $0.last })
+        #expect(firstURL.contains("filter=gguf"))
+        #expect(firstURL.contains("sort=trendingScore"))
+        #expect(firstURL.contains("direction=-1"))
+        #expect(firstURL.contains("limit=24"))
+        for field in ["gguf", "pipeline_tag", "downloads", "likes", "trendingScore", "gated", "lastModified"] {
+            #expect(firstURL.contains("expand%5B%5D=\(field)") || firstURL.contains("expand[]=\(field)"))
+        }
+
+        // 3. TTL cache hit on identical request (0 new HTTP calls); sort or proxy switch triggers fresh request
+        let countBeforeCacheHit = recordedURLs.withLock { $0.count }
+        let cachedTrending = try await client.browseModels(recipe: .llm, category: .trending, sort: .trending, limit: 24)
+        #expect(cachedTrending == trending)
+        #expect(recordedURLs.withLock { $0.count } == countBeforeCacheHit)
+
+        _ = try await client.browseModels(recipe: .llm, category: .trending, sort: .downloads, limit: 24)
+        #expect(recordedURLs.withLock { $0.last }?.contains("sort=downloads") == true)
+        _ = try await client.browseModels(recipe: .llm, category: .trending, sort: .trending, proxyConfig: proxyB, limit: 24)
+        #expect(recordedURLs.withLock { $0.count } == countBeforeCacheHit + 2)
+
+        // 4. LLM vision, coding (default vs explicit user query), reasoning (default vs explicit user query)
+        let vision = try await client.browseModels(recipe: .llm, category: .vision, sort: .trending)
+        #expect(vision.first?.pipelineTag == "image-text-to-text")
+        #expect(recordedURLs.withLock { $0.last }?.contains("pipeline_tag=image-text-to-text") == true)
+
+        _ = try await client.browseModels(recipe: .llm, category: .coding, sort: .downloads, query: "")
+        #expect(recordedURLs.withLock { $0.last }?.contains("search=coder") == true)
+        _ = try await client.browseModels(recipe: .llm, category: .coding, sort: .downloads, query: "deepseek")
+        let codingCustomURL = try #require(recordedURLs.withLock { $0.last })
+        #expect(codingCustomURL.contains("search=deepseek") && !codingCustomURL.contains("search=coder"))
+
+        _ = try await client.browseModels(recipe: .llm, category: .reasoning, sort: .likes, query: "")
+        let reasoningURL = try #require(recordedURLs.withLock { $0.last })
+        #expect(reasoningURL.contains("search=thinking") && reasoningURL.contains("sort=likes"))
+
+        // 5. LLM trustedQuants merges multi-author parallel requests, deduplicates case-insensitively, and sorts by `sort`
+        let beforeTrustedCount = recordedURLs.withLock { $0.count }
+        let trusted = try await client.browseModels(recipe: .llm, category: .trustedQuants, sort: .downloads, limit: 24)
+        let trustedURLs = recordedURLs.withLock { Array($0[beforeTrustedCount...]) }
+        #expect(trustedURLs.contains { $0.contains("author=unsloth") })
+        #expect(trustedURLs.contains { $0.contains("author=bartowski") })
+        #expect(trustedURLs.contains { $0.contains("author=Qwen") })
+        #expect(trusted.count == 4, "Duplicate unsloth/shared-model-gguf must be deduplicated case-insensitively")
+        #expect(trusted[0].repoID == "bartowski/DeepSeek-R1-GGUF", "Highest downloads must rank first when sort == .downloads")
+        #expect(trusted[0].contextLength == 131_072, "Architecture-prefixed gguf.qwen2.context_length must parse")
+        #expect(trusted[1].repoID == "unsloth/Qwen3-32B-GGUF")
+        #expect(trusted[2].repoID == "Qwen/Qwen3-14B-GGUF")
+
+        // 6. ComfyUI categories: trending, flux, sdxl
+        let comfyTrending = try await client.browseModels(recipe: .comfyui, category: .trending, sort: .recent)
+        #expect(comfyTrending.first?.isGated == true)
+        let comfyTrendingURL = try #require(recordedURLs.withLock { $0.last })
+        #expect(comfyTrendingURL.contains("filter=safetensors") && comfyTrendingURL.contains("pipeline_tag=text-to-image") && comfyTrendingURL.contains("sort=lastModified"))
+
+        _ = try await client.browseModels(recipe: .comfyui, category: .flux, sort: .trending)
+        #expect(recordedURLs.withLock { $0.last }?.contains("search=flux") == true)
+
+        let comfySDXL = try await client.browseModels(recipe: .comfyui, category: .sdxl, sort: .trending)
+        #expect(comfySDXL.first?.repoID == "stabilityai/stable-diffusion-xl-base-1.0")
+        #expect(recordedURLs.withLock { $0.last }?.contains("search=sdxl") == true)
+
+        // 7. HTTP 429 fails loudly and never caches the error (next attempt succeeds)
+        failWith429.withLock { $0 = true }
+        var saw429Error = false
+        do {
+            _ = try await client.browseModels(recipe: .llm, category: .trending, sort: .recent, query: "rate-limit-check")
+        } catch let err as HTTPClientError {
+            if case .networkFailed(let detail) = err, detail.contains("429") { saw429Error = true }
+        }
+        #expect(saw429Error, "HTTP 429 must propagate a clear rate-limit error")
+
+        failWith429.withLock { $0 = false }
+        let recovered = try await client.browseModels(recipe: .llm, category: .trending, sort: .recent, query: "rate-limit-check")
+        #expect(!recovered.isEmpty, "Failed 429 call must not poison cache")
+    }
+
+    @Test("browseModels skips TTL cache on partial trustedQuants 429 and propagates caller cancellation to in-flight HTTP tasks")
+    func browseModelsPartial429NoDirtyCacheAndCancellationPropagation() async throws {
+        // 1. Partial 429 in `.trustedQuants` (unsloth succeeds, bartowski & Qwen return 429) must NOT poison browseLRU
+        let partial429Active = OSAllocatedUnfairLock<Bool>(initialState: true)
+        let callCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let partialClient = HuggingFaceCatalogClient(httpTransport: { req, _, _, _, _ in
+            callCount.withLock { $0 += 1 }
+            let url = try #require(req.url)
+            let author = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "author" })?.value ?? ""
+            if partial429Active.withLock({ $0 }) && author != "unsloth" {
+                return HTTPByteResponse(statusCode: 429, etag: nil, data: Data(#"{"error":"rate limited"}"#.utf8))
+            }
+            let body = #"[{"id":"\#(author)/Model-GGUF","downloads":1000,"likes":10,"gated":false}]"#
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+        })
+
+        let partial = try await partialClient.browseModels(recipe: .llm, category: .trustedQuants, sort: .downloads)
+        #expect(partial.count == 1 && partial[0].repoID == "unsloth/Model-GGUF")
+        let callsAfterPartial = callCount.withLock { $0 }
+        #expect(callsAfterPartial == 3)
+
+        // Next call after 429 clears MUST refetch (proving partial result was NOT cached!) and return all 3 authors
+        partial429Active.withLock { $0 = false }
+        let full = try await partialClient.browseModels(recipe: .llm, category: .trustedQuants, sort: .downloads)
+        #expect(full.count == 3, "Partial 429 result must not be cached; fresh fetch must return all 3 authors")
+        #expect(callCount.withLock { $0 } == 6)
+
+        // Third call after full success hits TTL cache (zero new HTTP calls)
+        let cachedFull = try await partialClient.browseModels(recipe: .llm, category: .trustedQuants, sort: .downloads)
+        #expect(cachedFull == full)
+        #expect(callCount.withLock { $0 } == 6)
+
+        // 2. Cancelling all waiters on an in-flight browse immediately cancels the underlying transport Task
+        let startedTransport = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let transportSawCancellation = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let slowClient = HuggingFaceCatalogClient(httpTransport: { _, _, _, _, _ in
+            startedTransport.withLock { $0 = true }
+            do {
+                try await Task.sleep(for: .seconds(5))
+            } catch is CancellationError {
+                transportSawCancellation.withLock { $0 = true }
+                throw CancellationError()
+            }
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("[]".utf8))
+        })
+
+        let callerTask = Task {
+            try await slowClient.browseModels(recipe: .llm, category: .trending, sort: .trending, query: "cancel-me")
+        }
+        for _ in 0..<100 {
+            if startedTransport.withLock({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let didStart = startedTransport.withLock { $0 }
+        #expect(didStart)
+        callerTask.cancel()
+        _ = await callerTask.result
+
+        for _ in 0..<100 {
+            if transportSawCancellation.withLock({ $0 }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let didCancel = transportSawCancellation.withLock { $0 }
+        #expect(didCancel, "Cancelling the sole waiter must propagate cancellation to the underlying HTTP fetch")
+    }
 }

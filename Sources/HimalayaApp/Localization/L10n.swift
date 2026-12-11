@@ -7104,4 +7104,212 @@ extension L10n {
             de: "Zusätzliche llama-server-Argumente sind ungültig"
         )
     }
+
+    // MARK: - Unified Compute Model Browser Sheet
+
+    public var computeModelBrowserTitle: String {
+        t(en: "Explore & Choose Model", zhHans: "探索与选择模型", zhHant: "探索與選擇模型", ja: "モデル探索と選択", de: "Modelle entdecken & wählen")
+    }
+    public var computeModelBrowserHotSwapTitle: String {
+        t(en: "Hot-Swap Model", zhHans: "热切换模型", zhHant: "熱切換模型", ja: "モデルのホットスワップ", de: "Modell im Betrieb wechseln")
+    }
+    public var computeModelBrowserSearchPlaceholder: String {
+        t(
+            en: "Search Hugging Face or paste owner/repo / URL…",
+            zhHans: "搜索 Hugging Face 模型，或粘贴 owner/repo 与链接…",
+            zhHant: "搜尋 Hugging Face 模型，或貼上 owner/repo 與連結…",
+            ja: "Hugging Face を検索、または owner/repo・URL を貼り付け…",
+            de: "Hugging Face durchsuchen oder owner/repo / URL einfügen…"
+        )
+    }
+    public var computeModelBrowserClearSearchHelp: String {
+        t(en: "Clear search", zhHans: "清空搜索", zhHant: "清除搜尋", ja: "検索をクリア", de: "Suche leeren")
+    }
+    public var computeModelBrowserSortHelp: String {
+        t(en: "Sort discovery results", zhHans: "切换排序方式", zhHant: "切換排序方式", ja: "並び順を変更", de: "Sortierung wählen")
+    }
+    public func computeModelBrowserSortLabel(_ sort: HFModelCatalogSort) -> String {
+        switch sort {
+        case .trending: t(en: "Trending", zhHans: "热门趋势", zhHant: "熱門趨勢", ja: "トレンド", de: "Im Trend")
+        case .downloads: t(en: "Downloads", zhHans: "下载最多", zhHant: "下載最多", ja: "ダウンロード", de: "Downloads")
+        case .likes: t(en: "Likes", zhHans: "点赞最多", zhHant: "按讚最多", ja: "いいね", de: "Beliebt")
+        case .recent: t(en: "Recently Updated", zhHans: "最近更新", zhHant: "最近更新", ja: "最新更新", de: "Zuletzt aktualisiert")
+        }
+    }
+    public func computeModelBrowserCategoryLabel(_ category: HFModelCatalogCategory, recipe: ComputeRecipe) -> String {
+        switch category {
+        case .myModels:
+            return t(en: "My Models", zhHans: "我的模型", zhHant: "我的模型", ja: "マイモデル", de: "Meine Modelle")
+        case .trending:
+            if recipe == .comfyui {
+                return t(en: "Trending Image", zhHans: "热门生图", zhHant: "熱門生圖", ja: "人気画像", de: "Beliebte Bilder")
+            }
+            return t(en: "Trending", zhHans: "热门趋势", zhHant: "熱門趨勢", ja: "トレンド", de: "Im Trend")
+        case .reasoning:
+            return t(en: "Reasoning", zhHans: "推理思考", zhHant: "推理思考", ja: "推論・思考", de: "Reasoning")
+        case .coding:
+            return t(en: "Coding", zhHans: "代码", zhHant: "程式碼", ja: "コーディング", de: "Coding")
+        case .vision:
+            return t(en: "Vision", zhHans: "视觉多模态", zhHant: "視覺多模態", ja: "ビジョン", de: "Vision")
+        case .trustedQuants:
+            return t(en: "Trusted Quants", zhHans: "精选量化源", zhHant: "精選量化源", ja: "厳選量子化", de: "Top-Quants")
+        case .flux:
+            return "FLUX"
+        case .sdxl:
+            return "SDXL"
+        }
+    }
+    public var computeModelBrowserDirectRepoBadge: String {
+        t(en: "Direct Repo", zhHans: "直达仓库", zhHant: "直達儲存庫", ja: "直接指定", de: "Direkt-Repo")
+    }
+    public var computeModelBrowserDirectRepoHint: String {
+        t(
+            en: "Parsed from your input — click to inspect exact VRAM & select",
+            zhHans: "已识别 Hugging Face 仓库，点击查看精确显存并选用",
+            zhHant: "已識別 Hugging Face 儲存庫，點擊查看精確顯存並選用",
+            ja: "入力から自動解析 — クリックして正確な VRAM を確認・選択",
+            de: "Aus Eingabe erkannt — klicken für exakte VRAM-Prüfung"
+        )
+    }
+    public func computeModelBrowserSearchHubAction(query: String) -> String {
+        t(
+            en: "Search \"\(query)\" on Hugging Face",
+            zhHans: "在 Hugging Face 全站搜索「\(query)」",
+            zhHant: "在 Hugging Face 全站搜尋「\(query)」",
+            ja: "Hugging Face で「\(query)」を検索",
+            de: "Auf Hugging Face nach „\(query)“ suchen"
+        )
+    }
+    public var computeModelBrowserTagVision: String {
+        t(en: "Vision", zhHans: "视觉", zhHant: "視覺", ja: "視覚", de: "Vision")
+    }
+    public var computeModelBrowserTagReasoning: String {
+        t(en: "Reasoning", zhHans: "推理", zhHant: "推理", ja: "推論", de: "Reasoning")
+    }
+    public var computeModelBrowserCopyRepoHelp: String {
+        t(en: "Copy repository ID", zhHans: "复制仓库 ID", zhHant: "複製儲存庫 ID", ja: "リポジトリ ID をコピー", de: "Repo-ID kopieren")
+    }
+    public var computeModelBrowserOpenHFHelp: String {
+        t(en: "Open on Hugging Face", zhHans: "在 Hugging Face 中打开", zhHant: "在 Hugging Face 中開啟", ja: "Hugging Face で開く", de: "Auf Hugging Face öffnen")
+    }
+    public var computeModelBrowserLoading: String {
+        t(
+            en: "Loading Hugging Face models…",
+            zhHans: "正在获取 Hugging Face 模型列表…",
+            zhHant: "正在取得 Hugging Face 模型清單…",
+            ja: "Hugging Face モデルを読み込み中…",
+            de: "Lade Hugging-Face-Modelle…"
+        )
+    }
+    public var computeModelBrowserEmptyTitle: String {
+        t(en: "No models matched", zhHans: "未找到匹配的模型", zhHant: "找不到符合的模型", ja: "一致するモデルが見つかりません", de: "Keine passenden Modelle gefunden")
+    }
+    public var computeModelBrowserEmptyHint: String {
+        t(
+            en: "Try another keyword or paste owner/repo (or a Hugging Face URL) directly.",
+            zhHans: "可尝试更换关键词，或直接粘贴 owner/repo 与 Hugging Face 链接。",
+            zhHant: "可嘗試更換關鍵字，或直接貼上 owner/repo 與 Hugging Face 連結。",
+            ja: "別のキーワードを試すか、owner/repo または URL を直接貼り付けてください。",
+            de: "Versuchen Sie ein anderes Stichwort oder fügen Sie owner/repo bzw. eine URL direkt ein."
+        )
+    }
+    public var computeModelBrowserRateLimitError: String {
+        t(
+            en: "Hugging Face API rate limit reached (HTTP 429). Retry shortly, or paste owner/repo directly.",
+            zhHans: "Hugging Face 接口触发限流（HTTP 429）。请稍后重试，或切换「我的模型」/ 直接粘贴 owner/repo 选用。",
+            zhHant: "Hugging Face API 觸發限流（HTTP 429）。請稍後重試，或切換「我的模型」/ 直接貼上 owner/repo 選用。",
+            ja: "Hugging Face API のレート制限に達しました（HTTP 429）。しばらくして再試行するか、owner/repo を直接貼り付けてください。",
+            de: "Hugging Face API-Limit erreicht (HTTP 429). Gleich erneut versuchen oder owner/repo direkt einfügen."
+        )
+    }
+    public var computeModelBrowserOfflineFallbackHint: String {
+        t(
+            en: "My Models and direct owner/repo entry remain available offline.",
+            zhHans: "离线或限流时，仍可使用「我的模型」或直接粘贴 owner/repo 选用。",
+            zhHant: "離線或限流時，仍可使用「我的模型」或直接貼上 owner/repo 選用。",
+            ja: "オフライン時も「マイモデル」と owner/repo の直接入力は利用できます。",
+            de: "„Meine Modelle“ und die direkte owner/repo-Eingabe bleiben offline verfügbar."
+        )
+    }
+    public var computeModelBrowserSwitchToMyModelsAction: String {
+        t(en: "Open My Models", zhHans: "查看我的模型", zhHant: "查看我的模型", ja: "マイモデルを開く", de: "Zu „Meine Modelle“")
+    }
+    public var computeModelBrowserSelectPrompt: String {
+        t(
+            en: "Select a model on the left to inspect capabilities and real-time VRAM fit.",
+            zhHans: "在左侧选择模型以查看能力标签与实时显存评估。",
+            zhHant: "在左側選擇模型以查看能力標籤與即時顯存評估。",
+            ja: "左側からモデルを選ぶと機能タグとリアルタイム VRAM 評価が表示されます。",
+            de: "Wählen Sie links ein Modell für Fähigkeiten und Live-VRAM-Prüfung."
+        )
+    }
+    public var computeModelBrowserQuantizationTitle: String {
+        t(en: "Quantization", zhHans: "量化精度", zhHant: "量化精度", ja: "量子化プリセット", de: "Quantisierung")
+    }
+    public var computeModelBrowserVRAMSectionTitle: String {
+        t(en: "Real-Time VRAM Fit", zhHans: "实时显存评估", zhHant: "即時顯存評估", ja: "リアルタイム VRAM 評価", de: "Live-VRAM-Prüfung")
+    }
+    public var computeModelBrowserVRAMFitsSmooth: String {
+        t(en: "Fits smoothly", zhHans: "流畅运行", zhHant: "流暢運行", ja: "快適に動作", de: "Läuft flüssig")
+    }
+    public var computeModelBrowserVRAMTight: String {
+        t(en: "Tight fit", zhHans: "显存紧张", zhHant: "顯存緊張", ja: "VRAM 逼迫", de: "Knapper VRAM")
+    }
+    public var computeModelBrowserVRAMOverflow: String {
+        t(en: "Insufficient VRAM", zhHans: "显存不足", zhHant: "顯存不足", ja: "VRAM 不足", de: "VRAM reicht nicht")
+    }
+    public var computeModelBrowserVRAMLoading: String {
+        t(
+            en: "Inspecting repository weights & KV cache…",
+            zhHans: "正在读取仓库精确权重与显存占用…",
+            zhHant: "正在讀取儲存庫精確權重與顯存佔用…",
+            ja: "リポジトリの正確な重みと VRAM を解析中…",
+            de: "Prüfe genaue Gewichte & VRAM-Bedarf…"
+        )
+    }
+    public func computeModelBrowserVRAMBreakdown(weights: String, kv: String, overhead: String) -> String {
+        t(
+            en: "Weights \(weights) + KV \(kv) + Runtime \(overhead) GB",
+            zhHans: "权重 \(weights) + KV \(kv) + 运行时 \(overhead) GB",
+            zhHant: "權重 \(weights) + KV \(kv) + 執行期 \(overhead) GB",
+            ja: "重み \(weights) + KV \(kv) + ランタイム \(overhead) GB",
+            de: "Gewichte \(weights) + KV \(kv) + Laufzeit \(overhead) GB"
+        )
+    }
+    public func computeModelBrowserVRAMOverflowDraftHint(required: String, capacity: String) -> String {
+        t(
+            en: "Needs ~\(required) GB on current \(capacity) GB GPU. Choose a lower quantization or upgrade GPU.",
+            zhHans: "当前模型约需 \(required) GB，超出所选显卡 \(capacity) GB。可降低量化精度或切换更大显存 GPU。",
+            zhHant: "目前模型約需 \(required) GB，超出所選顯卡 \(capacity) GB。可降低量化精度或切換更大顯存 GPU。",
+            ja: "約 \(required) GB 必要（現在の GPU は \(capacity) GB）。より低い量子化または上位 GPU をお選びください。",
+            de: "Benötigt ca. \(required) GB bei \(capacity) GB GPU. Niedrigere Quantisierung oder größere GPU wählen."
+        )
+    }
+    public var computeModelBrowserHotSwapRollbackNote: String {
+        t(
+            en: "Current model stays online during download; failed swaps roll back automatically without releasing your GPU.",
+            zhHans: "下载切换期间旧模型保持在线；若加载失败将自动回滚，绝不释放当前已分配的 GPU。",
+            zhHant: "下載切換期間舊模型保持在線；若載入失敗將自動回滾，絕不釋放目前已分配的 GPU。",
+            ja: "ダウンロード中も現在のモデルは稼働を維持し、失敗時は GPU を解放せず自動ロールバックします。",
+            de: "Das aktuelle Modell bleibt während des Downloads online; bei Fehlern erfolgt automatischer Rollback ohne GPU-Freigabe."
+        )
+    }
+    public var computeModelBrowserUseModelAction: String {
+        t(en: "Use This Model", zhHans: "选用此模型", zhHant: "選用此模型", ja: "このモデルを使用", de: "Modell verwenden")
+    }
+    public var computeModelBrowserAlreadySelectedAction: String {
+        t(en: "Selected", zhHans: "当前已选", zhHant: "目前已選", ja: "選択中", de: "Bereits gewählt")
+    }
+    public var computeModelBrowserRunningBadge: String {
+        t(en: "Running", zhHans: "运行中", zhHant: "運行中", ja: "稼働中", de: "Aktiv")
+    }
+    public var computeModelBrowserGatedTokenHint: String {
+        t(
+            en: "This repository is gated on Hugging Face and requires an HF Token.",
+            zhHans: "该仓库受 Hugging Face 权限保护，需先配置 HF Token。",
+            zhHant: "該儲存庫受 Hugging Face 權限保護，需先設定 HF Token。",
+            ja: "このリポジトリはゲート保護されており、HF Token の設定が必要です。",
+            de: "Dieses Repository ist geschützt und erfordert ein HF-Token."
+        )
+    }
 }

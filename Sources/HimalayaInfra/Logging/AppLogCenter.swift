@@ -173,7 +173,10 @@ public final class AppLogCenter: Sendable {
         let procName = processInfo.processName
         return NSClassFromString("XCTestCase") != nil
             || env["XCTestConfigurationFilePath"] != nil
+            || env["HIMALAYA_TEST_SANDBOX"] != nil
+            || env["SWIFT_TESTING_ENABLED"] != nil
             || procName.hasSuffix("PackageTests")
+            || procName.hasSuffix("Tests")
             || procName.contains("xctest")
             || procName.contains("swiftpm-testing")
             || args.contains("--cli-status")
@@ -249,13 +252,19 @@ public final class AppLogCenter: Sendable {
     ) {
         let clampedCapacity = max(1, capacity)
         let clampedMaxBytes = max(256, maxDiskBytes)
+        let resolvedCandidateRoot = paths.rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let resolvedHostDefaultRoot = AppSupportPaths().rootURL.resolvingSymlinksInPath().standardizedFileURL
+        let isHostDefaultPath = (resolvedCandidateRoot == resolvedHostDefaultRoot)
+        let effectiveDiskPersistence = (Self.isNonInteractiveOrTestEnvironment && isHostDefaultPath)
+            ? false
+            : enableDiskPersistence
 
         self.paths = paths
         self.capacity = clampedCapacity
         self.maxDiskBytes = clampedMaxBytes
         self.highWaterLines = clampedCapacity + max(1, clampedCapacity / 4)
         self.highWaterDiskBytes = clampedMaxBytes + max(1024, clampedMaxBytes / 4)
-        self.enableDiskPersistence = enableDiskPersistence
+        self.enableDiskPersistence = effectiveDiskPersistence
         self.persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.logging.fifo")
         self.persistenceEncoder = SerialJSONLineEncoder()
 
@@ -270,7 +279,7 @@ public final class AppLogCenter: Sendable {
         var initialDiskLines: [Data] = []
         var initialDiskBytes = 0
 
-        if enableDiskPersistence, FileManager.default.fileExists(atPath: paths.appLogURL.path) {
+        if effectiveDiskPersistence, FileManager.default.fileExists(atPath: paths.appLogURL.path) {
             if let loaded = Self.loadPersistedLines(
                 from: paths.appLogURL,
                 capacity: clampedCapacity,

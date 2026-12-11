@@ -173,6 +173,7 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
     public let id: String, recipe: ComputeRecipe, displayName: String, hfRepoID: String?
     public let requiresHFToken: Bool, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?
     public let hasGGUFFiles: Bool?, kvBytesPerToken: Double?, maxContextTokens: Int?
+    public let autoWeightCandidatesGB: [Double]?, mmprojWeightGB: Double?
 
     public init(
         id: String,
@@ -184,18 +185,27 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
         kvCacheGB: Double?,
         hasGGUFFiles: Bool? = nil,
         kvBytesPerToken: Double? = nil,
-        maxContextTokens: Int? = nil
+        maxContextTokens: Int? = nil,
+        autoWeightCandidatesGB: [Double]? = nil,
+        mmprojWeightGB: Double? = nil
     ) {
         self.id = id; self.recipe = recipe; self.displayName = displayName; self.hfRepoID = hfRepoID
         self.requiresHFToken = requiresHFToken; self.weightsGBByQuant = weightsGBByQuant; self.kvCacheGB = kvCacheGB
         self.hasGGUFFiles = hasGGUFFiles
         self.kvBytesPerToken = kvBytesPerToken
         self.maxContextTokens = maxContextTokens.flatMap { $0 > 0 ? $0 : nil }
+        if let rawCands = autoWeightCandidatesGB {
+            let valid = rawCands.filter { $0.isFinite && $0 > 0 }
+            self.autoWeightCandidatesGB = valid.isEmpty ? nil : valid
+        } else {
+            self.autoWeightCandidatesGB = nil
+        }
+        self.mmprojWeightGB = mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, recipe, displayName, hfRepoID, requiresHFToken, weightsGBByQuant, kvCacheGB
-        case hasGGUFFiles, kvBytesPerToken, maxContextTokens
+        case hasGGUFFiles, kvBytesPerToken, maxContextTokens, autoWeightCandidatesGB, mmprojWeightGB
     }
 
     public init(from decoder: any Decoder) throws {
@@ -210,7 +220,9 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
             kvCacheGB: try c.decodeIfPresent(Double.self, forKey: .kvCacheGB),
             hasGGUFFiles: try c.decodeIfPresent(Bool.self, forKey: .hasGGUFFiles),
             kvBytesPerToken: try c.decodeIfPresent(Double.self, forKey: .kvBytesPerToken),
-            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
+            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens),
+            autoWeightCandidatesGB: try c.decodeIfPresent([Double].self, forKey: .autoWeightCandidatesGB),
+            mmprojWeightGB: try c.decodeIfPresent(Double.self, forKey: .mmprojWeightGB)
         )
     }
 
@@ -231,13 +243,16 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
             kvCacheGB: metadata.kvCacheGB,
             hasGGUFFiles: metadata.hasGGUFFiles,
             kvBytesPerToken: metadata.kvBytesPerToken,
-            maxContextTokens: metadata.maxContextTokens
+            maxContextTokens: metadata.maxContextTokens,
+            autoWeightCandidatesGB: metadata.autoWeightCandidatesGB,
+            mmprojWeightGB: metadata.mmprojWeightGB
         )
     }
 
     private var hasValidOptionalKVFields: Bool {
         if let kv = kvCacheGB, (!kv.isFinite || kv < 0) { return false }
         if let bpt = kvBytesPerToken, (!bpt.isFinite || bpt <= 0) { return false }
+        if let mm = mmprojWeightGB, (!mm.isFinite || mm < 0) { return false }
         return true
     }
 
@@ -251,8 +266,12 @@ public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifi
     }
 
     public func hasVRAMMetadata(for quantization: QuantizationPreset) -> Bool {
-        guard !isIncompatibleLLMFormat, hasValidOptionalKVFields, let weights = weightsGBByQuant else { return false }
-        if quantization.isConcrete { return weights[quantization].map { $0.isFinite && $0 > 0 } ?? false }
+        guard !isIncompatibleLLMFormat, hasValidOptionalKVFields else { return false }
+        if quantization.isConcrete {
+            return weightsGBByQuant?[quantization].map { $0.isFinite && $0 > 0 } ?? false
+        }
+        if let cands = autoWeightCandidatesGB, cands.contains(where: { $0.isFinite && $0 > 0 }) { return true }
+        guard let weights = weightsGBByQuant else { return false }
         return QuantizationPreset.concretePresets.contains { weights[$0].map { $0.isFinite && $0 > 0 } ?? false }
     }
 }
@@ -263,6 +282,9 @@ public enum ComputeModelCatalog {
         .init(id: "qwen25-14b", recipe: .llm, displayName: "Qwen2.5-14B", hfRepoID: "Qwen/Qwen2.5-14B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 16.0, .q6_K: 13.0, .q4_K_M: 9.5], kvCacheGB: 4.0, hasGGUFFiles: true),
         .init(id: "qwen25-7b", recipe: .llm, displayName: "Qwen2.5-7B", hfRepoID: "Qwen/Qwen2.5-7B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0, hasGGUFFiles: true),
         .init(id: "llama31-8b", recipe: .llm, displayName: "Llama 3.1 8B", hfRepoID: "meta-llama/Llama-3.1-8B-Instruct", requiresHFToken: true, weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5], kvCacheGB: 3.0, hasGGUFFiles: true),
+        .init(id: "qwen3-14b", recipe: .llm, displayName: "Qwen3-14B", hfRepoID: "Qwen/Qwen3-14B-GGUF", weightsGBByQuant: [.q8_0: 16.0, .q6_K: 12.5, .q4_K_M: 9.2], kvCacheGB: 4.0, hasGGUFFiles: true),
+        .init(id: "deepseek-r1-qwen-32b", recipe: .llm, displayName: "DeepSeek-R1-Qwen-32B", hfRepoID: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF", weightsGBByQuant: [.q8_0: 35.0, .q6_K: 27.0, .q4_K_M: 20.0], kvCacheGB: 6.0, hasGGUFFiles: true),
+        .init(id: "qwen25-coder-32b", recipe: .llm, displayName: "Qwen2.5-Coder-32B", hfRepoID: "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF", weightsGBByQuant: [.q8_0: 35.0, .q6_K: 27.0, .q4_K_M: 20.0], kvCacheGB: 6.0, hasGGUFFiles: true),
         // Real FLUX.1 BF16 checkpoint weights (~23.8 GB = 22.2 GiB); ComfyUI does not have a fabricated 7.0 GB Q4_K_M tier.
         .init(id: "flux-dev", recipe: .comfyui, displayName: "FLUX.1-dev", hfRepoID: "black-forest-labs/FLUX.1-dev", requiresHFToken: true, weightsGBByQuant: [.q8_0: 22.2, .q6_K: 22.2, .q4_K_M: 22.2], kvCacheGB: 6.0),
         .init(id: "flux-schnell", recipe: .comfyui, displayName: "FLUX.1-schnell", hfRepoID: "black-forest-labs/FLUX.1-schnell", weightsGBByQuant: [.q8_0: 22.2, .q6_K: 22.2, .q4_K_M: 22.2], kvCacheGB: 5.5),
@@ -1125,14 +1147,69 @@ public enum ComputeVRAMEstimator {
         if model.isIncompatibleLLMFormat {
             return .incompatibleFormat(reason: .missingGGUFForLLM, capacityGB: capacityGB, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate)
         }
-        guard let weightsByQuant = model.weightsGBByQuant else { return unknown }
-        let available = QuantizationPreset.concretePresets.filter { weightsByQuant[$0].map { $0.isFinite && $0 > 0 } ?? false }
-        guard !available.isEmpty else { return unknown }
-
         let gpuContextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
             measuredVRAMGB: actualMeasuredVRAMGB,
             accelerator: config.accelerator
         )
+        let mmprojGB: Double = (config.recipe == .llm)
+            ? (model.mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? roundTenth($0) : nil } ?? 0.0)
+            : 0.0
+
+        // Multi-tier `.auto` candidate ladder (aligned with Python `_pick_gguf_files` `auto_quant_priority` + multi-stem sizes + `mmproj`).
+        if config.recipe == .llm && config.quantization == .auto,
+           let autoCands = model.autoWeightCandidatesGB?.filter({ $0.isFinite && $0 > 0 }),
+           !autoCands.isEmpty
+        {
+            var chosenWeight: Double?
+            var chosenKV: Double?
+            for w in autoCands {
+                guard let kv = resolveKVCacheGiB(model: model, recipe: .llm, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return unknown }
+                let totalW = roundTenth(w + mmprojGB)
+                if totalRequiredVRAMGiB(weightsGiB: totalW, kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
+                    chosenWeight = w
+                    chosenKV = kv
+                    break
+                }
+            }
+            let selectedBaseWeight: Double
+            let kvCacheGB: Double
+            if let w = chosenWeight, let kv = chosenKV {
+                selectedBaseWeight = w
+                kvCacheGB = kv
+            } else {
+                guard let smallest = autoCands.min(),
+                      let kv = resolveKVCacheGiB(model: model, recipe: .llm, weightsGiB: smallest, gpuContextWindow: gpuContextWindow)
+                else { return unknown }
+                selectedBaseWeight = smallest
+                kvCacheGB = kv
+            }
+            let effectiveWeightsGB = roundTenth(selectedBaseWeight + mmprojGB)
+            let overheadGB = systemOverheadGiB(forWeightsGiB: effectiveWeightsGB)
+            let requiredGB = totalRequiredVRAMGiB(weightsGiB: effectiveWeightsGB, kvCacheGiB: kvCacheGB)
+            guard requiredGB.isFinite else { return unknown }
+            let selectedQuant: QuantizationPreset = {
+                if let weightsByQuant = model.weightsGBByQuant {
+                    for preset in QuantizationPreset.concretePresets {
+                        if let pw = weightsByQuant[preset], abs(pw - selectedBaseWeight) < 0.05 { return preset }
+                    }
+                    if let w8 = weightsByQuant[.q8_0], selectedBaseWeight >= w8 { return .q8_0 }
+                    if let w6 = weightsByQuant[.q6_K], selectedBaseWeight >= w6 { return .q6_K }
+                }
+                return .q4_K_M
+            }()
+            let fits = requiredGB <= capacityGB
+            return .estimated(ComputeVRAMBreakdown(
+                selectedQuantization: selectedQuant, weightsGB: effectiveWeightsGB, kvCacheGB: roundTenth(kvCacheGB),
+                systemOverheadGB: overheadGB, requiredGB: requiredGB, capacityGB: capacityGB,
+                freeGB: fits ? roundTenth(max(0.0, capacityGB - requiredGB)) : 0.0,
+                overflowGB: fits ? 0.0 : roundTenth(max(0.0, requiredGB - capacityGB)),
+                fits: fits, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate
+            ))
+        }
+
+        guard let weightsByQuant = model.weightsGBByQuant else { return unknown }
+        let available = QuantizationPreset.concretePresets.filter { weightsByQuant[$0].map { $0.isFinite && $0 > 0 } ?? false }
+        guard !available.isEmpty else { return unknown }
 
         let selectedQuant: QuantizationPreset
         if config.recipe != .llm || config.quantization == .auto {
@@ -1140,7 +1217,7 @@ public enum ComputeVRAMEstimator {
             for preset in available {
                 guard let w = weightsByQuant[preset], w.isFinite, w > 0 else { continue }
                 guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return unknown }
-                if totalRequiredVRAMGiB(weightsGiB: w, kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
+                if totalRequiredVRAMGiB(weightsGiB: roundTenth(w + mmprojGB), kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
                     chosen = preset
                     break
                 }
@@ -1150,15 +1227,16 @@ public enum ComputeVRAMEstimator {
             selectedQuant = config.quantization
         }
 
-        guard let weightsGB = weightsByQuant[selectedQuant], weightsGB.isFinite, weightsGB > 0 else { return unknown }
-        guard let kvCacheGB = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: weightsGB, gpuContextWindow: gpuContextWindow) else { return unknown }
+        guard let rawWeightsGB = weightsByQuant[selectedQuant], rawWeightsGB.isFinite, rawWeightsGB > 0 else { return unknown }
+        guard let kvCacheGB = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: rawWeightsGB, gpuContextWindow: gpuContextWindow) else { return unknown }
+        let weightsGB = roundTenth(rawWeightsGB + mmprojGB)
         let overheadGB = systemOverheadGiB(forWeightsGiB: weightsGB)
         let requiredGB = totalRequiredVRAMGiB(weightsGiB: weightsGB, kvCacheGiB: kvCacheGB)
         guard requiredGB.isFinite else { return unknown }
 
         let fits = requiredGB <= capacityGB
         return .estimated(ComputeVRAMBreakdown(
-            selectedQuantization: selectedQuant, weightsGB: roundTenth(weightsGB), kvCacheGB: roundTenth(kvCacheGB),
+            selectedQuantization: selectedQuant, weightsGB: weightsGB, kvCacheGB: roundTenth(kvCacheGB),
             systemOverheadGB: overheadGB, requiredGB: requiredGB, capacityGB: capacityGB,
             freeGB: fits ? roundTenth(max(0.0, capacityGB - requiredGB)) : 0.0,
             overflowGB: fits ? 0.0 : roundTenth(max(0.0, requiredGB - capacityGB)),
@@ -1174,10 +1252,11 @@ public enum ComputeVRAMEstimator {
             measuredVRAMGB: actualMeasuredVRAMGB,
             accelerator: config.accelerator
         )
+        let mmprojGB = model.mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? roundTenth($0) : nil } ?? 0.0
         return QuantizationPreset.concretePresets.first { preset in
             guard preset != config.quantization, let w = weightsByQuant[preset], w.isFinite, w > 0 else { return false }
             guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return false }
-            return totalRequiredVRAMGiB(weightsGiB: w, kvCacheGiB: kv) <= cap
+            return totalRequiredVRAMGiB(weightsGiB: roundTenth(w + mmprojGB), kvCacheGiB: kv) <= cap
         }
     }
 
@@ -1358,11 +1437,13 @@ public enum ComputeLaunchGateEvaluator {
         if let portError = input.config.portValidationError { return .blocked(.invalidPort(portError)) }
 
         let floorCU = nonNegativeFinite(input.guards.balanceFloorCU)
-        if let balance = account.lastKnownBalanceCU {
-            if !balance.isFinite { return .blocked(.balanceBelowFloor(balanceCU: 0.0, floorCU: floorCU)) }
-            if balance <= floorCU { return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: floorCU)) }
-        } else if floorCU > 0.0 {
-            return .blocked(.balanceUnknown(floorCU: floorCU))
+        if floorCU > 0.0 {
+            if let balance = account.lastKnownBalanceCU {
+                if !balance.isFinite { return .blocked(.balanceBelowFloor(balanceCU: 0.0, floorCU: floorCU)) }
+                if balance <= floorCU { return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: floorCU)) }
+            } else {
+                return .blocked(.balanceUnknown(floorCU: floorCU))
+            }
         }
 
         let estimate = ComputeVRAMEstimator.estimate(config: input.config, model: matchingModel)
@@ -1562,6 +1643,7 @@ public struct ComputeArtifactSyncResult: Sendable, Equatable, Hashable, Codable 
 public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
     public let repoID: String, isGated: Bool, weightsGBByQuant: [QuantizationPreset: Double]?, kvCacheGB: Double?
     public let hasGGUFFiles: Bool?, kvBytesPerToken: Double?, maxContextTokens: Int?
+    public let autoWeightCandidatesGB: [Double]?, mmprojWeightGB: Double?
 
     public init(
         repoID: String,
@@ -1570,16 +1652,26 @@ public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
         kvCacheGB: Double?,
         hasGGUFFiles: Bool? = nil,
         kvBytesPerToken: Double? = nil,
-        maxContextTokens: Int? = nil
+        maxContextTokens: Int? = nil,
+        autoWeightCandidatesGB: [Double]? = nil,
+        mmprojWeightGB: Double? = nil
     ) {
         self.repoID = repoID; self.isGated = isGated; self.weightsGBByQuant = weightsGBByQuant; self.kvCacheGB = kvCacheGB
         self.hasGGUFFiles = hasGGUFFiles
         self.kvBytesPerToken = kvBytesPerToken.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
         self.maxContextTokens = maxContextTokens.flatMap { $0 > 0 ? $0 : nil }
+        if let rawCands = autoWeightCandidatesGB {
+            let valid = rawCands.filter { $0.isFinite && $0 > 0 }
+            self.autoWeightCandidatesGB = valid.isEmpty ? nil : valid
+        } else {
+            self.autoWeightCandidatesGB = nil
+        }
+        self.mmprojWeightGB = mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
     }
 
     private enum CodingKeys: String, CodingKey {
         case repoID, isGated, weightsGBByQuant, kvCacheGB, hasGGUFFiles, kvBytesPerToken, maxContextTokens
+        case autoWeightCandidatesGB, mmprojWeightGB
     }
 
     public init(from decoder: any Decoder) throws {
@@ -1591,24 +1683,149 @@ public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
             kvCacheGB: try c.decodeIfPresent(Double.self, forKey: .kvCacheGB),
             hasGGUFFiles: try c.decodeIfPresent(Bool.self, forKey: .hasGGUFFiles),
             kvBytesPerToken: try c.decodeIfPresent(Double.self, forKey: .kvBytesPerToken),
-            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens)
+            maxContextTokens: try c.decodeIfPresent(Int.self, forKey: .maxContextTokens),
+            autoWeightCandidatesGB: try c.decodeIfPresent([Double].self, forKey: .autoWeightCandidatesGB),
+            mmprojWeightGB: try c.decodeIfPresent(Double.self, forKey: .mmprojWeightGB)
         )
+    }
+}
+
+public enum HFModelCatalogCategory: String, Sendable, Equatable, Hashable, CaseIterable, Identifiable, Codable {
+    case myModels
+    case trending
+    case reasoning
+    case coding
+    case vision
+    case trustedQuants
+    case flux
+    case sdxl
+
+    public var id: String { rawValue }
+    public var isLocalOnly: Bool { self == .myModels }
+
+    public static func categories(for recipe: ComputeRecipe) -> [HFModelCatalogCategory] {
+        switch recipe {
+        case .llm:
+            return [.myModels, .trending, .reasoning, .coding, .vision, .trustedQuants]
+        case .comfyui:
+            return [.myModels, .trending, .flux, .sdxl]
+        case .notebook:
+            return [.myModels]
+        }
+    }
+}
+
+public enum HFModelCatalogSort: String, Sendable, Equatable, Hashable, CaseIterable, Identifiable, Codable {
+    case trending
+    case downloads
+    case likes
+    case recent
+
+    public var id: String { rawValue }
+
+    public var hfAPIParamValue: String {
+        switch self {
+        case .trending: return "trendingScore"
+        case .downloads: return "downloads"
+        case .likes: return "likes"
+        case .recent: return "lastModified"
+        }
     }
 }
 
 public struct ComputeHFModelSearchItem: Equatable, Hashable, Sendable, Identifiable, Codable {
     public var id: String { repoID }
     public let repoID: String, downloads: Int, likes: Int, isGated: Bool
+    public let pipelineTag: String?
+    public let trendingScore: Double?
+    public let architecture: String?
+    public let contextLength: Int?
+    public let tags: [String]
+    public let lastModified: String?
 
-    public init(repoID: String, downloads: Int = 0, likes: Int = 0, isGated: Bool = false) {
-        self.repoID = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.downloads = max(0, downloads); self.likes = max(0, likes); self.isGated = isGated
+    public var author: String? {
+        let parts = repoID.split(separator: "/", maxSplits: 1)
+        return parts.count == 2 ? String(parts[0]) : nil
     }
 
-    private enum CodingKeys: String, CodingKey { case repoID, downloads, likes, isGated }
+    public var modelName: String {
+        ComputeCustomModelEntry.defaultDisplayName(for: repoID)
+    }
+
+    public var isVision: Bool {
+        if let pt = pipelineTag?.lowercased(),
+           pt == "image-text-to-text" || pt == "image-to-text" || pt == "visual-question-answering" || pt == "any-to-any" {
+            return true
+        }
+        if tags.contains(where: {
+            let lo = $0.lowercased()
+            return lo == "image-text-to-text" || lo == "image-to-text" || lo == "vision" || lo == "multimodal"
+        }) {
+            return true
+        }
+        let lo = repoID.lowercased()
+        return lo.contains("-vl-") || lo.hasSuffix("-vl") || lo.contains("_vl_") || lo.contains("vl-gguf")
+            || lo.contains("vision") || lo.contains("llava") || lo.contains("pixtral")
+            || lo.contains("internvl") || lo.contains("minicpm-v")
+    }
+
+    public var isReasoning: Bool {
+        if CodingAgentEndpointDescriptor.detectsReasoningSupport(modelID: repoID, customModelRepoID: repoID) {
+            return true
+        }
+        return tags.contains(where: {
+            let lo = $0.lowercased()
+            return lo == "reasoning" || lo == "thinking" || lo == "cot" || lo == "chain-of-thought"
+        })
+    }
+
+    public init(
+        repoID: String,
+        downloads: Int = 0,
+        likes: Int = 0,
+        isGated: Bool = false,
+        pipelineTag: String? = nil,
+        trendingScore: Double? = nil,
+        architecture: String? = nil,
+        contextLength: Int? = nil,
+        tags: [String] = [],
+        lastModified: String? = nil
+    ) {
+        self.repoID = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.downloads = max(0, downloads)
+        self.likes = max(0, likes)
+        self.isGated = isGated
+        self.pipelineTag = nonEmptyTrimmed(pipelineTag)
+        self.trendingScore = trendingScore.flatMap { $0.isFinite ? $0 : nil }
+        self.architecture = nonEmptyTrimmed(architecture)
+        self.contextLength = contextLength.flatMap { $0 > 0 ? $0 : nil }
+        var seen = Set<String>()
+        self.tags = tags.compactMap { raw in
+            guard let t = nonEmptyTrimmed(raw), seen.insert(t.lowercased()).inserted else { return nil }
+            return t
+        }
+        self.lastModified = nonEmptyTrimmed(lastModified)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case repoID, downloads, likes, isGated
+        case pipelineTag, trendingScore, architecture, contextLength, tags, lastModified
+    }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(repoID: try c.decode(String.self, forKey: .repoID), downloads: try c.opt(.downloads, 0), likes: try c.opt(.likes, 0), isGated: try c.opt(.isGated, false))
+        self.init(
+            repoID: try c.decode(String.self, forKey: .repoID),
+            downloads: try c.opt(.downloads, 0),
+            likes: try c.opt(.likes, 0),
+            isGated: try c.opt(.isGated, false),
+            pipelineTag: try c.decodeIfPresent(String.self, forKey: .pipelineTag),
+            trendingScore: try c.decodeIfPresent(Double.self, forKey: .trendingScore),
+            architecture: try c.decodeIfPresent(String.self, forKey: .architecture),
+            contextLength: try c.decodeIfPresent(Int.self, forKey: .contextLength),
+            tags: try c.opt(.tags, []),
+            lastModified: try c.decodeIfPresent(String.self, forKey: .lastModified)
+        )
     }
 }
 
@@ -1680,7 +1897,7 @@ public enum ComputeDiagnosticBundleFormatter: Sendable {
         (#"(?i)(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^\r\n"']++"#, "$1[REDACTED]", "cookie", true),
         (#"(?i)(["']?authorization["']?\s*[:=]\s*["']?(?:Bearer\s+|Basic\s+)?)[^\s"',;\}]++"#, "$1[REDACTED]", "authorization", true),
         (#"(?i)(["']?(?:CF_TUNNEL_TOKEN|TUNNEL_TOKEN|HF_TOKEN|HUGGING_FACE_HUB_TOKEN|access_token|refresh_token|id_token|client_secret|api_key|apikey|x-api-key|x-himalaya-key|x-colab-runtime-proxy-token|x-goog-colab-token|colab-runtime-proxy-token|password|passwd)["']?\s*[:=]\s*["']?)[^\s"',;\}]++"#, "$1[REDACTED]", nil, false),
-        (#"(?i)([?&](?:token|access_token|refresh_token|api_key|key|code|secret|password|state|login_hint|colab-runtime-proxy-token)=)[^&\s#"']++"#, "$1[REDACTED]", "=", false),
+        (#"(?i)([?&](?:token|access_token|refresh_token|api_key|key|code|secret|password|auth|state|login_hint|colab-runtime-proxy-token|x-amz-signature|x-amz-security-token|x-amz-credential|signature|sig)=)[^&\s#"']++"#, "$1[REDACTED]", "=", false),
         (#"([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\s:@]++:[^/\s@]++)@"#, "$1[REDACTED]@", "://", false),
         (#"(?i)\b[a-z0-9][a-z0-9-]*+\.trycloudflare\.com\b"#, "<redacted>.trycloudflare.com", "trycloudflare.com", true),
         ("(?<![A-Za-z0-9._-])/" + "Users" + "/[A-Za-z0-9._-]++", "~", "/" + "Users" + "/", false)
@@ -2244,6 +2461,7 @@ public protocol ComputeBackendService: Sendable {
     func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
 
     func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
+    func reapStaleRemoteSSHSessions(accountID: String, sessionName: String, endpoint: String, device: ColabDeviceIdentity, expectedEpoch: Int?) async throws -> RemoteSSHReapResult
     func closeLocalTunnel(endpoint: String) async
     func isLocalTunnelAlive(endpoint: String) async -> Bool
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool
@@ -2258,6 +2476,13 @@ public protocol ComputeBackendService: Sendable {
 
     func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata
     func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem]
+    func browseHFModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) async throws -> [ComputeHFModelSearchItem]
     func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport
     func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport
     func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus
@@ -2302,6 +2527,18 @@ public extension ComputeBackendService {
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
     func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
+    func browseHFModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) async throws -> [ComputeHFModelSearchItem] {
+        guard recipe != .notebook, !category.isLocalOnly else { return [] }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        return try await searchHFModels(query: trimmed, limit: limit)
+    }
 
     func unlockEndpointForReattach(_ endpoint: String) async {}
     func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async {

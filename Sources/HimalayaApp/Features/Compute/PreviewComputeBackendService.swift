@@ -23,10 +23,16 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var previewLeaseEpoch: Int = 0
 
     private static let sampleHFSearchResults: [ComputeHFModelSearchItem] = [
-        ComputeHFModelSearchItem(repoID: "bartowski/Qwen_Qwen3-32B-GGUF", downloads: 128_400, likes: 620, isGated: false),
-        ComputeHFModelSearchItem(repoID: "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", downloads: 94_200, likes: 480, isGated: false),
-        ComputeHFModelSearchItem(repoID: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF", downloads: 175_300, likes: 890, isGated: false),
-        ComputeHFModelSearchItem(repoID: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", downloads: 210_900, likes: 740, isGated: false)
+        ComputeHFModelSearchItem(repoID: "bartowski/Qwen_Qwen3-32B-GGUF", downloads: 128_400, likes: 620, isGated: false, pipelineTag: "text-generation", trendingScore: 42.5, architecture: "qwen3", contextLength: 40_960, tags: ["gguf", "reasoning"]),
+        ComputeHFModelSearchItem(repoID: "bartowski/Qwen2.5-Coder-32B-Instruct-GGUF", downloads: 94_200, likes: 480, isGated: false, pipelineTag: "text-generation", trendingScore: 31.0, architecture: "qwen2", contextLength: 32_768, tags: ["gguf", "coding"]),
+        ComputeHFModelSearchItem(repoID: "unsloth/DeepSeek-R1-Distill-Qwen-32B-GGUF", downloads: 175_300, likes: 890, isGated: false, pipelineTag: "text-generation", trendingScore: 54.0, architecture: "qwen2", contextLength: 131_072, tags: ["gguf", "reasoning"]),
+        ComputeHFModelSearchItem(repoID: "unsloth/Qwen2.5-VL-7B-Instruct-GGUF", downloads: 86_500, likes: 410, isGated: false, pipelineTag: "image-text-to-text", trendingScore: 36.2, architecture: "qwen2vl", contextLength: 32_768, tags: ["gguf", "image-text-to-text"]),
+        ComputeHFModelSearchItem(repoID: "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF", downloads: 210_900, likes: 740, isGated: false, pipelineTag: "text-generation", trendingScore: 22.0, architecture: "llama", contextLength: 131_072, tags: ["gguf"])
+    ]
+    private static let sampleComfyBrowseResults: [ComputeHFModelSearchItem] = [
+        ComputeHFModelSearchItem(repoID: "black-forest-labs/FLUX.1-dev", downloads: 2_450_000, likes: 9_800, isGated: true, pipelineTag: "text-to-image", trendingScore: 88.0, tags: ["safetensors", "flux"]),
+        ComputeHFModelSearchItem(repoID: "black-forest-labs/FLUX.1-schnell", downloads: 1_890_000, likes: 6_200, isGated: false, pipelineTag: "text-to-image", trendingScore: 64.0, tags: ["safetensors", "flux"]),
+        ComputeHFModelSearchItem(repoID: "stabilityai/stable-diffusion-xl-base-1.0", downloads: 5_100_000, likes: 7_400, isGated: false, pipelineTag: "text-to-image", trendingScore: 45.0, tags: ["safetensors", "sdxl"])
     ]
 
     public init(
@@ -254,6 +260,32 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         guard !trimmed.isEmpty else { return [] }
         try await pace()
         return Array(Self.sampleHFSearchResults.filter { $0.repoID.localizedCaseInsensitiveContains(trimmed) }.prefix(max(1, min(limit, 50))))
+    }
+
+    public func browseHFModels(
+        recipe: ComputeRecipe,
+        category: HFModelCatalogCategory,
+        sort: HFModelCatalogSort,
+        query: String,
+        limit: Int
+    ) async throws -> [ComputeHFModelSearchItem] {
+        guard recipe != .notebook, !category.isLocalOnly else { return [] }
+        try await pace()
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pool = (recipe == .comfyui) ? Self.sampleComfyBrowseResults : Self.sampleHFSearchResults
+        if !trimmed.isEmpty {
+            pool = pool.filter { $0.repoID.localizedCaseInsensitiveContains(trimmed) }
+        } else {
+            switch category {
+            case .vision: pool = pool.filter(\.isVision)
+            case .reasoning: pool = pool.filter(\.isReasoning)
+            case .coding: pool = pool.filter { $0.repoID.localizedCaseInsensitiveContains("coder") }
+            case .flux: pool = pool.filter { $0.repoID.localizedCaseInsensitiveContains("flux") }
+            case .sdxl: pool = pool.filter { $0.repoID.localizedCaseInsensitiveContains("sdxl") || $0.repoID.localizedCaseInsensitiveContains("xl") }
+            default: break
+            }
+        }
+        return Array(pool.prefix(max(1, min(limit, 24))))
     }
 
     public func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {

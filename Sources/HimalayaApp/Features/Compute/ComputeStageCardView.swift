@@ -412,7 +412,7 @@ struct ComputeStageCardView: View {
             }
             if viewModel.canHotSwapModelInCurrentState {
                 HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
-                    Button(l10n.computeHotSwapMenuAction) { viewModel.sendUXEvent(.openPopover(.hotSwapModel)) }.disabled(viewModel.isModelHotSwapInFlight)
+                    Button(l10n.computeHotSwapMenuAction) { viewModel.openModelBrowser(isHotSwap: true) }.disabled(viewModel.isModelHotSwapInFlight)
                     Divider()
                     Button(l10n.computeCopyDiagnosticBundleAction) { viewModel.copyDiagnosticBundle(l10n: l10n) }
                     Button(l10n.computeViewLogsAction, action: onOpenLogs)
@@ -901,7 +901,7 @@ struct ComputeStageCardView: View {
                     HimalayaSecondaryButton(title) { viewModel.selectAccelerator(gpu); if gpu == .a100 { viewModel.setRequire80GB(true) } }
                 }
             case .incompatibleModelFormat:
-                HimalayaSecondaryButton(l10n.computeFixChooseModelAction) { viewModel.sendUXEvent(.openPopover(.model)) }
+                HimalayaSecondaryButton(l10n.computeFixChooseModelAction) { viewModel.openModelBrowser(isHotSwap: false) }
             }
         }
     }
@@ -998,7 +998,7 @@ struct ComputeStageCardView: View {
             HimalayaDestructiveButton(stopLabel, systemImage: "stop.fill", prominence: .subtle) { viewModel.presentStopConfirmation() }
             HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
                 if viewModel.canHotSwapModelInCurrentState {
-                    Button(l10n.computeHotSwapMenuAction) { viewModel.sendUXEvent(.openPopover(.hotSwapModel)) }.disabled(viewModel.isModelHotSwapInFlight)
+                    Button(l10n.computeHotSwapMenuAction) { viewModel.openModelBrowser(isHotSwap: true) }.disabled(viewModel.isModelHotSwapInFlight)
                     Divider()
                 }
                 Button(l10n.computeRenew2Hours) { viewModel.extendActiveSessionWatchdog() }
@@ -1765,7 +1765,7 @@ private struct ComputeModelSwapBannerView: View {
                         } else {
                             HimalayaPrimaryButton(l10n.computeHotSwapRetryAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.retryFailedModelSwap() }
                         }
-                        HimalayaSecondaryButton(l10n.computeHotSwapChooseOtherAction) { viewModel.sendUXEvent(.openPopover(.hotSwapModel)) }
+                        HimalayaSecondaryButton(l10n.computeHotSwapChooseOtherAction) { viewModel.openModelBrowser(isHotSwap: true) }
                         ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n)
                         HimalayaSecondaryButton(l10n.computeHotSwapDismissFailureAction) { viewModel.dismissModelSwapFailure() }
                     } else {
@@ -1779,7 +1779,7 @@ private struct ComputeModelSwapBannerView: View {
                             HimalayaSecondaryButton(l10n.computeHotSwapConfigureTokenLink, systemImage: "key.fill") { viewModel.openConfigCenter(pane: .keysAndPublic) }
                         }
                         HimalayaSecondaryButton(showPickSmaller ? l10n.computeHotSwapPickSmallerAction : l10n.computeHotSwapChooseOtherAction, systemImage: "arrow.triangle.2.circlepath") {
-                            viewModel.sendUXEvent(.openPopover(.hotSwapModel))
+                            viewModel.openModelBrowser(isHotSwap: true)
                         }
                         ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n)
                     }

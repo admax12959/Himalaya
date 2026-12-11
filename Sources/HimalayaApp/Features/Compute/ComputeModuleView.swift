@@ -129,7 +129,8 @@ public struct ComputeModuleView: View {
             HStack {
                 Text(l10n.computeBalanceFloorLabel).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
                 Spacer()
-                Text(String(format: "%.1f CU", viewModel.guardsConfig.balanceFloorCU)).font(.system(size: 12, weight: .medium))
+                Text(viewModel.guardsConfig.balanceFloorCU > 0 ? String(format: "%.1f CU", viewModel.guardsConfig.balanceFloorCU) : l10n.computeGuardFloorOffShort)
+                    .font(.system(size: 12, weight: .medium))
                     .monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
             }
             HStack {

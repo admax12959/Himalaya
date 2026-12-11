@@ -5450,4 +5450,180 @@ struct ComputeViewModelTests {
         #expect(rebuiltOnProxyChange, "Explicit proxy change must still rebuild SSH while preserving .ready via Cloudflare")
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
+
+    @Test("Unified Model Browser sheet lifecycle, monotonic generation anti-reordering, HF URL paste, offline/429 resilience, and hot-swap guardrails")
+    @MainActor
+    func modelBrowserLifecycleGenerationGuardOfflineAndHotSwap() async throws {
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        let codingItems = [
+            ComputeHFModelSearchItem(
+                repoID: "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF",
+                downloads: 310_000, likes: 1_020, isGated: false,
+                pipelineTag: "text-generation", trendingScore: 52.0, architecture: "qwen2", contextLength: 32_768, tags: ["gguf", "coding"]
+            )
+        ]
+        let visionItems = [
+            ComputeHFModelSearchItem(
+                repoID: "unsloth/Qwen2.5-VL-7B-Instruct-GGUF",
+                downloads: 89_000, likes: 430, isGated: false,
+                pipelineTag: "image-text-to-text", trendingScore: 38.2, architecture: "qwen2vl", contextLength: 32_768, tags: ["gguf", "vision"]
+            )
+        ]
+        await backend.setSimulatedHFBrowseResults(codingItems, for: .coding)
+        await backend.setSimulatedHFBrowseResults(visionItems, for: .vision)
+        await backend.setHFBrowseDelayMs(130, forCategory: .coding)
+        await backend.setHFBrowseDelayMs(5, forCategory: .vision)
+
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // 1. Opening model browser in LLM mode closes active popover and opens `.modelBrowser(isHotSwap: false)`
+        vm.sendUXEvent(.openPopover(.gpu))
+        #expect(vm.stageUXMachine.popoverPhase.activeToken == .gpu)
+        vm.openModelBrowser(isHotSwap: false)
+        #expect(vm.stageUXMachine.popoverPhase.activeToken == nil, "openModelBrowser must close any open popover")
+        #expect(vm.activeSheet == .modelBrowser(isHotSwap: false))
+
+        // 2. Monotonic modelBrowserGeneration drops slow out-of-order `.coding` response after fast `.vision` wins
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .coding, sort: .trending, query: "", debounceMs: 0)
+        try await Task.sleep(for: .milliseconds(15))
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .vision, sort: .trending, query: "", debounceMs: 0)
+
+        for _ in 0..<100 {
+            if !vm.isLoadingModelBrowser && !vm.modelBrowserItems.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(150))
+
+        #expect(!vm.isLoadingModelBrowser)
+        #expect(vm.modelBrowserError == nil)
+        #expect(vm.modelBrowserRequestKey?.category == .vision)
+        #expect(vm.modelBrowserItems.count == 1)
+        #expect(vm.modelBrowserItems[0].repoID == "unsloth/Qwen2.5-VL-7B-Instruct-GGUF")
+        #expect(vm.modelBrowserItems[0].isVision)
+
+        // 2b. Session cache normalizes query case-insensitively and invalidates on proxy / HF Token mutations
+        let callsBeforeCaseCache = await backend.recordedHFBrowseCalls().count
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .vision, sort: .trending, query: "Qwen2.5", debounceMs: 0)
+        for _ in 0..<80 {
+            if !vm.isLoadingModelBrowser { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let callsAfterFirstQuery = await backend.recordedHFBrowseCalls().count
+        #expect(callsAfterFirstQuery == callsBeforeCaseCache + 1)
+
+        // Same query in different case hits session cache (0 new backend calls)
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .vision, sort: .trending, query: "  qwen2.5  ", debounceMs: 0)
+        #expect(!vm.isLoadingModelBrowser)
+        #expect(await backend.recordedHFBrowseCalls().count == callsAfterFirstQuery, "Case-insensitive query must hit session cache")
+
+        // Proxy config change bumps proxyGeneration and invalidates session cache -> triggers fresh fetch
+        vm.handleProxyConfigChanged()
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .vision, sort: .trending, query: "qwen2.5", debounceMs: 0)
+        for _ in 0..<80 {
+            if !vm.isLoadingModelBrowser { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let callsAfterProxyChange = await backend.recordedHFBrowseCalls().count
+        #expect(callsAfterProxyChange == callsAfterFirstQuery + 1, "Proxy change must invalidate modelBrowserSessionCache")
+
+        // HF Token mutation bumps hfSecretGeneration and invalidates session cache -> triggers fresh fetch
+        vm.saveSecret(kind: .huggingFace, value: "hf_updated_token_test")
+        for _ in 0..<80 {
+            if vm.configSheetActionPhase == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        vm.openModelBrowser(isHotSwap: false)
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .vision, sort: .trending, query: "qwen2.5", debounceMs: 0)
+        for _ in 0..<80 {
+            if !vm.isLoadingModelBrowser { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let callsAfterTokenSave = await backend.recordedHFBrowseCalls().count
+        #expect(callsAfterTokenSave == callsAfterProxyChange + 1, "HF token change must invalidate modelBrowserSessionCache")
+
+        // 3. Pasting full HF URL normalizes cleanly and persists into savedCustomModels
+        let pastedURL = "https://huggingface.co/unsloth/Qwen3-32B-GGUF/tree/main"
+        let normalized = CanonicalHFRepoID.normalize(pastedURL)
+        #expect(normalized == "unsloth/Qwen3-32B-GGUF")
+        let added = vm.addCustomModel(repoID: pastedURL, displayName: nil, recipe: .llm, selectImmediately: true)
+        #expect(added?.repoID == "unsloth/Qwen3-32B-GGUF")
+        #expect(vm.draftConfig.customModelRepoID == "unsloth/Qwen3-32B-GGUF")
+
+        // 4. Rate-limit (429) / Offline errors set recoverable `modelBrowserError` without blocking local selection
+        await backend.setHFBrowseError(.backendFailure(code: "hf_rate_limited_429"))
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .reasoning, sort: .trending, query: "", debounceMs: 0, forceRefresh: true)
+        for _ in 0..<80 {
+            if !vm.isLoadingModelBrowser && vm.modelBrowserError != nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(!vm.isLoadingModelBrowser)
+        #expect(vm.modelBrowserItems.isEmpty)
+        #expect(vm.modelBrowserError?.contains("429") == true)
+
+        // Switching to `.myModels` immediately clears error with zero network dependency; selecting built-in still works!
+        vm.loadModelBrowserCatalog(recipe: .llm, category: .myModels, sort: .trending, query: "", debounceMs: 0)
+        #expect(vm.modelBrowserError == nil)
+        #expect(!vm.isLoadingModelBrowser)
+        let builtIn14B = try #require(ComputeModelCatalog.model(id: "qwen25-14b"))
+        vm.selectBuiltInModel(builtIn14B)
+        #expect(vm.draftConfig.modelID == "qwen25-14b")
+        #expect(vm.draftConfig.customModelRepoID == nil)
+
+        // Dismissing model browser sheet clears discovery state
+        vm.dismissActiveSheet()
+        #expect(vm.activeSheet == nil)
+        #expect(vm.modelBrowserRequestKey == nil)
+
+        // 5. Notebook mode still uses lightweight `.model` popover (never opens modal browser sheet)
+        vm.selectRecipe(.notebook)
+        vm.openModelBrowser(isHotSwap: false)
+        #expect(vm.activeSheet == nil)
+        #expect(vm.stageUXMachine.popoverPhase.activeToken == .model)
+        vm.sendUXEvent(.closePopover)
+
+        // 6. Hot-swap mode opens `.modelBrowser(isHotSwap: true)` while running and honors safety planner guardrails
+        vm.selectRecipe(.llm)
+        vm.selectAccelerator(.t4)
+        vm.selectBuiltInModel(try #require(ComputeModelCatalog.model(id: "qwen25-7b")))
+        vm.setMountDrive(false)
+        await backend.setSimulatedBootstrapMeasuredVRAMGB(15.0)
+        vm.requestStartRun()
+        var reachedReady = false
+        for _ in 0..<250 {
+            if case .ready = vm.pipelineMachine.state { reachedReady = true; break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(reachedReady)
+
+        vm.openModelBrowser(isHotSwap: true)
+        #expect(vm.activeSheet == .modelBrowser(isHotSwap: true))
+
+        // Overflowing 32B Q8_0 target on 15GB T4 is strictly blocked and sheet stays open
+        let overflowTarget = ComputeModelSwapTarget(recipe: .llm, modelID: "qwen3-32b", quantization: .q8_0, displayName: "Qwen3-32B")
+        let overflowVerdict = vm.evaluateModelSwap(overflowTarget)
+        #expect(!overflowVerdict.isAllowed)
+        #expect(!vm.startModelHotSwap(target: overflowTarget))
+        #expect(vm.activeSheet == .modelBrowser(isHotSwap: true))
+
+        // Valid smaller target on 15GB T4 passes safety check, starts hot-swap, and dismisses browser sheet
+        let safeTarget = ComputeModelSwapTarget(recipe: .llm, modelID: "qwen25-7b", quantization: .q4_K_M, displayName: "Qwen2.5-7B")
+        #expect(vm.evaluateModelSwap(safeTarget).isAllowed)
+        #expect(vm.startModelHotSwap(target: safeTarget))
+        #expect(vm.activeSheet == nil, "Starting hot-swap must dismiss the model browser sheet")
+
+        // 7. Five-language localization coverage for all categories & sorts
+        for resolved in [ResolvedLanguage.en, .zhHans, .zhHant, .ja, .de] {
+            let l10n = L10n(resolved: resolved)
+            for cat in HFModelCatalogCategory.allCases {
+                #expect(!l10n.computeModelBrowserCategoryLabel(cat, recipe: .llm).isEmpty)
+                #expect(!l10n.computeModelBrowserCategoryLabel(cat, recipe: .comfyui).isEmpty)
+            }
+            for sort in HFModelCatalogSort.allCases {
+                #expect(!l10n.computeModelBrowserSortLabel(sort).isEmpty)
+            }
+        }
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }

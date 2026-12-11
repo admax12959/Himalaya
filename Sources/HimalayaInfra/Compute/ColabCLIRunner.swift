@@ -53,6 +53,7 @@ public protocol ColabCLIRunning: Sendable {
     func sendKernelHeartbeatCheckingOwner(accountID: String, sessionName: String) async throws -> RemoteOwnerLease?
     func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
     func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
+    func reapStaleRemoteSSHSessions(accountID: String, sessionName: String, endpoint: String, device: ColabDeviceIdentity, expectedEpoch: Int?) async throws -> RemoteSSHReapResult
     func closeLocalTunnel(endpoint: String) async
     func isLocalTunnelAlive(endpoint: String) async -> Bool
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool
@@ -101,6 +102,9 @@ public extension ColabCLIRunning {
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
     func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
+    func reapStaleRemoteSSHSessions(accountID: String, sessionName: String, endpoint: String, device: ColabDeviceIdentity, expectedEpoch: Int?) async throws -> RemoteSSHReapResult {
+        RemoteSSHReapResult(outcome: .unsupported)
+    }
     func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
         try await bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: false, onProgress: onProgress)
     }
@@ -1803,7 +1807,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         }
                         if snap.phase == "failed" {
                             let rawErr = snap.error ?? "workload_failed"
-                            let code = snap.rolledBack ? "\(rawErr) | rolled_back=true" : rawErr
+                            let sanitizedErr = Self.sanitizeDiagnosticDetail(
+                                rawErr,
+                                homeDirectory: homeDirectoryURL,
+                                extraSecrets: secretValues,
+                                maxCharacters: 600
+                            ) ?? "workload_failed"
+                            let code = snap.rolledBack ? "\(sanitizedErr) | rolled_back=true" : sanitizedErr
                             throw ComputeBackendError.backendFailure(code: code)
                         }
                     }
@@ -2230,6 +2240,58 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         }
         guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else { throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified") }
         return Self.parseRemoteOwnerLease(stdout: result.stdout)
+    }
+
+    /// Reaps orphaned remote `sshd` child session processes blocking Colab's single `/colab/ssh` slot (`HTTP 429`),
+    /// after atomically verifying `owner.json` under `owner.lock` so another Mac's live shuttle session is never stolen.
+    public func reapStaleRemoteSSHSessions(
+        accountID: String,
+        sessionName: String,
+        endpoint: String,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?
+    ) async throws -> RemoteSSHReapResult {
+        guard !isAppTerminating else { throw ComputeBackendError.cancelled }
+        guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        guard !lockedShutdownEndpoints.contains(endpoint) else { throw ComputeBackendError.cancelled }
+
+        let proxyConfig = proxyConfigProvider()
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        if Task.isCancelled || isAppTerminating || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
+
+        let script = ColabPythonBridgeScripts.remoteReapStaleSSHSessionsScript(
+            device: device,
+            expectedEpoch: expectedEpoch
+        )
+        let res = try await runGuardedColabExec(
+            accountID: accountID,
+            cliPythonURL: cliPythonURL,
+            stateFileURL: stateFileURL,
+            sessionName: sessionName,
+            extraExecArguments: ["--timeout", "15"],
+            environment: env,
+            timeout: .seconds(20),
+            stdinPayload: script
+        )
+        if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if res.exit.cancelled || Task.isCancelled || isAppTerminating || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
+            throw guardErr
+        }
+        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        guard res.exit.exitCode == 0 else {
+            logCLIErrorSummary(command: "colab exec (reap stale ssh)", exitCode: res.exit.exitCode, stdout: res.stdout, stderr: res.stderr)
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
+            throw mapped
+        }
+        guard let parsed = RemoteSSHReapResult.parse(stdout: res.stdout) else {
+            throw ComputeBackendError.backendFailure(code: "ssh_reap_unparsed")
+        }
+        return parsed
     }
 
     public static func parseRemoteShuttleTruthSnapshot(stdout: String) -> RemoteShuttleTruthSnapshot? {
@@ -3557,7 +3619,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             guard !token.isEmpty else { continue }
             var detail = String(rem[end...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if detail.hasPrefix("|") || detail.hasPrefix(":") { detail = String(detail.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines) }
-            return (token, detail.isEmpty ? nil : sanitizeDiagnosticDetail(detail, extraSecrets: extraSecrets, maxCharacters: 240))
+            return (token, detail.isEmpty ? nil : sanitizeDiagnosticDetail(detail, extraSecrets: extraSecrets, maxCharacters: 600))
         }
         return nil
     }
@@ -3580,7 +3642,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
 
         let primaryRaw = stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? stdout : stderr
         func makeBackendFailure(_ code: String) -> ComputeBackendError {
-            if let s = sanitizeDiagnosticDetail(primaryRaw, extraSecrets: extraSecrets, maxCharacters: 240), !s.isEmpty { return .backendFailure(code: "\(code) | \(s)") }
+            if let s = sanitizeDiagnosticDetail(primaryRaw, extraSecrets: extraSecrets, maxCharacters: 600), !s.isEmpty { return .backendFailure(code: "\(code) | \(s)") }
             return .backendFailure(code: code)
         }
 
@@ -3727,7 +3789,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         MULTI_RANGE_MIN_BYTES = 64 * 1024 * 1024
         STOP_WAIT_TIMEOUT_S = 30.0
         GPU_MEM_RELEASED_MIB = 1500.0
-        FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
+        FALLBACK_LLAMA_TAGS = ("b13190", "b13186", "b13046")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
         _EMIT_LOCK = threading.Lock()
@@ -3762,7 +3824,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         def _atomic_write_json(path, obj):
             os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
             tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try: os.chmod(tmp, 0o600)
+            except Exception: pass
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(obj, fh, separators=(",", ":"), sort_keys=True)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -3932,13 +3997,29 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             }
             _atomic_write_json(WORKLOAD_JSON_FILE, payload)
 
-        def _sanitize_err_detail(detail, limit=240):
+        def _sanitize_err_detail(detail, limit=600):
             if not detail: return ""
             text = str(detail).replace("\\r", " ").replace("\\n", " ")
-            env_map = globals().get("_himalaya_env")
-            if isinstance(env_map, dict):
-                for val in env_map.values():
-                    if isinstance(val, str) and len(val) >= 6: text = text.replace(val, "[REDACTED]")
+            secrets = []
+            def _collect_secrets(obj, depth=0):
+                if depth > 4 or obj is None: return
+                if isinstance(obj, str):
+                    if len(obj) >= 6: secrets.append(obj)
+                elif isinstance(obj, dict):
+                    for v in obj.values(): _collect_secrets(v, depth + 1)
+                elif isinstance(obj, (list, tuple, set)):
+                    for v in obj: _collect_secrets(v, depth + 1)
+            _collect_secrets(globals().get("_himalaya_env"))
+            for ek, ev in os.environ.items():
+                eku = str(ek).upper()
+                if any(m in eku for m in ("PROXY", "TOKEN", "KEY", "SECRET", "PASS", "AUTH")) and isinstance(ev, str) and len(ev) >= 6:
+                    secrets.append(ev)
+            for val in sorted(set(secrets), key=len, reverse=True):
+                text = text.replace(val, "[REDACTED]")
+            text = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)([^/\\s:@]+:[^/\\s@]+)@", r"\\1[REDACTED]@", text)
+            text = re.sub(r'(?i)([?&](?:token|access_token|refresh_token|api_key|key|code|secret|password|auth|x-amz-signature|x-amz-security-token|x-amz-credential|signature|sig)=)[^&\\s\\x27"#,;]+', r"\\1[REDACTED]", text)
+            text = re.sub(r"(?i)(Bearer\\s+|Basic\\s+)[A-Za-z0-9._~+/=-]{6,}", r"\\1[REDACTED]", text)
+            text = re.sub(r"hf_[A-Za-z0-9]{6,}", "hf_[REDACTED]", text)
             return " ".join(text.split())[:limit]
 
         def _fail(code, detail=""):
@@ -3952,7 +4033,13 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         def _is_oom_failure(returncode=None, text=""):
             if returncode in (-9, 137): return True
             lower = str(text or "").lower()
-            return any(m in lower for m in ("out of memory", "cudamalloc", "cuda error", "failed to allocate", "cublas_status_alloc_failed", "ggml_backend_cuda_buffer_type_alloc_buffer", "exit:-9", "exit:137"))
+            return any(m in lower for m in (
+                "out of memory", "not enough memory", "insufficient memory",
+                "cudamalloc", "cuda error", "cuda_error_out_of_memory", "vk_error_out_of_device_memory",
+                "failed to allocate", "failed to allocate buffer",
+                "cublas_status_alloc_failed", "ggml_backend_cuda_buffer_type_alloc_buffer",
+                "exit:-9", "exit:137",
+            ))
 
         def _classify_exception_code(exc):
             if isinstance(exc, _WorkloadFailureError): return exc.code, exc.detail
@@ -4625,16 +4712,43 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         def _dump_workload_log_tail():
             for lp in (_epoch_log_file(), WORKLOAD_LOG_FILE):
                 try:
-                    tail = open(lp, "r", encoding="utf-8", errors="replace").readlines()[-20:]
+                    tail = open(lp, "r", encoding="utf-8", errors="replace").readlines()[-40:]
                     if tail:
                         txt = "".join(tail); sys.stderr.write(txt + "\\n"); return txt
                 except OSError: continue
             return ""
 
+        def _extract_workload_error_summary(tail, limit=500):
+            if not tail: return ""
+            lines = [ln.strip() for ln in str(tail).splitlines() if ln and ln.strip()]
+            if not lines: return ""
+            markers = (
+                "error", "failed", "unknown model", "unsupported", "invalid", "unrecognized",
+                "out of memory", "cudamalloc", "cuda error", "fatal", "exception", "assert", "killed",
+            )
+            sig = [ln for ln in lines if any(k in ln.lower() for k in markers)]
+            chosen = sig[-6:] if sig else lines[-3:]
+            out, cur_len = [], 0
+            for ln in reversed(chosen):
+                piece = " ".join(ln.split())
+                if not piece: continue
+                add_len = len(piece) + (3 if out else 0)
+                if out and cur_len + add_len > limit: break
+                out.append(piece)
+                cur_len += add_len
+            out.reverse()
+            joined = " ; ".join(out)
+            if len(joined) > limit:
+                joined = joined[-limit:]
+            return joined
+
         def _check_proc_alive_or_fail(proc):
             if proc.poll() is not None:
                 tail = _dump_workload_log_tail()
-                _fail("server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early", f"workload_exited_early:{proc.returncode}")
+                ex_fn = globals().get("_extract_workload_error_summary")
+                summary = ex_fn(tail) if callable(ex_fn) else ""
+                detail = f"workload_exited_early:{proc.returncode}" + (f" | {summary}" if summary else "")
+                _fail("server_start_oom" if _is_oom_failure(proc.returncode, tail) else "workload_exited_early", detail)
 
         def _run_dl_with_progress(start_frac, span_frac, total_bytes, get_bytes_fn, download_fn):
             total_gb = total_bytes / 1_073_741_824.0 if (total_bytes and total_bytes > 0) else None
@@ -4697,11 +4811,18 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             recipeSection = """
 
             def _find_llama_bindir(search_root, require_ready=True):
+                if not os.path.isdir(search_root): return None
+                found = []
                 for r, _, fs in os.walk(search_root):
                     if "llama-server" in fs and (not require_ready or ".himalaya-llama.ready" in fs):
                         srv = os.path.join(r, "llama-server")
-                        if os.path.isfile(srv): os.chmod(srv, 0o755); return r
-                return None
+                        if os.path.isfile(srv):
+                            os.chmod(srv, 0o755)
+                            m = re.search(r"release-b(\\d+)", r)
+                            found.append((int(m.group(1)) if m else -1, r))
+                if not found: return None
+                found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                return found[0][1]
 
             def _extract_archive(ap, dest):
                 if ap.lower().endswith(".zip"):
@@ -4748,10 +4869,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     cands.append((tag, [(mn, f"{base}/{mn}"), (rn, f"{base}/{rn}")])); seen.add(tag)
                 return cands
 
-            def _install_prebuilt_llama(bin_root):
+            def _install_prebuilt_llama(bin_root, force_refresh=False):
                 os.makedirs(bin_root, exist_ok=True)
-                ex = _find_llama_bindir(bin_root)
-                if ex: return ex
+                if not force_refresh:
+                    ex = _find_llama_bindir(bin_root)
+                    if ex: return ex
                 for tag, assets in _discover_llama_release_candidates():
                     tag_dir = os.path.join(bin_root, f"release-{tag}")
                     ex_tag = _find_llama_bindir(tag_dir)
@@ -4833,18 +4955,44 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     parts = [seg for seg in lo.split("/") if seg]
                     base = parts[-1] if parts else lo
                     return ("mmproj" in base) or any(seg == "mmproj" for seg in parts[:-1])
+                def _is_numbered_aux(tok, prefix, allow_bare):
+                    if not tok.startswith(prefix): return False
+                    suf = tok[len(prefix):]
+                    if not suf: return allow_bare
+                    return suf.isascii() and suf.isdigit()
+                def _has_dir_vec_aux(toks):
+                    has_dir = ("direction" in toks) or ("directions" in toks)
+                    has_vec = ("vector" in toks) or ("vectors" in toks)
+                    if ("refusal" in toks) and (has_dir or has_vec): return True
+                    if ("control" in toks) and has_vec: return True
+                    if (("abliterated" in toks) or ("abliteration" in toks)) and (has_dir or has_vec): return True
+                    return False
                 def _is_aux_gguf(path):
                     lo = path.lower().replace("\\\\", "/")
-                    if _is_mmproj_local(path): return True
+                    if _is_mmproj_local(path) or ("mmproj" in lo): return True
                     parts = [seg for seg in lo.split("/") if seg]
-                    if any(seg in ("mtp", "draft", "eagle", "eagle3", "dflash", "speculative", "medusa", "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer") for seg in parts[:-1]): return True
+                    aux_dirs = {
+                        "mtp", "draft", "eagle", "dflash", "speculative", "medusa",
+                        "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer",
+                        "refusal", "refusal-direction", "refusal-directions", "refusal_direction", "refusal_directions",
+                        "control-vector", "control-vectors", "control_vector", "control_vectors",
+                        "eagle-head", "eagle_head",
+                    }
+                    for seg in parts[:-1]:
+                        if seg in aux_dirs: return True
+                        if any(k in seg for k in ("eagle-head", "eagle_head", "refusal-direction", "refusal_direction", "control-vector", "control_vector")): return True
+                        dtoks = {t for t in re.split(r"[-_.]", seg) if t}
+                        if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in dtoks): return True
+                        if _has_dir_vec_aux(dtoks): return True
                     base = parts[-1] if parts else lo
                     if base == "imatrix.gguf" or base.endswith(".imatrix.gguf"): return True
                     stem = base[:-5] if base.endswith(".gguf") else base
-                    if stem.startswith(("mmproj", "ggml-vocab", "vocab-", "vocab_", "tokenizer-", "tokenizer_")): return True
-                    toks = [t for t in re.split(r"[-_.]", stem) if t]
-                    if any(t in ("mmproj", "mtp", "dflash", "draft", "eagle3", "medusa", "lora", "adapter", "projector", "speculative") for t in toks): return True
-                    return ("eagle-head" in stem) or ("eagle_head" in stem)
+                    if stem == "refusal" or stem.startswith(("mmproj", "ggml-vocab", "vocab-", "vocab_", "tokenizer-", "tokenizer_")): return True
+                    if any(k in stem for k in ("eagle-head", "eagle_head", "refusal-direction", "refusal_direction", "control-vector", "control_vector")): return True
+                    toks = {t for t in re.split(r"[-_.]", stem) if t}
+                    if toks & {"mmproj", "mtp", "draft", "speculative", "lora", "adapter", "adapters", "projector", "vocab", "tokenizer"}: return True
+                    if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in toks): return True
+                    return _has_dir_vec_aux(toks)
                 def _pick_mmproj_local(rows, cap):
                     fn = globals().get("_pick_mmproj_file")
                     if callable(fn): return fn(rows, compute_cap=cap)
@@ -4858,13 +5006,18 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                         return (tier, len(p), p)
                     best = sorted(rows, key=_rk)[0]
                     return best[0], int(best[1] or 0)
-                def _pick_best_stem(rows):
+                def _pick_best_stem(rows, max_budget=None):
                     groups = {}
                     for p, s in rows: groups.setdefault(_gguf_shard_stem(p), []).append((p, s))
                     totals = {k: sum(int(sz or 0) for _, sz in v) for k, v in groups.items()}
                     max_tot = max(totals.values()) if totals else 0
                     pool = [k for k in groups.keys() if totals[k] >= max_tot * 0.25] if max_tot > 0 else list(groups.keys())
                     if not pool: pool = list(groups.keys())
+                    if max_budget is not None:
+                        fitting = [k for k in pool if 0 < totals[k] <= max_budget]
+                        if fitting:
+                            best = sorted(fitting, key=lambda k: (-totals[k], len(groups[k]), len(k), k.lower()))[0]
+                            return groups[best]
                     best = sorted(pool, key=lambda k: (len(groups[k]), len(k), k.lower()))[0]
                     return groups[best]
                 headers = {"User-Agent": "Himalaya/Compute"}
@@ -4878,34 +5031,71 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 globals()["SELECTED_MMPROJ_SIZE"] = int(mm_size or 0)
                 ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and not _is_aux_gguf(i.get("path", ""))]
                 if not ggufs: raise RuntimeError("no_gguf_files_in_repo")
+                # Cross-stem relative size guardrail (aligned with Swift `HuggingFaceCatalogClient.extractGGUFWeights`)
+                by_stem_all = {}
+                for p, s in ggufs: by_stem_all.setdefault(_gguf_shard_stem(p), []).append((p, s))
+                stem_totals_all = {k: sum(int(sz or 0) for _, sz in v) for k, v in by_stem_all.items()}
+                max_stem_bytes = max(stem_totals_all.values()) if stem_totals_all else 0
+                if max_stem_bytes >= 1_073_741_824:
+                    min_rel = max_stem_bytes * 0.05
+                    kept_ggufs = [item for k, rows in by_stem_all.items() if not (stem_totals_all[k] < min_rel and stem_totals_all[k] < 536_870_912) for item in rows]
+                    if kept_ggufs: ggufs = kept_ggufs
                 raw_budget = (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb and vram_budget_gb > 0) else None
                 budget = max(0.0, raw_budget - float(mm_size or 0)) if raw_budget is not None else None
+                auto_quant_priority = (
+                    "Q8_0", "UD-Q8_K_XL", "Q6_K", "UD-Q6_K_XL",
+                    "Q5_K_M", "UD-Q5_K_XL", "Q5_K_S",
+                    "Q4_K_M", "UD-Q4_K_XL", "Q4_K_S",
+                    "MXFP4_MOE", "MXFP4", "IQ4_NL", "IQ4_XS", "UD-IQ4_XS", "Q4_0",
+                    "Q3_K_L", "Q3_K_M", "UD-Q3_K_XL", "Q3_K_S",
+                    "IQ3_M", "IQ3_S", "IQ3_XS", "IQ3_XXS",
+                    "Q2_K", "UD-Q2_K_XL", "IQ2_M", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+                    "IQ1_M", "IQ1_S",
+                )
+                explicit_quant_aliases = {
+                    "Q8_0": ("Q8_0", "UD-Q8_K_XL", "Q8_K_XL", "Q8_K", "Q8_1", "IQ8_0", "BF16", "F16", "FP16"),
+                    "Q6_K": ("Q6_K", "UD-Q6_K_XL", "Q6_K_XL", "Q6_K_L", "Q6_K_S", "Q6_0", "UD-Q5_K_XL", "Q5_K_XL", "Q5_K_M", "Q5_K_L", "Q5_K_S", "Q5_K", "Q5_0", "Q5_1", "IQ5_M", "IQ5_S", "IQ5_XS"),
+                    "Q4_K_M": ("Q4_K_M", "UD-Q4_K_XL", "Q4_K_XL", "UD-Q4_K_M", "Q4_K_L", "Q4_K_S", "Q4_K", "MXFP4_MOE", "MXFP4", "IQ4_NL", "IQ4_XS", "UD-IQ4_NL", "UD-IQ4_XS", "Q4_0", "Q4_1"),
+                }
                 matched, chosen_quant = [], None
                 is_auto_mode = (not quant_pref) or (quant_pref.lower() == "auto")
                 if not is_auto_mode:
-                    matched = _match_quant(ggufs, quant_pref.upper())
-                    if matched:
-                        chosen_quant = quant_pref.upper()
+                    pref_upper = quant_pref.upper()
+                    for alias_qt in explicit_quant_aliases.get(pref_upper, (pref_upper,)):
+                        cand_rows = _match_quant(ggufs, alias_qt)
+                        if not cand_rows: continue
+                        grp = _pick_best_stem(cand_rows, max_budget=budget if allow_budget_downgrade else None)
                         # Phase 3 Red Line: NEVER silently downgrade an explicitly selected quantization unless allow_budget_downgrade is True (.auto).
-                        if allow_budget_downgrade and budget is not None and sum(s for _, s in _pick_best_stem(matched)) > budget:
-                            matched = []; chosen_quant = None
+                        if allow_budget_downgrade and budget is not None and sum(int(s or 0) for _, s in grp) > budget:
+                            continue
+                        matched = grp
+                        chosen_quant = alias_qt
+                        break
                 if not matched and budget is not None and (is_auto_mode or allow_budget_downgrade):
-                    for cq in ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "Q3_K_M"):
+                    for cq in auto_quant_priority:
                         cr = _match_quant(ggufs, cq)
                         if cr:
-                            grp = _pick_best_stem(cr)
-                            gb = sum(s for _, s in grp)
+                            grp = _pick_best_stem(cr, max_budget=budget)
+                            gb = sum(int(s or 0) for _, s in grp)
                             if 0 < gb <= budget: matched = grp; chosen_quant = cq; break
-                if not matched:
+                if not matched and (budget is None or (not is_auto_mode and not allow_budget_downgrade)):
                     for fb in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
                         matched = _match_quant(ggufs, fb)
                         if matched: chosen_quant = fb; break
                 if not matched:
                     by_stem = {}
                     for p, s in ggufs: by_stem.setdefault(_gguf_shard_stem(p), []).append((p, s))
-                    best_fb = sorted(by_stem.keys(), key=lambda k: (sum(int(sz or 0) for _, sz in by_stem[k]) or (1 << 62), len(by_stem[k]), k.lower()))[0]
+                    totals = {k: sum(int(sz or 0) for _, sz in v) for k, v in by_stem.items()}
+                    if budget is not None and (is_auto_mode or allow_budget_downgrade):
+                        fitting = [k for k in by_stem.keys() if 0 < totals[k] <= budget]
+                        if fitting:
+                            best_fb = sorted(fitting, key=lambda k: (-totals[k], len(by_stem[k]), len(k), k.lower()))[0]
+                        else:
+                            best_fb = sorted(by_stem.keys(), key=lambda k: (totals[k] if totals[k] > 0 else (1 << 62), len(by_stem[k]), len(k), k.lower()))[0]
+                    else:
+                        best_fb = sorted(by_stem.keys(), key=lambda k: (len(by_stem[k]), len(k), k.lower()))[0]
                     matched = by_stem[best_fb]
-                chosen = sorted(_pick_best_stem(matched), key=lambda x: x[0])
+                chosen = sorted(_pick_best_stem(matched, max_budget=budget if (is_auto_mode or allow_budget_downgrade) else None), key=lambda x: x[0])
                 sm = {p: int(s or 0) for p, s in chosen}
                 if chosen_quant: globals()["SELECTED_QUANT"] = chosen_quant
                 return [p for p, _ in chosen], sum(sm.values()), sm
@@ -5131,13 +5321,20 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 while not res["done"]:
                     _check_proc_alive_or_fail(proc)
                     now_m = time.monotonic()
-                    if now_m >= dl: _dump_workload_log_tail(); _fail("warmup_timeout", "workload_warmup_timeout")
+                    if now_m >= dl:
+                        tail = _dump_workload_log_tail()
+                        ex_fn = globals().get("_extract_workload_error_summary")
+                        summary = ex_fn(tail) if callable(ex_fn) else ""
+                        _fail("warmup_timeout", "workload_warmup_timeout" + (f" | {summary}" if summary else ""))
                     if now_m - last_ka >= 3.0: _emit("healthChecking", 0.95); last_ka = now_m
                     time.sleep(0.2)
                 _check_proc_alive_or_fail(proc)
                 if not res["ok"]:
                     tail = _dump_workload_log_tail(); ed = res["err"] or "non_200"
-                    _fail("server_start_oom" if _is_oom_failure(None, f"{tail}\\n{ed}") else "workload_warmup_failed", f"workload_warmup_failed:{ed}")
+                    ex_fn = globals().get("_extract_workload_error_summary")
+                    summary = ex_fn(tail) if callable(ex_fn) else ""
+                    detail = f"workload_warmup_failed:{ed}" + (f" | {summary}" if summary else "")
+                    _fail("server_start_oom" if _is_oom_failure(None, f"{tail}\\n{ed}") else "workload_warmup_failed", detail)
                 if res["tps"] is not None: globals()["_MEASURED_TOK_PER_SEC"] = res["tps"]
                 globals()["_ACTUAL_CONTEXT_WINDOW"] = res["n_ctx"] if res["n_ctx"] is not None else CONTEXT_WINDOW
 
@@ -5168,66 +5365,122 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     _run_dl_with_progress(0.25, 0.50, download_total, lambda: _compute_gguf_transfer_state(download_files, models_dir, download_size_map)[0], lambda cb: _download_gguf_files(MODEL_REPO, download_files, models_dir, hf_token, file_sizes=download_size_map, on_file_complete=cb))
                     bindir = install_fut.result()
 
-                srv_env = dict(os.environ)
-                srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in [bindir, NVIDIA_LIB_DIR, "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", srv_env.get("LD_LIBRARY_PATH", "")] if p)
-                llama_bin = os.path.join(bindir, "llama-server")
                 has_gpu = bool(_MEASURED_VRAM_GB and _MEASURED_VRAM_GB > 0)
-                if has_gpu:
-                    _verify_llama_cuda_visible(llama_bin, srv_env)
+                def _prepare_llama_runtime(cur_bindir):
+                    env = dict(os.environ)
+                    env["LD_LIBRARY_PATH"] = ":".join(p for p in [cur_bindir, NVIDIA_LIB_DIR, "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", env.get("LD_LIBRARY_PATH", "")] if p)
+                    bin_path = os.path.join(cur_bindir, "llama-server")
+                    if has_gpu:
+                        _verify_llama_cuda_visible(bin_path, env)
+                    return env, bin_path
 
+                def _probe_llama_caps(bin_path, env):
+                    s_kv, s_mtp = False, False
+                    try:
+                        ho = subprocess.run([bin_path, "--help"], env=env, capture_output=True, text=True, timeout=10)
+                        ch = (ho.stdout or "") + "\\n" + (ho.stderr or "")
+                        s_kv = ("-ctk" in ch) and ("-ctv" in ch)
+                        s_mtp = ("--spec-type" in ch)
+                    except Exception: pass
+                    return s_kv, s_mtp
+
+                def _should_refresh_llama_for_failure(exc):
+                    if isinstance(exc, _WorkloadFailureError) and exc.code in (
+                        "server_start_oom", "silent_cpu_fallback", "cuda_device_not_visible",
+                        "invalid_extra_llama_args", "hf_auth_401", "hf_auth_403", "hf_not_found_404",
+                        "disk_insufficient", "stuck_old_server",
+                    ):
+                        return False
+                    log_tail = ""
+                    ep_fn = globals().get("_epoch_log_file")
+                    wl_log = globals().get("WORKLOAD_LOG_FILE")
+                    for lp in ([ep_fn()] if callable(ep_fn) else []) + ([wl_log] if wl_log else []):
+                        try:
+                            lines = open(lp, "r", encoding="utf-8", errors="replace").readlines()[-40:]
+                            if lines:
+                                log_tail = "".join(lines); break
+                        except OSError: continue
+                    combined = (str(exc or "") + "\\n" + log_tail).lower()
+                    oom_fn = globals().get("_is_oom_failure")
+                    if callable(oom_fn) and oom_fn(None, combined): return False
+                    if any(k in combined for k in ("permission denied", "eacces", "eperm", "operation not permitted", "unauthorized", "forbidden")):
+                        return False
+                    return any(k in combined for k in (
+                        "unknown model architecture", "unsupported model", "unrecognized option",
+                        "unknown argument", "invalid argument", "failed to load model",
+                    ))
+
+                srv_env, llama_bin = _prepare_llama_runtime(bindir)
                 raw_extra = _himalaya_env.get("EXTRA_LLAMA_ARGS")
                 extra_args = [str(x) for x in raw_extra if isinstance(x, str)] if isinstance(raw_extra, list) else list(globals().get("DEFAULT_EXTRA_LLAMA_ARGS") or [])
                 # Fail-closed validation of extra_args BEFORE stopping old server or entering retry loop
                 _build_llama_server_cmd(llama_bin, os.path.join(models_dir, files[0]), PORT, MODEL_ALIAS, CONTEXT_WINDOW, mmproj_path=os.path.join(models_dir, mm_file) if mm_file else None, kv_type=None, use_mtp=False, extra_args=extra_args)
 
                 _stop_old_and_prepare_start()
-                supports_kv, supports_mtp = False, False
-                try:
-                    ho = subprocess.run([llama_bin, "--help"], env=srv_env, capture_output=True, text=True, timeout=10)
-                    ch = (ho.stdout or "") + "\\n" + (ho.stderr or "")
-                    supports_kv = ("-ctk" in ch) and ("-ctv" in ch)
-                    supports_mtp = ("--spec-type" in ch)
-                except Exception: pass
-                kv_opts = _choose_kv_fallback_order(supports_kv, download_total, kv_bpt_f16, CONTEXT_WINDOW, _MEASURED_VRAM_GB)
-                mtp_opts = [True, False] if (has_mtp and supports_mtp) else [False]
                 mm_path = os.path.join(models_dir, mm_file) if mm_file else None
-                attempts = [(m, k) for m in mtp_opts for k in kv_opts]
-                for idx, (use_mtp, kv_type) in enumerate(attempts):
-                    _check_epoch_or_cancel()
-                    cmd = _build_llama_server_cmd(llama_bin, os.path.join(models_dir, files[0]), PORT, MODEL_ALIAS, CONTEXT_WINDOW, mmproj_path=mm_path, kv_type=kv_type, use_mtp=use_mtp, extra_args=extra_args)
-                    globals()["_LAST_LAUNCH_CMD"] = cmd
-                    globals()["_LAST_LAUNCH_CWD"] = None
-                    globals()["_LAST_LAUNCH_LD"] = srv_env.get("LD_LIBRARY_PATH")
-                    globals()["_LAST_KV_TYPE"] = kv_type
-                    globals()["_LAST_MTP_ENABLED"] = use_mtp
-                    proc = _spawn_logged_proc(cmd, env=srv_env)
-                    open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
-                    try:
-                        _wait_for_port_ready(proc, PORT, check_http_health=True, timeout_s=300.0, run_warmup=False, emit_ready=False)
-                        if has_gpu:
-                            _verify_gpu_vram_loaded(download_total)
-                        _warmup_llm_inference(proc, PORT, 180.0)
-                        _check_proc_alive_or_fail(proc)
-                        _touch_heartbeat()
-                        open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
-                        _emit("healthChecking", 1.0)
-                        with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
-                        globals()["_RECIPE_HANDLED_READY"] = True
-                        globals()["_LAST_FAILED_PROC"] = None
-                        return proc
-                    except (_SwapPreemptedError, _SwapCancelledError):
-                        _stop_process_group_verified(proc.pid, pgid=_read_proc_pgid(proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
-                        raise
-                    except Exception as exc:
-                        if isinstance(exc, _WorkloadFailureError) and exc.code in ("silent_cpu_fallback", "cuda_device_not_visible", "invalid_extra_llama_args"):
-                            globals()["_LAST_FAILED_PROC"] = proc
+                did_force_refresh = False
+                while True:
+                    supports_kv, supports_mtp = _probe_llama_caps(llama_bin, srv_env)
+                    kv_opts = _choose_kv_fallback_order(supports_kv, download_total, kv_bpt_f16, CONTEXT_WINDOW, _MEASURED_VRAM_GB)
+                    mtp_opts = [True, False] if (has_mtp and supports_mtp) else [False]
+                    attempts = [(m, k) for m in mtp_opts for k in kv_opts]
+                    last_exc = None
+                    for idx, (use_mtp, kv_type) in enumerate(attempts):
+                        _check_epoch_or_cancel()
+                        cmd = _build_llama_server_cmd(llama_bin, os.path.join(models_dir, files[0]), PORT, MODEL_ALIAS, CONTEXT_WINDOW, mmproj_path=mm_path, kv_type=kv_type, use_mtp=use_mtp, extra_args=extra_args)
+                        globals()["_LAST_LAUNCH_CMD"] = cmd
+                        globals()["_LAST_LAUNCH_CWD"] = None
+                        globals()["_LAST_LAUNCH_LD"] = srv_env.get("LD_LIBRARY_PATH")
+                        globals()["_LAST_KV_TYPE"] = kv_type
+                        globals()["_LAST_MTP_ENABLED"] = use_mtp
+                        proc = _spawn_logged_proc(cmd, env=srv_env)
+                        open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
+                        try:
+                            _wait_for_port_ready(proc, PORT, check_http_health=True, timeout_s=300.0, run_warmup=False, emit_ready=False)
+                            if has_gpu:
+                                _verify_gpu_vram_loaded(download_total)
+                            _warmup_llm_inference(proc, PORT, 180.0)
+                            _check_proc_alive_or_fail(proc)
+                            _touch_heartbeat()
+                            open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
+                            _emit("healthChecking", 1.0)
+                            with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
+                            globals()["_RECIPE_HANDLED_READY"] = True
+                            globals()["_LAST_FAILED_PROC"] = None
+                            return proc
+                        except (_SwapPreemptedError, _SwapCancelledError):
+                            _stop_process_group_verified(proc.pid, pgid=_read_proc_pgid(proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
                             raise
-                        if idx + 1 < len(attempts):
-                            _stop_process_group_verified(proc.pid, pgid=_read_proc_pgid(proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=15.0, check_gpu_mem=True)
+                        except Exception as exc:
+                            if isinstance(exc, _WorkloadFailureError) and exc.code in ("silent_cpu_fallback", "cuda_device_not_visible", "invalid_extra_llama_args"):
+                                globals()["_LAST_FAILED_PROC"] = proc
+                                raise
+                            if idx + 1 < len(attempts):
+                                _stop_process_group_verified(proc.pid, pgid=_read_proc_pgid(proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=15.0, check_gpu_mem=True)
+                                continue
+                            globals()["_LAST_FAILED_PROC"] = proc
+                            last_exc = exc
+                    if not did_force_refresh and last_exc is not None and _should_refresh_llama_for_failure(last_exc):
+                        did_force_refresh = True
+                        p_fail = globals().get("_LAST_FAILED_PROC")
+                        if p_fail is not None:
+                            _stop_process_group_verified(p_fail.pid, pgid=_read_proc_pgid(p_fail.pid), port=PORT, grace_s=1.0, wait_timeout_s=15.0, check_gpu_mem=True)
+                            globals()["_LAST_FAILED_PROC"] = None
+                        _check_epoch_or_cancel()
+                        new_bindir = None
+                        try:
+                            new_bindir = _install_prebuilt_llama(bin_root, force_refresh=True)
+                        except (_SwapPreemptedError, _SwapCancelledError):
+                            raise
+                        except Exception:
+                            new_bindir = None
+                        if new_bindir and os.path.realpath(new_bindir) != os.path.realpath(bindir):
+                            bindir = new_bindir
+                            srv_env, llama_bin = _prepare_llama_runtime(bindir)
                             continue
-                        globals()["_LAST_FAILED_PROC"] = proc
-                        raise
-                raise RuntimeError("llama_server_all_attempts_failed")
+                    if last_exc is not None:
+                        raise last_exc
+                    raise RuntimeError("llama_server_all_attempts_failed")
             """
         case .comfyui:
             recipeSection = """
@@ -5408,7 +5661,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                         with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
                     return
                 except OSError: time.sleep(0.2)
-            _dump_workload_log_tail(); _fail("warmup_timeout", "workload_healthcheck_timeout")
+            tail = _dump_workload_log_tail()
+            ex_fn = globals().get("_extract_workload_error_summary")
+            summary = ex_fn(tail) if callable(ex_fn) else ""
+            _fail("warmup_timeout", "workload_healthcheck_timeout" + (f" | {summary}" if summary else ""))
 
         def _probe_remote_vram_and_tune():
             global CONTEXT_WINDOW, VRAM_BUDGET_GB, _MEASURED_VRAM_GB, _GPU_COMPUTE_CAP, _VM_BOOT_AT_EPOCH, _BILLING_STARTED_AT_EPOCH
@@ -5601,7 +5857,8 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     rolled_back = restored is not None
                 elif p_clean is not None and p_clean.poll() is None:
                     _stop_process_group_verified(p_clean.pid, pgid=_read_proc_pgid(p_clean.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
-                err_str = f"{code} | {detail}" if detail else code
+                sd = _sanitize_err_detail(detail)
+                err_str = f"{code} | {sd}" if sd else code
                 if _SWAP_MANAGED_MODE:
                     _write_workload_state("failed", serving=(restored if restored is not None else (False if _OLD_SERVER_STOPPED else None)), candidate=None, error=err_str, rolled_back=rolled_back)
                 sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{err_str}\\n")
