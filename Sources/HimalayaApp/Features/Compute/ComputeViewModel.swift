@@ -2992,6 +2992,7 @@ public final class ComputeViewModel {
         let ids = Set(list.compactMap { $0["id"] as? String })
         let targetAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: target.applying(to: previousConfig))
         let prevAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: previousConfig)
+        guard targetAlias != prevAlias else { return nil }
         if ids.contains(targetAlias) { return .targetLive(target) }
         if ids.contains(prevAlias) { return .previousModelLive(rolledBack: false) }
         return nil
@@ -3312,6 +3313,11 @@ public final class ComputeViewModel {
                     return
                 }
                 if execConfig.effectiveRequire80GB && result.measuredVRAMGB > 0 && result.measuredVRAMGB < 70.0 {
+                    if attempt >= ColabPipelineMachine.maxAllocationAttempts {
+                        self.activeRunAccountID = accountID
+                        self.activeSessionName = result.sessionName
+                        self.pendingReleaseToken = UserReleaseToken(source: .explicitGuardShutdown, endpoint: result.endpoint)
+                    }
                     self.applyPipelineEffects(self.pipelineMachine.transition(.allocationInsufficientVRAM(runID: runID, rejectedEndpoint: result.endpoint)))
                     return
                 }
@@ -3609,7 +3615,11 @@ public final class ComputeViewModel {
             applyPipelineEffects(pipelineMachine.transition(unverifiedEvent))
             return
         }
-        let releaseToken = pendingReleaseToken ?? UserReleaseToken(source: .stopConfirmationSheet, endpoint: endpoint)
+        guard let releaseToken = pendingReleaseToken else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.backendFailure(code: "missing_user_release_token"))
+            applyPipelineEffects(pipelineMachine.transition(unverifiedEvent))
+            return
+        }
         pendingReleaseToken = nil
         guard releaseToken.authorizes(endpoint: endpoint) else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch"))

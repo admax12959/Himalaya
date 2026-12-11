@@ -249,24 +249,10 @@ if __name__ == "__main__": main()
 
     // MARK: - 2. Proxy Guard (`proxy_guard.py`)
 
-    public static let proxyGuard: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + #"""
-def _blocked_assign(*_a, **_kw):
-    sys.stderr.write("[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect\n"); sys.stderr.flush(); os._exit(3)
-
+    private static let sealPruneSessionSnippet: String = #"""
 def _noop_prune_session(*_a, **_kw):
     return None
 _noop_prune_session._himalaya_prune_noop = True
-
-def _extract_himalaya_account_id(argv):
-    filtered, account_id, idx = [], None, 0
-    while idx < len(argv):
-        arg = argv[idx]
-        if arg == "--himalaya-account-id":
-            if idx + 1 >= len(argv): sys.stderr.write("[himalaya-proxy-guard] Missing value for --himalaya-account-id\n"); sys.stderr.flush(); os._exit(2)
-            account_id = argv[idx + 1]; idx += 2; continue
-        if arg.startswith("--himalaya-account-id="): account_id = arg.split("=", 1)[1]; idx += 1; continue
-        filtered.append(arg); idx += 1
-    return account_id, filtered
 
 def _seal_prune_session():
     for mod_name in ("colab_cli.common", "colab_cli.state", "colab_cli.utils", "colab_cli.commands.execution"):
@@ -283,6 +269,22 @@ def _seal_prune_session():
             if obj is not None and callable(getattr(obj, "prune_session", None)):
                 try: setattr(obj, "prune_session", _noop_prune_session)
                 except Exception: pass
+"""#
+
+    public static let proxyGuard: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
+def _blocked_assign(*_a, **_kw):
+    sys.stderr.write("[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect\n"); sys.stderr.flush(); os._exit(3)
+
+def _extract_himalaya_account_id(argv):
+    filtered, account_id, idx = [], None, 0
+    while idx < len(argv):
+        arg = argv[idx]
+        if arg == "--himalaya-account-id":
+            if idx + 1 >= len(argv): sys.stderr.write("[himalaya-proxy-guard] Missing value for --himalaya-account-id\n"); sys.stderr.flush(); os._exit(2)
+            account_id = argv[idx + 1]; idx += 2; continue
+        if arg.startswith("--himalaya-account-id="): account_id = arg.split("=", 1)[1]; idx += 1; continue
+        filtered.append(arg); idx += 1
+    return account_id, filtered
 
 def _install_guard():
     try: import colab_cli.client as _cm
@@ -356,7 +358,7 @@ if __name__ == "__main__": main()
 
     public static let verifyFuseDriveMount: String = verifyFuseDriveMountScript(mountPoint: "/content/drive")
 
-    public static let driveMountBridge: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + #"""
+    public static let driveMountBridge: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
 import argparse, builtins, inspect
 
 class _DriveMountCancelled(BaseException): pass
@@ -417,6 +419,7 @@ def main():
     try:
         if args.account_id: _install_slot_keyring_shim(args.account_id)
         import colab_cli.common as common, colab_cli.commands.automation as auto_mod
+        _seal_prune_session()
         common_ref, auto = common, auto_mod
         _validate_automation_symbols(auto)
         common.state.config_path = args.config

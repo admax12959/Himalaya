@@ -7172,4 +7172,212 @@ struct ColabInfraContractTests {
         try await runner.requestCancelRemoteSwap(accountID: "acct-A", endpoint: "m-s-det-1", sessionName: "detached-sess")
         #expect(FileManager.default.fileExists(atPath: cancelCalledFile.path))
     }
+
+    @Test("34. Carbon Audit: swapd post-stop cancel failed rollback clears dead serving PID, disk reclaim sweeps stale .part.<idx> shards, driveMountBridge seals prune_session, and listServerSessions isolates colab-state.json")
+    func carbonAuditSwapdCancelRollbackDiskShardsDriveSealAndReadonlySessions() async throws {
+        let dir = try makeTempDir("carbon-audit-infra")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        var cfg = ComputeDraftConfig.defaultConfig(for: .llm)
+        cfg.modelID = "qwen25-7b"
+        cfg.quantization = .q4_K_M
+        cfg.localPort = try reserveFreeLoopbackPort()
+
+        let swapdSrc = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: cfg,
+            maxRunMinutes: 0,
+            measuredVRAMGB: 22.5,
+            preserveWatchdogDeadline: true
+        )
+        let swapdFile = dir.appendingPathComponent("swapd.py")
+        try AtomicFileStore.writeAtomically(Data(swapdSrc.utf8), to: swapdFile, permissions: 0o700)
+
+        let driveBridgeFile = dir.appendingPathComponent("drive_mount_bridge.py")
+        try AtomicFileStore.writeAtomically(Data(ColabPythonBridgeScripts.driveMountBridge.utf8), to: driveBridgeFile, permissions: 0o700)
+
+        let sandboxDir = dir.appendingPathComponent("sandbox", isDirectory: true)
+        try FileManager.default.createDirectory(at: sandboxDir, withIntermediateDirectories: true)
+
+        // 1-3. Python sandbox verification: swapd post-stop cancel rollback failure clears dead serving PID;
+        // disk reclaim deletes stale `.part.<idx>` shards while preserving active target `.part.<idx>`;
+        // driveMountBridge `_seal_prune_session()` seals `colab_cli.common.State.prune_session`.
+        let pyCheck = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, json, os, shutil, sys, time, types
+
+                swapd_path, drive_bridge_path, work_dir = sys.argv[1:4]
+                src = open(swapd_path, "r", encoding="utf-8").read()
+                tree = ast.parse(src)
+                body_no_main = [n for n in tree.body if not isinstance(n, ast.If)]
+                ns = {"__name__": "swapd_carbon_sandbox"}
+                exec(compile(ast.Module(body=body_no_main, type_ignores=[]), swapd_path, "exec"), ns, ns)
+
+                state_dir = os.path.join(work_dir, "state")
+                os.makedirs(os.path.join(state_dir, "logs"), exist_ok=True)
+                ns["STATE_DIR"] = state_dir
+                ns["LOGS_DIR"] = os.path.join(state_dir, "logs")
+                ns["SWAP_LOCK_FILE"] = os.path.join(state_dir, "swap.lock")
+                ns["SWAP_EPOCH_FILE"] = os.path.join(state_dir, "swap.epoch")
+                ns["SWAP_CANCEL_FILE"] = os.path.join(state_dir, "swap.cancel")
+                ns["WORKLOAD_JSON_FILE"] = os.path.join(state_dir, "workload.json")
+                ns["PREV_SPEC_FILE"] = os.path.join(state_dir, "prev_spec.json")
+                ns["WORKLOAD_PID_FILE"] = os.path.join(state_dir, "workload.pid")
+                ns["WORKLOAD_READY_FILE"] = os.path.join(state_dir, "workload.ready")
+                ns["WORKLOAD_LOG_FILE"] = os.path.join(state_dir, "workload.log")
+
+                # (A) Seed workload.json with an active serving PID, simulate `_OLD_SERVER_STOPPED = True`
+                # and a cancel where `_rollback_previous_server` fails (`restored = None`).
+                # `serving` in workload.json MUST be cleared to `None`, NEVER left pointing at dead PID 99991!
+                open(ns["SWAP_EPOCH_FILE"], "w", encoding="utf-8").write("9\\n")
+                ns["_write_workload_state"]("ready", stage="healthChecking", progress=1.0, serving={"recipe": "llm", "alias": "himalaya-old", "pid": 99991})
+                assert json.load(open(ns["WORKLOAD_JSON_FILE"], "r", encoding="utf-8"))["serving"]["pid"] == 99991
+
+                ns["_PREV_SERVING_SPEC"] = {"recipe": "llm", "cmd": ["/nonexistent/dead_llama_server"], "port": 8000}
+                ns["_probe_remote_vram_and_tune"] = lambda: None
+                ns["_install_watchdog"] = lambda: None
+                def _cancel_mid_start():
+                    ns["_OLD_SERVER_STOPPED"] = True
+                    open(ns["SWAP_CANCEL_FILE"], "w", encoding="utf-8").write("9\\n")
+                    ns["_check_epoch_or_cancel"]()
+                ns["_start_recipe"] = _cancel_mid_start
+                rc = ns["_main"](["--daemon", "--epoch", "9"])
+                assert rc == 0, f"Cancelled swapd must exit 0, got {rc}"
+                cancelled_doc = json.load(open(ns["WORKLOAD_JSON_FILE"], "r", encoding="utf-8"))
+                assert cancelled_doc["phase"] == "cancelled", f"Unexpected phase: {cancelled_doc}"
+                assert cancelled_doc["rolled_back"] is False, f"Rollback failed so rolled_back must be False: {cancelled_doc}"
+                assert cancelled_doc["serving"] is None, f"Dead old serving PID MUST be cleared to None when rollback fails! Got: {cancelled_doc}"
+
+                # (B) Disk space reclamation sweeps abandoned multi-range `.gguf.part.<idx>` shards while
+                # protecting active target `.gguf.part.<idx>` shards and unrelated `.json.part.0` files.
+                models_dir = os.path.join(work_dir, "models")
+                os.makedirs(models_dir, exist_ok=True)
+                stale_shards = [os.path.join(models_dir, f"OldModel-Q8_0.gguf.part.{i}") for i in range(4)]
+                keep_shards = [os.path.join(models_dir, f"TargetModel-Q4_K_M.gguf.part.{i}") for i in range(4)]
+                unrelated_file = os.path.join(models_dir, "metadata.json.part.0")
+                for idx, p in enumerate(stale_shards + keep_shards + [unrelated_file]):
+                    with open(p, "wb") as fh:
+                        fh.write(b"x" * 2048)
+                    os.utime(p, (1_700_000_000 + idx, 1_700_000_000 + idx))
+
+                orig_du = shutil.disk_usage
+                def _fake_disk_usage(path):
+                    # Count remaining stale shard bytes: only report enough free space once all 4 stale shards are reclaimed!
+                    rem_stale = sum(1 for p in stale_shards if os.path.exists(p))
+                    free_b = 10_000 - (rem_stale * 2048)
+                    return os.statvfs_result((0, 0, 0, 0, 0, 0, 0, 0, 0, 0)) if False else type("DU", (), {"total": 20_000, "used": 20_000 - free_b, "free": free_b})()
+                ns["shutil"].disk_usage = _fake_disk_usage
+                try:
+                    ns["_reclaim_disk_space_if_needed"](
+                        models_dir,
+                        ["TargetModel-Q4_K_M.gguf"],
+                        (".gguf", ".part"),
+                        missing_bytes=5_000,
+                        stage_fraction=0.3,
+                        safety_margin_bytes=4_000,
+                    )
+                finally:
+                    ns["shutil"].disk_usage = orig_du
+
+                for p in stale_shards:
+                    assert not os.path.exists(p), f"Stale multi-range shard was NOT reclaimed: {p}"
+                for p in keep_shards:
+                    assert os.path.exists(p), f"Active target multi-range shard was wrongly deleted: {p}"
+                assert os.path.exists(unrelated_file), "Unrelated non-model file must not be deleted"
+
+                # (C) driveMountBridge compiles cleanly and `_seal_prune_session()` seals `colab_cli.common.State.prune_session`!
+                d_src = open(drive_bridge_path, "r", encoding="utf-8").read()
+                d_tree = ast.parse(d_src)
+                d_body = [n for n in d_tree.body if not isinstance(n, ast.If)]
+                fake_pkg = types.ModuleType("colab_cli")
+                fake_common = types.ModuleType("colab_cli.common")
+                pruned_calls = []
+                class _FakeState:
+                    def prune_session(self, name):
+                        pruned_calls.append(name)
+                fake_common.State = _FakeState
+                fake_common.state = _FakeState()
+                sys.modules["colab_cli"] = fake_pkg
+                sys.modules["colab_cli.common"] = fake_common
+                d_ns = {"__name__": "drive_bridge_sandbox"}
+                exec(compile(ast.Module(body=d_body, type_ignores=[]), drive_bridge_path, "exec"), d_ns, d_ns)
+                d_ns["_seal_prune_session"]()
+                fake_common.state.prune_session("precious-session")
+                _FakeState().prune_session("precious-session-2")
+                assert pruned_calls == [], f"driveMountBridge failed to seal State.prune_session: {pruned_calls}"
+                print("CARBON_SANDBOX_OK")
+                """,
+                swapdFile.path,
+                driveBridgeFile.path,
+                sandboxDir.path
+            ],
+            timeout: .seconds(20)
+        )
+        #expect(pyCheck.exitCode == 0, "Carbon sandbox failed (rc=\(pyCheck.exitCode)): stdout=\(pyCheck.stdout)\nstderr=\(pyCheck.stderr)")
+        #expect(pyCheck.stdout.contains("CARBON_SANDBOX_OK"))
+
+        // 4. `listServerSessions` CLI fallback passes an isolated snapshot copy to `colab --config <tmp> sessions`,
+        // so even if `colab sessions` destructively truncates/prunes `--config`, authoritative `colab-state.json` stays intact!
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let fakeColab = dir.appendingPathComponent("colab")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        let tokenRO = #"{"token":"acc-ro","refresh_token":"rt-ro","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenRO,
+                "dev.himalaya.colab.slot::acct-ro": tokenRO
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, sys
+            args = sys.argv[1:]
+            if "sessions" in args:
+                cfg_idx = args.index("--config")
+                cfg_path = args[cfg_idx + 1]
+                # Simulate buggy colab_cli `sync_sessions` wiping local colab-state.json!
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump({}, fh)
+                print("[precious-sess] m-s-keep-99 | Hardware: A100 | Shape: High-RAM | Variant: GPU")
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        _ = try paths.ensureComputeAccountDirectory(accountID: "acct-ro")
+        let authoritativeStateURL = try paths.computeAccountStateFileURL(accountID: "acct-ro")
+        let initialStateJSON = #"{"precious-sess":{"name":"precious-sess","endpoint":"m-s-keep-99","accelerator":"A100"}}"#
+        try AtomicFileStore.writeAtomically(Data(initialStateJSON.utf8), to: authoritativeStateURL, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"schemaVersion":1,"accounts":[{"id":"acct-ro","email":"ro@example.com","isActive":true,"isExpired":false}]}"#.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(paths: paths, proxyConfigProvider: { ProxyConfig(routingMode: .direct) }, toolchainProvider: { snapshot }, baseEnvironmentProvider: { baseEnv }, homeDirectoryURL: fakeHome, logCenter: nil)
+        let runner = ColabCLIRunner(paths: paths, slotCoordinator: coordinator, secretStore: ComputeSecretStore(paths: paths), proxyConfigProvider: { ProxyConfig(routingMode: .direct) }, toolchainProvider: { snapshot }, baseEnvironmentProvider: { baseEnv }, homeDirectoryURL: fakeHome, logCenter: nil)
+
+        let sessions = try await runner.listServerSessions(accountID: "acct-ro")
+        #expect(sessions.count == 1)
+        #expect(sessions.first?.endpoint == "m-s-keep-99")
+        #expect(sessions.first?.origin == .managedByHimalaya)
+        #expect(sessions.first?.sessionName == "precious-sess")
+
+        let afterRaw = String(decoding: try AtomicFileStore.readData(at: authoritativeStateURL), as: UTF8.self)
+        #expect(afterRaw.contains("m-s-keep-99"), "Authoritative colab-state.json MUST remain untouched by colab sessions CLI fallback!")
+    }
 }

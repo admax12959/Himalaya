@@ -1167,7 +1167,7 @@ public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
 
     public init(recipe: ComputeRecipe, modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto, displayName: String = "") {
         let trimmedID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedCustom = nonEmptyTrimmed(customModelRepoID)
+        let normalizedCustom = nonEmptyTrimmed(customModelRepoID).map { CanonicalHFRepoID.normalize($0) ?? $0 }
         self.recipe = recipe; self.modelID = trimmedID; self.customModelRepoID = normalizedCustom; self.quantization = quantization
         self.displayName = nonEmptyTrimmed(displayName)
             ?? normalizedCustom.map { ComputeCustomModelEntry.defaultDisplayName(for: $0) }
@@ -1200,8 +1200,15 @@ public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
     public func matches(_ config: ComputeDraftConfig) -> Bool {
         guard recipe == config.recipe else { return false }
         let configCustom = nonEmptyTrimmed(config.customModelRepoID)
-        if customModelRepoID != nil || configCustom != nil { guard customModelRepoID == configCustom else { return false } }
-        else { guard modelID == config.modelID.trimmingCharacters(in: .whitespacesAndNewlines) else { return false } }
+        if let selfCustom = customModelRepoID, let cfgCustom = configCustom {
+            let lhsKey = CanonicalHFRepoID.cacheKey(selfCustom) ?? selfCustom.lowercased()
+            let rhsKey = CanonicalHFRepoID.cacheKey(cfgCustom) ?? cfgCustom.lowercased()
+            guard lhsKey == rhsKey else { return false }
+        } else if customModelRepoID != nil || configCustom != nil {
+            return false
+        } else {
+            guard modelID == config.modelID.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        }
         return recipe == .llm ? (quantization == config.quantization) : true
     }
 }
@@ -1954,22 +1961,58 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
         let targetAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: targetConfig)
         let prevAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: previousConfig)
 
-        if aliveAndHealthy, let serving {
-            if let alias = serving.alias, alias == targetAlias {
-                return .targetLive(target)
-            }
-            if let alias = serving.alias, alias == prevAlias {
-                return .previousModelLive(rolledBack: rolledBack)
-            }
-            if rolledBack {
-                return .previousModelLive(rolledBack: true)
-            }
-            if phase == "ready" {
-                return .targetLive(target)
-            }
-        }
-        if rolledBack && (isProcessAlive ?? true) {
+        if rolledBack && (aliveAndHealthy || (isProcessAlive ?? true)) {
             return .previousModelLive(rolledBack: true)
+        }
+
+        if aliveAndHealthy, let serving {
+            if phase == "cancelled" || phase == "failed" {
+                return .previousModelLive(rolledBack: false)
+            }
+            if targetAlias != prevAlias {
+                if let alias = serving.alias, alias == targetAlias {
+                    return .targetLive(target)
+                }
+                if let alias = serving.alias, alias == prevAlias {
+                    return .previousModelLive(rolledBack: false)
+                }
+            } else if targetConfig.recipe == .llm,
+                      let servingQuantRaw = serving.quant?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !servingQuantRaw.isEmpty,
+                      targetConfig.quantization != previousConfig.quantization
+            {
+                if targetConfig.quantization.isConcrete,
+                   servingQuantRaw.caseInsensitiveCompare(targetConfig.quantization.rawValue) == .orderedSame
+                {
+                    return .targetLive(target)
+                }
+                if previousConfig.quantization.isConcrete,
+                   servingQuantRaw.caseInsensitiveCompare(previousConfig.quantization.rawValue) == .orderedSame
+                {
+                    return .previousModelLive(rolledBack: false)
+                }
+            }
+
+            let targetRepoKey = (targetConfig.customModelRepoID ?? ComputeModelCatalog.model(id: targetConfig.modelID)?.hfRepoID)
+                .flatMap { CanonicalHFRepoID.cacheKey($0) }
+            let prevRepoKey = (previousConfig.customModelRepoID ?? ComputeModelCatalog.model(id: previousConfig.modelID)?.hfRepoID)
+                .flatMap { CanonicalHFRepoID.cacheKey($0) }
+            if let servingRepoKey = serving.repo.flatMap({ CanonicalHFRepoID.cacheKey($0) }), targetRepoKey != prevRepoKey {
+                if servingRepoKey == targetRepoKey {
+                    return .targetLive(target)
+                }
+                if servingRepoKey == prevRepoKey {
+                    return .previousModelLive(rolledBack: false)
+                }
+            }
+
+            let aliasUnambiguousForReady = serving.alias == nil || (serving.alias == targetAlias && targetAlias == prevAlias)
+            if phase == "ready" && aliasUnambiguousForReady {
+                return .targetLive(target)
+            }
+            if !oldServerStopped {
+                return .previousModelLive(rolledBack: false)
+            }
         }
         let errLower = (error ?? "").lowercased()
         let reason: ColabModelSwapMachine.FailureReason

@@ -2439,4 +2439,93 @@ struct ColabCorePropertyTests {
         let maxW = ComputeVRAMEstimator.maxWeightsBudgetGiB(capacityGiB: 22.5, kvCacheGiB: 4.0)
         #expect(ComputeVRAMEstimator.totalRequiredVRAMGiB(weightsGiB: maxW, kvCacheGiB: 4.0) <= 22.5)
     }
+
+    @Test("Carbon Audit: Same-model quantization swap reconciliation disambiguates alias collision, prioritizes rolledBack, and normalizes ComputeModelSwapTarget case-insensitively")
+    func verifyCarbonAuditModelSwapReconcileAndTargetMatching() {
+        var prevCfg = ComputeDraftConfig.defaultConfig(for: .llm)
+        prevCfg.modelID = "qwen3-32b"
+        prevCfg.quantization = .q4_K_M
+
+        let quantSwapTarget = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "qwen3-32b",
+            quantization: .q8_0,
+            displayName: "Qwen3-32B"
+        )
+        let sharedAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: prevCfg)
+        #expect(CodingAgentEndpointDescriptor.makeModelAlias(for: quantSwapTarget.applying(to: prevCfg)) == sharedAlias)
+
+        // 1. Rolled-back quantization swap on same model alias MUST report `.previousModelLive(rolledBack: true)`, NEVER `.targetLive`!
+        let rolledBackSnap = RemoteWorkloadSnapshot(
+            epoch: 4,
+            phase: "failed",
+            oldServerStopped: true,
+            serving: RemoteWorkloadServingInfo(recipe: "llm", repo: "Qwen/Qwen3-32B-GGUF", quant: "Q4_K_M", alias: sharedAlias, pid: 1001, port: 8000),
+            error: "server_start_oom",
+            rolledBack: true,
+            isProcessAlive: true,
+            isHealthy: true
+        )
+        #expect(rolledBackSnap.toModelSwapReconcileOutcome(target: quantSwapTarget, previousConfig: prevCfg) == .previousModelLive(rolledBack: true))
+
+        // 2. Cancel before swapd overwrote workload.json (phase still "ready" with old Q4_K_M) MUST report `.previousModelLive(rolledBack: false)`!
+        let preLockReadySnap = RemoteWorkloadSnapshot(
+            epoch: 3,
+            phase: "ready",
+            oldServerStopped: false,
+            serving: RemoteWorkloadServingInfo(recipe: "llm", repo: "Qwen/Qwen3-32B-GGUF", quant: "Q4_K_M", alias: sharedAlias, pid: 1001, port: 8000),
+            rolledBack: false,
+            isProcessAlive: true,
+            isHealthy: true
+        )
+        #expect(preLockReadySnap.toModelSwapReconcileOutcome(target: quantSwapTarget, previousConfig: prevCfg) == .previousModelLive(rolledBack: false))
+
+        // 3. Cancelled while old Q4_K_M server kept serving (`phase == "cancelled"`, `!oldServerStopped`) MUST report `.previousModelLive(rolledBack: false)`!
+        let cancelledBeforeStopSnap = RemoteWorkloadSnapshot(
+            epoch: 4,
+            phase: "cancelled",
+            oldServerStopped: false,
+            serving: RemoteWorkloadServingInfo(recipe: "llm", repo: "Qwen/Qwen3-32B-GGUF", quant: "Q4_K_M", alias: sharedAlias, pid: 1001, port: 8000),
+            error: "cancelled",
+            rolledBack: false,
+            isProcessAlive: true,
+            isHealthy: true
+        )
+        #expect(cancelledBeforeStopSnap.toModelSwapReconcileOutcome(target: quantSwapTarget, previousConfig: prevCfg) == .previousModelLive(rolledBack: false))
+
+        // 4. Target quantization Q8_0 actually finished and is serving healthy -> `.targetLive(quantSwapTarget)`!
+        let targetReadySnap = RemoteWorkloadSnapshot(
+            epoch: 4,
+            phase: "ready",
+            oldServerStopped: true,
+            serving: RemoteWorkloadServingInfo(recipe: "llm", repo: "Qwen/Qwen3-32B-GGUF", quant: "Q8_0", alias: sharedAlias, pid: 2002, port: 8000),
+            rolledBack: false,
+            isProcessAlive: true,
+            isHealthy: true
+        )
+        #expect(targetReadySnap.toModelSwapReconcileOutcome(target: quantSwapTarget, previousConfig: prevCfg) == .targetLive(quantSwapTarget))
+
+        // 5. ComputeModelSwapTarget normalizes full URLs / `:quant` suffixes and matches active config case-insensitively!
+        var activeCustomCfg = ComputeDraftConfig.defaultConfig(for: .llm)
+        activeCustomCfg.modelID = "custom"
+        activeCustomCfg.customModelRepoID = "Qwen/Qwen2.5-7B-Instruct-GGUF"
+        activeCustomCfg.quantization = .q4_K_M
+
+        let mixedCaseURLTarget = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: "custom",
+            customModelRepoID: "https://huggingface.co/QWEN/qwen2.5-7b-instruct-gguf:Q4_K_M",
+            quantization: .q4_K_M
+        )
+        #expect(mixedCaseURLTarget.customModelRepoID == "QWEN/qwen2.5-7b-instruct-gguf")
+        #expect(mixedCaseURLTarget.matches(activeCustomCfg) == true)
+        #expect(
+            ComputeModelSwapPlanner.evaluate(
+                target: mixedCaseURLTarget,
+                activeConfig: activeCustomCfg,
+                activeMeasuredVRAMGB: 22.5,
+                hasHFToken: true
+            ) == .sameAsCurrent
+        )
+    }
 }

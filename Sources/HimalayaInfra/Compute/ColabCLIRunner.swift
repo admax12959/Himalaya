@@ -740,8 +740,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
             knownServerEndpointsByAccount[accountID] = Set(sessions.map(\.endpoint))
             return sessions
         }
-        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
-        let localManaged = try await withAccountStateLock(accountID: accountID) { Self.readLocalManagedSessionMap(stateFileURL: stateFileURL) }
+        // Snapshot `localManaged` and pass an isolated disposable copy of `colab-state.json` to `colab sessions`
+        // so `colab_cli`'s `state.sync_sessions()` -> `prune_session()` can NEVER prune or mutate authoritative state.
+        let readonlyStateURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-ro-sessions-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: readonlyStateURL) }
+        let localManaged = try await withAccountStateLock(accountID: accountID) {
+            if FileManager.default.fileExists(atPath: stateFileURL.path),
+               let raw = try? AtomicFileStore.readData(at: stateFileURL)
+            {
+                try? AtomicFileStore.writeAtomically(raw, to: readonlyStateURL, permissions: 0o600)
+            }
+            return Self.readLocalManagedSessionMap(stateFileURL: stateFileURL)
+        }
+        let configPathForReadOnlyCLI = FileManager.default.fileExists(atPath: readonlyStateURL.path)
+            ? readonlyStateURL.path
+            : stateFileURL.path
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", configPathForReadOnlyCLI, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
         let parsed = Self.parseServerSessions(stdout: result.stdout, accountID: accountID, localManagedByEndpoint: localManaged)
         knownServerEndpointsByAccount[accountID] = Set(parsed.map(\.endpoint))
         return parsed
@@ -1913,17 +1928,31 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 _sfh.write(base64.b64decode("\(b64)")); _sfh.flush(); os.fsync(_sfh.fileno())
             os.chmod(_stmp, 0o700)
             os.replace(_stmp, SWAPD_FILE)
+        try:
+            _old_logs = sorted(
+                (os.path.join(LOGS_DIR, _n) for _n in os.listdir(LOGS_DIR) if _n.endswith(".log")),
+                key=lambda _p: os.path.getmtime(_p)
+            )
+            for _stale_log in _old_logs[:-24]:
+                try: os.remove(_stale_log)
+                except OSError: pass
+        except OSError: pass
         _env_path = os.path.join(STATE_DIR, f".env.{_epoch}.json")
         _fd = os.open(_env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(_fd, "w", encoding="utf-8") as _efh:
             json.dump(_himalaya_env, _efh)
             _efh.flush(); os.fsync(_efh.fileno())
         _dlog = os.path.join(LOGS_DIR, f"swapd-epoch-{_epoch}.log")
-        with open(_dlog, "a", encoding="utf-8") as _dlfh:
-            _proc = subprocess.Popen(
-                [sys.executable, SWAPD_FILE, "--daemon", "--epoch", str(_epoch), "--env-file", _env_path],
-                stdin=subprocess.DEVNULL, stdout=_dlfh, stderr=subprocess.STDOUT, start_new_session=True
-            )
+        try:
+            with open(_dlog, "a", encoding="utf-8") as _dlfh:
+                _proc = subprocess.Popen(
+                    [sys.executable, SWAPD_FILE, "--daemon", "--epoch", str(_epoch), "--env-file", _env_path],
+                    stdin=subprocess.DEVNULL, stdout=_dlfh, stderr=subprocess.STDOUT, start_new_session=True
+                )
+        except BaseException:
+            try: os.remove(_env_path)
+            except OSError: pass
+            raise
         print("HIMALAYA_SWAPD_LAUNCHED:" + json.dumps({"epoch": _epoch, "pid": _proc.pid}, separators=(",", ":")), flush=True)
         """
     }
@@ -3758,12 +3787,22 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             keep_paths = set()
             for rel in keep_rel_files:
                 full = os.path.abspath(os.path.join(target_dir, rel))
-                for p in (full, os.path.realpath(full), full + ".part", os.path.realpath(full + ".part")): keep_paths.add(p)
+                variants = [full, full + ".part"] + [f"{full}.part.{_ci}" for _ci in range(8)]
+                for p in variants:
+                    keep_paths.add(p)
+                    keep_paths.add(os.path.realpath(p))
+            base_exts = tuple(e for e in extensions if e != ".part")
+            def _matches_reclaimable_name(low_name):
+                if low_name.endswith(extensions): return True
+                if base_exts and ".part." in low_name:
+                    prefix, suffix = low_name.rsplit(".part.", 1)
+                    if suffix.isdigit() and prefix.endswith(base_exts): return True
+                return False
             def _scan_candidates(excluded_paths):
                 found = []
                 for root, _, names in os.walk(target_dir, followlinks=False):
                     for name in names:
-                        if not name.lower().endswith(extensions): continue
+                        if not _matches_reclaimable_name(name.lower()): continue
                         full = os.path.abspath(os.path.join(root, name))
                         if os.path.islink(full): continue
                         real = os.path.realpath(full)
@@ -3780,6 +3819,18 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 except OSError: pass
             if _enough(): return
             if _is_pid_alive(old_pid):
+                rjs = globals().get("_read_json_safe")
+                wjf = globals().get("WORKLOAD_JSON_FILE")
+                psf = globals().get("PREV_SPEC_FILE")
+                awj = globals().get("_atomic_write_json")
+                if globals().get("_PREV_SERVING_SPEC") is None and callable(rjs) and wjf:
+                    existing_state = rjs(wjf) or {}
+                    prev_srv = existing_state.get("serving") if isinstance(existing_state.get("serving"), dict) else None
+                    if prev_srv:
+                        globals()["_PREV_SERVING_SPEC"] = dict(prev_srv)
+                        if callable(awj) and psf:
+                            try: awj(psf, globals()["_PREV_SERVING_SPEC"])
+                            except Exception: pass
                 _emit("pullingModel", stage_fraction, old_server_stopped=True)
                 _remove_workload_ready_file()
                 _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
@@ -4036,6 +4087,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             if exp_total and exp_total > 0 and final_sz < exp_total:
                 raise RuntimeError(f"incomplete_download:{dest}:{final_sz}/{exp_total}")
             os.replace(tmp_dest, dest)
+            for _ci in range(8):
+                _stale_part = f"{dest}.part.{_ci}"
+                if os.path.exists(_stale_part):
+                    try: os.remove(_stale_part)
+                    except OSError: pass
 
         def _download_gguf_files(repo_id, files, models_dir, hf_token, file_sizes=None, on_file_complete=None):
             sm = dict(file_sizes or {})
@@ -4727,7 +4783,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 elif new_proc is not None and new_proc.poll() is None:
                     _stop_process_group_verified(new_proc.pid, pgid=_read_proc_pgid(new_proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
                 if _SWAP_MANAGED_MODE:
-                    _write_workload_state("cancelled", serving=(restored if _OLD_SERVER_STOPPED else None), candidate=None, error="cancelled", rolled_back=rolled_back)
+                    _write_workload_state("cancelled", serving=(restored if restored is not None else (False if _OLD_SERVER_STOPPED else None)), candidate=None, error="cancelled", rolled_back=rolled_back)
                 return 0
             except Exception as exc:
                 code, detail = _classify_exception_code(exc)
