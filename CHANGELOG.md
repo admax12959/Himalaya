@@ -2,6 +2,22 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.17.0] - 2026-12-11
+
+### 新增 / Added
+- **模式 A 双机同登 Google 账号跨机主控穿梭（Mode A Cross-Device Primary Shuttle）**：
+  - 将 `ColabPipelineMachine` 扩展为 18 态 FSM（新增 `.parkedForShuttle` 与 `.handedOff`），在远端以 `owner.lock`（`fcntl.flock`）+ 单调 `lease_epoch` CAS + 五合一远端真值实现跨机主控权仲裁，引入防克隆 `device_id` 并保留本地 `kernel_id` 零泄漏。
+  - Guard 严格执行正面授权 Fail-Closed，确保休眠、切网与冷启动期间零偷抢、零误释放；提供穿梭挂起纯保活与离线宽限 UI 交互及五语 L10n，同时支持 `v0.16.0` 老实机无损升级兼容（含 `cloudflared.log` 兜底与旧版 Watchdog 宽限兼容）。
+- **`llama.cpp` 推理引擎与控制面 P0 升级（`llama.cpp` Inference & Control-Plane P0 Upgrades）**：
+  - 默认启用 `-ngl 999` 满载 GPU 层、`mmproj` 自动识别与 T4 `f16` 优先；在 VM 端以纯 Python 标准库实现 GGUF v2/v3 二进制头 Range 解析（支持 Qwen3.5 混合线性注意力与 MTP）。
+  - 升级拉取与启动链路：`git ls-remote` 优先检测、并行安装下载、`hf_xet` 快速路径自动回退 4 路续传、动态 KV `f16 -> q8_0` / MTP OOM 回退、双重防静默 CPU 校验、预热 `/props` `n_ctx` 与实测 `tok/s`，以及拦截 25 项保留 Flag 的安全 `Extra llama-server args`。
+  - 补齐 GCP 43 Region 解析、更新费率表与单卡实测校准，并将 `testedCLIVersion` 推进至 `0.8.1`（兼容 `0.8.0`）。
+
+### 修复与优化 / Fixed & Improved
+- **根治 Dual-FSM 隧道重连卡死与健康 SSH 误杀，通过 Carbon 审计与 709 项全量门禁**：
+  - 根除 Cloudflare 活跃期间重连导致 Dual-FSM 永久卡死 `.recoveringTunnel` 的状态机失步问题，以及 `nw_path_satisfied` 路径波动误杀健康 SSH 隧道的问题。
+  - 通过 Carbon 多轮强制对抗性审计（0 P0 / 0 P1 / 0 P2），全量 709 项测试（含双机耦合全状态空间 BFS、8 进程真实 `flock` 并发竞争与 200 轮双机交错属性测试）100% 通过。
+
 ## [v0.16.0] - 2026-12-10
 
 ### 新增 / Added
