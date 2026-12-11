@@ -35,6 +35,7 @@ public enum AsyncProcessRunner {
         var stderrData = Data()
         var exitCode: Int32 = -1
         var pid: pid_t = 0
+        var wakeReadFD: Int32 = -1
         var wakeWriteFD: Int32 = -1
         var launched = false
         var processExited = false
@@ -128,6 +129,7 @@ public enum AsyncProcessRunner {
 
                 let cancelledDuringLaunch = state.withLock { st -> Bool in
                     st.pid = pid
+                    st.wakeReadFD = pipes.wakeReadFD
                     st.wakeWriteFD = pipes.wakeWriteFD
                     st.launched = true
                     return st.cancelled
@@ -211,6 +213,7 @@ public enum AsyncProcessRunner {
 
         state.withLock { st in
             st.pid = pid
+            st.wakeReadFD = pipes.wakeReadFD
             st.wakeWriteFD = pipes.wakeWriteFD
             st.launched = true
         }
@@ -261,6 +264,7 @@ public enum AsyncProcessRunner {
         for fd in [outFDs[0], outFDs[1], errFDs[0], errFDs[1], wakeFDs[0], wakeFDs[1]] {
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
         }
+        _ = fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)
         for fd in [outFDs[0], errFDs[0], wakeFDs[0], wakeFDs[1]] {
             let flags = fcntl(fd, F_GETFL, 0)
             if flags >= 0 {
@@ -303,7 +307,12 @@ public enum AsyncProcessRunner {
         }
         defer { _ = posix_spawnattr_destroy(&attr) }
 
-        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        var defaultSigs = sigset_t()
+        sigemptyset(&defaultSigs)
+        sigaddset(&defaultSigs, SIGPIPE)
+        _ = posix_spawnattr_setsigdefault(&attr, &defaultSigs)
+
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGDEF)
         _ = posix_spawnattr_setflags(&attr, flags)
         _ = posix_spawnattr_setpgroup(&attr, 0)
 
@@ -381,7 +390,16 @@ public enum AsyncProcessRunner {
             defer {
                 closeFDIfValid(outReadFD)
                 closeFDIfValid(errReadFD)
-                closeFDIfValid(wakeReadFD)
+                state.withLock { st in
+                    if st.wakeWriteFD >= 0 {
+                        _ = Darwin.close(st.wakeWriteFD)
+                        st.wakeWriteFD = -1
+                    }
+                    if st.wakeReadFD >= 0 {
+                        _ = Darwin.close(st.wakeReadFD)
+                        st.wakeReadFD = -1
+                    }
+                }
                 group.leave()
             }
 
@@ -524,6 +542,10 @@ public enum AsyncProcessRunner {
             if st.wakeWriteFD >= 0 {
                 _ = Darwin.close(st.wakeWriteFD)
                 st.wakeWriteFD = -1
+            }
+            if st.wakeReadFD >= 0 {
+                _ = Darwin.close(st.wakeReadFD)
+                st.wakeReadFD = -1
             }
             return st
         }

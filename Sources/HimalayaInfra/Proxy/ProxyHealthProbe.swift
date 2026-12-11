@@ -304,6 +304,7 @@ public enum ProxyHealthProbe {
         init() {
             var fds: [Int32] = [-1, -1]
             if Darwin.pipe(&fds) == 0 {
+                _ = fcntl(fds[1], F_SETNOSIGPIPE, 1)
                 for fd in fds {
                     let flags = fcntl(fd, F_GETFL, 0)
                     if flags >= 0 {

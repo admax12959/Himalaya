@@ -4090,7 +4090,12 @@ struct UpdaterContractTests {
         guard rc > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
             return -1
         }
-        return Darwin.accept(fd, nil, nil)
+        let client = Darwin.accept(fd, nil, nil)
+        if client >= 0 {
+            var noSigPipe: Int32 = 1
+            _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        }
+        return client
     }
 
     private func makeIPv6LoopbackListener() throws -> (fd: Int32, port: UInt16) {

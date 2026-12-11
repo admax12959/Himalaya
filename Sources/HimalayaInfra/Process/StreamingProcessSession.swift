@@ -452,6 +452,7 @@ public final class StreamingProcessSession: Sendable {
         var pid: pid_t = 0
         var identitySnapshot: ProcessIdentitySnapshot?
         var stdinWriteFD: Int32 = -1
+        var wakeReadFD: Int32 = -1
         var wakeWriteFD: Int32 = -1
         var exitCode: Int32 = -1
         var processExited = false
@@ -540,6 +541,7 @@ public final class StreamingProcessSession: Sendable {
                 pid: childPID,
                 identitySnapshot: snapshot,
                 stdinWriteFD: configuration.enableStdin ? pipes.inWriteFD : -1,
+                wakeReadFD: pipes.wakeReadFD,
                 wakeWriteFD: pipes.wakeWriteFD
             )
         )
@@ -761,6 +763,7 @@ public final class StreamingProcessSession: Sendable {
                 _ = fcntl(inFDs[1], F_SETFL, flags | O_NONBLOCK)
             }
         }
+        _ = fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)
         for fd in [outFDs[0], errFDs[0], wakeFDs[0], wakeFDs[1]] {
             let flags = fcntl(fd, F_GETFL, 0)
             if flags >= 0 {
@@ -814,7 +817,12 @@ public final class StreamingProcessSession: Sendable {
         sigemptyset(&emptyMask)
         _ = posix_spawnattr_setsigmask(&attr, &emptyMask)
 
-        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK)
+        var defaultSigs = sigset_t()
+        sigemptyset(&defaultSigs)
+        sigaddset(&defaultSigs, SIGPIPE)
+        _ = posix_spawnattr_setsigdefault(&attr, &defaultSigs)
+
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
         _ = posix_spawnattr_setflags(&attr, flags)
         _ = posix_spawnattr_setpgroup(&attr, 0)
 
@@ -895,7 +903,16 @@ public final class StreamingProcessSession: Sendable {
             defer {
                 closeFDIfValid(outReadFD)
                 closeFDIfValid(errReadFD)
-                closeFDIfValid(wakeReadFD)
+                state.withLock { st in
+                    if st.wakeWriteFD >= 0 {
+                        _ = Darwin.close(st.wakeWriteFD)
+                        st.wakeWriteFD = -1
+                    }
+                    if st.wakeReadFD >= 0 {
+                        _ = Darwin.close(st.wakeReadFD)
+                        st.wakeReadFD = -1
+                    }
+                }
                 group.leave()
             }
 
@@ -1137,7 +1154,7 @@ public final class StreamingProcessSession: Sendable {
 
     private static func wakePollLoopLocked(state: OSAllocatedUnfairLock<SessionState>) {
         state.withLock { st in
-            guard st.wakeWriteFD >= 0 else { return }
+            guard !st.completed, st.wakeWriteFD >= 0 else { return }
             var byte: UInt8 = 1
             _ = Darwin.write(st.wakeWriteFD, &byte, 1)
         }
@@ -1155,6 +1172,10 @@ public final class StreamingProcessSession: Sendable {
             if st.wakeWriteFD >= 0 {
                 _ = Darwin.close(st.wakeWriteFD)
                 st.wakeWriteFD = -1
+            }
+            if st.wakeReadFD >= 0 {
+                _ = Darwin.close(st.wakeReadFD)
+                st.wakeReadFD = -1
             }
             let effectiveCode: Int32 = (st.timedOut || st.cancelled || st.oauthPromptDetected) ? -1 : st.exitCode
             let result = StreamingProcessExitResult(

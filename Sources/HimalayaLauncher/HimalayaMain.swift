@@ -6,6 +6,10 @@ import HimalayaFeatures
 struct HimalayaEntry {
     @MainActor
     static func main() {
+        // Process-wide defense-in-depth: ignore SIGPIPE so peer socket or pipe closure
+        // never terminates the desktop app; POSIX write sites handle EPIPE directly.
+        _ = Darwin.signal(SIGPIPE, SIG_IGN)
+
         let args = CommandLine.arguments
 
         if args.contains("--cli-status") {

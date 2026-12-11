@@ -1990,4 +1990,252 @@ struct ComputeInfraFoundationTests {
         #expect(workerEval.exitCode == 0, "worker refresh classification failed: \(workerEval.stderr)")
         #expect(workerEval.stdout.contains("WORKER_REFRESH_CLASSIFICATION_OK"))
     }
+
+    @Test("17. High-frequency concurrent cancellation of AsyncProcessRunner, StreamingProcessSession, and ProxyHealthProbe triggers zero SIGPIPE and satisfies POSIX F_SETNOSIGPIPE/SO_NOSIGPIPE/SIG_IGN contracts")
+    func concurrentCancellationZeroSigpipeAndSourceContracts() async throws {
+        // 1. High-frequency concurrent cancellation race on AsyncProcessRunner (24 tasks):
+        //    Mixes tasks whose children exit right around killEscalationGraceMs (~200ms) with
+        //    long-sleeping / grandchild-holding children cancelled at staggered jitter delays so
+        //    startPipeDrain teardown races directly with terminateProcessGroup's wakeWriteFD write.
+        let runnerStarted = ContinuousClock.now
+        let runnerResults: [(index: Int, longSleeper: Bool, exitCode: Int32)] = await withTaskGroup(
+            of: (Int, Bool, Int32).self
+        ) { group in
+            for idx in 0..<24 {
+                let isLongSleeper = idx >= 12
+                group.addTask {
+                    let script: String
+                    if isLongSleeper {
+                        script = idx.isMultiple(of: 2) ? "sleep 5 & sleep 5" : "sleep 5"
+                    } else {
+                        // Terminate right around killEscalationGraceMs (~200ms) so startPipeDrain
+                        // teardown collides with terminateProcessGroup's wakeWriteFD write.
+                        script = "trap 'sleep 0.19; exit 0' TERM; while true; do sleep 0.02; done"
+                    }
+                    let task = Task {
+                        await AsyncProcessRunner.run(
+                            executable: URL(fileURLWithPath: "/bin/sh"),
+                            arguments: ["-c", script],
+                            timeout: .seconds(5)
+                        )
+                    }
+                    try? await Task.sleep(for: .milliseconds(Int64((idx % 8) * 4)))
+                    task.cancel()
+                    let output = await task.value
+                    return (idx, isLongSleeper, output.exitCode)
+                }
+            }
+            var collected: [(Int, Bool, Int32)] = []
+            for await item in group {
+                collected.append(item)
+            }
+            return collected
+        }
+        #expect(runnerResults.count == 24)
+        #expect(ContinuousClock.now - runnerStarted < .seconds(8), "AsyncProcessRunner concurrent cancellation must converge in bounded time")
+        for item in runnerResults where item.longSleeper {
+            #expect(item.exitCode == -1, "Cancelled long-sleeping AsyncProcessRunner task #\(item.index) must report exitCode -1")
+        }
+
+        // 2. High-frequency concurrent cancellation & termination race on StreamingProcessSession (24 sessions):
+        //    Stresses wakePollLoopLocked vs startPipeDrain exit, concurrent stdin writes, and Task cancellation.
+        let streamingStarted = ContinuousClock.now
+        let streamingResults: [StreamingProcessExitResult] = try await withThrowingTaskGroup(
+            of: StreamingProcessExitResult.self
+        ) { group in
+            for idx in 0..<24 {
+                group.addTask {
+                    switch idx % 3 {
+                    case 0:
+                        // Exit races directly with terminate(gracePeriodMs: 50) SIGKILL/wake escalation.
+                        let session = try StreamingProcessSession.launch(
+                            configuration: StreamingProcessConfiguration(
+                                executable: URL(fileURLWithPath: "/bin/sh"),
+                                arguments: ["-c", "trap 'sleep 0.05; exit 0' TERM; while true; do sleep 0.01; done"],
+                                enableStdin: true,
+                                timeout: .seconds(5)
+                            )
+                        )
+                        try? await Task.sleep(for: .milliseconds(Int64((idx % 5) * 3)))
+                        session.terminate(gracePeriodMs: 50)
+                        try? session.writeStdinLine("race-\(idx)")
+                        return await session.waitUntilExited()
+                    case 1:
+                        // Task cancellation on waitUntilExited with grandchild holding stdout/stderr.
+                        let session = try StreamingProcessSession.launch(
+                            configuration: StreamingProcessConfiguration(
+                                executable: URL(fileURLWithPath: "/bin/sh"),
+                                arguments: ["-c", "sleep 5 & sleep 5"],
+                                enableStdin: true,
+                                timeout: .seconds(5)
+                            )
+                        )
+                        let waiter = Task {
+                            await session.waitUntilExited()
+                        }
+                        try? await Task.sleep(for: .milliseconds(Int64((idx % 6) * 3)))
+                        waiter.cancel()
+                        return await waiter.value
+                    default:
+                        // Fast natural exit racing against terminate() and killImmediately().
+                        let session = try StreamingProcessSession.launch(
+                            configuration: StreamingProcessConfiguration(
+                                executable: URL(fileURLWithPath: "/bin/sh"),
+                                arguments: ["-c", "sleep 0.02"],
+                                enableStdin: true,
+                                timeout: .seconds(5)
+                            )
+                        )
+                        try? await Task.sleep(for: .milliseconds(Int64((idx % 5) * 4)))
+                        session.terminate(gracePeriodMs: 50)
+                        session.killImmediately()
+                        try? session.writeStdinLine("late-\(idx)")
+                        return await session.waitUntilExited()
+                    }
+                }
+            }
+            var collected: [StreamingProcessExitResult] = []
+            for try await res in group {
+                collected.append(res)
+            }
+            return collected
+        }
+        #expect(streamingResults.count == 24)
+        #expect(ContinuousClock.now - streamingStarted < .seconds(8), "StreamingProcessSession concurrent cancellation must converge in bounded time")
+
+        // 3. High-frequency concurrent cancellation race on ProxyHealthProbe (20 probes against silent loopback socket):
+        let listenFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        #expect(listenFD >= 0)
+        defer { if listenFD >= 0 { _ = Darwin.close(listenFD) } }
+        var reuse: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = 0
+        sin.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let bindRC = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.bind(listenFD, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        #expect(bindRC == 0)
+        #expect(Darwin.listen(listenFD, 64) == 0)
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.getsockname(listenFD, sa, &boundLen)
+            }
+        }
+        #expect(nameRC == 0)
+        let silentPort = Int(UInt16(bigEndian: bound.sin_port))
+        #expect(silentPort > 0)
+
+        let probeStarted = ContinuousClock.now
+        let probeCompletedCount = await withTaskGroup(of: Bool.self) { group in
+            for idx in 0..<20 {
+                group.addTask {
+                    if idx.isMultiple(of: 2) {
+                        let task = Task {
+                            await ProxyHealthProbe.probeSocks5(host: "127.0.0.1", port: silentPort, timeoutMs: 2_000)
+                        }
+                        try? await Task.sleep(for: .milliseconds(Int64(idx % 10)))
+                        task.cancel()
+                        let outcome = await task.value
+                        return outcome == .unreachable
+                    } else {
+                        let task = Task {
+                            await ProxyHealthProbe.probeHTTPProxy(host: "127.0.0.1", port: silentPort, timeoutMs: 2_000)
+                        }
+                        try? await Task.sleep(for: .milliseconds(Int64(idx % 10)))
+                        task.cancel()
+                        let reachable = await task.value
+                        return !reachable
+                    }
+                }
+            }
+            var okCount = 0
+            for await ok in group where ok {
+                okCount += 1
+            }
+            return okCount
+        }
+        #expect(probeCompletedCount == 20)
+        #expect(ContinuousClock.now - probeStarted < .seconds(5), "ProxyHealthProbe concurrent cancellation must converge in bounded time")
+
+        // 4. Anti-regression POSIX SIGPIPE source-contract assertions (anti-vacuous-truth):
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+
+        func activeCode(at relativePath: String) throws -> String {
+            let url = repoRoot.appendingPathComponent(relativePath)
+            let raw = try String(contentsOf: url, encoding: .utf8)
+            #expect(!raw.isEmpty, "Expected non-empty source file at \(relativePath)")
+            return raw
+                .components(separatedBy: .newlines)
+                .filter { line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    return !t.isEmpty && !t.hasPrefix("//") && !t.hasPrefix("/*") && !t.hasPrefix("*")
+                }
+                .joined(separator: "\n")
+        }
+
+        let streamingSrc = try activeCode(at: "Sources/HimalayaInfra/Process/StreamingProcessSession.swift")
+        #expect(streamingSrc.contains("fcntl(inFDs[1], F_SETNOSIGPIPE, 1)"))
+        #expect(streamingSrc.contains("fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)"))
+        #expect(streamingSrc.contains("POSIX_SPAWN_SETSIGDEF"))
+        let streamingDrainRange = try #require(streamingSrc.range(of: "private static func startPipeDrain("))
+        let streamingDrainWindow = String(streamingSrc[streamingDrainRange.lowerBound...].prefix(900))
+        #expect(!streamingDrainWindow.contains("closeFDIfValid(wakeReadFD)"), "StreamingProcessSession.startPipeDrain must close wakeReadFD under state lock after wakeWriteFD")
+        let sWriteClose = try #require(streamingDrainWindow.range(of: "Darwin.close(st.wakeWriteFD)"))
+        let sReadClose = try #require(streamingDrainWindow.range(of: "Darwin.close(st.wakeReadFD)"))
+        #expect(sWriteClose.lowerBound < sReadClose.lowerBound, "StreamingProcessSession must close wakeWriteFD before wakeReadFD")
+
+        let runnerSrc = try activeCode(at: "Sources/HimalayaInfra/Storage/AsyncProcessRunner.swift")
+        #expect(runnerSrc.contains("fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)"))
+        #expect(runnerSrc.contains("POSIX_SPAWN_SETSIGDEF"))
+        let runnerDrainRange = try #require(runnerSrc.range(of: "private static func startPipeDrain("))
+        let runnerDrainWindow = String(runnerSrc[runnerDrainRange.lowerBound...].prefix(900))
+        #expect(!runnerDrainWindow.contains("closeFDIfValid(wakeReadFD)"), "AsyncProcessRunner.startPipeDrain must close wakeReadFD under state lock after wakeWriteFD")
+        let rWriteClose = try #require(runnerDrainWindow.range(of: "Darwin.close(st.wakeWriteFD)"))
+        let rReadClose = try #require(runnerDrainWindow.range(of: "Darwin.close(st.wakeReadFD)"))
+        #expect(rWriteClose.lowerBound < rReadClose.lowerBound, "AsyncProcessRunner must close wakeWriteFD before wakeReadFD")
+
+        let probeSrc = try activeCode(at: "Sources/HimalayaInfra/Proxy/ProxyHealthProbe.swift")
+        #expect(probeSrc.contains("fcntl(fds[1], F_SETNOSIGPIPE, 1)"))
+        #expect(probeSrc.contains("SO_NOSIGPIPE"))
+
+        let mainSrc = try activeCode(at: "Sources/HimalayaLauncher/HimalayaMain.swift")
+        #expect(mainSrc.contains("Darwin.signal(SIGPIPE, SIG_IGN)"))
+
+        let updaterTestSrc = try activeCode(at: "Tests/HimalayaPropertyTests/UpdaterContractTests.swift")
+        let acceptRange = try #require(updaterTestSrc.range(of: "func acceptWithTimeout"))
+        let acceptWindow = String(updaterTestSrc[acceptRange.lowerBound...].prefix(600))
+        #expect(acceptWindow.contains("SO_NOSIGPIPE"), "acceptWithTimeout must mark accepted sockets with SO_NOSIGPIPE")
+
+        // Global anti-regression scan across Sources/: every file that creates a Darwin.pipe and calls Darwin.write must set F_SETNOSIGPIPE.
+        let sourcesDir = repoRoot.appendingPathComponent("Sources").resolvingSymlinksInPath()
+        let enumerator = FileManager.default.enumerator(
+            at: sourcesDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var scannedSwiftFiles = 0
+        var pipeWriterFiles: [String] = []
+        while let fileURL = enumerator?.nextObject() as? URL {
+            guard fileURL.pathExtension == "swift" else { continue }
+            scannedSwiftFiles += 1
+            let relPath = fileURL.path.replacingOccurrences(of: repoRoot.resolvingSymlinksInPath().path + "/", with: "")
+            let code = try activeCode(at: relPath)
+            if code.contains("Darwin.pipe(") && code.contains("Darwin.write(") {
+                pipeWriterFiles.append(relPath)
+                #expect(code.contains("F_SETNOSIGPIPE"), "POSIX pipe writer \(relPath) must set F_SETNOSIGPIPE on write end")
+            }
+        }
+        #expect(scannedSwiftFiles >= 20, "Anti-vacuous-truth guard: expected >= 20 Swift files under Sources/")
+        #expect(pipeWriterFiles.count >= 3, "Anti-vacuous-truth guard: expected >= 3 POSIX pipe writer files under Sources/, found \(pipeWriterFiles)")
+    }
 }
