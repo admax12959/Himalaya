@@ -924,7 +924,7 @@ struct ColabBugRegressionPropertyTests {
         for trial in 0..<12 {
             let mode = trial % 3
             let backend = MockComputeBackendService(simulatedDelayMs: 5)
-            await backend.setAllocateDelayMs(400)
+            await backend.setAllocateDelayMs(3000)
             let gpu = rng.pick(from: ColabAccelerator.allCases)
             let ep = "m-s-ce3-\(mode)-\(trial)"
 
@@ -1172,7 +1172,7 @@ struct ColabBugRegressionPropertyTests {
             if idx == 0 {
                 let cfURL3 = URL(string: "https://failover-c-\(idx).trycloudflare.com")!
                 await backend.setCloudflarePublicURLQueue([cfURL3])
-                await backend.setSSHTunnelDelayMs(200)
+                await backend.setSSHTunnelDelayMs(3000)
                 await backend.setCloudflareDelayMs(100)
                 vm.retrySSHChannel()
                 let sshInFlight = await waitUntil(timeoutMs: 1_500, pollMs: 10) {
@@ -2533,7 +2533,7 @@ print("P01_P02_OK")
             estimatedCUPerHour: 1.9, ageMinutes: 12, accountID: "preview-acct-1"
         )
         let backendA = MockComputeBackendService(sessions: [browserVM], simulatedDelayMs: 5)
-        await backendA.setAllocateDelayMs(400)
+        await backendA.setAllocateDelayMs(3000)
         await backendA.setListSessionsErrorQueue([.proxyOffline]) // Initial scan fails -> no baseline!
         let (vmA, rootA, _) = makeVM(backend: backendA)
         defer { try? FileManager.default.removeItem(at: rootA) }
@@ -2562,7 +2562,7 @@ print("P01_P02_OK")
 
         // --- P1-1B: Baseline scan succeeded, user launches A100, unrelated browser T4 appears -> MUST NOT kill T4 ---
         let backendB = MockComputeBackendService(sessions: [], simulatedDelayMs: 5)
-        await backendB.setAllocateDelayMs(400)
+        await backendB.setAllocateDelayMs(3000)
         await backendB.setCustomOrphanSessionOnAllocateStart(browserVM) // T4 while we request A100!
         let (vmB, rootB, _) = makeVM(backend: backendB)
         defer { try? FileManager.default.removeItem(at: rootB) }

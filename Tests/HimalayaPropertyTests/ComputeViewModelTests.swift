@@ -118,11 +118,12 @@ struct ComputeViewModelTests {
             ageMinutes: 14,
             accountID: "preview-acct-1"
         )
-        // Use a slower delay so we can cancel mid-reattach
+        // Keep reattach parked in cancellable SSH tunnel open so CI load can never race past `.reattaching` before Esc cancels it
         let backend = MockComputeBackendService(
             sessions: [externalSession],
-            simulatedDelayMs: 120
+            simulatedDelayMs: 5
         )
+        await backend.setSSHTunnelDelayMs(3000)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
@@ -272,7 +273,8 @@ struct ComputeViewModelTests {
             ageMinutes: 5,
             accountID: "preview-acct-1"
         )
-        let backend = MockComputeBackendService(sessions: [managed], simulatedDelayMs: 80)
+        let backend = MockComputeBackendService(sessions: [managed], simulatedDelayMs: 5)
+        await backend.setSSHTunnelDelayMs(3000)
         let (vm, _) = makeFixture(backend: backend)
 
         await vm.bootstrapIfNeeded()
@@ -391,8 +393,9 @@ struct ComputeViewModelTests {
     @MainActor
     func inFlightAllocatingCancelReconcilesOrphan() async throws {
         // Case A: orphan lands and stop verifies -> destroyed and returns to .idle
-        let backendOK = MockComputeBackendService(simulatedDelayMs: 120)
+        let backendOK = MockComputeBackendService(simulatedDelayMs: 5)
         await backendOK.setLandOrphanOnAllocateStart(true)
+        await backendOK.setAllocateDelayMs(3000)
         let (vmOK, _) = makeFixture(backend: backendOK)
         await vmOK.bootstrapIfNeeded()
         vmOK.setMountDrive(false)
@@ -421,8 +424,9 @@ struct ComputeViewModelTests {
         #expect(stoppedOK.contains(where: { $0.hasPrefix("m-s-orphan-") }), "Must destroy late-landed orphan VM")
 
         // Case B: orphan lands and stop verification fails -> MUST fail closed to .failed(.stopUnverified)
-        let backendFail = MockComputeBackendService(simulatedDelayMs: 120)
+        let backendFail = MockComputeBackendService(simulatedDelayMs: 5)
         await backendFail.setLandOrphanOnAllocateStart(true)
+        await backendFail.setAllocateDelayMs(3000)
         await backendFail.setStopVerificationShouldSucceed(false)
         let (vmFail, _) = makeFixture(backend: backendFail)
         await vmFail.bootstrapIfNeeded()
@@ -3741,7 +3745,7 @@ struct ComputeViewModelTests {
             estimatedCUPerHour: 13.0, ageMinutes: 12, accountID: "preview-acct-1"
         )
         let backend = MockComputeBackendService(sessions: [extSession], simulatedDelayMs: 5)
-        await backend.setSSHTunnelDelayMs(120)
+        await backend.setSSHTunnelDelayMs(3000)
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
         #expect(vm.orphanBannerMachine.endpoints == ["m-s-ext-ce1"])
@@ -3813,7 +3817,8 @@ struct ComputeViewModelTests {
     @MainActor
     func ce3InFlightAllocationCancelFailsClosedAndCatchesUnnamedOrphan() async throws {
         // Part A: listServerSessions error during cancel MUST fail closed (.stopUnverified), NEVER .cancelledNoCharge.
-        let backendA = MockComputeBackendService(simulatedDelayMs: 120)
+        let backendA = MockComputeBackendService(simulatedDelayMs: 5)
+        await backendA.setAllocateDelayMs(3000)
         let (vmA, _) = makeFixture(backend: backendA)
         await vmA.bootstrapIfNeeded()
         vmA.setMountDrive(false)
@@ -3842,7 +3847,8 @@ struct ComputeViewModelTests {
 
         // Part B (Carbon P0-4): newly appeared unnamed session from another device/browser with the SAME accelerator
         // MUST NOT be blindly killed by accelerator matching; it stays alive and is surfaced in orphanBannerMachine!
-        let backendB = MockComputeBackendService(simulatedDelayMs: 120)
+        let backendB = MockComputeBackendService(simulatedDelayMs: 5)
+        await backendB.setAllocateDelayMs(3000)
         let unnamedForeign = ColabServerSession(
             endpoint: "m-s-unnamed-late-ce3", sessionName: nil, accelerator: .a100,
             hardwareLabel: "A100", isHighMem: false, origin: .unnamedExternal,
@@ -4508,7 +4514,7 @@ struct ComputeViewModelTests {
 
             switch stage {
             case .allocating:
-                await backend.setAllocateDelayMs(400)
+                await backend.setAllocateDelayMs(3000)
             case .mountingDrive:
                 break
             case .bootstrapping:
