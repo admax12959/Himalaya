@@ -1,9 +1,14 @@
 import Foundation
 import HimalayaCore
+import os
 
 /// Test-only in-memory `ComputeBackendService` with spy recorders and fault-injection queues.
 /// Used exclusively by unit/property tests (`ComputeViewModelTests`, `CodingAgentBindingTests`).
 public actor MockComputeBackendService: ComputeBackendService {
+    private let terminatingLock = OSAllocatedUnfairLock(initialState: false)
+    public nonisolated var isAppTerminating: Bool { terminatingLock.withLock { $0 } }
+    public nonisolated func markAppTerminating() { terminatingLock.withLock { $0 = true } }
+    public nonisolated func resetAppTerminatingForTesting() { terminatingLock.withLock { $0 = false } }
     public struct BootstrapCallRecord: Sendable, Equatable {
         public let accountID: String
         public let sessionName: String
@@ -93,6 +98,25 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var hfMetadataDelayMsByRepo: [String: Int] = [:]
     public var shutdownLocalSubprocessesDelayMs = 0
 
+    // HA Phase 0-3 spies / fault injection.
+    private var recordedReleaseTokens: [UserReleaseToken] = []
+    private var activeLeaseChecker: (@Sendable (String) async -> Bool)?
+    private var endpointPresenceOverride: ComputeEndpointPresenceResult?
+    private var endpointPresenceQueue: [ComputeEndpointPresenceResult] = []
+    private var verifyEndpointAbsentTwiceCallCount = 0
+    private var recoverManagedSessionCallCount = 0
+    private var recoverManagedSessionErrorQueue: [ComputeBackendError?] = []
+    private var recoverManagedSessionOverride: ColabServerSession?
+    private var resetAssignWorkerPoolCallCount = 0
+    private var reconcileRemoteWorkloadQueue: [Result<RemoteWorkloadSnapshot?, ComputeBackendError>] = []
+    private var reconcileRemoteWorkloadOverride: RemoteWorkloadSnapshot?
+    private var reconcileRemoteWorkloadCallCount = 0
+    private var requestCancelRemoteSwapCallCount = 0
+    private var tunnelInvalidationEndpoints: Set<String> = []
+    private var removeAccountActiveLeases: [ActiveRunLease?] = []
+    private var driveMountErrorQueue: [ComputeBackendError?] = []
+    private var driveMountConfirmErrorQueue: [ComputeBackendError?] = []
+
     // Toolchain lifecycle spies / fault injection (Wave 4).
     private var customColabPath: String?
     private var updateCustomColabPathCalls: [String?] = []
@@ -161,8 +185,40 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedTunnelOpenAttempts() -> Int { tunnelOpenAttempts }
     public func recordedCloudflareOpenAttempts() -> Int { cloudflareOpenAttempts }
     public func recordedLastCloudflareExposureMinutes() -> Int? { lastCloudflareExposureMinutes }
-    public func recordedHFMetadataFetchCount(for repoID: String) -> Int { hfMetadataFetchCountsByRepo[repoID, default: 0] }
-    public func recordedHFMetadataStartCount(for repoID: String) -> Int { hfMetadataStartCountsByRepo[repoID, default: 0] }
+    public func recordedHFMetadataFetchCount(for repoID: String) -> Int {
+        let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
+        return hfMetadataFetchCountsByRepo[key, default: 0]
+    }
+    public func recordedHFMetadataStartCount(for repoID: String) -> Int {
+        let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
+        return hfMetadataStartCountsByRepo[key, default: 0]
+    }
+    public func recordedReleaseTokensUsed() -> [UserReleaseToken] { recordedReleaseTokens }
+    public func recordedVerifyEndpointAbsentTwiceCallCount() -> Int { verifyEndpointAbsentTwiceCallCount }
+    public func recordedRecoverManagedSessionCallCount() -> Int { recoverManagedSessionCallCount }
+    public func recordedResetAssignWorkerPoolCallCount() -> Int { resetAssignWorkerPoolCallCount }
+    public func recordedReconcileRemoteWorkloadCallCount() -> Int { reconcileRemoteWorkloadCallCount }
+    public func recordedRequestCancelRemoteSwapCallCount() -> Int { requestCancelRemoteSwapCallCount }
+    public func recordedRemoveAccountActiveLeases() -> [ActiveRunLease?] { removeAccountActiveLeases }
+
+    public func setEndpointPresenceOverride(_ result: ComputeEndpointPresenceResult?) { endpointPresenceOverride = result }
+    public func setEndpointPresenceQueue(_ queue: [ComputeEndpointPresenceResult]) { endpointPresenceQueue = queue }
+    public func setRecoverManagedSessionErrorQueue(_ queue: [ComputeBackendError?]) { recoverManagedSessionErrorQueue = queue }
+    public func setRecoverManagedSessionOverride(_ session: ColabServerSession?) { recoverManagedSessionOverride = session }
+    public func setReconcileRemoteWorkloadQueue(_ queue: [Result<RemoteWorkloadSnapshot?, ComputeBackendError>]) { reconcileRemoteWorkloadQueue = queue }
+    public func setReconcileRemoteWorkloadOverride(_ snapshot: RemoteWorkloadSnapshot?) { reconcileRemoteWorkloadOverride = snapshot }
+    public func signalTunnelInvalidated(endpoint: String) { tunnelInvalidationEndpoints.insert(endpoint) }
+    public func setAccountBalance(_ balanceCU: Double, for accountID: String) {
+        if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
+            let old = accounts[idx]
+            accounts[idx] = ComputeAccountSummary(
+                id: old.id, email: old.email, isActive: old.isActive, isExpired: old.isExpired,
+                lastKnownBalanceCU: balanceCU, lastSyncedAt: Date()
+            )
+        }
+    }
+    public func setDriveMountErrorQueue(_ queue: [ComputeBackendError?]) { driveMountErrorQueue = queue }
+    public func setDriveMountConfirmErrorQueue(_ queue: [ComputeBackendError?]) { driveMountConfirmErrorQueue = queue }
     public func recordedRemoveSecretCallCount() -> Int { removeSecretCallCount }
     public func recordedMaxConcurrentCheckItems() -> Int { maxConcurrentCheckItems }
 
@@ -226,10 +282,12 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func setCloudflareDelayMs(_ delayMs: Int?) { cloudflareDelayMs = delayMs.map { max(0, $0) } }
     public func setShutdownLocalSubprocessesDelayMs(_ delayMs: Int) { shutdownLocalSubprocessesDelayMs = max(0, delayMs) }
     public func setSimulatedHFMetadata(_ metadata: ComputeHFModelMetadata?, for repoID: String) {
-        simulatedHFMetadataByRepo[repoID] = metadata
+        let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
+        simulatedHFMetadataByRepo[key] = metadata
     }
     public func setHFMetadataDelayMs(_ delayMs: Int?, for repoID: String) {
-        hfMetadataDelayMsByRepo[repoID] = delayMs.map { max(0, $0) }
+        let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
+        hfMetadataDelayMsByRepo[key] = delayMs.map { max(0, $0) }
     }
 
     private func pace() async throws {
@@ -284,11 +342,26 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func removeAccount(accountID: String) async throws {
+        try await removeAccount(accountID: accountID, activeLease: nil)
+    }
+
+    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
         try await pace()
         removeAccountCallCount += 1
+        removeAccountActiveLeases.append(activeLease)
         if let err = removeAccountErrorToThrow { throw err }
+        if let activeLease, activeLease.accountID == accountID, activeLease.isValid {
+            throw ComputeBackendError.backendFailure(code: "active_run_lease_blocks_account_removal")
+        }
+        if let checker = activeLeaseChecker, await checker(accountID) {
+            throw ComputeBackendError.backendFailure(code: "active_run_lease_blocks_account_removal")
+        }
         accounts.removeAll { $0.id == accountID }
         if !accounts.isEmpty && !accounts.contains(where: \.isActive) { accounts[0].isActive = true }
+    }
+
+    public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async {
+        activeLeaseChecker = checker
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
@@ -354,6 +427,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else {
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
         try await pace()
         stoppedEndpoints.append(endpoint)
         if stopVerificationShouldSucceed {
@@ -363,9 +439,62 @@ public actor MockComputeBackendService: ComputeBackendService {
         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
     }
 
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else {
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
+        }
+        recordedReleaseTokens.append(releaseToken)
+        return try await stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+
+    public func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult {
+        verifyEndpointAbsentTwiceCallCount += 1
+        if !endpointPresenceQueue.isEmpty { return endpointPresenceQueue.removeFirst() }
+        if let override = endpointPresenceOverride { return override }
+        return sessions.contains(where: { $0.accountID == accountID && $0.endpoint == endpoint }) ? .present : .confirmedGone
+    }
+
+    public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? {
+        recoverManagedSessionCallCount += 1
+        try await pace()
+        if !recoverManagedSessionErrorQueue.isEmpty {
+            if let err = recoverManagedSessionErrorQueue.removeFirst() { throw err }
+        }
+        if let override = recoverManagedSessionOverride { return override }
+        return sessions.first(where: { $0.accountID == lease.accountID && $0.endpoint == lease.endpoint })
+    }
+
+    public func resetAssignWorkerPool() async {
+        resetAssignWorkerPoolCallCount += 1
+    }
+
+    public func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? {
+        reconcileRemoteWorkloadCallCount += 1
+        try await pace()
+        if !reconcileRemoteWorkloadQueue.isEmpty {
+            return try reconcileRemoteWorkloadQueue.removeFirst().get()
+        }
+        return reconcileRemoteWorkloadOverride
+    }
+
+    public func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {
+        requestCancelRemoteSwapCallCount += 1
+        try await pace()
+    }
+
+    public func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool {
+        tunnelInvalidationEndpoints.remove(endpoint) != nil
+    }
+
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
         lifecycleOrder.append("requestDriveMount")
         try await pace()
+        if !driveMountErrorQueue.isEmpty, let err = driveMountErrorQueue.removeFirst() {
+            throw err
+        }
         return ComputeDriveMountChallenge(
             authorizationURL: URL(string: "https://accounts.google.com/o/oauth2/auth?scope=drive.preview")!,
             expiresAt: Date().addingTimeInterval(120)
@@ -375,6 +504,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
         lifecycleOrder.append("confirmDriveMount")
         try await pace()
+        if !driveMountConfirmErrorQueue.isEmpty, let err = driveMountConfirmErrorQueue.removeFirst() {
+            throw err
+        }
         return ComputeDriveMountResult(isMounted: true, mountPoint: "/content/drive", verifiedViaProcMounts: true, hasMyDriveDirectory: true)
     }
 
@@ -550,14 +682,15 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
-        hfMetadataStartCountsByRepo[repoID, default: 0] += 1
-        if let d = hfMetadataDelayMsByRepo[repoID] {
+        let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
+        hfMetadataStartCountsByRepo[key, default: 0] += 1
+        if let d = hfMetadataDelayMsByRepo[key] {
             if d > 0 { try await Task.sleep(for: .milliseconds(d)) }
         } else {
             try await pace()
         }
-        hfMetadataFetchCountsByRepo[repoID, default: 0] += 1
-        return simulatedHFMetadataByRepo[repoID] ?? ComputeHFModelMetadata(repoID: repoID, isGated: false, weightsGBByQuant: nil, kvCacheGB: nil)
+        hfMetadataFetchCountsByRepo[key, default: 0] += 1
+        return simulatedHFMetadataByRepo[key] ?? ComputeHFModelMetadata(repoID: repoID, isGated: false, weightsGBByQuant: nil, kvCacheGB: nil)
     }
 
     public func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {

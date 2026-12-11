@@ -2200,7 +2200,7 @@ struct ColabCorePropertyTests {
         let decodedLease = try decoder.decode(ActiveRunLease.self, from: encodedLease)
         #expect(decodedLease == lease)
 
-        #expect(throws: Error.self) {
+        #expect(throws: (any Error).self) {
             _ = try decoder.decode(
                 ActiveRunLease.self,
                 from: Data(#"{"accountID":" ","endpoint":"m-s-x","accelerator":"t4","localPort":8000,"recipe":"llm"}"#.utf8)

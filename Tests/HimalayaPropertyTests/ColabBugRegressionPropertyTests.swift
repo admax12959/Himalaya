@@ -414,10 +414,11 @@ struct ColabBugRegressionPropertyTests {
                     staleDroppedHits += 1
                 }
 
-                // CE #2 check: matching `.cancelCompleted` while `.swapping` MUST exit `.swapping` cleanly (never stuck!)
+                // CE #2 + Phase 2 check: matching `.cancelCompleted` while `.swapping` MUST exit `.swapping` into `.reconciling` (never stuck in `.swapping`!)
                 if case .cancelCompleted(let r, let s, _) = event,
                    wasSwapping, r == beforeState.activeRunID, s == beforeState.activeSwapID {
-                    #expect(!machine.isBusy, "CE #2 violated: seed=\(seed) stuck after cancelCompleted in .swapping; trace=\(trace)")
+                    #expect(machine.isReconciling && !machine.isSwapping, "CE #2 / Phase 2 violated: seed=\(seed) did not enter .reconciling after cancelCompleted in .swapping; trace=\(trace)")
+                    #expect(effects.contains(.reconcileRemoteWorkload(runID: r, swapID: s)))
                     unexpectedCancelInSwappingHits += 1
                 }
 
@@ -432,7 +433,8 @@ struct ColabBugRegressionPropertyTests {
                 // SwapNeverStopsGPU: exhaustively assert every emitted effect is from the safe swap-only set
                 for eff in effects {
                     switch eff {
-                    case .executeModelSwap, .cancelSwapTask, .commitSwappedConfig, .rebindCodingAgents, .scheduleSuccessHitstop:
+                    case .executeModelSwap, .cancelSwapTask, .scheduleCancelTimeout, .reconcileRemoteWorkload,
+                         .commitSwappedConfig, .rebindCodingAgents, .scheduleSuccessHitstop:
                         break
                     }
                 }
@@ -451,12 +453,17 @@ struct ColabBugRegressionPropertyTests {
                 }
             }
 
-            // Liveness exit: if busy at end of trace, matching cancelCompleted OR abortForPipelineExit MUST exit busy state
+            // Liveness exit: if busy at end of trace, matching cancelCompleted -> reconcileCompleted OR abortForPipelineExit MUST exit busy state
             if machine.isBusy {
                 let r = machine.activeRunID
                 let s = machine.activeSwapID
                 if rng.nextBool() {
-                    _ = machine.transition(.cancelCompleted(runID: r, swapID: s, oldModelStillServing: false))
+                    if !machine.isReconciling {
+                        _ = machine.transition(.cancelCompleted(runID: r, swapID: s, oldModelStillServing: false))
+                    }
+                    if machine.isReconciling {
+                        _ = machine.transition(.reconcileCompleted(runID: r, swapID: s, outcome: .previousModelLive(rolledBack: false)))
+                    }
                 } else {
                     _ = machine.transition(.abortForPipelineExit)
                 }
@@ -608,9 +615,23 @@ struct ColabBugRegressionPropertyTests {
                 _ = pipeline.transition(.receiptDismissed)
                 #expect(pipeline.state == .idle)
             } else if pipeline.isStarting {
-                _ = pipeline.transition(.requestCancel)
-                _ = pipeline.transition(.cancelVerified(runID: pipeline.activeRunID, failureAfterCleanup: nil))
-                #expect(pipeline.state == .idle)
+                if pipeline.isBilling, case .reattaching = pipeline.state {
+                    _ = pipeline.transition(.requestCancel)
+                    _ = pipeline.transition(.cancelVerified(runID: pipeline.activeRunID, failureAfterCleanup: nil))
+                    #expect(pipeline.state == .idle)
+                } else if pipeline.isBilling, let ep = pipeline.activeEndpoint {
+                    // Phase 0 Preserve-GPU-First: plain cancel is a no-op during billed startup; explicit stop with token exits cleanly.
+                    #expect(pipeline.transition(.requestCancel).isEmpty)
+                    let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep)
+                    _ = pipeline.transition(.requestExplicitStop(token: token, reason: .manualStop, saveToDrive: false))
+                    _ = pipeline.transition(.windDownVerified(runID: pipeline.activeRunID, durationSeconds: 5, costCU: 0.05))
+                    _ = pipeline.transition(.receiptDismissed)
+                    #expect(pipeline.state == .idle)
+                } else {
+                    _ = pipeline.transition(.requestCancel)
+                    _ = pipeline.transition(.cancelVerified(runID: pipeline.activeRunID, failureAfterCleanup: nil))
+                    #expect(pipeline.state == .idle)
+                }
             }
         }
 
@@ -1211,9 +1232,10 @@ struct ColabBugRegressionPropertyTests {
             defer { try? FileManager.default.removeItem(at: rootDir) }
             await vm.bootstrapIfNeeded()
 
-            // Run 1 (ComfyUI so artifact sync is active!)
+            // Run 1 (ComfyUI so artifact sync is active; finite watchdog deadline so renewal is enabled!)
             vm.selectRecipe(.comfyui)
             vm.setMountDrive(false)
+            vm.guardsConfig.maxRunMinutes = 180
             vm.artifactSyncConfig.enabled = true
             vm.requestStartRun()
             let r1Ready = await waitUntil(timeoutMs: 2_000, pollMs: 10) { vm.pipelineMachine.isRunning }
@@ -1370,15 +1392,16 @@ struct ColabBugRegressionPropertyTests {
             await backend.setHFMetadataDelayMs(15, for: repo)
             _ = vm.addCustomModel(repoID: repo, recipe: .llm, selectImmediately: true)
 
+            let repoKey = CanonicalHFRepoID.cacheKey(repo)!
             let loadedFresh = await waitUntil(timeoutMs: 2_000, pollMs: 10) {
-                vm.customModelsByID[repo]?.requiresHFToken == true && vm.customModelsByID[repo]?.weightsGBByQuant?[.q8_0] == 24.0
+                vm.customModelsByID[repoKey]?.requiresHFToken == true && vm.customModelsByID[repoKey]?.weightsGBByQuant?[.q8_0] == 24.0
             }
             #expect(loadedFresh, "CE #12 trial=\(trial) newer custom lookup must populate metadata")
 
             // Wait past first task's 250ms delay: old defer MUST NOT evict or overwrite fresh entry
             try await Task.sleep(for: .milliseconds(280))
-            #expect(vm.customModelsByID[repo]?.requiresHFToken == true, "CE #12 trial=\(trial) stale lookup corrupted metadata")
-            #expect(vm.customModelsByID[repo]?.weightsGBByQuant?[.q8_0] == 24.0)
+            #expect(vm.customModelsByID[repoKey]?.requiresHFToken == true, "CE #12 trial=\(trial) stale lookup corrupted metadata")
+            #expect(vm.customModelsByID[repoKey]?.weightsGBByQuant?[.q8_0] == 24.0)
             await vm.shutdownLocalSubprocessesOnAppTerminate()
         }
     }
@@ -1577,13 +1600,15 @@ struct ColabBugRegressionPropertyTests {
             #expect(vm.recentRuns.count == 1 && vm.recentRuns.first?.title == validRun.title)
             #expect(vm.savedCustomModels.map(\.repoID).contains(keepRepo))
             #expect(vm.savedCustomModels.map(\.repoID).contains(refetchRepo))
-            // Valid persisted custom metadata survives restart without refetching
-            #expect(vm.customModelsByID[keepRepo]?.weightsGBByQuant?[.q4_K_M] == 12.5)
+            // Valid persisted custom metadata survives restart without refetching (keyed by CanonicalHFRepoID.normalizedKey)
+            let keepKey = CanonicalHFRepoID.cacheKey(keepRepo)!
+            let refetchKey = CanonicalHFRepoID.cacheKey(refetchRepo)!
+            #expect(vm.customModelsByID[keepKey]?.weightsGBByQuant?[.q4_K_M] == 12.5)
             #expect(await backend.recordedHFMetadataFetchCount(for: keepRepo) == 0, "Cached valid metadata should not need refetch")
 
             // Missing favorite metadata MUST be prefetched (no negative-cache lockout!)
             let refetched = await waitUntil(timeoutMs: 1_500, pollMs: 10) {
-                vm.customModelsByID[refetchRepo]?.weightsGBByQuant?[.q4_K_M] == 8.5
+                vm.customModelsByID[refetchKey]?.weightsGBByQuant?[.q4_K_M] == 8.5
             }
             #expect(refetched, "trial=\(trial) missing favorite metadata must be prefetched on restart")
             await vm.shutdownLocalSubprocessesOnAppTerminate()
@@ -2226,23 +2251,24 @@ struct ColabBugRegressionPropertyTests {
         try llmScript.write(to: scriptURL, atomically: true, encoding: .utf8)
 
         let pyHarness = #"""
-import ast, concurrent.futures, errno, http.server, json, os, re, shutil, socketserver, subprocess, sys, tarfile, threading, urllib.error, urllib.parse, urllib.request, zipfile
+import ast, concurrent.futures, errno, http.server, json, os, re, shutil, socketserver, subprocess, sys, tarfile, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
 
 src = open(sys.argv[1], "r", encoding="utf-8").read()
 work = sys.argv[2]
 tree = ast.parse(src)
 ns = {
     "concurrent": concurrent, "errno": errno, "json": json, "os": os, "re": re, "shutil": shutil,
-    "subprocess": subprocess, "sys": sys, "threading": threading, "urllib": urllib, "zipfile": zipfile,
+    "subprocess": subprocess, "sys": sys, "threading": threading, "time": time, "urllib": urllib, "zipfile": zipfile,
     "MULTI_RANGE_MIN_BYTES": 4096,
 }
+wanted_classes = {"_SwapPreemptedError", "_SwapCancelledError"}
 wanted = {
     "_parse_content_range_total", "_parse_content_range_start",
     "_download_file_resumable", "_compute_gguf_transfer_state",
     "_find_llama_bindir", "_extract_archive",
 }
 for node in tree.body:
-    if isinstance(node, ast.FunctionDef) and node.name in wanted:
+    if (isinstance(node, ast.ClassDef) and node.name in wanted_classes) or (isinstance(node, ast.FunctionDef) and node.name in wanted):
         exec(compile(ast.Module(body=[node], type_ignores=[]), f"<{node.name}>", "exec"), ns)
 
 # --- P0-1: Fresh extraction directory has llama-server WITHOUT .himalaya-llama.ready ---
@@ -2607,9 +2633,12 @@ print("P01_P02_OK")
         let backend = MockComputeBackendService(hasHFToken: false, simulatedDelayMs: 1)
         let (vm, _, _) = makeVM(backend: backend, enableIO: true, paths: paths)
         await vm.bootstrapIfNeeded()
-        #expect(vm.customModelsByID[partialPoisonRepo] == nil, "P0-3: partially poisoned pre-v2 cache must be evicted")
-        #expect(vm.customModelsByID[invertedPoisonRepo] == nil, "P0-3: inverted quant pre-v2 cache must be evicted")
-        #expect(vm.customModelsByID[healthyLegacyRepo]?.weightsGBByQuant?[.q8_0] == 22.0, "Healthy legacy cache must survive")
+        let partialKey = CanonicalHFRepoID.cacheKey(partialPoisonRepo)!
+        let invertedKey = CanonicalHFRepoID.cacheKey(invertedPoisonRepo)!
+        let healthyKey = CanonicalHFRepoID.cacheKey(healthyLegacyRepo)!
+        #expect(vm.customModelsByID[partialKey] == nil, "P0-3: partially poisoned pre-v2 cache must be evicted")
+        #expect(vm.customModelsByID[invertedKey] == nil, "P0-3: inverted quant pre-v2 cache must be evicted")
+        #expect(vm.customModelsByID[healthyKey]?.weightsGBByQuant?[.q8_0] == 22.0, "Healthy legacy cache must survive")
 
         // 2. P0-4 & P1-2: allowReloadCurrent & knownGated fail-closed
         let currentTarget = ComputeModelSwapTarget(

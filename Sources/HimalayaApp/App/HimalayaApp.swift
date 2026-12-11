@@ -149,6 +149,9 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             )
             return .terminateNow
         }
+        // Phase 0 Red Line: flip termination guard synchronously on the very first line before any await or branch,
+        // so in-flight bootstrap/allocation cancellation can NEVER emit destructive unassign or close remote tunnels.
+        computeVM.markAppTerminating()
         switch terminationShutdownPhase {
         case .completed:
             return .terminateNow
@@ -245,6 +248,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         antigravityViewModel?.handleApplicationWillTerminate()
         if terminationShutdownPhase == .idle {
             terminationShutdownPhase = .completed
+            computeViewModel?.markAppTerminating()
             computeViewModel?.handleApplicationWillTerminate()
         }
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)

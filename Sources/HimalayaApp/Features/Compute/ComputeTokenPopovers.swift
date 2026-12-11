@@ -142,7 +142,7 @@ private struct ComputeModelPopoverView: View {
         let activeModelID = viewModel.draftConfig.modelID
         let activeCustomRepo = viewModel.draftConfig.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCustomRepo = activeCustomRepo.map { !$0.isEmpty } ?? false
-        let isValidCustomQuery = ComputeCustomModelEntry.normalizedRepoID(query) != nil
+        let isValidCustomQuery = CanonicalHFRepoID.normalize(query) != nil
         let queryAlreadySaved = isValidCustomQuery && viewModel.customModelEntry(repoID: query, recipe: recipe) != nil
         let blankName = l10n.computeBlankNotebookName, tokenBadgeLabel = l10n.computePopRequiresTokenBadge
 
@@ -243,21 +243,37 @@ private struct ComputeModelPopoverView: View {
             if recipe == .llm {
                 HimalayaRowDivider()
                 ComputeQuantizationSegmentedControl(selection: $viewModel.draftQuantization, l10n: l10n, isDisabled: viewModel.pipelineMachine.isBusy)
-                if let b = viewModel.currentVRAMEstimate.breakdown {
+                switch viewModel.currentVRAMEstimate {
+                case .estimated(let b):
                     Text("\(String(format: "%.1f", b.requiredGB)) / \(String(format: "%.0f", b.capacityGB)) GB")
                         .font(.system(size: 11.5, weight: b.fits ? .regular : .semibold)).monospacedDigit()
                         .foregroundStyle(b.fits ? HimalayaColor.textTertiary(isDark) : HimalayaColor.statusRed(isDark)).padding(.horizontal, 4)
-                } else {
-                    Text(l10n.computeVRAMUnknownLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark)).padding(.horizontal, 4)
+                case .incompatibleFormat:
+                    Text(l10n.computeVRAMIncompatibleLLMGGUFLegend).font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark)).padding(.horizontal, 4)
+                case .unknown:
+                    if viewModel.isFetchingCurrentModelMetadata {
+                        HStack(spacing: 6) {
+                            LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: accent)
+                            Text(l10n.computeVRAMFetchingLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        }
+                        .padding(.horizontal, 4)
+                    } else {
+                        Text(l10n.computeVRAMUnknownLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark)).padding(.horizontal, 4)
+                    }
                 }
             }
         }
         .onAppear { viewModel.clearHFModelSearch(); viewModel.prefetchMissingCustomModelMetadata(for: viewModel.draftConfig.recipe) }
         .onDisappear { viewModel.clearHFModelSearch() }
         .onChange(of: searchText) { _, next in
-            guard viewModel.draftConfig.recipe == .llm else { return }
+            let currentRecipe = viewModel.draftConfig.recipe
             let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
-            if ComputeCustomModelEntry.normalizedRepoID(trimmed) != nil { viewModel.clearHFModelSearch() } else { viewModel.updateHFModelSearchQuery(trimmed) }
+            if let canonicalRepo = CanonicalHFRepoID.normalize(trimmed) {
+                viewModel.clearHFModelSearch()
+                viewModel.ensureCustomModelMetadataLoaded(repoID: canonicalRepo, recipe: currentRecipe)
+            } else if currentRecipe == .llm {
+                viewModel.updateHFModelSearchQuery(trimmed)
+            }
         }
     }
 
@@ -366,10 +382,12 @@ private struct ComputeModelPopoverView: View {
         var favoriteItems: [ComputeModelPopoverRowItem] = []
         var nonFavCustom: [ComputeModelPopoverRowItem] = []
         var nonFavBuiltIn: [ComputeModelPopoverRowItem] = []
+        let activeCustomKey = activeCustomRepo.flatMap { CanonicalHFRepoID.cacheKey($0) }
         for entry in savedCustoms {
             guard query.isEmpty || entry.displayName.localizedCaseInsensitiveContains(query) || entry.repoID.localizedCaseInsensitiveContains(query) else { continue }
             let isFav = viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe)
-            let item = ComputeModelPopoverRowItem(id: "custom:\(entry.id)", kind: .custom(entry), title: entry.displayName, subtitle: entry.displayName == entry.repoID ? nil : entry.repoID, tokenBadge: nil, isSelected: hasCustomRepo && activeCustomRepo == entry.repoID, isFavorite: isFav)
+            let isSelected = hasCustomRepo && (activeCustomKey != nil ? activeCustomKey == CanonicalHFRepoID.cacheKey(entry.repoID) : activeCustomRepo == entry.repoID)
+            let item = ComputeModelPopoverRowItem(id: "custom:\(entry.id)", kind: .custom(entry), title: entry.displayName, subtitle: entry.displayName == entry.repoID ? nil : entry.repoID, tokenBadge: nil, isSelected: isSelected, isFavorite: isFav)
             if isFav { favoriteItems.append(item) } else { nonFavCustom.append(item) }
         }
         for model in ComputeModelCatalog.models(for: recipe) {
@@ -433,7 +451,7 @@ private struct ComputeModelPopoverView: View {
 
     private func submitCustomModelDraft(recipe: ComputeRecipe) {
         let trimmedRepo = customRepoDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard ComputeCustomModelEntry.normalizedRepoID(trimmedRepo) != nil else { showCustomRepoValidationError = true; return }
+        guard CanonicalHFRepoID.normalize(trimmedRepo) != nil else { showCustomRepoValidationError = true; return }
         let alias = customAliasDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         _ = viewModel.addCustomModel(repoID: trimmedRepo, displayName: alias.isEmpty ? nil : alias, recipe: recipe, selectImmediately: true)
         customRepoDraft = ""; customAliasDraft = ""; showCustomRepoValidationError = false
@@ -682,7 +700,7 @@ private struct ComputeConnectionHealthPopoverView: View {
                 }
             }
             HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath", fullWidth: true) {
-                viewModel.retrySSHChannel(); viewModel.sendUXEvent(.closePopover)
+                viewModel.forceReconnectNow(); viewModel.sendUXEvent(.closePopover)
             }
             HimalayaSecondaryButton(viewModel.tunnelMachine.isCloudflareActive ? l10n.computeChannelRestartAction + " Cloudflare" : l10n.computeChannelEnableCloudflareAction, systemImage: "cloud", fullWidth: true) {
                 viewModel.retryOrEnableCloudflareChannel(); viewModel.sendUXEvent(.closePopover)

@@ -94,6 +94,49 @@ struct ColabPipelineE2ETests {
         try AtomicFileStore.writeAtomically(Data(content.utf8), to: url, permissions: 0o700)
     }
 
+    private func decodeEmbeddedSwapdScript(from launcherScript: String) -> String {
+        guard let startRange = launcherScript.range(of: "base64.b64decode(\""),
+              let endRange = launcherScript[startRange.upperBound...].range(of: "\")")
+        else {
+            return launcherScript
+        }
+        let b64 = String(launcherScript[startRange.upperBound..<endRange.lowerBound])
+        guard let data = Data(base64Encoded: b64) else {
+            return launcherScript
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    private func writeProxyGuardColabShims(in siteDir: URL, fakeColab: URL, includeClientStub: Bool = true) throws {
+        let pkgDir = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        let initURL = pkgDir.appendingPathComponent("__init__.py")
+        if !FileManager.default.fileExists(atPath: initURL.path) {
+            try AtomicFileStore.writeAtomically(Data("".utf8), to: initURL, permissions: 0o600)
+        }
+        if includeClientStub {
+            try AtomicFileStore.writeAtomically(
+                Data("""
+                class Client:
+                    def assign(self, *args, **kwargs):
+                        return None
+                """.utf8),
+                to: pkgDir.appendingPathComponent("client.py"),
+                permissions: 0o600
+            )
+        }
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import subprocess, sys
+            def main():
+                res = subprocess.run(["\(fakeColab.path)"] + sys.argv[1:])
+                sys.exit(res.returncode)
+            """.utf8),
+            to: pkgDir.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
+    }
+
     private func python3URL() throws -> URL {
         let candidates = [
             "/opt/homebrew/bin/python3",
@@ -382,7 +425,7 @@ struct ColabPipelineE2ETests {
                 with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
                     fh.write(json.dumps({"argv": args, "script": script}) + "\\n")
 
-                if "HIMALAYA_WORKLOAD_PROGRESS:" in script:
+                if "HIMALAYA_WORKLOAD_PROGRESS:" in script or "HIMALAYA_SWAPD_LAUNCHED:" in script:
                     print("HIMALAYA_VRAM_MIB:81920")
                     print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"installingWatchdog","fraction":0.2}')
                     print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.6,"downloaded_gb":12.0,"total_gb":20.0}')
@@ -424,6 +467,7 @@ struct ColabPipelineE2ETests {
             """,
             at: fakeColab
         )
+        try writeProxyGuardColabShims(in: siteDir, fakeColab: fakeColab, includeClientStub: true)
 
         // Fake `ssh` that logs its exact hardened argv, binds `-L 127.0.0.1:<port>:...`, and holds open until SIGTERM
         let fakeSSH = dir.appendingPathComponent("fake-ssh")
@@ -1109,6 +1153,7 @@ struct ColabPipelineE2ETests {
             """,
             at: fakeColab
         )
+        try writeProxyGuardColabShims(in: siteDir, fakeColab: fakeColab, includeClientStub: false)
 
         let paths = AppSupportPaths(rootURL: appSupportRoot)
         let baseEnv: [String: String] = [
@@ -1149,7 +1194,7 @@ struct ColabPipelineE2ETests {
         // Probe 3 -> 502 after creating ghost session -> reconciled & claimed into StateStore without calling `colab exec nvidia-smi`!
         let alloc = try await service.allocateSession(request: l4Request)
         #expect(alloc.endpoint == "m-s-e2e-ghost-l4")
-        #expect(alloc.measuredVRAMGB == 24.0)
+        #expect(alloc.measuredVRAMGB == ColabAccelerator.l4.usableVRAMGiB)
         #expect(!FileManager.default.fileExists(atPath: execArgvLog.path))
 
         // Verify Keep-Alive HTTP connection reuse on the loopback server (same client port across requests!)
@@ -1175,7 +1220,8 @@ struct ColabPipelineE2ETests {
         }
         #expect(observedVRAM.withLock { $0 } == [24.0])
         let script = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
-        #expect(script.contains("MAX_RUN_SECONDS = 86400"))
+        let decodedSwapd = decodeEmbeddedSwapdScript(from: script)
+        #expect(decodedSwapd.contains("MAX_RUN_SECONDS = 86400"))
 
         activityMgr.updateActivity(mode: .none, reason: "E2EDone")
         await service.shutdownLocalSubprocessesOnly()
@@ -1291,6 +1337,7 @@ struct ColabPipelineE2ETests {
             """,
             at: fakeColab
         )
+        try writeProxyGuardColabShims(in: siteDir, fakeColab: fakeColab, includeClientStub: true)
 
         let paths = AppSupportPaths(rootURL: appSupportRoot)
         try paths.ensureBaseDirectories()
@@ -1480,6 +1527,7 @@ struct ColabPipelineE2ETests {
             """,
             at: fakeColab
         )
+        try writeProxyGuardColabShims(in: siteDir, fakeColab: fakeColab, includeClientStub: true)
 
         let paths = AppSupportPaths(rootURL: appSupportDir)
         try paths.ensureBaseDirectories()
@@ -1582,7 +1630,8 @@ struct ColabPipelineE2ETests {
         }
 
         let payloadScript = String(decoding: try AtomicFileStore.readData(at: capturedScript), as: UTF8.self)
-        #expect(payloadScript.contains("PRESERVE_WATCHDOG_DEADLINE = True"))
+        let decodedPayload = decodeEmbeddedSwapdScript(from: payloadScript)
+        #expect(decodedPayload.contains("PRESERVE_WATCHDOG_DEADLINE = True"))
 
         let doneEffects = swapMachine.transition(.swapSucceeded(runID: 1, swapID: swapID))
         #expect(doneEffects.contains(.rebindCodingAgents(runID: 1)))

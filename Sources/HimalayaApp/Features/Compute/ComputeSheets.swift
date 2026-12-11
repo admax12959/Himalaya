@@ -156,7 +156,10 @@ struct ComputeStopConfirmationSheet: View {
     }
 
     private func stopDestructiveButton(title: String) -> some View {
-        HimalayaDestructiveButton(title, systemImage: "stop.fill", prominence: .solid) { viewModel.confirmWindDownStop(reason: .manualStop) }
+        HimalayaDestructiveButton(title, systemImage: "stop.fill", prominence: .solid) {
+            let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: viewModel.pipelineMachine.activeEndpoint)
+            viewModel.requestExplicitStop(token: token, reason: .manualStop)
+        }
     }
 }
 
@@ -239,7 +242,8 @@ struct ComputeRemoveAccountSheet: View {
     }
 
     private func removeAccountDestructiveButton(isSubmitting: Bool) -> some View {
-        HimalayaDestructiveButton(l10n.computeConfirmRemoveAction, prominence: .solid, isLoading: isSubmitting, isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy) {
+        let hasActiveLease = (viewModel.activeRunLease?.accountID == account.id && viewModel.activeRunLease?.isValid == true)
+        return HimalayaDestructiveButton(l10n.computeConfirmRemoveAction, prominence: .solid, isLoading: isSubmitting, isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy || hasActiveLease) {
             viewModel.confirmRemoveAccount(account)
         }
     }

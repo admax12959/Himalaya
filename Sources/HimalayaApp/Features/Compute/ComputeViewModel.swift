@@ -3,6 +3,7 @@ import Foundation
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import Network
 import os
 import SwiftUI
 
@@ -79,7 +80,9 @@ private final class ComputeTaskBag {
         case driveRequest, sshTunnel, cloudflareExposure, diagnosticCopyHitstop, hfSearch, popoverTimer, balanceHoverTimer
         case hitstopTimer, receiptTimer, readyConfirmTimer, portDebounce, renewalConfirm, extendWatchdog, secretRemoveTimer
         case oauth, configSheetAction, proxyRefresh, manualUsageRefresh, persistDebounce, activeBootstrap, orphanBulkTimer
-        case orphanSettledTimer, codingAgent, codexCopyHitstop, activeModelSwap, modelSwapHitstop
+        case orphanSettledTimer, codingAgent, codingAgentAutoSync, codexCopyHitstop, activeModelSwap, modelSwapHitstop
+        case modelSwapCancelTimeout, modelSwapReconcile, backgroundTunnelReconnect, networkPathDebounce, wakeGraceDebounce
+        case leaseRecovery, reattachReconcile, metadataLaunchAwait
         case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
         case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
     }
@@ -146,6 +149,56 @@ private final class ComputeWakeObserverBox: @unchecked Sendable {
             center.removeObserver(prev.raw)
         }
     }
+    deinit { invalidate() }
+}
+
+private final class ComputeNetworkPathObserverBox: @unchecked Sendable {
+    private struct State {
+        var monitor: NWPathMonitor?
+        var lastSignature: String?
+    }
+    private let lock = OSAllocatedUnfairLock(initialState: State())
+    private let queue = DispatchQueue(label: "com.himalaya.compute.netpath", qos: .utility)
+
+    func start(onChange: @escaping @Sendable (_ isSatisfied: Bool) -> Void) {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self else { return }
+            let interfaces = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            let sig = "\(path.status)|\(path.isExpensive)|\(path.isConstrained)|\(interfaces)"
+            let shouldFire: Bool = self.lock.withLock { st in
+                if st.lastSignature == nil {
+                    st.lastSignature = sig
+                    return false
+                }
+                guard st.lastSignature != sig else { return false }
+                st.lastSignature = sig
+                return true
+            }
+            if shouldFire {
+                onChange(path.status == .satisfied)
+            }
+        }
+        let previous = lock.withLock { st -> NWPathMonitor? in
+            let old = st.monitor
+            st.monitor = monitor
+            st.lastSignature = nil
+            return old
+        }
+        previous?.cancel()
+        monitor.start(queue: queue)
+    }
+
+    func invalidate() {
+        let previous = lock.withLock { st -> NWPathMonitor? in
+            let old = st.monitor
+            st.monitor = nil
+            st.lastSignature = nil
+            return old
+        }
+        previous?.cancel()
+    }
+
     deinit { invalidate() }
 }
 
@@ -253,6 +306,12 @@ public final class ComputeViewModel {
     public private(set) var secretMetadata: [ComputeSecretKind: ComputeSecretMetadata] = [:]
     public private(set) var toolchainReport: ComputeToolchainReport?
     public private(set) var customModelsByID: [String: ComputeModelSpec] = [:]
+    public private(set) var activeMetadataFetchKeys: Set<String> = []
+    public private(set) var isAwaitingMetadataBeforeLaunch: Bool = false
+    public private(set) var isTerminating: Bool = false
+    public private(set) var activeRunLease: ActiveRunLease?
+    public private(set) var activeRunAccountID: String?
+    public private(set) var isBalanceFloorWarningActive: Bool = false
 
     // MARK: Colab Toolchain Lifecycle (single canvas FSM + network route + persisted custom CLI path)
     public private(set) var toolchainMachine = ColabToolchainSetupMachine(canvas: .install(isReinstallAfterUninstall: false, uvAlreadyPresent: false))
@@ -304,7 +363,23 @@ public final class ComputeViewModel {
     // MARK: Unobserved Internal Tasks, Generations & O(1) Caches
     @ObservationIgnored private let tasks = ComputeTaskBag()
     @ObservationIgnored private let wakeObserverBox = ComputeWakeObserverBox()
+    @ObservationIgnored private let networkPathObserverBox = ComputeNetworkPathObserverBox()
     @ObservationIgnored private var customModelLookupTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var pendingTerminationLocalCloseEndpoint: String?
+    @ObservationIgnored private var pendingTerminationHadAsyncWork: Bool = false
+    @ObservationIgnored private var pendingReleaseToken: UserReleaseToken?
+    @ObservationIgnored private var usageSnapshotBilledBaselineCU: Double = 0.0
+    @ObservationIgnored private var localPortInUseRetryCount: Int = 0
+    @ObservationIgnored private var codingAgentAutoSyncGeneration: UInt64 = 0
+    @ObservationIgnored private var sniperRequestedActivityMode: SystemActivityAssertionMode = .none
+    @ObservationIgnored private var activeSystemActivityMode: SystemActivityAssertionMode = .none
+    @ObservationIgnored internal var wakeGraceDelayMs: Int = 3_000
+    @ObservationIgnored internal var networkPathDebounceMs: Int = 1_500
+    @ObservationIgnored internal var metadataAwaitBeforeLaunchTimeout: Duration = .milliseconds(2_500)
+    @ObservationIgnored internal var modelSwapCancelTimeoutOverride: Duration?
+    @ObservationIgnored internal var fastReconnectDelayOverride: Duration?
+    @ObservationIgnored internal var backgroundReconnectDelayOverride: Duration?
+    @ObservationIgnored internal var leaseRecoveryRetryDelayOverride: Duration?
     @ObservationIgnored private var favoriteModelKeySet: Set<String> = []
     @ObservationIgnored private var savedCustomModelsByKey: [String: ComputeCustomModelEntry] = [:]
     @ObservationIgnored private var cachedSniperBestHoursSummary: [SniperHourWinRateSummary]?
@@ -372,17 +447,26 @@ public final class ComputeViewModel {
         self.l10nProvider = l10nProvider; self.recentRuns = initialRecentRuns
         self.portInputDraft = String(draftConfig.localPort)
         let token = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.reconcileSniperClock() }
+            Task { @MainActor [weak self] in self?.handleSystemDidWake() }
         }
         wakeObserverBox.install(token)
+        if enableIO {
+            networkPathObserverBox.start { [weak self] isSatisfied in
+                Task { @MainActor [weak self] in
+                    self?.handleNetworkPathChanged(isSatisfied: isSatisfied)
+                }
+            }
+        }
     }
 
-    deinit { wakeObserverBox.invalidate(); toolchainActivationObserverBox.invalidate() }
+    deinit { wakeObserverBox.invalidate(); networkPathObserverBox.invalidate(); toolchainActivationObserverBox.invalidate() }
 
     private func rebuildSavedCustomModelsIndex() {
         var map: [String: ComputeCustomModelEntry] = [:]; map.reserveCapacity(savedCustomModels.count)
         for entry in savedCustomModels {
-            let key = "\(entry.recipe.rawValue):\(entry.repoID)"; if map[key] == nil { map[key] = entry }
+            let normKey = CanonicalHFRepoID.cacheKey(entry.repoID) ?? entry.repoID.lowercased()
+            let key = "\(entry.recipe.rawValue):\(normKey)"
+            if map[key] == nil { map[key] = entry }
         }
         savedCustomModelsByKey = map
     }
@@ -393,14 +477,49 @@ public final class ComputeViewModel {
     public var hasHFToken: Bool { secretMetadata[.huggingFace]?.isPresent == true }
     public var hasCFToken: Bool { secretMetadata[.cloudflareTunnel]?.isPresent == true }
 
+    private var effectiveRunAccountID: String? { activeRunAccountID ?? activeRunLease?.accountID ?? activeAccount?.id }
+
+    public var isFetchingCurrentModelMetadata: Bool {
+        let repo = (pipelineMachine.state == .idle) ? draftConfig.customModelRepoID : effectiveExecutionConfig.customModelRepoID
+        guard let repo, let key = CanonicalHFRepoID.cacheKey(repo) else { return false }
+        return activeMetadataFetchKeys.contains(key)
+    }
+
+    public func isFetchingModelMetadata(for repoID: String) -> Bool {
+        guard let key = CanonicalHFRepoID.cacheKey(repoID) else { return false }
+        return activeMetadataFetchKeys.contains(key)
+    }
+
+    /// True ONLY for states that can be cancelled non-destructively without releasing a billed GPU.
+    public var canCancelWithoutStopConfirmation: Bool {
+        switch pipelineMachine.state {
+        case .preflight, .allocating, .reattaching: true
+        default: false
+        }
+    }
+
     private func resolveModelSpec(recipe: ComputeRecipe, modelID: String, customRepoID: String?, fallbackDisplayName: String? = nil) -> ComputeModelSpec? {
         guard let customRepo = customRepoID, !customRepo.isEmpty else { return ComputeModelCatalog.model(id: modelID) }
-        let friendlyName = customModelEntry(repoID: customRepo, recipe: recipe)?.displayName
-            ?? fallbackDisplayName.flatMap { $0.isEmpty ? nil : $0 } ?? ComputeCustomModelEntry.defaultDisplayName(for: customRepo)
-        if let fetched = customModelsByID[customRepo] {
-            return ComputeModelSpec(id: fetched.id, recipe: recipe, displayName: friendlyName, hfRepoID: fetched.hfRepoID ?? customRepo, requiresHFToken: fetched.requiresHFToken, weightsGBByQuant: fetched.weightsGBByQuant, kvCacheGB: fetched.kvCacheGB)
+        let canonical = CanonicalHFRepoID(customRepo)
+        let canonicalValue = canonical?.value ?? customRepo.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cacheKey = canonical?.normalizedKey ?? canonicalValue.lowercased()
+        let friendlyName = customModelEntry(repoID: canonicalValue, recipe: recipe)?.displayName
+            ?? fallbackDisplayName.flatMap { $0.isEmpty ? nil : $0 } ?? ComputeCustomModelEntry.defaultDisplayName(for: canonicalValue)
+        if let fetched = customModelsByID[cacheKey] ?? customModelsByID[canonicalValue] {
+            return ComputeModelSpec(
+                id: fetched.id,
+                recipe: recipe,
+                displayName: friendlyName,
+                hfRepoID: fetched.hfRepoID ?? canonicalValue,
+                requiresHFToken: fetched.requiresHFToken,
+                weightsGBByQuant: fetched.weightsGBByQuant,
+                kvCacheGB: fetched.kvCacheGB,
+                hasGGUFFiles: fetched.hasGGUFFiles,
+                kvBytesPerToken: fetched.kvBytesPerToken,
+                maxContextTokens: fetched.maxContextTokens
+            )
         }
-        return ComputeModelSpec(id: customRepo, recipe: recipe, displayName: friendlyName, hfRepoID: customRepo, requiresHFToken: false, weightsGBByQuant: nil, kvCacheGB: nil)
+        return ComputeModelSpec(id: canonicalValue, recipe: recipe, displayName: friendlyName, hfRepoID: canonicalValue, requiresHFToken: false, weightsGBByQuant: nil, kvCacheGB: nil)
     }
 
     public func modelSpec(for config: ComputeDraftConfig) -> ComputeModelSpec? { resolveModelSpec(recipe: config.recipe, modelID: config.modelID, customRepoID: config.customModelRepoID) }
@@ -413,7 +532,7 @@ public final class ComputeViewModel {
     public var effectiveHotSwapVRAMCapacityGB: Double {
         if let m = activeMeasuredVRAMGB, m.isFinite, m > 0 { return m }
         let gpu = activeAllocationAccelerator ?? effectiveExecutionConfig.accelerator
-        return effectiveExecutionConfig.effectiveRequire80GB ? gpu.nominalVRAMGB : gpu.conservativeWorstCaseVRAMGB
+        return effectiveExecutionConfig.effectiveRequire80GB ? gpu.usableVRAMGiB : gpu.conservativeUsableVRAMGiB
     }
     public var compatibleSniperLadder: [SniperCandidate] {
         SniperCandidate.buildCompatibleLadder(from: draftConfig, model: currentModelSpec, allowFallbackTiers: sniperScheduleConfig.allowFallbackTiers, allowRelaxHighMem: sniperScheduleConfig.allowRelaxHighMem)
@@ -454,14 +573,14 @@ public final class ComputeViewModel {
         switch reason {
         case .cliToolchainUnavailable: return !isFirstRunToolchainMissing
         case .socks5MissingPySocks, .keyringLocked, .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken: return true
-        case .networkOffline, .toolchainBusy, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM: return false
+        case .networkOffline, .toolchainBusy, .invalidPort, .balanceUnknown, .balanceBelowFloor, .insufficientVRAM, .incompatibleModelFormat: return false
         }
     }
 
     public var sidebarBadgeTone: StatusDotTone? {
         switch pipelineMachine.state {
         case .ready: .green
-        case .recoveringTunnel, .channelUnavailable, .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling: .amber
+        case .recoveringTunnel, .channelUnavailable, .workloadFailed, .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling: .amber
         case .sessionLost: .red
         case .failed: sniperMachine.state.isActive ? .amber : .red
         case .idle, .receipt: (sniperMachine.state.isActive || !orphanBannerMachine.endpoints.isEmpty || orphanBannerMachine.bannerPhase == .scanFailed) ? .amber : nil
@@ -535,7 +654,7 @@ public final class ComputeViewModel {
         let value: Element?; init(from decoder: any Decoder) throws { self.value = try? Element(from: decoder) }
     }
     private struct ComputePersistedState: Codable, Sendable {
-        static let currentMetadataCacheVersion = 2
+        static let currentMetadataCacheVersion = 3
         var draftConfig: ComputeDraftConfig; var guardsConfig: ComputeGuardsConfig; var artifactSyncConfig: ComputeArtifactSyncConfig
         var recentRuns: [ComputeRunHistoryEntry]; var agentPreferences: CodingAgentBindingPreferences
         var savedCustomModels: [ComputeCustomModelEntry]; var favoriteModelKeys: [String]
@@ -544,17 +663,18 @@ public final class ComputeViewModel {
         var autoRetryOnAllocationFailure: Bool; var sniperScheduleConfig: SniperScheduleConfig
         var sniperTelemetry: SniperTelemetryRingBuffer; var armedSniperState: PersistedArmedSniperState?
         var customColabPath: String?
+        var activeRunLease: ActiveRunLease? = nil
 
         private enum LegacyKeys: String, CodingKey { case autoRetryInterval }
 
-        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], customModelMetadataCacheVersion: Int = currentMetadataCacheVersion, autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?, customColabPath: String? = nil) {
+        init(draftConfig: ComputeDraftConfig, guardsConfig: ComputeGuardsConfig, artifactSyncConfig: ComputeArtifactSyncConfig, recentRuns: [ComputeRunHistoryEntry], agentPreferences: CodingAgentBindingPreferences, savedCustomModels: [ComputeCustomModelEntry], favoriteModelKeys: [String], customModelMetadataCache: [String: ComputeModelSpec] = [:], customModelMetadataCacheVersion: Int = currentMetadataCacheVersion, autoRetryOnAllocationFailure: Bool, sniperScheduleConfig: SniperScheduleConfig, sniperTelemetry: SniperTelemetryRingBuffer, armedSniperState: PersistedArmedSniperState?, customColabPath: String? = nil, activeRunLease: ActiveRunLease? = nil) {
             self.draftConfig = draftConfig; self.guardsConfig = guardsConfig; self.artifactSyncConfig = artifactSyncConfig
             self.recentRuns = recentRuns; self.agentPreferences = agentPreferences; self.savedCustomModels = savedCustomModels
             self.favoriteModelKeys = favoriteModelKeys; self.customModelMetadataCache = customModelMetadataCache
             self.customModelMetadataCacheVersion = customModelMetadataCacheVersion
             self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure; self.sniperScheduleConfig = sniperScheduleConfig
             self.sniperTelemetry = sniperTelemetry; self.armedSniperState = armedSniperState
-            self.customColabPath = customColabPath
+            self.customColabPath = customColabPath; self.activeRunLease = activeRunLease
         }
 
         init(from decoder: any Decoder) throws {
@@ -570,8 +690,8 @@ public final class ComputeViewModel {
             customModelMetadataCacheVersion = Self.currentMetadataCacheVersion
             var validCache: [String: ComputeModelSpec] = [:]
             for (k, wrapped) in (try? c.decodeIfPresent([String: LossyDecodable<ComputeModelSpec>].self, forKey: .customModelMetadataCache)) ?? [:] {
-                guard let spec = wrapped.value, let norm = ComputeCustomModelEntry.normalizedRepoID(k) else { continue }
-                if cacheVer < Self.currentMetadataCacheVersion, let weights = spec.weightsGBByQuant, !weights.isEmpty {
+                guard let spec = wrapped.value, let canonical = CanonicalHFRepoID(k) else { continue }
+                if cacheVer < 2, let weights = spec.weightsGBByQuant, !weights.isEmpty {
                     let vals = weights.values
                     let minW = vals.min() ?? 0
                     let maxW = vals.max() ?? 0
@@ -586,7 +706,7 @@ public final class ComputeViewModel {
                         continue
                     }
                 }
-                validCache[norm] = spec
+                validCache[canonical.normalizedKey] = spec
             }
             customModelMetadataCache = validCache
             autoRetryOnAllocationFailure = (try? c.decodeIfPresent(Bool.self, forKey: .autoRetryOnAllocationFailure)) ?? false
@@ -602,6 +722,7 @@ public final class ComputeViewModel {
             sniperTelemetry = (try? c.decodeIfPresent(SniperTelemetryRingBuffer.self, forKey: .sniperTelemetry)) ?? SniperTelemetryRingBuffer()
             armedSniperState = try? c.decodeIfPresent(PersistedArmedSniperState.self, forKey: .armedSniperState)
             customColabPath = (try? c.decodeIfPresent(String.self, forKey: .customColabPath)).flatMap { $0 }
+            activeRunLease = (try? c.decodeIfPresent(ActiveRunLease.self, forKey: .activeRunLease)).flatMap { $0.isValid ? $0 : nil }
         }
     }
 
@@ -621,10 +742,20 @@ public final class ComputeViewModel {
         }
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            await self.backend.setActiveLeaseChecker { [weak self] accountID in
+                await MainActor.run {
+                    guard let self else { return false }
+                    if self.activeRunLease?.accountID == accountID && self.activeRunLease?.isValid == true { return true }
+                    if self.pipelineMachine.isBilling && self.effectiveRunAccountID == accountID { return true }
+                    return false
+                }
+            }
             await self.loadPersistedStateIfEnabled(); guard !Task.isCancelled else { return }
             await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false); guard !Task.isCancelled else { return }
             await self.refreshEnvironmentSnapshot(); guard !Task.isCancelled else { return }
-            if self.pipelineMachine.state == .idle { await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true) }
+            if self.pipelineMachine.state == .idle && self.activeRunLease == nil {
+                await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+            }
             guard !Task.isCancelled else { return }
             self.hasBootstrappedOnce = true
             if self._sniperMachine.state.isActive { self.reconcileSniperClock(now: self.clockProvider()) }
@@ -653,6 +784,78 @@ public final class ComputeViewModel {
             if let report { self.toolchainReport = report; self.toolchainMachine.refresh(report: report, now: self.clockProvider()) }
             self.prefetchMissingCustomModelMetadata(for: self.effectiveExecutionConfig.recipe)
         })
+        handleConnectivityTopologyChange(source: "proxy_changed", isNetworkAvailable: isNetworkOnlineForCompute, forceTunnelRebuildIfReady: true)
+    }
+
+    public func handleNetworkPathChanged(isSatisfied: Bool) {
+        guard !isTerminating else { return }
+        tasks.after(.networkPathDebounce, ms: networkPathDebounceMs) { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            self.handleConnectivityTopologyChange(source: "nw_path_\(isSatisfied ? "satisfied" : "unsatisfied")", isNetworkAvailable: isSatisfied, forceTunnelRebuildIfReady: false)
+        }
+    }
+
+    public func handleSystemDidWake() {
+        reconcileSniperClock()
+        guard !isTerminating else { return }
+        tasks.after(.wakeGraceDebounce, ms: wakeGraceDelayMs) { [weak self] in
+            guard let self, !self.isTerminating else { return }
+            self.handleConnectivityTopologyChange(source: "system_wake", isNetworkAvailable: true, forceTunnelRebuildIfReady: false)
+        }
+    }
+
+    private func handleConnectivityTopologyChange(source: String, isNetworkAvailable: Bool, forceTunnelRebuildIfReady: Bool) {
+        guard !isTerminating else { return }
+        recordTimelineMilestone(stage: "connectivity_change", detail: "source=\(source) online=\(isNetworkAvailable)")
+        if isNetworkAvailable {
+            Task { [backend] in await backend.resetAssignWorkerPool() }
+        }
+        if pipelineMachine.state == .idle, let lease = activeRunLease, lease.isValid, isNetworkAvailable, !tasks.has(.leaseRecovery) {
+            scheduleLeaseRecovery(lease: lease)
+            return
+        }
+        switch pipelineMachine.state {
+        case .ready(let runID, let endpoint, _):
+            if forceTunnelRebuildIfReady {
+                logCompute(.info, "Proxy configuration changed while ready; rebuilding tunnel immediately")
+                forceReconnectNow()
+            } else if isNetworkAvailable {
+                Task { [weak self] in
+                    guard let self, !self.isTerminating, case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
+                    let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
+                    let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
+                    guard !self.isTerminating, case .ready(let latestRun, let latestEP, _) = self.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
+                    if !alive {
+                        self.logCompute(.warning, "Tunnel liveness probe failed after \(source); forcing immediate reconnect")
+                        self.forceReconnectNow()
+                    }
+                }
+            }
+        case .channelUnavailable(let runID, let endpoint):
+            guard isNetworkAvailable else { return }
+            logCompute(.info, "Network/proxy became available (\(source)); resetting backoff and reconnecting \(endpoint)")
+            tasks.cancel(.backgroundTunnelReconnect)
+            localPortInUseRetryCount = 0
+            applyTunnelEffects(tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
+            if case .channelUnavailable(let curRun, _) = pipelineMachine.state, curRun == runID {
+                applyPipelineEffects(pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+            }
+        case .recoveringTunnel(let runID, _, _):
+            guard isNetworkAvailable else { return }
+            logCompute(.info, "Connectivity changed (\(source)) while recovering tunnel; resetting backoff immediately")
+            tasks.cancel(.backgroundTunnelReconnect)
+            localPortInUseRetryCount = 0
+            applyTunnelEffects(tunnelMachine.transition(.networkBecameAvailable), pipelineRunID: runID)
+        case .exposing(let runID, _), .reattaching(let runID, _, _):
+            guard isNetworkAvailable, forceTunnelRebuildIfReady || tunnelMachine.state.sshPhase == .failed else { return }
+            tasks.cancel(.backgroundTunnelReconnect)
+            applyPipelineEffects(pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+        case .workloadFailed:
+            // Reset worker pool above so a follow-up Retry Deployment uses fresh proxy/socket connections.
+            break
+        default:
+            break
+        }
     }
 
     private func loadPersistedStateIfEnabled() async {
@@ -675,6 +878,7 @@ public final class ComputeViewModel {
             immediateAutoRetryEnabled = loaded.autoRetryOnAllocationFailure; sniperScheduleConfig = loaded.sniperScheduleConfig
             sniperTelemetry = loaded.sniperTelemetry; portInputDraft = String(draftConfig.localPort)
             customColabPath = loaded.customColabPath
+            activeRunLease = loaded.activeRunLease
             isRestoringPersistedState = false; prefetchMissingCustomModelMetadata(for: draftConfig.recipe)
             if let persistedPath = loaded.customColabPath, await backend.currentCustomColabPath() != persistedPath {
                 await backend.updateCustomColabPath(persistedPath)
@@ -708,6 +912,27 @@ public final class ComputeViewModel {
         return PersistedArmedSniperState(schedule: schedule, cadence: cadence, candidates: candidates, maxAttempts: maxAttempts, keepMacAwake: keepMacAwake, windowStartAt: windowStartAt, windowEndAt: windowEndAt, confirmedUnknownVRAM: sniperConfirmedUnknownVRAM)
     }
 
+    private func persistActiveRunLease(_ lease: ActiveRunLease) {
+        guard lease.isValid else { return }
+        activeRunLease = lease
+        activeRunAccountID = lease.accountID
+        if enableIO {
+            hasPendingPersist = true
+            tasks.cancel(.persistDebounce)
+            enqueuePersistStateNow()
+        }
+    }
+
+    private func clearActiveRunLease() {
+        guard activeRunLease != nil else { return }
+        activeRunLease = nil
+        if enableIO {
+            hasPendingPersist = true
+            tasks.cancel(.persistDebounce)
+            enqueuePersistStateNow()
+        }
+    }
+
     private func enqueuePersistStateNow() {
         guard enableIO, hasPendingPersist else { return }; hasPendingPersist = false
         let snapshot = ComputePersistedState(
@@ -717,7 +942,7 @@ public final class ComputeViewModel {
             customModelMetadataCache: customModelsByID.filter { Self.hasUsefulCustomMetadata($0.value) },
             autoRetryOnAllocationFailure: immediateAutoRetryEnabled, sniperScheduleConfig: sniperScheduleConfig,
             sniperTelemetry: sniperTelemetry, armedSniperState: currentPersistedArmedSniperState(),
-            customColabPath: customColabPath
+            customColabPath: customColabPath, activeRunLease: activeRunLease
         )
         let targetPaths = paths, historyURL = paths.computeHistoryFileURL, capturedLogCenter = logCenter
         persistenceQueue.enqueue {
@@ -768,9 +993,81 @@ public final class ComputeViewModel {
             if let report { toolchainMachine.refresh(report: report, now: clockProvider()) }
             applyCheckEffects(preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken)))
             if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
+            if pipelineMachine.state == .idle, let lease = activeRunLease, lease.isValid {
+                await attemptLeaseRecovery(lease: lease)
+            }
             if let active = activeAccount { await refreshUsageAndSessions(for: active.id) }
             else { hasCompletedInitialSessionScan = false; applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut)) }
         } catch { logCompute(.warning, "Failed to refresh compute environment: \(error)") }
+    }
+
+    private func scheduleLeaseRecovery(lease: ActiveRunLease) {
+        tasks.set(.leaseRecovery, task: Task { [weak self] in
+            await self?.attemptLeaseRecovery(lease: lease)
+        })
+    }
+
+    /// Cold-start cross-account recovery using the persisted `ActiveRunLease`.
+    /// Bounded retries with cancellation support; NEVER discards `activeRunLease` unless `verifyEndpointAbsentTwice == .confirmedGone`.
+    public func attemptLeaseRecovery(lease: ActiveRunLease) async {
+        guard !isTerminating, lease.isValid, pipelineMachine.state == .idle else { return }
+        let maxAttempts = 3
+        for attempt in 1...maxAttempts {
+            guard !Task.isCancelled, !isTerminating, pipelineMachine.state == .idle, activeRunLease?.endpoint == lease.endpoint else { return }
+            do {
+                if let recovered = try await backend.recoverManagedSession(for: lease) {
+                    guard !Task.isCancelled, !isTerminating, pipelineMachine.state == .idle else { return }
+                    managedSessionCacheByEndpoint[recovered.endpoint] = recovered
+                    activeRunAccountID = lease.accountID
+                    activeSessionName = recovered.sessionName ?? lease.sessionName
+                    activeAllocationAccelerator = recovered.accelerator ?? lease.accelerator
+                    billingStartedAt = lease.acquiredAt
+                    runStartedAt = lease.acquiredAt
+                    var exec = activeExecutionConfig ?? ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig)
+                    exec.recipe = lease.recipe
+                    exec.accelerator = recovered.accelerator ?? lease.accelerator
+                    exec.localPort = lease.localPort
+                    exec.enableCloudflareTunnel = lease.enableCloudflare
+                    if !exec.accelerator.supports80GBStrictFilter { exec.require80GB = false }
+                    activeExecutionConfig = exec
+                    logCompute(.info, "Recovered persisted lease endpoint=\(recovered.endpoint) on account=\(lease.accountID) (attempt=\(attempt))")
+                    applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: recovered.endpoint, origin: .appRestartRecovery)))
+                    return
+                }
+                // `recoverManagedSession` returned nil cleanly; require authoritative double verification before clearing lease.
+                let presence = await backend.verifyEndpointAbsentTwice(accountID: lease.accountID, endpoint: lease.endpoint)
+                guard !Task.isCancelled, !isTerminating, pipelineMachine.state == .idle else { return }
+                switch presence {
+                case .confirmedGone:
+                    logCompute(.info, "Persisted lease endpoint=\(lease.endpoint) confirmed absent twice; clearing lease")
+                    clearActiveRunLease()
+                    return
+                case .present:
+                    logCompute(.info, "Persisted lease endpoint=\(lease.endpoint) still present on control plane; attaching directly")
+                    activeRunAccountID = lease.accountID
+                    activeSessionName = lease.sessionName
+                    activeAllocationAccelerator = lease.accelerator
+                    billingStartedAt = lease.acquiredAt
+                    runStartedAt = lease.acquiredAt
+                    var exec = activeExecutionConfig ?? ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig)
+                    exec.recipe = lease.recipe
+                    exec.accelerator = lease.accelerator
+                    exec.localPort = lease.localPort
+                    exec.enableCloudflareTunnel = lease.enableCloudflare
+                    activeExecutionConfig = exec
+                    applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: lease.endpoint, origin: .appRestartRecovery)))
+                    return
+                case .inconclusive(let reason):
+                    logCompute(.warning, "Lease recovery absence check inconclusive (\(reason)); preserving activeRunLease")
+                }
+            } catch {
+                logCompute(.warning, "Lease recovery attempt \(attempt)/\(maxAttempts) failed (preserving activeRunLease): \(error)")
+            }
+            if attempt < maxAttempts {
+                let delay = leaseRecoveryRetryDelayOverride ?? (enableIO ? .seconds(attempt * 2) : .milliseconds(10))
+                try? await Task.sleep(for: delay)
+            }
+        }
     }
 
     public func refreshUsageAndSessions() {
@@ -789,6 +1086,7 @@ public final class ComputeViewModel {
             let usage = try await backend.fetchUsage(accountID: accountID)
             guard !Task.isCancelled, usageRefreshGeneration == gen, activeAccount?.id == accountID else { return }
             usageSnapshot = usage
+            usageSnapshotBilledBaselineCU = shouldKeepBillingMaintenanceAlive ? liveBilledCostCU : 0.0
             if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
                 accounts[idx].lastKnownBalanceCU = usage.balanceCU
                 accounts[idx].lastSyncedAt = usage.fetchedAt
@@ -805,13 +1103,18 @@ public final class ComputeViewModel {
             let sessions = try await backend.listServerSessions(accountID: accountID)
             guard !Task.isCancelled, usageRefreshGeneration == gen, activeAccount?.id == accountID else { return }
             hasCompletedInitialSessionScan = true
-            for session in sessions where session.origin == .managedByHimalaya {
+            let isRecoverableManaged: (ColabServerSession) -> Bool = { session in
+                session.origin == .managedByHimalaya
+                    || (session.sessionName?.hasPrefix("himalaya-adopt-") == true)
+                    || (self.activeRunLease?.endpoint == session.endpoint)
+            }
+            for session in sessions where isRecoverableManaged(session) {
                 managedSessionCacheByEndpoint[session.endpoint] = session
             }
             var recoveredManagedSession: ColabServerSession?
             if pipelineMachine.state == .idle {
                 recoveredManagedSession = sessions.first {
-                    $0.origin == .managedByHimalaya && !detachedManagedEndpoints.contains($0.endpoint)
+                    isRecoverableManaged($0) && !detachedManagedEndpoints.contains($0.endpoint)
                 }
             }
             let excludedEndpoint = recoveredManagedSession?.endpoint ?? pipelineMachine.activeEndpoint
@@ -827,6 +1130,7 @@ public final class ComputeViewModel {
             applyOrphanEffects(orphanBannerMachine.transition(.sessionsRefreshed(endpoints: externals.map(\.endpoint))))
 
             if let managed = recoveredManagedSession {
+                activeRunAccountID = managed.accountID.isEmpty ? accountID : managed.accountID
                 activeSessionName = managed.sessionName
                 activeAllocationAccelerator = managed.accelerator ?? draftConfig.accelerator
                 applyPipelineEffects(pipelineMachine.transition(.startReattach(endpoint: managed.endpoint, origin: .appRestartRecovery)))
@@ -880,6 +1184,7 @@ public final class ComputeViewModel {
         draftConfig = ComputeDraftConfig.defaultConfig(for: recipe, guards: guardsConfig)
         portInputDraft = String(draftConfig.localPort)
         footerNotice = .none
+        prefetchMissingCustomModelMetadata(for: recipe)
     }
 
     public func selectAccelerator(_ gpu: ColabAccelerator) {
@@ -921,16 +1226,17 @@ public final class ComputeViewModel {
         guard !pipelineMachine.isBusy else { return }
         let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        let normalized = CanonicalHFRepoID(trimmed)?.value ?? trimmed
         invalidateSniperOnDraftChange()
-        draftConfig.customModelRepoID = trimmed
+        draftConfig.customModelRepoID = normalized
         if draftConfig.recipe != .notebook,
-           let entry = ComputeCustomModelEntry(recipe: draftConfig.recipe, repoID: trimmed),
+           let entry = ComputeCustomModelEntry(recipe: draftConfig.recipe, repoID: normalized),
            customModelEntry(repoID: entry.repoID, recipe: entry.recipe) == nil {
             savedCustomModels.insert(entry, at: 0)
             schedulePersistState()
         }
         footerNotice = .none
-        fetchMetadataForCustomRepo(trimmed)
+        fetchMetadataForCustomRepo(normalized)
     }
 
     // MARK: - Saved Custom Models & Favorites (O(1) Indexed Lookups — P6)
@@ -938,7 +1244,8 @@ public final class ComputeViewModel {
     public func savedCustomModels(for recipe: ComputeRecipe) -> [ComputeCustomModelEntry] { savedCustomModels.filter { $0.recipe == recipe } }
     public func customModelEntry(repoID: String, recipe: ComputeRecipe) -> ComputeCustomModelEntry? {
         access(keyPath: \.savedCustomModels)
-        return savedCustomModelsByKey["\(recipe.rawValue):\(repoID.trimmingCharacters(in: .whitespacesAndNewlines))"]
+        let normKey = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return savedCustomModelsByKey["\(recipe.rawValue):\(normKey)"]
     }
     public func isFavoriteBuiltInModel(_ modelID: String) -> Bool {
         access(keyPath: \.favoriteModelKeys)
@@ -946,37 +1253,52 @@ public final class ComputeViewModel {
     }
     public func isFavoriteCustomModel(repoID: String, recipe: ComputeRecipe) -> Bool {
         access(keyPath: \.favoriteModelKeys)
-        return favoriteModelKeySet.contains(ComputeModelFavoriteKey.custom(recipe: recipe, repoID: repoID))
+        let canonical = CanonicalHFRepoID(repoID)
+        let exact = ComputeModelFavoriteKey.custom(recipe: recipe, repoID: canonical?.value ?? repoID.trimmingCharacters(in: .whitespacesAndNewlines))
+        if favoriteModelKeySet.contains(exact) { return true }
+        let lowerKey = ComputeModelFavoriteKey.custom(recipe: recipe, repoID: canonical?.normalizedKey ?? repoID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+        return favoriteModelKeys.contains { $0.lowercased() == lowerKey }
     }
 
     @discardableResult
     public func addCustomModel(repoID: String, displayName: String? = nil, recipe: ComputeRecipe? = nil, selectImmediately: Bool = true, markFavorite: Bool = false) -> ComputeCustomModelEntry? {
         let targetRecipe = recipe ?? draftConfig.recipe
         guard let entry = ComputeCustomModelEntry(recipe: targetRecipe, repoID: repoID, displayName: displayName) else { return nil }
-        if let idx = savedCustomModels.firstIndex(where: { $0.recipe == targetRecipe && $0.repoID == entry.repoID }) {
+        let entryKey = CanonicalHFRepoID.cacheKey(entry.repoID) ?? entry.repoID.lowercased()
+        if let idx = savedCustomModels.firstIndex(where: { $0.recipe == targetRecipe && (CanonicalHFRepoID.cacheKey($0.repoID) ?? $0.repoID.lowercased()) == entryKey }) {
             let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !trimmed.isEmpty { savedCustomModels[idx].displayName = trimmed }
         } else { savedCustomModels.insert(entry, at: 0) }
         if markFavorite {
             let favKey = ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: entry.repoID)
-            if !favoriteModelKeySet.contains(favKey) { favoriteModelKeys.insert(favKey, at: 0) }
+            if !isFavoriteCustomModel(repoID: entry.repoID, recipe: targetRecipe) { favoriteModelKeys.insert(favKey, at: 0) }
         }
         schedulePersistState()
         if selectImmediately && !pipelineMachine.isBusy && targetRecipe == draftConfig.recipe {
-            invalidateSniperOnDraftChange(); draftConfig.customModelRepoID = entry.repoID; footerNotice = .none; fetchMetadataForCustomRepo(entry.repoID)
+            invalidateSniperOnDraftChange(); draftConfig.customModelRepoID = entry.repoID; footerNotice = .none
         }
+        fetchMetadataForCustomRepo(entry.repoID, recipe: targetRecipe)
         return customModelEntry(repoID: entry.repoID, recipe: targetRecipe) ?? entry
     }
 
     public func removeCustomModel(repoID: String, recipe: ComputeRecipe) {
         let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines), prevCount = savedCustomModels.count
-        savedCustomModels.removeAll { $0.recipe == recipe && $0.repoID == trimmed }
-        favoriteModelKeys.removeAll { $0 == ComputeModelFavoriteKey.custom(recipe: recipe, repoID: trimmed) }
-        if !pipelineMachine.isBusy && draftConfig.recipe == recipe && draftConfig.customModelRepoID == trimmed {
+        let normKey = CanonicalHFRepoID.cacheKey(trimmed) ?? trimmed.lowercased()
+        savedCustomModels.removeAll { $0.recipe == recipe && (CanonicalHFRepoID.cacheKey($0.repoID) ?? $0.repoID.lowercased()) == normKey }
+        let lowerFav = ComputeModelFavoriteKey.custom(recipe: recipe, repoID: normKey)
+        favoriteModelKeys.removeAll { $0.lowercased() == lowerFav }
+        if !pipelineMachine.isBusy && draftConfig.recipe == recipe,
+           let draftRepo = draftConfig.customModelRepoID,
+           (CanonicalHFRepoID.cacheKey(draftRepo) ?? draftRepo.lowercased()) == normKey {
             invalidateSniperOnDraftChange(); draftConfig.customModelRepoID = nil
         }
-        if draftConfig.customModelRepoID != trimmed && activeExecutionConfig?.customModelRepoID != trimmed && !savedCustomModels.contains(where: { $0.repoID == trimmed }) {
-            customModelLookupTasks.removeValue(forKey: trimmed)?.task.cancel(); customModelsByID.removeValue(forKey: trimmed)
+        let stillDraft = draftConfig.customModelRepoID.map { (CanonicalHFRepoID.cacheKey($0) ?? $0.lowercased()) == normKey } ?? false
+        let stillExec = activeExecutionConfig?.customModelRepoID.map { (CanonicalHFRepoID.cacheKey($0) ?? $0.lowercased()) == normKey } ?? false
+        let stillSaved = savedCustomModels.contains { (CanonicalHFRepoID.cacheKey($0.repoID) ?? $0.repoID.lowercased()) == normKey }
+        if !stillDraft && !stillExec && !stillSaved {
+            customModelLookupTasks.removeValue(forKey: normKey)?.task.cancel()
+            activeMetadataFetchKeys.remove(normKey)
+            customModelsByID.removeValue(forKey: normKey)
         }
         if savedCustomModels.count != prevCount { schedulePersistState() }
     }
@@ -989,61 +1311,97 @@ public final class ComputeViewModel {
 
     public func toggleFavoriteCustomModel(repoID: String, displayName: String? = nil, recipe: ComputeRecipe? = nil) {
         let targetRecipe = recipe ?? draftConfig.recipe
-        guard let normalized = ComputeCustomModelEntry.normalizedRepoID(repoID), targetRecipe != .notebook else { return }
-        let key = ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: normalized)
-        if let idx = favoriteModelKeys.firstIndex(of: key) { favoriteModelKeys.remove(at: idx); schedulePersistState(); return }
-        if customModelEntry(repoID: normalized, recipe: targetRecipe) == nil, let entry = ComputeCustomModelEntry(recipe: targetRecipe, repoID: normalized, displayName: displayName) {
+        guard let canonical = CanonicalHFRepoID(repoID), targetRecipe != .notebook else { return }
+        let lowerFav = ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: canonical.normalizedKey)
+        if let idx = favoriteModelKeys.firstIndex(where: { $0.lowercased() == lowerFav }) {
+            favoriteModelKeys.remove(at: idx); schedulePersistState(); return
+        }
+        if customModelEntry(repoID: canonical.value, recipe: targetRecipe) == nil,
+           let entry = ComputeCustomModelEntry(recipe: targetRecipe, repoID: canonical.value, displayName: displayName) {
             savedCustomModels.insert(entry, at: 0)
         }
-        favoriteModelKeys.insert(key, at: 0); schedulePersistState()
-        ensureCustomModelMetadataLoaded(repoID: normalized, recipe: targetRecipe)
+        favoriteModelKeys.insert(ComputeModelFavoriteKey.custom(recipe: targetRecipe, repoID: canonical.value), at: 0)
+        schedulePersistState()
+        ensureCustomModelMetadataLoaded(repoID: canonical.value, recipe: targetRecipe)
     }
 
     public func ensureCustomModelMetadataLoaded(repoID: String, recipe: ComputeRecipe? = nil) {
-        guard let norm = ComputeCustomModelEntry.normalizedRepoID(repoID) else { return }
-        if let existing = customModelsByID[norm], Self.hasCompleteEnoughVRAMMetadata(existing) { return }
-        fetchMetadataForCustomRepo(norm, recipe: recipe ?? effectiveExecutionConfig.recipe)
+        guard let canonical = CanonicalHFRepoID(repoID) else { return }
+        if let existing = customModelsByID[canonical.normalizedKey], Self.hasCompleteEnoughVRAMMetadata(existing) { return }
+        fetchMetadataForCustomRepo(canonical.value, recipe: recipe ?? effectiveExecutionConfig.recipe)
     }
 
     public func prefetchMissingCustomModelMetadata(for recipe: ComputeRecipe? = nil) {
         let targetRecipe = recipe ?? effectiveExecutionConfig.recipe; guard targetRecipe != .notebook else { return }
         var seen = Set<String>(), ordered: [String] = []
         let appendUnique: (String?) -> Void = { raw in
-            guard let raw, let norm = ComputeCustomModelEntry.normalizedRepoID(raw), seen.insert(norm).inserted else { return }
-            ordered.append(norm)
+            guard let raw, let canonical = CanonicalHFRepoID(raw), seen.insert(canonical.normalizedKey).inserted else { return }
+            ordered.append(canonical.value)
         }
         appendUnique(effectiveExecutionConfig.customModelRepoID); appendUnique(draftConfig.customModelRepoID)
         let saved = savedCustomModels(for: targetRecipe)
-        for e in saved where isFavoriteCustomModel(repoID: e.repoID, recipe: targetRecipe) { appendUnique(e.repoID) }
+        let favoriteEntries = saved.filter { isFavoriteCustomModel(repoID: $0.repoID, recipe: targetRecipe) }
+        for e in favoriteEntries { appendUnique(e.repoID) }
         for e in saved { appendUnique(e.repoID) }
-        for repoID in ordered.prefix(8) { ensureCustomModelMetadataLoaded(repoID: repoID, recipe: targetRecipe) }
+        // Never truncate active/draft + all favorites behind an 8-item cap; prefetch all favorites plus up to 8 additional saved repos.
+        let budget = max(16, favoriteEntries.count + 4)
+        for repoID in ordered.prefix(budget) { ensureCustomModelMetadataLoaded(repoID: repoID, recipe: targetRecipe) }
     }
 
     private static func hasUsefulCustomMetadata(_ s: ComputeModelSpec) -> Bool {
-        (s.weightsGBByQuant?.values.contains { $0.isFinite && $0 > 0 } ?? false) || (s.kvCacheGB.map { $0.isFinite && $0 >= 0 } ?? false) || s.requiresHFToken
+        (s.weightsGBByQuant?.values.contains { $0.isFinite && $0 > 0 } ?? false)
+            || (s.kvCacheGB.map { $0.isFinite && $0 >= 0 } ?? false)
+            || s.requiresHFToken
+            || s.hasGGUFFiles != nil
+            || s.kvBytesPerToken != nil
     }
     private static func hasCompleteEnoughVRAMMetadata(_ s: ComputeModelSpec) -> Bool {
-        (s.weightsGBByQuant?.values.contains { $0.isFinite && $0 > 0 } ?? false) && (s.kvCacheGB.map { $0.isFinite && $0 >= 0 } ?? false)
+        if s.hasGGUFFiles == false { return true }
+        return s.weightsGBByQuant?.values.contains { $0.isFinite && $0 > 0 } ?? false
     }
     private static func sanitizedWeights(_ raw: [QuantizationPreset: Double]?) -> [QuantizationPreset: Double]? {
         guard let filtered = raw?.filter({ $0.value.isFinite && $0.value > 0 }), !filtered.isEmpty else { return nil }; return filtered
     }
 
-    /// CE #12: Tag each custom-model lookup task with a unique `UUID` so `defer` never evicts a newer lookup.
+    /// CE #12 + Phase 3: Keyed strictly by `CanonicalHFRepoID.normalizedKey` with observable loading state (`activeMetadataFetchKeys`).
     private func fetchMetadataForCustomRepo(_ repoID: String, recipe: ComputeRecipe? = nil) {
-        guard let norm = ComputeCustomModelEntry.normalizedRepoID(repoID), customModelLookupTasks[norm] == nil else { return }
+        guard let canonical = CanonicalHFRepoID(repoID) else { return }
+        let cacheKey = canonical.normalizedKey
+        guard customModelLookupTasks[cacheKey] == nil else { return }
         let targetRecipe = recipe ?? draftConfig.recipe, taskID = UUID()
+        activeMetadataFetchKeys.insert(cacheKey)
         let task = Task { [weak self] in
-            defer { if let self, self.customModelLookupTasks[norm]?.id == taskID { self.customModelLookupTasks.removeValue(forKey: norm) } }
-            guard let self, let fetched = try? await self.backend.fetchHFModelMetadata(repoID: norm), !Task.isCancelled else { return }
-            let weights = Self.sanitizedWeights(fetched.weightsGBByQuant), kv = fetched.kvCacheGB.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
-            guard weights != nil || kv != nil || fetched.isGated else { return }
-            let existing = self.customModelsByID[norm]
-            let name = self.customModelEntry(repoID: norm, recipe: targetRecipe)?.displayName ?? ComputeCustomModelEntry.defaultDisplayName(for: norm)
-            let updated = ComputeModelSpec(id: norm, recipe: targetRecipe, displayName: name, hfRepoID: norm, requiresHFToken: fetched.isGated, weightsGBByQuant: weights ?? existing?.weightsGBByQuant, kvCacheGB: kv ?? existing?.kvCacheGB)
-            if self.customModelsByID[norm] != updated { self.customModelsByID[norm] = updated; self.schedulePersistState() }
+            defer {
+                if let self, self.customModelLookupTasks[cacheKey]?.id == taskID {
+                    self.customModelLookupTasks.removeValue(forKey: cacheKey)
+                    self.activeMetadataFetchKeys.remove(cacheKey)
+                }
+            }
+            guard let self, let fetched = try? await self.backend.fetchHFModelMetadata(repoID: canonical.value), !Task.isCancelled else { return }
+            let weights = Self.sanitizedWeights(fetched.weightsGBByQuant)
+            let kv = fetched.kvCacheGB.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+            let hasUseful = (weights != nil) || (kv != nil) || fetched.isGated || (fetched.hasGGUFFiles != nil) || (fetched.kvBytesPerToken != nil)
+            guard hasUseful else { return }
+            let existing = self.customModelsByID[cacheKey]
+            let name = self.customModelEntry(repoID: canonical.value, recipe: targetRecipe)?.displayName ?? ComputeCustomModelEntry.defaultDisplayName(for: canonical.value)
+            let merged = ComputeModelSpec(
+                id: canonical.value,
+                recipe: targetRecipe,
+                displayName: name,
+                hfRepoID: canonical.value,
+                requiresHFToken: fetched.isGated,
+                weightsGBByQuant: weights ?? existing?.weightsGBByQuant,
+                kvCacheGB: kv ?? existing?.kvCacheGB,
+                hasGGUFFiles: fetched.hasGGUFFiles ?? existing?.hasGGUFFiles,
+                kvBytesPerToken: fetched.kvBytesPerToken ?? existing?.kvBytesPerToken,
+                maxContextTokens: fetched.maxContextTokens ?? existing?.maxContextTokens
+            )
+            if self.customModelsByID[cacheKey] != merged {
+                self.customModelsByID[cacheKey] = merged
+                self.schedulePersistState()
+            }
         }
-        customModelLookupTasks[norm] = (id: taskID, task: task)
+        customModelLookupTasks[cacheKey] = (id: taskID, task: task)
     }
 
     private static func deduplicatedCustomModels(_ entries: [ComputeCustomModelEntry]) -> [ComputeCustomModelEntry] {
@@ -1112,12 +1470,19 @@ public final class ComputeViewModel {
         draftConfig = entry.draftSnapshot
         portInputDraft = String(entry.draftSnapshot.localPort)
         footerNotice = .none
+        if let customRepo = entry.draftSnapshot.customModelRepoID, !customRepo.isEmpty {
+            ensureCustomModelMetadataLoaded(repoID: customRepo, recipe: entry.draftSnapshot.recipe)
+        }
         sendUXEvent(.triggerPresetLoadedFlash)
     }
 
     // MARK: - Primary Launch, Cancel, Stop & Reattach Lifecycle
 
     public func requestStartRun(confirmUnknownVRAM: Bool = false) {
+        requestStartRunInternal(confirmUnknownVRAM: confirmUnknownVRAM, allowMetadataWait: true)
+    }
+
+    private func requestStartRunInternal(confirmUnknownVRAM: Bool, allowMetadataWait: Bool) {
         if confirmUnknownVRAM {
             switch pendingUnknownVRAMAction {
             case .startWindowedSniper: pendingUnknownVRAMAction = .startRun; startWindowedSniper(confirmUnknownVRAM: true); return
@@ -1125,7 +1490,7 @@ public final class ComputeViewModel {
             case .startRun: break
             }
         }
-        guard !pipelineMachine.isBusy else { return }
+        guard !isTerminating, !pipelineMachine.isBusy else { return }
         commitPortDraft()
         if !isSniperLaunchInFlight && _sniperMachine.state != .idle { cancelSniper() }
         let execConfig = effectiveExecutionConfig
@@ -1150,10 +1515,27 @@ public final class ComputeViewModel {
                 if case .probing(let gen, _, _, _, _, _, _, _, _, _, _, _, _) = _sniperMachine.state {
                     applySniperEffects(transitionSniper(.probeOutcome(generation: gen, outcome: .hardBlocked(.launchGateBlocked), now: clockProvider(), jitterUnit: jitterUnitProvider(), calendar: calendar)))
                 }
-            } else {
-                pendingUnknownVRAMAction = .startRun
-                presentSheet(.unknownVRAMConfirmation)
+                return
             }
+            if allowMetadataWait, let customRepo = execConfig.customModelRepoID, let key = CanonicalHFRepoID.cacheKey(customRepo),
+               let lookupTask = customModelLookupTasks[key]?.task {
+                guard !isAwaitingMetadataBeforeLaunch else { return }
+                isAwaitingMetadataBeforeLaunch = true
+                let timeout = metadataAwaitBeforeLaunchTimeout
+                tasks.set(.metadataLaunchAwait, task: Task { [weak self] in
+                    guard let self else { return }
+                    defer { self.isAwaitingMetadataBeforeLaunch = false }
+                    let waitTask = Task { await lookupTask.value }
+                    let timeoutTask = Task { try? await Task.sleep(for: timeout); waitTask.cancel() }
+                    await waitTask.value
+                    timeoutTask.cancel()
+                    guard !Task.isCancelled, !self.isTerminating, !self.pipelineMachine.isBusy else { return }
+                    self.requestStartRunInternal(confirmUnknownVRAM: false, allowMetadataWait: false)
+                })
+                return
+            }
+            pendingUnknownVRAMAction = .startRun
+            presentSheet(.unknownVRAMConfirmation)
             return
         case .ready, .requiresUnknownVRAMConfirmation:
             sniperConfirmedUnknownVRAM = confirmUnknownVRAM || verdict.requiresConfirmation
@@ -1166,6 +1548,10 @@ public final class ComputeViewModel {
             activeRunOriginatesFromSniper = false
             wasAcquiredBySniper = false
         }
+        activeRunAccountID = activeAccount?.id
+        usageSnapshotBilledBaselineCU = 0.0
+        isBalanceFloorWarningActive = false
+        localPortInUseRetryCount = 0
 
         footerNotice = .none; lastErrorDetails = nil; lastSSHErrorDetails = nil; lastCloudflareErrorDetails = nil
         lastAllocationError = nil; lastPreflightBlockedReason = nil; activeMeasuredVRAMGB = nil; activeAllocationAccelerator = nil
@@ -1184,22 +1570,55 @@ public final class ComputeViewModel {
     }
 
     public func requestCancelActiveRun() {
-        guard pipelineMachine.isStarting else { return }
+        // Phase 0 Preserve-GPU-First: plain cancel ONLY operates on pre-billing / allocating / non-destructive reattach.
+        // Billed states (mountingDrive, bootstrapping, exposing, workloadFailed, ready, etc.) require explicit Stop Confirmation Sheet.
+        guard canCancelWithoutStopConfirmation else { return }
         cancelSniper()
         HimalayaHaptics.tap()
-        tasks.cancel(.pipeline); tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.driveCountdown)
+        tasks.cancel(.pipeline); tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.driveCountdown); tasks.cancel(.backgroundTunnelReconnect)
         if _driveConsentMachine.isInFlight { applyDriveConsentEffects(transitionDriveConsent(.cancel)) }
         applyPipelineEffects(pipelineMachine.transition(.requestCancel))
     }
 
-    public func presentStopConfirmation() { guard pipelineMachine.isRunning else { return }; presentSheet(.stopConfirmation) }
+    public func presentStopConfirmation() { guard pipelineMachine.isBilling else { return }; presentSheet(.stopConfirmation) }
+
+    /// The SOLE authorized GPU release entry point for active billed sessions. Requires an explicit `UserReleaseToken`.
+    public func requestExplicitStop(token: UserReleaseToken, reason: ColabWindDownReason = .manualStop, saveToDrive: Bool? = nil) {
+        dismissActiveSheet()
+        guard !isTerminating, pipelineMachine.isBilling, let endpoint = pipelineMachine.activeEndpoint,
+              token.authorizes(endpoint: endpoint) else { return }
+        HimalayaHaptics.tap()
+        pendingReleaseToken = token
+        let resolvedSave = saveToDrive ?? (effectiveExecutionConfig.effectiveSaveBeforeShutdown && _driveConsentMachine.state == .mounted)
+        if _driveConsentMachine.isInFlight { applyDriveConsentEffects(transitionDriveConsent(.cancel)) }
+        tasks.cancel(.pipeline); tasks.cancel(.backgroundTunnelReconnect)
+        applyPipelineEffects(pipelineMachine.transition(.requestExplicitStop(token: token, reason: reason, saveToDrive: resolvedSave)))
+    }
 
     public func confirmWindDownStop(reason: ColabWindDownReason = .manualStop) {
-        dismissActiveSheet()
-        guard shouldKeepBillingMaintenanceAlive else { return }
+        let source: UserReleaseToken.Source = (reason == .manualStop) ? .stopConfirmationSheet : .explicitGuardShutdown
+        let token = UserReleaseToken(source: source, endpoint: pipelineMachine.activeEndpoint)
+        requestExplicitStop(token: token, reason: reason)
+    }
+
+    /// Retry workload deployment or Drive mount in place from `.workloadFailed` while keeping the live GPU intact.
+    public func retryFailedWorkload() {
+        guard case .workloadFailed(let runID, _, let reason) = pipelineMachine.state else { return }
+        lastErrorDetails = nil
         HimalayaHaptics.tap()
-        let saveToDrive = effectiveExecutionConfig.effectiveSaveBeforeShutdown && _driveConsentMachine.state == .mounted
-        applyPipelineEffects(pipelineMachine.transition(.requestWindDown(reason: reason, saveToDrive: saveToDrive)))
+        if reason == .driveMountTimedOut {
+            applyPipelineEffects(pipelineMachine.transition(.retryDriveMount(runID: runID)))
+        } else {
+            applyPipelineEffects(pipelineMachine.transition(.retryBootstrap(runID: runID)))
+        }
+    }
+
+    /// Skip Google Drive mount from `.workloadFailed(.driveMountTimedOut)` and deploy the workload directly on the preserved GPU.
+    public func skipDriveAndRetryBootstrap() {
+        guard case .workloadFailed(let runID, _, _) = pipelineMachine.state else { return }
+        lastErrorDetails = nil
+        HimalayaHaptics.tap()
+        applyPipelineEffects(pipelineMachine.transition(.retryBootstrap(runID: runID)))
     }
 
     public func resetFromTerminalState() {
@@ -1374,8 +1793,11 @@ public final class ComputeViewModel {
 
     private func clearActiveAllocationTelemetry() {
         activeAllocationAccelerator = nil; activeMeasuredVRAMGB = nil; activeExecutionConfig = nil
+        activeRunAccountID = nil; pendingReleaseToken = nil; usageSnapshotBilledBaselineCU = 0.0
+        isBalanceFloorWarningActive = false; localPortInUseRetryCount = 0
         activeRunMaxRunMinutesOverride = nil; activeRunInitialMaxRunMinutes = nil; activeRunOriginatesFromSniper = false
         activeTakeoverOriginSession = nil; lastPublishedCodingAgentDescriptor = nil
+        tasks.cancel(.backgroundTunnelReconnect); tasks.cancel(.reattachReconcile)
         // CE #8 & CE #10: always clear renewalPhase and artifactSyncPhase on telemetry teardown
         renewalPhase = .idle; tasks.cancel(.renewalConfirm); tasks.cancel(.extendWatchdog)
         artifactSyncPhase = .idle; isArtifactSyncInFlight = false
@@ -1383,6 +1805,17 @@ public final class ComputeViewModel {
     }
 
     public func rerunAfterSessionLost() { resetFromTerminalState(); requestStartRun() }
+
+    /// From `.sessionLost`, allow the user to re-scan the control plane and reattach if the runtime is actually still alive.
+    public func scanAndReattachAfterSessionLost() {
+        guard case .sessionLost = pipelineMachine.state else { return }
+        resetFromTerminalState()
+        if let lease = activeRunLease, lease.isValid {
+            scheduleLeaseRecovery(lease: lease)
+        } else {
+            refreshUsageAndSessions()
+        }
+    }
 
     private func openOrTransitionTunnel(endpoint: String, runID: UInt64, enableSSH: Bool, enableCF: Bool, whenActive: () -> [ColabTunnelMachine.Effect]) {
         switch tunnelMachine.state {
@@ -1394,16 +1827,37 @@ public final class ComputeViewModel {
         }
     }
 
-    public func retrySSHChannel() {
-        guard pipelineMachine.isRunning, let endpoint = pipelineMachine.activeEndpoint else { return }
-        lastSSHErrorDetails = nil; recordTimelineMilestone(stage: "user_retry_ssh", detail: "endpoint=\(endpoint)")
-        openOrTransitionTunnel(endpoint: endpoint, runID: pipelineMachine.activeRunID, enableSSH: true, enableCF: false) {
-            tunnelMachine.transition(.requestManualReconnect)
+    /// Unified manual recovery entry point that advances both `pipelineMachine` and `tunnelMachine` in lockstep,
+    /// eliminating dual-FSM desynchronization across `.ready`, `.recoveringTunnel`, `.channelUnavailable`, `.exposing`, and `.reattaching`.
+    public func forceReconnectNow() {
+        guard !isTerminating, pipelineMachine.activeRunID > 0, let endpoint = pipelineMachine.activeEndpoint else { return }
+        let runID = pipelineMachine.activeRunID
+        lastSSHErrorDetails = nil; lastErrorDetails = nil
+        localPortInUseRetryCount = 0
+        tasks.cancel(.backgroundTunnelReconnect)
+        recordTimelineMilestone(stage: "user_force_reconnect", detail: "endpoint=\(endpoint)")
+        Task { [backend] in await backend.resetAssignWorkerPool() }
+        // If Cloudflare is currently serving live while SSH is down, reconnect SSH in place without dropping `.ready`.
+        if case .ready = pipelineMachine.state, tunnelMachine.isCloudflareActive, !tunnelMachine.isSSHConnected {
+            openOrTransitionTunnel(endpoint: endpoint, runID: runID, enableSSH: true, enableCF: false) {
+                tunnelMachine.transition(.forceReconnectNow)
+            }
+            return
+        }
+        switch pipelineMachine.state {
+        case .channelUnavailable, .recoveringTunnel, .ready, .exposing, .reattaching:
+            applyPipelineEffects(pipelineMachine.transition(.forceReconnectNow(runID: runID)))
+        default:
+            break
         }
     }
 
+    public func retrySSHChannel() {
+        forceReconnectNow()
+    }
+
     public func retryOrEnableCloudflareChannel() {
-        guard pipelineMachine.isRunning, let endpoint = pipelineMachine.activeEndpoint else { return }
+        guard !isTerminating, pipelineMachine.isRunning, let endpoint = pipelineMachine.activeEndpoint else { return }
         lastCloudflareErrorDetails = nil; recordTimelineMilestone(stage: "user_retry_cloudflare", detail: "endpoint=\(endpoint)")
         openOrTransitionTunnel(endpoint: endpoint, runID: pipelineMachine.activeRunID, enableSSH: false, enableCF: true) {
             var combined: [ColabTunnelMachine.Effect] = []
@@ -1416,10 +1870,9 @@ public final class ComputeViewModel {
     }
 
     public func retryAllChannels() {
-        guard case .channelUnavailable(let runID, let endpoint) = pipelineMachine.state else { return }
-        lastSSHErrorDetails = nil; lastCloudflareErrorDetails = nil; lastErrorDetails = nil
-        recordTimelineMilestone(stage: "user_retry_all_channels", detail: "endpoint=\(endpoint)")
-        applyPipelineEffects(pipelineMachine.transition(.retryExpose(runID: runID)))
+        guard case .channelUnavailable = pipelineMachine.state else { return }
+        lastCloudflareErrorDetails = nil
+        forceReconnectNow()
     }
 
     public func simulateTunnelDropForActiveRun(manual: Bool = false) {
@@ -1436,7 +1889,7 @@ public final class ComputeViewModel {
     /// CE #8: guard BOTH `do` and `catch` against stale `runID` so an old renewal failure never clobbers a newer run.
     public func extendActiveSessionWatchdog() {
         guard pipelineMachine.isRunning, watchdogDeadlineAt != nil, !isActiveRunMaxRunUnlimited,
-              let accountID = activeAccount?.id, let sessionName = activeSessionName, renewalPhase != .renewing else { return }
+              let accountID = effectiveRunAccountID, let sessionName = activeSessionName, renewalPhase != .renewing else { return }
         renewalPhase = .renewing
         let expectedRunID = pipelineMachine.activeRunID
         tasks.set(.extendWatchdog, task: Task { [weak self] in
@@ -1459,7 +1912,7 @@ public final class ComputeViewModel {
     }
 
     public func closeActivePublicExposure(expired: Bool = false) {
-        let accountID = activeAccount?.id, sessionName = activeSessionName
+        let accountID = effectiveRunAccountID, sessionName = activeSessionName
         let cfGen = tunnelMachine.activeCloudflareGeneration
         let event: ColabTunnelMachine.Event = expired ? .cloudflareExpired(generation: cfGen > 0 ? cfGen : nil) : .closeCloudflare
         recordTimelineMilestone(stage: expired ? "cloudflare_expired" : "user_close_cloudflare")
@@ -1629,14 +2082,16 @@ public final class ComputeViewModel {
     }
 
     public func confirmRemoveAccount(_ account: ComputeAccountSummary) {
-        guard !pipelineMachine.isBusy else {
+        let hasLeaseForAccount = (activeRunLease?.accountID == account.id && activeRunLease?.isValid == true)
+        guard !pipelineMachine.isBusy, !hasLeaseForAccount else {
             configSheetActionPhase = .failed(summary: l10nProvider().computeAccountRemoveBusyError, details: nil)
-            logCompute(.warning, "Rejected account removal while compute pipeline is busy"); return
+            logCompute(.warning, "Rejected account removal while compute pipeline is busy or active lease exists for account \(account.id)"); return
         }
         invalidateSniperOnDraftChange(resetUnknownVRAMConfirmation: false)
         let backendRef = backend
+        let leaseSnapshot = activeRunLease
         runConfigSheetAction(logLabel: "Remove account", operation: {
-            try await backendRef.removeAccount(accountID: account.id); return (try? await backendRef.listAccounts()) ?? []
+            try await backendRef.removeAccount(accountID: account.id, activeLease: leaseSnapshot); return (try? await backendRef.listAccounts()) ?? []
         }) { [weak self] refreshed in
             guard let self else { return }
             self.accounts = refreshed; self.hasCompletedInitialSessionScan = false; self.invalidateCheckItem(.account)
@@ -1752,10 +2207,11 @@ public final class ComputeViewModel {
         }
         let errorSummary: String? = switch pipelineMachine.state {
         case .failed(let r): resolvedFailureErrorPresentation(for: r, l10n: activeL10n).summary
+        case .workloadFailed(_, _, let r): resolvedFailureErrorPresentation(for: r, l10n: activeL10n).summary
         case .channelUnavailable: activeL10n.computeChannelUnavailableBannerTitle
         case .sessionLost(_, let r, _): "\(activeL10n.computeSessionLostTitle) (\(r.rawValue))"
         default:
-            if case .failed(_, _, let t, let r, _, _) = modelSwapMachine.state { "\(activeL10n.computeHotSwapFailureSummary(r)) (\(t.displayName))" }
+            if case .failed(_, _, let t, let r, _, _, _) = modelSwapMachine.state { "\(activeL10n.computeHotSwapFailureSummary(r)) (\(t.displayName))" }
             else { lastErrorDetails?.components(separatedBy: "\n\n").first.flatMap { $0.isEmpty ? nil : $0 } }
         }
         var extraSecrets: [String] = []
@@ -1790,7 +2246,9 @@ public final class ComputeViewModel {
         switch state {
         case .idle: "idle"; case .preflight(let id): "preflight (run=\(id))"; case .allocating(let id, let a): "allocating (run=\(id), attempt=\(a))"
         case .mountingDrive(let id, _, let after): "mountingDrive (run=\(id), afterBootstrap=\(after))"
-        case .bootstrapping(let id, _, let p): "bootstrapping (run=\(id), pendingDrive=\(p))"; case .exposing(let id, _): "exposing (run=\(id))"
+        case .bootstrapping(let id, _, let p): "bootstrapping (run=\(id), pendingDrive=\(p))"
+        case .workloadFailed(let id, _, let r): "workloadFailed (run=\(id), gpuPreserved=true, reason=\(r))"
+        case .exposing(let id, _): "exposing (run=\(id))"
         case .channelUnavailable(let id, _): "channelUnavailable (run=\(id), gpuPreserved=true)"; case .ready(let id, _, _): "ready (run=\(id))"
         case .recoveringTunnel(let id, _, let a): "recoveringTunnel (run=\(id), attempt=\(a))"
         case .reattaching(let id, _, let o): "reattaching (run=\(id), origin=\(o.rawValue))"
@@ -1882,20 +2340,22 @@ public final class ComputeViewModel {
         }
     }
 
-    /// CE #6: Always rebind already-`.imported` agents whenever `activeCodingAgentDescriptor` changes
-    /// (even when `autoImportOnReady == false` or `isActiveRunExternalTakeover == true`), while gating
-    /// *initial* auto-import of non-imported agents behind `autoImportOnReady && !isActiveRunExternalTakeover`.
+    /// CE #6 + Phase 2: Dedicated `.codingAgentAutoSync` task slot (never clobbered by manual import/cleanup)
+    /// with idempotent self-healing whenever `lastPublishedCodingAgentDescriptor != live` after swap reconciliation settles.
     private func syncCodingAgentsForActiveDescriptor(runID: UInt64, resetStopCount: Bool) {
         if resetStopCount { lastStopCleanedAgentCount = 0 }
-        guard pipelineMachine.activeRunID == runID, pipelineMachine.isRunning,
+        guard !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.isRunning,
+              !modelSwapMachine.isBusy,
               effectiveExecutionConfig.recipe == .llm, activeCodingAgentDescriptor != nil else { return }
-        codingAgentGeneration &+= 1
-        let gen = codingAgentGeneration
-        tasks.set(.codingAgent, task: Task { [weak self] in
+        codingAgentAutoSyncGeneration &+= 1
+        let gen = codingAgentAutoSyncGeneration
+        tasks.set(.codingAgentAutoSync, task: Task { [weak self] in
             guard let self else { return }
-            guard self.pipelineMachine.activeRunID == runID, let liveDescriptor = self.activeCodingAgentDescriptor else { return }
+            guard !self.isTerminating, self.pipelineMachine.activeRunID == runID, !self.modelSwapMachine.isBusy,
+                  let liveDescriptor = self.activeCodingAgentDescriptor else { return }
             let current = await self.codingAgentManager.currentStatuses(activeEndpointID: liveDescriptor.endpointID)
-            guard !Task.isCancelled, self.codingAgentGeneration == gen, self.pipelineMachine.activeRunID == runID else { return }
+            guard !Task.isCancelled, !self.isTerminating, self.codingAgentAutoSyncGeneration == gen,
+                  self.pipelineMachine.activeRunID == runID, !self.modelSwapMachine.isBusy else { return }
             self.applyDetectedCodingAgentStatuses(current)
 
             var targets = Set(current.values.filter { $0.phase == .imported }.map(\.agent))
@@ -1906,20 +2366,18 @@ public final class ComputeViewModel {
                 self.lastPublishedCodingAgentDescriptor = liveDescriptor
                 return
             }
-            self.codingAgentActionPhase = .importing
             let updated = await self.codingAgentManager.importBindings(agents: targets, descriptor: liveDescriptor)
-            guard !Task.isCancelled, self.codingAgentGeneration == gen, self.pipelineMachine.activeRunID == runID else {
-                if self.codingAgentGeneration == gen && self.codingAgentActionPhase == .importing { self.codingAgentActionPhase = .idle }
-                return
-            }
+            guard !Task.isCancelled, !self.isTerminating, self.codingAgentAutoSyncGeneration == gen,
+                  self.pipelineMachine.activeRunID == runID else { return }
             self.lastPublishedCodingAgentDescriptor = liveDescriptor
             self.applyDetectedCodingAgentStatuses(updated)
-            self.codingAgentActionPhase = .idle
         })
     }
 
     private func performAutomaticCodingAgentCleanup() async -> Int {
         codingAgentGeneration &+= 1
+        codingAgentAutoSyncGeneration &+= 1
+        tasks.cancel(.codingAgentAutoSync)
         let gen = codingAgentGeneration
         let before = await codingAgentManager.currentStatuses(activeEndpointID: nil)
         let pendingCount = before.values.filter { $0.phase == .imported || $0.phase == .staleNeedsCleanup }.count
@@ -1934,7 +2392,8 @@ public final class ComputeViewModel {
     }
 
     private func reconcileCodingAgentsForActiveEndpointIfReady(runID: UInt64) {
-        guard case .ready(let activeID, _, _) = pipelineMachine.state, activeID == runID,
+        guard !isTerminating, case .ready(let activeID, _, _) = pipelineMachine.state, activeID == runID,
+              !modelSwapMachine.isBusy,
               effectiveExecutionConfig.recipe == .llm, tunnelMachine.isAnyChannelUsable,
               let descriptor = activeCodingAgentDescriptor, lastPublishedCodingAgentDescriptor != descriptor else { return }
         syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
@@ -1979,7 +2438,8 @@ public final class ComputeViewModel {
         }
         if stageUXMachine.popoverPhase.isVisible { sendUXEvent(.closePopover); return true }
         if activeRoute == .configCenter { returnToStageFromConfigCenter(); return true }
-        if pipelineMachine.isStarting { requestCancelActiveRun(); return true }
+        // Phase 0 Preserve-GPU-First: Esc NEVER cancels/unassigns a billed GPU; only pre-billing / allocating / non-destructive reattach.
+        if canCancelWithoutStopConfirmation { requestCancelActiveRun(); return true }
         if _sniperMachine.state.isActive {
             if case .failed = pipelineMachine.state { resetFromTerminalState() } else { cancelSniper() }
             return true
@@ -1997,9 +2457,26 @@ public final class ComputeViewModel {
     public func updateContentWidth(_ width: CGFloat) { sendUXEvent(.widthZoneChanged(ComputeWidthZone.classify(Double(width)))) }
     public func sendUXEvent(_ event: ComputeStageUXMachine.Event) { applyUXEffects(stageUXMachine.transition(event)) }
 
-    // MARK: - Host App Termination (Red Line 5: ONLY close local tunnels, NEVER stop remote VM)
+    // MARK: - Host App Termination (Red Line 5 + Phase 0: ONLY close local processes, NEVER stop remote VM or Cloudflare)
 
-    public var requiresAsyncShutdownOnAppTerminate: Bool {
+    /// Synchronous, idempotent termination gate called on line 1 of `applicationShouldTerminate` and `shutdownLocalSubprocessesOnAppTerminate`.
+    /// Immediately stops all local tasks, marks the backend terminating, and dispatches `.prepareForAppTermination` so zero remote destructive calls can fire.
+    public func markAppTerminating() {
+        let hadAsyncWork = computeCurrentRequiresAsyncShutdown()
+        if let ep = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint {
+            pendingTerminationLocalCloseEndpoint = ep
+        }
+        if hadAsyncWork {
+            pendingTerminationHadAsyncWork = true
+        }
+        guard !isTerminating else { return }
+        isTerminating = true
+        backend.markAppTerminating()
+        cancelAllLocalTasks()
+        applyPipelineEffects(pipelineMachine.transition(.prepareForAppTermination))
+    }
+
+    private func computeCurrentRequiresAsyncShutdown() -> Bool {
         if activeTunnelHandle != nil || pipelineMachine.activeEndpoint != nil || pipelineMachine.isBusy { return true }
         if case .active(_, let ssh, let cf) = tunnelMachine.state, ssh.isConnected || ssh.isInFlight || cf.isActive || cf.isInFlight { return true }
         if activePublicExposure != nil || tunnelMachine.state.cloudflarePhase == .starting || tunnelMachine.state.cloudflarePhase == .active { return true }
@@ -2010,31 +2487,37 @@ public final class ComputeViewModel {
         return hasPendingPersist || persistenceQueue.hasPendingWork
     }
 
+    public var requiresAsyncShutdownOnAppTerminate: Bool {
+        if pendingTerminationHadAsyncWork || pendingTerminationLocalCloseEndpoint != nil { return true }
+        return computeCurrentRequiresAsyncShutdown()
+    }
+
     public func cancelLocalTasksForImmediateTermination() {
-        cancelAllLocalTasks()
-        _ = tunnelMachine.transition(.lockForShutdown)
+        markAppTerminating()
+        _ = tunnelMachine.transition(.detachLocalOnly)
     }
 
     public func handleApplicationWillTerminate() {
+        markAppTerminating()
         Task { @MainActor [weak self] in await self?.shutdownLocalSubprocessesOnAppTerminate() }
     }
 
     public func shutdownLocalSubprocessesOnAppTerminate() async {
+        markAppTerminating()
         cancelAllLocalTasks()
         await flushPendingPersistence()
-        let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
-        let cfAccountID = activeAccount?.id, cfSessionName = activeSessionName
-        let hadCF = (activePublicExposure != nil) || tunnelMachine.state.cloudflarePhase == .starting || tunnelMachine.state.cloudflarePhase == .active
-        let lockEffects = tunnelMachine.transition(.lockForShutdown)
-        let shouldCloseSSH = (endpointToClose != nil) || lockEffects.contains(.terminateLocalSSHForward)
-        let shouldCloseCF = hadCF || lockEffects.contains(.closeCloudflareTunnel)
-        tasks.cancel(.cloudflareExposure); activePublicExposure = nil
+        let endpointToClose = pendingTerminationLocalCloseEndpoint ?? activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
+        pendingTerminationLocalCloseEndpoint = nil
+        pendingTerminationHadAsyncWork = false
+        // Phase 0: detach locally ONLY — close local SSH forward, NEVER call remote `closeCloudflareExposure` or `stopAndVerifySession`, and NEVER clear `activeRunLease`.
+        let detachEffects = tunnelMachine.transition(.detachLocalOnly)
+        let shouldCloseSSH = (endpointToClose != nil) || detachEffects.contains(.terminateLocalSSHForward)
+        tasks.cancel(.cloudflareExposure); tasks.cancel(.backgroundTunnelReconnect); activePublicExposure = nil
         if shouldCloseSSH, let endpointToClose { await backend.closeLocalTunnel(endpoint: endpointToClose) }
-        if shouldCloseCF, let cfAccountID, let cfSessionName { await backend.closeCloudflareExposure(accountID: cfAccountID, sessionName: cfSessionName) }
         if agentPreferences.autoCleanupOnStop { _ = await performAutomaticCodingAgentCleanup() }
         await backend.shutdownLocalSubprocessesOnly()
         if hasPendingPersist || persistenceQueue.hasPendingWork { await flushPendingPersistence() }
-        logCompute(.info, "Closed local compute tunnels and flushed persistence on app termination (remote VMs left untouched)")
+        logCompute(.info, "Closed local compute processes and flushed persistence on app termination (remote VMs, Cloudflare & activeRunLease preserved)")
     }
 
     private func invalidateCheckItem(_ item: ComputeCheckItemID) {
@@ -2046,11 +2529,16 @@ public final class ComputeViewModel {
         meterTimerGeneration &+= 1
         kernelHeartbeatGeneration &+= 1
         kernelHeartbeatRunID = 0
+        codingAgentAutoSyncGeneration &+= 1
         isArtifactSyncInFlight = false
+        isAwaitingMetadataBeforeLaunch = false
         tasks.cancelAll()
         for entry in customModelLookupTasks.values { entry.task.cancel() }
         customModelLookupTasks.removeAll()
-        wakeObserverBox.invalidate(); toolchainActivationObserverBox.invalidate(); activeToolchainRun = nil
+        activeMetadataFetchKeys.removeAll()
+        wakeObserverBox.invalidate(); networkPathObserverBox.invalidate(); toolchainActivationObserverBox.invalidate(); activeToolchainRun = nil
+        sniperRequestedActivityMode = .none
+        activeSystemActivityMode = .none
         activityController.updateActivity(mode: .none, reason: "app_terminate")
         if usageRefreshPhase != .idle { usageRefreshPhase = .idle }
         if renewalPhase != .idle { renewalPhase = .idle }
@@ -2059,46 +2547,105 @@ public final class ComputeViewModel {
         if codingAgentActionPhase != .idle { codingAgentActionPhase = .idle }
     }
 
+    // MARK: - Unified System Activity Assertion (Phase 1: Prevent App Nap During Billing)
+
+    private func reconcileSystemActivityAssertion() {
+        guard !isTerminating else {
+            if activeSystemActivityMode != .none {
+                activeSystemActivityMode = .none
+                activityController.updateActivity(mode: .none, reason: "app_terminate")
+            }
+            return
+        }
+        let desired: SystemActivityAssertionMode
+        let reason: String
+        if sniperRequestedActivityMode == .preventAppNapAndIdleSleep {
+            desired = .preventAppNapAndIdleSleep
+            reason = "Himalaya GPU Sniper (preventAppNapAndIdleSleep)"
+        } else if pipelineMachine.isBilling {
+            desired = .preventAppNap
+            reason = "Himalaya Active Colab Session (preventAppNap)"
+        } else if sniperRequestedActivityMode == .preventAppNap {
+            desired = .preventAppNap
+            reason = "Himalaya GPU Sniper (preventAppNap)"
+        } else {
+            desired = .none
+            reason = "Himalaya Compute Idle"
+        }
+        if desired != activeSystemActivityMode {
+            activeSystemActivityMode = desired
+            activityController.updateActivity(mode: desired, reason: reason)
+        }
+    }
+
     // MARK: - Pipeline Effect Execution
 
     private func applyPipelineEffects(_ effects: [ColabPipelineMachine.Effect]) {
         for effect in effects {
             switch effect {
-            case .runPreflight(let id): recordTimelineMilestone(stage: "preflight", detail: "run=\(id)"); executePreflight(runID: id)
-            case .allocateSession(let id, let a): recordTimelineMilestone(stage: "allocating", detail: "run=\(id) attempt=\(a)"); executeAllocateSession(runID: id, attempt: a)
+            case .detachLocalOnlyForTermination(let ep):
+                if let ep, !ep.isEmpty { pendingTerminationLocalCloseEndpoint = ep }
+                tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.backgroundTunnelReconnect)
+                _ = tunnelMachine.transition(.detachLocalOnly)
+                activePublicExposure = nil
+            case .clearReadyConfirmation:
+                tasks.cancel(.readyConfirmTimer)
+            case .runPreflight(let id):
+                guard !isTerminating else { continue }
+                recordTimelineMilestone(stage: "preflight", detail: "run=\(id)"); executePreflight(runID: id)
+            case .allocateSession(let id, let a):
+                guard !isTerminating else { continue }
+                recordTimelineMilestone(stage: "allocating", detail: "run=\(id) attempt=\(a)"); executeAllocateSession(runID: id, attempt: a)
             case .releaseRejectedEndpointAndRetryAllocate(let id, let ep, let next):
+                guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "release_40gb_retry", detail: "rejected=\(ep) nextAttempt=\(next)")
                 executeReleaseAndRetryAllocate(runID: id, rejectedEndpoint: ep, nextAttempt: next)
             case .releaseRejectedEndpoint(let ep):
-                if let accountID = activeAccount?.id { Task { [backend] in _ = try? await backend.stopAndVerifySession(accountID: accountID, endpoint: ep, sessionName: nil, saveToDrive: false) } }
+                guard !isTerminating else { continue }
+                if let accountID = effectiveRunAccountID {
+                    let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: ep)
+                    Task { [backend] in _ = try? await backend.stopAndVerifySession(accountID: accountID, endpoint: ep, sessionName: nil, saveToDrive: false, releaseToken: token) }
+                }
             case .startDriveMount(_, let ep):
+                guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "mountingDrive", detail: "endpoint=\(ep)")
                 applyDriveConsentEffects(transitionDriveConsent(.reset)); applyDriveConsentEffects(transitionDriveConsent(.startConsent))
-            case .startBootstrapWorkload(let id, let ep): recordTimelineMilestone(stage: "bootstrapping", detail: "endpoint=\(ep)"); executeBootstrapWorkload(runID: id, endpoint: ep)
+            case .startBootstrapWorkload(let id, let ep):
+                guard !isTerminating else { continue }
+                recordTimelineMilestone(stage: "bootstrapping", detail: "endpoint=\(ep)"); executeBootstrapWorkload(runID: id, endpoint: ep)
             case .openTunnel(let id, let ep):
+                guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "exposing", detail: "endpoint=\(ep) enableSSH=true enableCF=\(effectiveExecutionConfig.enableCloudflareTunnel)")
                 if tunnelMachine.state == .lockedClosed || tunnelMachine.isSessionLost { applyTunnelEffects(tunnelMachine.transition(.resetForNewSession), pipelineRunID: id) }
                 applyTunnelEffects(tunnelMachine.transition(.open(endpoint: ep, enableSSH: true, enableCloudflare: effectiveExecutionConfig.enableCloudflareTunnel)), pipelineRunID: id)
-            case .reattachTunnel(let id, let ep, let o): recordTimelineMilestone(stage: "reattaching", detail: "endpoint=\(ep) origin=\(o.rawValue)"); executeReattachTunnel(runID: id, endpoint: ep, origin: o)
-            case .reconnectTunnel(let id, let ep, let a, let m): if !tunnelMachine.isAnyChannelInFlight { executeReconnectTunnel(runID: id, endpoint: ep, attempt: a, manual: m) }
+            case .reattachTunnel(let id, let ep, let o):
+                guard !isTerminating else { continue }
+                recordTimelineMilestone(stage: "reattaching", detail: "endpoint=\(ep) origin=\(o.rawValue)"); executeReattachTunnel(runID: id, endpoint: ep, origin: o)
+            case .reconnectTunnel(let id, let ep, let a, let m):
+                guard !isTerminating else { continue }
+                // Phase 1 fix: guard on `!sshPhase.isInFlight || manual` (never let Cloudflare `.starting` block SSH reconnect!).
+                if !tunnelMachine.state.sshPhase.isInFlight || m { executeReconnectTunnel(runID: id, endpoint: ep, attempt: a, manual: m) }
             case .lockTunnelClosed(let ep):
-                tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure)
+                tasks.cancel(.sshTunnel); tasks.cancel(.cloudflareExposure); tasks.cancel(.backgroundTunnelReconnect)
                 let te = tunnelMachine.transition(.lockForShutdown); applyTunnelEffects(te, explicitCloseEndpoint: ep)
                 if !te.contains(.terminateLocalSSHForward) { Task { [backend] in await backend.closeLocalTunnel(endpoint: ep) } }
             case .scheduleReadyConfirmationHitstop(let id):
+                guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
                 startMeterTimer(); startSessionMaintenanceLoops(runID: id); HimalayaHaptics.success()
                 syncCodingAgentsForActiveDescriptor(runID: id, resetStopCount: true)
                 tasks.after(.readyConfirmTimer, ms: 1600) { [weak self] in guard let self else { return }; self.applyPipelineEffects(self.pipelineMachine.transition(.readyConfirmationElapsed(runID: id))) }
-            case .clearReadyConfirmation: tasks.cancel(.readyConfirmTimer)
             case .markExternalSessionTakenOver(let ep):
                 let gen = orphanBannerMachine.attachGeneration
                 applyOrphanEffects(orphanBannerMachine.transition(.attachSucceeded(endpoint: ep, generation: gen > 0 ? gen : nil)))
             case .abortPreBillingLaunch(let id):
                 tasks.cancel(.pipeline); clearActiveAllocationTelemetry(); footerNotice = .cancelledNoCharge
                 applyPipelineEffects(pipelineMachine.transition(.cancelVerified(runID: id, failureAfterCleanup: nil)))
-            case .abortAllocationAndReconcile(let id): tasks.cancel(.pipeline); executeAbortAllocationAndReconcile(runID: id)
-            case .detachReattachWithoutUnassign(let id, let ep, let o): tasks.cancel(.pipeline); executeDetachReattach(runID: id, endpoint: ep, origin: o)
+            case .abortAllocationAndReconcile(let id):
+                guard !isTerminating else { continue }
+                tasks.cancel(.pipeline); executeAbortAllocationAndReconcile(runID: id)
+            case .detachReattachWithoutUnassign(let id, let ep, let o):
+                tasks.cancel(.pipeline); executeDetachReattach(runID: id, endpoint: ep, origin: o)
             case .restoreExternalSessionAfterDetach(let ep, let origin, _):
                 // CE #1: preserve external session metadata BEFORE clearing active allocation telemetry.
                 if origin == .externalTakeover, externalSessionsByEndpoint[ep] == nil, let saved = activeTakeoverOriginSession, saved.endpoint == ep {
@@ -2114,6 +2661,7 @@ public final class ComputeViewModel {
                     applyOrphanEffects(orphanBannerMachine.transition(.surfaceDetachedSession(endpoint: ep)))
                 }
             case .stopAndVerifySession(let id, let ep, let save, let reason):
+                guard !isTerminating else { continue }
                 recordTimelineMilestone(stage: "windingDown", detail: "reason=\(reason.rawValue) saveToDrive=\(save)"); stopMeterTimer()
                 executeStopAndVerify(runID: id, endpoint: ep, saveToDrive: save, reason: reason)
             case .scheduleReceiptHitstop(let ms):
@@ -2121,11 +2669,20 @@ public final class ComputeViewModel {
                 tasks.after(.receiptTimer, ms: ms) { [weak self] in guard let self else { return }; self.clearActiveAllocationTelemetry(); self.applyPipelineEffects(self.pipelineMachine.transition(.receiptDismissed)) }
             case .recordSessionLost(let ep, let reason, let costCU):
                 recordTimelineMilestone(stage: "sessionLost", detail: "endpoint=\(ep) reason=\(reason.rawValue)")
+                if reason == .remoteNotFound404, activeRunLease?.endpoint == ep {
+                    clearActiveRunLease()
+                }
                 stopMeterTimer(); recordHistory(outcome: .sessionLost, costCU: costCU); clearActiveAllocationTelemetry()
                 lastErrorDetails = "endpoint=\(ep), reason=\(reason.rawValue)"; logCompute(.warning, "Remote session lost: reason=\(reason.rawValue)")
                 handleSessionLostCodingAgents()
             }
         }
+        // Keep billing maintenance alive in `.workloadFailed` as well so user sees live cost & duration while GPU is preserved.
+        if case .workloadFailed(let runID, let endpoint, _) = pipelineMachine.state, !isTerminating {
+            if !tasks.has(.meterTimer) { startMeterTimer() }
+            ensureKernelHeartbeatRunning(runID: runID, endpoint: endpoint)
+        }
+        reconcileSystemActivityAssertion()
         reconcileSniperWithPipelineState(); reconcileModelSwapWithPipelineState(); reconcileActivePopoverWithState()
     }
 
@@ -2141,7 +2698,8 @@ public final class ComputeViewModel {
                     resolvedSpec = ComputeModelSpec(
                         id: existing.id, recipe: existing.recipe, displayName: existing.displayName,
                         hfRepoID: existing.hfRepoID, requiresHFToken: true,
-                        weightsGBByQuant: existing.weightsGBByQuant, kvCacheGB: existing.kvCacheGB
+                        weightsGBByQuant: existing.weightsGBByQuant, kvCacheGB: existing.kvCacheGB,
+                        hasGGUFFiles: existing.hasGGUFFiles, kvBytesPerToken: existing.kvBytesPerToken, maxContextTokens: existing.maxContextTokens
                     )
                 }
             } else if let repo = target.customModelRepoID {
@@ -2159,20 +2717,32 @@ public final class ComputeViewModel {
         )
     }
 
+    @discardableResult
     public func startModelHotSwap(
         target: ComputeModelSwapTarget, confirmedUnknownVRAM: Bool = false, allowReloadCurrent: Bool = false, knownGated: Bool = false
-    ) {
-        guard canHotSwapModelInCurrentState, !modelSwapMachine.isBusy, pipelineMachine.activeRunID > 0,
-              evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM, allowReloadCurrent: allowReloadCurrent, knownGated: knownGated).isAllowed else { return }
+    ) -> Bool {
+        guard !isTerminating, canHotSwapModelInCurrentState, !modelSwapMachine.isBusy, pipelineMachine.activeRunID > 0,
+              evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM, allowReloadCurrent: allowReloadCurrent, knownGated: knownGated).isAllowed else { return false }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
         applyModelSwapEffects(modelSwapMachine.transition(.startSwap(
             runID: pipelineMachine.activeRunID, target: target, previousConfig: effectiveExecutionConfig, pipelineIsRunning: pipelineMachine.isRunning
         )))
+        return modelSwapMachine.isBusy
     }
 
     public func cancelModelHotSwap() { guard modelSwapMachine.isSwapping else { return }; HimalayaHaptics.tap(); applyModelSwapEffects(modelSwapMachine.transition(.requestCancel)) }
-    public func retryFailedModelSwap() { guard case .failed(_, _, let target, let reason, _, _) = modelSwapMachine.state, reason != .sessionLost404 else { return }; startModelHotSwap(target: target, confirmedUnknownVRAM: true, allowReloadCurrent: true) }
+
+    public func retryFailedModelSwap(confirmUnknownVRAM: Bool = false) {
+        guard case .failed(_, _, let target, let reason, _, _, _) = modelSwapMachine.state, reason != .sessionLost404 else { return }
+        let verdict = evaluateModelSwap(target, confirmedUnknownVRAM: confirmUnknownVRAM, allowReloadCurrent: true)
+        if case .requiresUnknownVRAMConfirmation = verdict, !confirmUnknownVRAM {
+            sendUXEvent(.openPopover(.hotSwapModel))
+            return
+        }
+        startModelHotSwap(target: target, confirmedUnknownVRAM: confirmUnknownVRAM, allowReloadCurrent: true)
+    }
+
     public func restorePreviousModelAfterSwapFailure() {
         guard canHotSwapModelInCurrentState, modelSwapMachine.canRestorePreviousModel, pipelineMachine.activeRunID > 0 else { return }
         if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
@@ -2185,7 +2755,7 @@ public final class ComputeViewModel {
     private func abortModelSwapForPipelineExit() {
         reconcileActivePopoverWithState()
         if modelSwapMachine.state != .idle { applyModelSwapEffects(modelSwapMachine.transition(.abortForPipelineExit)) }
-        tasks.cancel(.activeModelSwap); tasks.cancel(.modelSwapHitstop)
+        tasks.cancel(.activeModelSwap); tasks.cancel(.modelSwapHitstop); tasks.cancel(.modelSwapCancelTimeout); tasks.cancel(.modelSwapReconcile)
         if modelSwapMachine.state != .idle { _ = modelSwapMachine.transition(.abortForPipelineExit) }
         telemetry.modelSwapProgress = nil; modelSwapLastErrorDetails = nil
     }
@@ -2212,11 +2782,31 @@ public final class ComputeViewModel {
         for effect in effects {
             switch effect {
             case .executeModelSwap(let runID, let swapID, let target, let previousConfig):
+                guard !isTerminating else { continue }
                 executeModelSwap(runID: runID, swapID: swapID, target: target, previousConfig: previousConfig)
-            case .cancelSwapTask:
+            case .cancelSwapTask(let runID, let swapID):
                 tasks.cancel(.activeModelSwap)
+                if !isTerminating, let accountID = effectiveRunAccountID, let endpoint = pipelineMachine.activeEndpoint, let sessionName = activeSessionName {
+                    recordTimelineMilestone(stage: "model_swap_remote_cancel", detail: "run=\(runID) swap=\(swapID)")
+                    Task { [backend] in try? await backend.requestCancelRemoteSwap(accountID: accountID, endpoint: endpoint, sessionName: sessionName) }
+                }
+            case .scheduleCancelTimeout(let runID, let swapID, let timeoutSeconds):
+                guard !isTerminating else { continue }
+                let delay = modelSwapCancelTimeoutOverride ?? .seconds(timeoutSeconds)
+                tasks.set(.modelSwapCancelTimeout, task: Task { [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled, let self, !self.isTerminating,
+                          self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                    self.recordTimelineMilestone(stage: "model_swap_cancel_timeout", detail: "swap=\(swapID)")
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.cancelTimedOut(runID: runID, swapID: swapID)))
+                })
+            case .reconcileRemoteWorkload(let runID, let swapID):
+                guard !isTerminating else { continue }
+                tasks.cancel(.modelSwapCancelTimeout)
+                executeReconcileModelSwap(runID: runID, swapID: swapID)
             case .commitSwappedConfig(let runID, let target):
                 guard pipelineMachine.activeRunID == runID else { continue }
+                tasks.cancel(.modelSwapCancelTimeout); tasks.cancel(.modelSwapReconcile)
                 activeExecutionConfig = target.applying(to: effectiveExecutionConfig)
                 if draftConfig.recipe == target.recipe { draftConfig = target.applying(to: draftConfig) } else { schedulePersistState() }
                 if let customRepo = target.customModelRepoID, !customRepo.isEmpty { ensureCustomModelMetadataLoaded(repoID: customRepo, recipe: target.recipe) }
@@ -2234,10 +2824,14 @@ public final class ComputeViewModel {
                 }
             }
         }
+        // After swap settles (e.g. reconciled back to idle or rolled back), idempotently self-heal Coding Agent bindings if descriptor drifted.
+        if !modelSwapMachine.isBusy, pipelineMachine.activeRunID > 0 {
+            reconcileCodingAgentsForActiveEndpointIfReady(runID: pipelineMachine.activeRunID)
+        }
     }
 
     private func executeModelSwap(runID: UInt64, swapID: UInt64, target: ComputeModelSwapTarget, previousConfig: ComputeDraftConfig) {
-        guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+        guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
             modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(localizedBackendError(ComputeBackendError.activeAccountNotAdopted))
             applyModelSwapEffects(modelSwapMachine.transition(.swapFailed(runID: runID, swapID: swapID, reason: .backendError, oldServerStopped: false)))
             return
@@ -2251,7 +2845,7 @@ public final class ComputeViewModel {
         recordTimelineMilestone(stage: "model_swap_start", detail: "swap=\(swapID) target=\(target.displayName) quant=\(target.quantization.rawValue)")
         logCompute(.info, "Starting in-place model hot-swap (swap=\(swapID)): \(target.displayName)")
         let gate = ComputeProgressThrottleGate(initialOldServerStopped: !modelSwapMachine.oldModelStillServing)
-        tasks.cancel(.modelSwapHitstop)
+        tasks.cancel(.modelSwapHitstop); tasks.cancel(.modelSwapCancelTimeout); tasks.cancel(.modelSwapReconcile)
         tasks.set(.activeModelSwap, task: Task { [weak self] in
             guard let self else { return }
             do {
@@ -2269,37 +2863,211 @@ public final class ComputeViewModel {
                         self.applyModelSwapEffects(self.modelSwapMachine.transition(.progressUpdated(runID: runID, swapID: swapID, stage: mappedStage, oldServerStopped: decision.oldStopped)))
                     }
                 }
-                guard self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                guard !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                self.tasks.cancel(.modelSwapCancelTimeout)
                 self.applyModelSwapEffects(self.modelSwapMachine.transition(.swapSucceeded(runID: runID, swapID: swapID)))
             } catch {
-                guard self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                guard !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
                 let finalState = gate.snapshot()
                 let isCancelError = Task.isCancelled || (error is CancellationError) || ((error as? ComputeBackendError) == .cancelled)
-                // CE #2: Emit `.cancelCompleted` when `.canceling` (or user-cancelled), and map unexpected backend `.cancelled` while `.swapping` cleanly so the FSM NEVER deadlocks.
+                // Phase 2: Never swallow 404 even while `.canceling`; always double-verify authoritatively before declaring sessionLost!
+                if let computeErr = error as? ComputeBackendError, computeErr == .sessionLost404,
+                   let endpoint = self.pipelineMachine.activeEndpoint {
+                    self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "model_swap") { [weak self] in
+                        guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                        self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.localizedBackendError(computeErr))
+                        self.telemetry.modelSwapProgress = nil
+                        self.recordTimelineMilestone(stage: "model_swap_session_lost_404", detail: "swap=\(swapID)")
+                        self.applyModelSwapEffects(self.modelSwapMachine.transition(.sessionLost404(runID: runID)))
+                        self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                    } onStillPresentOrInconclusive: { [weak self] _ in
+                        guard let self, self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                        self.telemetry.modelSwapProgress = nil
+                        self.applyModelSwapEffects(self.modelSwapMachine.transition(.connectionLostOrTimedOut(runID: runID, swapID: swapID)))
+                    }
+                    return
+                }
                 if self.modelSwapMachine.isCanceling || (isCancelError && (Task.isCancelled || error is CancellationError)) {
                     let stillServing = self.modelSwapMachine.oldModelStillServing && !finalState.oldServerStopped
                     self.telemetry.modelSwapProgress = nil
-                    self.recordTimelineMilestone(stage: "model_swap_canceled", detail: "swap=\(swapID) oldModelStillServing=\(stillServing)")
+                    self.recordTimelineMilestone(stage: "model_swap_canceled_reconciling", detail: "swap=\(swapID)")
                     self.applyModelSwapEffects(self.modelSwapMachine.transition(.cancelCompleted(runID: runID, swapID: swapID, oldModelStillServing: stillServing)))
                     return
                 }
-                if let computeErr = error as? ComputeBackendError, computeErr == .sessionLost404 {
-                    self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.localizedBackendError(computeErr))
+                if Self.isTransientSwapTransportError(error) {
                     self.telemetry.modelSwapProgress = nil
-                    self.recordTimelineMilestone(stage: "model_swap_session_lost_404", detail: "swap=\(swapID)")
-                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.swapFailed(runID: runID, swapID: swapID, reason: .sessionLost404, oldServerStopped: true)))
-                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                    self.recordTimelineMilestone(stage: "model_swap_transport_reconciling", detail: "swap=\(swapID) err=\(self.localizedBackendError(error))")
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.connectionLostOrTimedOut(runID: runID, swapID: swapID)))
                     return
                 }
+                let rolledBack = Self.errorIndicatesAutomaticRollback(error)
                 let activeStage = self.modelSwapMachine.activeStage ?? Self.modelSwapStage(for: finalState.stage ?? .pullingModel)
                 let reason: ColabModelSwapMachine.FailureReason = isCancelError ? .backendError : Self.classifyModelSwapFailureReason(error: error, stage: activeStage, oldServerStopped: finalState.oldServerStopped)
                 self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.localizedBackendError(error))
                 self.telemetry.modelSwapProgress = nil
-                self.recordTimelineMilestone(stage: "model_swap_failed", detail: "swap=\(swapID) reason=\(reason.rawValue) oldStopped=\(finalState.oldServerStopped)")
-                self.logCompute(.warning, "Model hot-swap failed (GPU preserved): reason=\(reason.rawValue), oldStopped=\(finalState.oldServerStopped)")
-                self.applyModelSwapEffects(self.modelSwapMachine.transition(.swapFailed(runID: runID, swapID: swapID, reason: reason, oldServerStopped: finalState.oldServerStopped)))
+                self.recordTimelineMilestone(stage: "model_swap_failed", detail: "swap=\(swapID) reason=\(reason.rawValue) oldStopped=\(finalState.oldServerStopped) rolledBack=\(rolledBack)")
+                self.logCompute(.warning, "Model hot-swap failed (GPU preserved): reason=\(reason.rawValue), oldStopped=\(finalState.oldServerStopped), rolledBack=\(rolledBack)")
+                self.applyModelSwapEffects(self.modelSwapMachine.transition(.swapFailed(runID: runID, swapID: swapID, reason: reason, oldServerStopped: rolledBack ? false : finalState.oldServerStopped, rolledBack: rolledBack)))
             }
         })
+    }
+
+    private func executeReconcileModelSwap(runID: UInt64, swapID: UInt64) {
+        guard case .reconciling(let activeRun, let activeSwap, let target, let previousConfig, _) = modelSwapMachine.state,
+              activeRun == runID, activeSwap == swapID else { return }
+        guard let accountID = effectiveRunAccountID, let endpoint = pipelineMachine.activeEndpoint, let sessionName = activeSessionName else {
+            applyModelSwapEffects(modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
+            return
+        }
+        recordTimelineMilestone(stage: "model_swap_reconcile_start", detail: "swap=\(swapID) endpoint=\(endpoint)")
+        tasks.set(.modelSwapReconcile, task: Task { [weak self] in
+            guard let self else { return }
+            do {
+                let snapshot = try await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName)
+                guard !Task.isCancelled, !self.isTerminating,
+                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                if let snapshot {
+                    if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
+                        self.activeMeasuredVRAMGB = measured
+                    }
+                    let outcome = snapshot.toModelSwapReconcileOutcome(target: target, previousConfig: previousConfig)
+                    if case .previousModelLive = outcome {
+                        if let serving = snapshot.serving {
+                            self.applyRemoteServingInfoToActiveConfig(serving)
+                        } else {
+                            self.activeExecutionConfig = previousConfig
+                        }
+                    }
+                    if let err = snapshot.error, !err.isEmpty {
+                        self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(err)
+                    }
+                    self.recordTimelineMilestone(stage: "model_swap_reconcile_done", detail: "phase=\(snapshot.phase) rolledBack=\(snapshot.rolledBack)")
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: outcome)))
+                    return
+                }
+                // Fallback: if workload.json is unavailable but local SSH tunnel is live, probe `/v1/models` to read serving alias.
+                if let fallbackOutcome = await self.probeLocalTunnelModelsForReconcile(target: target, previousConfig: previousConfig) {
+                    guard !Task.isCancelled, !self.isTerminating,
+                          self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: fallbackOutcome)))
+                    return
+                }
+                guard !Task.isCancelled, !self.isTerminating,
+                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard !Task.isCancelled, !self.isTerminating,
+                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "model_swap_reconcile") { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileCompleted(runID: runID, swapID: swapID, outcome: .sessionLost404)))
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                } onStillPresentOrInconclusive: { [weak self] _ in
+                    guard let self, self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                    self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
+                }
+            } catch {
+                guard !Task.isCancelled, !self.isTerminating,
+                      self.pipelineMachine.activeRunID == runID, self.modelSwapMachine.activeSwapID == swapID else { return }
+                self.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(self.localizedBackendError(error))
+                self.applyModelSwapEffects(self.modelSwapMachine.transition(.reconcileFailed(runID: runID, swapID: swapID, reason: .backendError)))
+            }
+        })
+    }
+
+    private func probeLocalTunnelModelsForReconcile(target: ComputeModelSwapTarget, previousConfig: ComputeDraftConfig) async -> ColabModelSwapMachine.ReconcileOutcome? {
+        guard enableIO, tunnelMachine.isSSHConnected, effectiveExecutionConfig.recipe == .llm else { return nil }
+        let port = activeTunnelHandle?.localPort ?? effectiveExecutionConfig.localPort
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return nil }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 1.5
+        cfg.timeoutIntervalForResource = 2.0
+        cfg.connectionProxyDictionary = [:]
+        let session = URLSession(configuration: cfg)
+        defer { session.invalidateAndCancel() }
+        guard let (data, response) = try? await session.data(from: url),
+              let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let list = json["data"] as? [[String: Any]] else { return nil }
+        let ids = Set(list.compactMap { $0["id"] as? String })
+        let targetAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: target.applying(to: previousConfig))
+        let prevAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: previousConfig)
+        if ids.contains(targetAlias) { return .targetLive(target) }
+        if ids.contains(prevAlias) { return .previousModelLive(rolledBack: false) }
+        return nil
+    }
+
+    private func applyRemoteServingInfoToActiveConfig(_ serving: RemoteWorkloadServingInfo) {
+        if let measured = serving.measuredVRAMGB, measured.isFinite, measured > 0 {
+            activeMeasuredVRAMGB = measured
+        }
+        var cfg = effectiveExecutionConfig
+        if let recipeRaw = serving.recipe, let r = ComputeRecipe(rawValue: recipeRaw) { cfg.recipe = r }
+        if let quantRaw = serving.quant, let q = QuantizationPreset(rawValue: quantRaw) { cfg.quantization = q }
+        if let port = serving.port, ComputeDraftConfig.validatePort(port) == nil { cfg.localPort = port }
+        if let repo = serving.repo, let canonical = CanonicalHFRepoID(repo) {
+            if let builtIn = ComputeModelCatalog.models(for: cfg.recipe).first(where: { spec in
+                guard let hf = spec.hfRepoID, let builtKey = CanonicalHFRepoID.cacheKey(hf) else { return false }
+                return builtKey == canonical.normalizedKey
+            }) {
+                cfg.modelID = builtIn.id
+                cfg.customModelRepoID = nil
+            } else {
+                cfg.customModelRepoID = canonical.value
+                ensureCustomModelMetadataLoaded(repoID: canonical.value, recipe: cfg.recipe)
+            }
+        }
+        activeExecutionConfig = cfg
+    }
+
+    private func reconcileRemoteWorkloadAfterReattach(runID: UInt64, endpoint: String) {
+        guard !isTerminating, let accountID = effectiveRunAccountID, let sessionName = activeSessionName else { return }
+        tasks.set(.reattachReconcile, task: Task { [weak self] in
+            guard let self else { return }
+            guard let snapshot = try? await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName) else { return }
+            guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+            if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
+                self.activeMeasuredVRAMGB = measured
+            }
+            if let serving = snapshot.serving {
+                self.applyRemoteServingInfoToActiveConfig(serving)
+            }
+            let inFlightPhases: Set<String> = ["downloading", "switching", "starting", "restarting", "swapping"]
+            if inFlightPhases.contains(snapshot.phase.lowercased()), self.modelSwapMachine.state == .idle,
+               self.effectiveExecutionConfig.recipe.supportsModelHotSwap {
+                let target = ComputeModelSwapTarget.fromConfig(self.effectiveExecutionConfig)
+                self.applyModelSwapEffects(self.modelSwapMachine.transition(.startReconcileAfterRestart(
+                    runID: runID, target: target, previousConfig: self.effectiveExecutionConfig, pipelineIsRunning: self.pipelineMachine.isRunning
+                )))
+            } else {
+                self.reconcileCodingAgentsForActiveEndpointIfReady(runID: runID)
+            }
+        })
+    }
+
+    private nonisolated static func errorIndicatesAutomaticRollback(_ error: any Error) -> Bool {
+        if case .backendFailure(let code) = error as? ComputeBackendError {
+            return code.lowercased().contains("rolled_back=true")
+        }
+        return error.localizedDescription.lowercased().contains("rolled_back=true")
+    }
+
+    private nonisolated static func isTransientSwapTransportError(_ error: any Error) -> Bool {
+        if let ce = error as? ComputeBackendError {
+            switch ce {
+            case .proxyOffline, .sshTunnelFailed, .tunnelStartupTimedOut, .gatewayTimeout502_504:
+                return true
+            case .backendFailure(let code):
+                let lower = code.lowercased()
+                if lower.contains("rolled_back=true") || lower.contains("oom") || lower.contains("exited_early") || lower.contains("disk_insufficient") || lower.contains("hf_auth") {
+                    return false
+                }
+                return ["connection", "broken_pipe", "eof", "network", "transport", "poll_timeout"].contains(where: lower.contains)
+            default:
+                return false
+            }
+        }
+        return false
     }
 
     private nonisolated static func modelSwapStage(for stage: ComputeWorkloadStage) -> ColabModelSwapMachine.Stage {
@@ -2311,7 +3079,7 @@ public final class ComputeViewModel {
         let lower: String = if case .backendFailure(let code) = error as? ComputeBackendError { code.lowercased() } else if let ce = error as? ComputeBackendError { String(describing: ce).lowercased() } else { error.localizedDescription.lowercased() }
         if ["hf_auth_401", "hf_auth_403", "hf_token", "gated", "401", "403", "unauthorized", "forbidden"].contains(where: lower.contains) { return .missingHFToken }
         if ["warmup_timeout", "workload_healthcheck_timeout", "health_timeout", "healthcheck", "health_check"].contains(where: lower.contains) || (stage == .healthChecking && lower.contains("timeout")) { return .healthCheckTimeout }
-        if ["server_start_oom", "workload_exited_early", "oom", "out of memory", "cuda", "server_start", "workload_warmup_failed"].contains(where: lower.contains) { return .serverStartOrOOMFailed }
+        if ["server_start_oom", "workload_exited_early", "stuck_old_server", "oom", "out of memory", "cuda", "server_start", "workload_warmup_failed"].contains(where: lower.contains) { return .serverStartOrOOMFailed }
         if stage == .downloading || ["hf_not_found_404", "disk_insufficient", "download", "hf_hub", "disk", "space"].contains(where: lower.contains) { return .downloadFailed }
         if stage == .restartingServer { return .serverStartOrOOMFailed }
         if stage == .healthChecking { return .healthCheckTimeout }
@@ -2323,8 +3091,9 @@ public final class ComputeViewModel {
         case .idle: nil
         case .swapping(_, let id, let t, let s, let old, _): "swapping(id=\(id), target=\(t.displayName), stage=\(s.rawValue), oldStillServing=\(old))"
         case .canceling(_, let id, let t, let old, _): "canceling(id=\(id), target=\(t.displayName), oldStillServing=\(old))"
+        case .reconciling(_, let id, let t, _, let trigger): "reconciling(id=\(id), target=\(t.displayName), trigger=\(trigger.rawValue))"
         case .succeeded(_, let id, let t): "succeeded(id=\(id), target=\(t.displayName))"
-        case .failed(_, let id, let t, let r, let old, _): "failed(id=\(id), target=\(t.displayName), reason=\(r.rawValue), oldStillServing=\(old))"
+        case .failed(_, let id, let t, let r, let old, let rolledBack, _): "failed(id=\(id), target=\(t.displayName), reason=\(r.rawValue), oldStillServing=\(old), rolledBack=\(rolledBack))"
         }
     }
 
@@ -2391,7 +3160,8 @@ public final class ComputeViewModel {
                     }
                 })
             case .updateActivityMode(let mode):
-                activityController.updateActivity(mode: mode, reason: "Himalaya GPU Sniper (\(mode.rawValue))")
+                sniperRequestedActivityMode = mode
+                reconcileSystemActivityAssertion()
             case .launchProbe(let generation, let candidate, let attempt):
                 guard !pipelineMachine.isBusy else { continue }
                 var execConfig = draftConfig
@@ -2446,7 +3216,7 @@ public final class ComputeViewModel {
 
     private func reconcileSniperWithPipelineState() {
         switch pipelineMachine.state {
-        case .mountingDrive, .bootstrapping, .exposing, .channelUnavailable, .ready, .recoveringTunnel, .reattaching:
+        case .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready, .recoveringTunnel, .reattaching:
             if let probe = activeSniperProbeContext {
                 if let gpu = activeAllocationAccelerator ?? probe.accelerator { recordSniperTelemetry(at: clockProvider(), accelerator: gpu, outcome: .acquired) }
                 wasAcquiredBySniper = true; logCompute(.info, "GPU allocated; sniper acquired resource cleanly")
@@ -2527,21 +3297,39 @@ public final class ComputeViewModel {
             do {
                 let result = try await self.backend.allocateSession(request: request)
                 if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil; self.pendingAllocationAccelerator = nil }
+                guard !self.isTerminating else {
+                    // Phase 0: App is terminating while allocation landed — persist lease for restart recovery, NEVER unassign!
+                    let lease = ActiveRunLease(
+                        accountID: accountID, endpoint: result.endpoint, sessionName: result.sessionName,
+                        accelerator: result.accelerator, localPort: execConfig.localPort, recipe: execConfig.recipe,
+                        enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: self.clockProvider()
+                    )
+                    self.persistActiveRunLease(lease)
+                    return
+                }
                 if self.pipelineMachine.activeRunID != runID {
                     self.applyPipelineEffects(self.pipelineMachine.transition(.allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false, deferDriveMountAfterBootstrap: false)))
                     return
                 }
-                if execConfig.effectiveRequire80GB && result.measuredVRAMGB < 70.0 {
+                if execConfig.effectiveRequire80GB && result.measuredVRAMGB > 0 && result.measuredVRAMGB < 70.0 {
                     self.applyPipelineEffects(self.pipelineMachine.transition(.allocationInsufficientVRAM(runID: runID, rejectedEndpoint: result.endpoint)))
                     return
                 }
+                let acquiredAt = self.clockProvider()
+                self.activeRunAccountID = accountID
                 self.activeSessionName = result.sessionName
                 self.activeMeasuredVRAMGB = result.measuredVRAMGB
                 self.activeAllocationAccelerator = result.accelerator
                 self.lastAllocationError = nil
-                self.billingStartedAt = self.clockProvider()
+                self.billingStartedAt = acquiredAt
                 let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
-                self.watchdogDeadlineAt = effectiveMaxRun > 0 ? self.clockProvider().addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
+                self.watchdogDeadlineAt = effectiveMaxRun > 0 ? acquiredAt.addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
+                // Phase 0: Persist ActiveRunLease atomically the instant endpoint is obtained (LeaseBeforeBootstrap).
+                self.persistActiveRunLease(ActiveRunLease(
+                    accountID: accountID, endpoint: result.endpoint, sessionName: result.sessionName,
+                    accelerator: result.accelerator, localPort: execConfig.localPort, recipe: execConfig.recipe,
+                    enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: acquiredAt
+                ))
                 self.logCompute(.info, "Allocated GPU \(result.accelerator.cliFlagValue) (\(Int(result.measuredVRAMGB)) GB) attempt=\(attempt)")
                 self.applyPipelineEffects(self.pipelineMachine.transition(.allocationSucceeded(
                     runID: runID, endpoint: result.endpoint, requiresDriveMount: execConfig.mountDrive,
@@ -2549,7 +3337,7 @@ public final class ComputeViewModel {
                 )))
             } catch {
                 if self.pendingAllocationSessionName == sessionName { self.pendingAllocationSessionName = nil; self.pendingAllocationAccelerator = nil }
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 let backendError = error as? ComputeBackendError
                 self.lastAllocationError = backendError
                 self.lastErrorDetails = self.localizedBackendError(error)
@@ -2562,21 +3350,24 @@ public final class ComputeViewModel {
     }
 
     private func executeReleaseAndRetryAllocate(runID: UInt64, rejectedEndpoint: String, nextAttempt: Int) {
-        guard let accountID = activeAccount?.id else {
+        guard !isTerminating else { return }
+        guard let accountID = effectiveRunAccountID else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID, reason: .allocationAuthRequired)))
             return
         }
+        let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: rejectedEndpoint)
         tasks.set(.pipeline, task: Task { [weak self] in
-            guard let self else { return }
-            _ = try? await self.backend.stopAndVerifySession(accountID: accountID, endpoint: rejectedEndpoint, sessionName: nil, saveToDrive: false)
-            guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+            guard let self, !self.isTerminating else { return }
+            _ = try? await self.backend.stopAndVerifySession(accountID: accountID, endpoint: rejectedEndpoint, sessionName: nil, saveToDrive: false, releaseToken: token)
+            guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
             self.executeAllocateSession(runID: runID, attempt: nextAttempt)
         })
     }
 
     private func executeBootstrapWorkload(runID: UInt64, endpoint: String) {
-        guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+        guard !isTerminating else { return }
+        guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.bootstrapFailed(runID: runID)))
             return
@@ -2591,15 +3382,32 @@ public final class ComputeViewModel {
                 ) { progress in
                     guard gate.evaluate(progress: progress).shouldForward else { return }
                     Task { @MainActor [weak self] in
-                        guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                        guard let self, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                         self.telemetry.workloadProgress = progress
                         if let measured = progress.measuredVRAMGB, measured.isFinite, measured > 0 { self.activeMeasuredVRAMGB = measured }
                     }
                 }
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.applyPipelineEffects(self.pipelineMachine.transition(.bootstrapSucceeded(runID: runID)))
             } catch {
+                // Phase 0 Red Line (RG-P0-3): NEVER emit `.bootstrapFailed` when cancelled or terminating!
+                if Task.isCancelled || self.isTerminating || (error is CancellationError) || ((error as? ComputeBackendError) == .cancelled) {
+                    return
+                }
                 guard self.pipelineMachine.activeRunID == runID else { return }
+                if let computeErr = error as? ComputeBackendError, computeErr == .sessionLost404 {
+                    self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "bootstrap") { [weak self] in
+                        guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                        self.lastErrorDetails = "\(endpoint): \(self.localizedBackendError(computeErr))"
+                        self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                    } onStillPresentOrInconclusive: { [weak self] _ in
+                        guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                        self.lastErrorDetails = "\(endpoint): \(self.localizedBackendError(error))"
+                        self.recordTimelineMilestone(stage: "bootstrap_failed", detail: self.lastErrorDetails)
+                        self.applyPipelineEffects(self.pipelineMachine.transition(.bootstrapFailed(runID: runID)))
+                    }
+                    return
+                }
                 self.lastErrorDetails = "\(endpoint): \(self.localizedBackendError(error))"
                 self.recordTimelineMilestone(stage: "bootstrap_failed", detail: self.lastErrorDetails)
                 self.applyPipelineEffects(self.pipelineMachine.transition(.bootstrapFailed(runID: runID)))
@@ -2608,16 +3416,18 @@ public final class ComputeViewModel {
     }
 
     private func executeReattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
-        guard let accountID = activeAccount?.id else {
+        guard !isTerminating else { return }
+        guard let accountID = effectiveRunAccountID else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
             return
         }
+        activeRunAccountID = accountID
         activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
         isActiveRunExternalTakeover = (origin == .externalTakeover)
-        // CE #7: Preserve accelerator already resolved from live ColabServerSession during `.appRestartRecovery`.
+        // CE #7: Preserve accelerator already resolved from live ColabServerSession / ActiveRunLease during `.appRestartRecovery`.
         let resolvedAccelerator: ColabAccelerator = if origin == .appRestartRecovery {
-            activeAllocationAccelerator ?? managedSessionCacheByEndpoint[endpoint]?.accelerator ?? draftConfig.accelerator
+            activeAllocationAccelerator ?? activeRunLease?.accelerator ?? managedSessionCacheByEndpoint[endpoint]?.accelerator ?? draftConfig.accelerator
         } else {
             activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
         }
@@ -2629,6 +3439,7 @@ public final class ComputeViewModel {
         if activeRunInitialMaxRunMinutes == nil {
             activeRunInitialMaxRunMinutes = guardsConfig.maxRunMinutes
         }
+        localPortInUseRetryCount = 0
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self else { return }
             do {
@@ -2636,24 +3447,45 @@ public final class ComputeViewModel {
                 if origin == .externalTakeover {
                     adoptedName = try await self.backend.adoptExternalSession(accountID: accountID, endpoint: endpoint)
                 } else {
-                    // CE #4: Unlock endpoint before opening local tunnel on `.appRestartRecovery`.
+                    // CE #4 + Phase 0/1: Unlock endpoint and use real persisted/managed session name (NEVER fabricate "reattach-\(endpoint)").
                     await self.backend.unlockEndpointForReattach(endpoint)
-                    adoptedName = self.activeSessionName ?? "reattach-\(endpoint)"
+                    let knownName = self.activeSessionName
+                        ?? self.activeRunLease?.sessionName
+                        ?? self.managedSessionCacheByEndpoint[endpoint]?.sessionName
+                    if let knownName, !knownName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        adoptedName = knownName
+                    } else {
+                        adoptedName = try await self.backend.adoptExternalSession(accountID: accountID, endpoint: endpoint)
+                    }
                 }
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.activeSessionName = adoptedName
+                let leaseAcquiredAt = self.activeRunLease?.endpoint == endpoint ? (self.activeRunLease?.acquiredAt ?? self.clockProvider()) : (self.billingStartedAt ?? self.clockProvider())
+                self.persistActiveRunLease(ActiveRunLease(
+                    accountID: accountID, endpoint: endpoint, sessionName: adoptedName,
+                    accelerator: resolvedAccelerator, localPort: reattachedExec.localPort,
+                    recipe: reattachedExec.recipe, enableCloudflare: reattachedExec.enableCloudflareTunnel,
+                    acquiredAt: leaseAcquiredAt
+                ))
                 self.applyTunnelEffects(self.tunnelMachine.transition(.resetForNewSession), pipelineRunID: runID)
                 self.applyTunnelEffects(self.tunnelMachine.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: false)), pipelineRunID: runID)
             } catch let err as ComputeBackendError where err == .sessionLost404 {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
-                self.lastErrorDetails = self.localizedBackendError(err)
-                self.applyPipelineEffects(self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: true)))
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
+                self.verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "reattach") { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.lastErrorDetails = self.localizedBackendError(err)
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: true)))
+                } onStillPresentOrInconclusive: { [weak self] _ in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.lastErrorDetails = self.localizedBackendError(err)
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
+                }
             } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.lastErrorDetails = self.localizedBackendError(err)
                 self.applyPipelineEffects(self.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU)))
             } catch {
-                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 self.lastErrorDetails = self.localizedBackendError(error)
                 self.applyPipelineEffects(self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
             }
@@ -2662,36 +3494,47 @@ public final class ComputeViewModel {
 
     private func executeReconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool) {
         _ = attempt
-        guard activeAccount?.id != nil else {
+        guard !isTerminating else { return }
+        guard effectiveRunAccountID != nil else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: false, costCU: liveBilledCostCU)))
             return
         }
         openOrTransitionTunnel(endpoint: endpoint, runID: runID, enableSSH: true, enableCF: false) {
-            tunnelMachine.transition((!manual && tunnelMachine.isSSHConnected) ? .connectionDropped(generation: tunnelMachine.activeGeneration) : .requestManualReconnect)
+            if manual {
+                return tunnelMachine.transition(.forceReconnectNow)
+            }
+            if tunnelMachine.isSSHConnected {
+                return tunnelMachine.transition(.connectionDropped(generation: tunnelMachine.activeGeneration))
+            }
+            if tunnelMachine.state.sshPhase == .failed {
+                return tunnelMachine.transition(.backgroundReconnectTick)
+            }
+            return tunnelMachine.transition(.forceReconnectNow)
         }
     }
 
     /// CE #3: Fail-closed in-flight allocation cancel — NEVER swallow `listServerSessions` errors as `[]`,
     /// and detect late-landed orphans by exact name, collision-suffix prefix (`pendingName-`), or newly appeared endpoint.
     private func executeAbortAllocationAndReconcile(runID: UInt64) {
+        guard !isTerminating else { return }
         func failCancel(_ detail: String, event: ColabPipelineMachine.Event) {
             clearActiveAllocationTelemetry(); lastErrorDetails = detail; applyPipelineEffects(pipelineMachine.transition(event))
         }
-        guard let accountID = activeAccount?.id else {
+        guard let accountID = effectiveRunAccountID else {
             failCancel(localizedBackendError(ComputeBackendError.activeAccountNotAdopted), event: .cancelUnverified(runID: runID)); return
         }
         let pendingName = pendingAllocationSessionName, knownBefore = preAllocationKnownEndpoints
         let hadBaselineScan = preAllocationHadBaselineSessionScan, expectedAccelerator = pendingAllocationAccelerator
         pendingAllocationSessionName = nil; pendingAllocationAccelerator = nil; preAllocationHadBaselineSessionScan = false
         tasks.set(.pipeline, task: Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isTerminating else { return }
             let liveSessions: [ColabServerSession]
             do { liveSessions = try await self.backend.listServerSessions(accountID: accountID) } catch {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 failCancel(self.localizedBackendError(error), event: .cancelUnverified(runID: runID)); return
             }
-            guard self.pipelineMachine.activeRunID == runID else { return }
+            guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
             let isPrefixMatch: (ColabServerSession) -> Bool = { s in
                 guard let pendingName else { return false }
                 return s.sessionName == pendingName || (s.sessionName?.hasPrefix("\(pendingName)-") == true)
@@ -2711,14 +3554,16 @@ public final class ComputeViewModel {
                 unexplainedWithoutBaseline = nonPrefixSessions.filter { !knownBefore.contains($0.endpoint) }
             }
             for orphan in orphans {
+                guard !self.isTerminating else { return }
                 do {
-                    let res = try await self.backend.stopAndVerifySession(accountID: accountID, endpoint: orphan.endpoint, sessionName: orphan.sessionName, saveToDrive: false)
-                    guard self.pipelineMachine.activeRunID == runID else { return }
+                    let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: orphan.endpoint)
+                    let res = try await self.backend.stopAndVerifySession(accountID: accountID, endpoint: orphan.endpoint, sessionName: orphan.sessionName, saveToDrive: false, releaseToken: token)
+                    guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                     if !res.verifiedStopped {
                         failCancel(self.l10nProvider().computeStopUnverifiedSummary, event: .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))); return
                     }
                 } catch {
-                    guard self.pipelineMachine.activeRunID == runID else { return }
+                    guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                     failCancel(self.localizedBackendError(error), event: .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))); return
                 }
             }
@@ -2730,14 +3575,14 @@ public final class ComputeViewModel {
                 return
             }
             await self.refreshUsageAndSessions(for: accountID)
-            guard self.pipelineMachine.activeRunID == runID else { return }
+            guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
             self.clearActiveAllocationTelemetry(); self.footerNotice = .cancelledNoCharge
             self.applyPipelineEffects(self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil)))
         })
     }
 
     private func executeDetachReattach(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
-        let accountID = activeAccount?.id
+        let accountID = effectiveRunAccountID
         tasks.set(.pipeline, task: Task { [weak self] in
             guard let self else { return }
             await self.backend.closeLocalTunnel(endpoint: endpoint)
@@ -2750,29 +3595,41 @@ public final class ComputeViewModel {
             } else {
                 await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
             }
-            guard self.pipelineMachine.activeRunID == runID else { return }
+            guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
             self.applyPipelineEffects(self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil)))
         })
     }
 
     private func executeStopAndVerify(runID: UInt64, endpoint: String, saveToDrive: Bool, reason: ColabWindDownReason) {
+        guard !isTerminating else { return }
         let isCanceling: Bool = if case .canceling = pipelineMachine.state { true } else { false }
         let unverifiedEvent: ColabPipelineMachine.Event = isCanceling ? .cancelUnverified(runID: runID) : .windDownUnverified(runID: runID)
-        guard let accountID = activeAccount?.id else {
+        guard let accountID = effectiveRunAccountID else {
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
+            applyPipelineEffects(pipelineMachine.transition(unverifiedEvent))
+            return
+        }
+        let releaseToken = pendingReleaseToken ?? UserReleaseToken(source: .stopConfirmationSheet, endpoint: endpoint)
+        pendingReleaseToken = nil
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            lastErrorDetails = localizedBackendError(ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch"))
             applyPipelineEffects(pipelineMachine.transition(unverifiedEvent))
             return
         }
         let sessionName = activeSessionName, duration = liveElapsedSeconds, cost = liveBilledCostCU
         tasks.set(.pipeline, task: Task { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isTerminating else { return }
             let cleanedAgentCount = self.agentPreferences.autoCleanupOnStop ? await self.performAutomaticCodingAgentCleanup() : 0
             if !isCanceling {
                 await self.performFinalBestEffortArtifactSyncBeforeStop(accountID: accountID, endpoint: endpoint, sessionName: sessionName)
             }
+            guard !self.isTerminating else { return }
             do {
-                let result = try await self.backend.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                let result = try await self.backend.stopAndVerifySession(
+                    accountID: accountID, endpoint: endpoint, sessionName: sessionName,
+                    saveToDrive: saveToDrive, releaseToken: releaseToken
+                )
+                guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 if !self.agentPreferences.autoCleanupOnStop {
                     await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
                 }
@@ -2780,6 +3637,9 @@ public final class ComputeViewModel {
                     self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
                     self.applyPipelineEffects(self.pipelineMachine.transition(unverifiedEvent))
                     return
+                }
+                if self.activeRunLease?.endpoint == endpoint {
+                    self.clearActiveRunLease()
                 }
                 self.lastStopCleanedAgentCount = cleanedAgentCount
                 if saveToDrive { self.lastSavedToDriveAt = Date() }
@@ -2802,7 +3662,7 @@ public final class ComputeViewModel {
                 }
                 await self.refreshUsageAndSessions(for: accountID)
             } catch {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !self.isTerminating, self.pipelineMachine.activeRunID == runID else { return }
                 if !self.agentPreferences.autoCleanupOnStop { await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false) }
                 self.lastErrorDetails = self.localizedBackendError(error)
                 self.applyPipelineEffects(self.pipelineMachine.transition(unverifiedEvent))
@@ -2810,11 +3670,41 @@ public final class ComputeViewModel {
         })
     }
 
-    // MARK: - Tunnel Effect Execution (Unified SSH/CF Error Handler + CE #5)
+    // MARK: - Authoritative 404 Double Verification (Phase 1: NoFalseSessionLost)
+
+    private func verifySessionLost404Authoritatively(
+        runID: UInt64,
+        endpoint: String,
+        source: String,
+        onConfirmedGone: @escaping @MainActor () -> Void,
+        onStillPresentOrInconclusive: @escaping @MainActor (ComputeEndpointPresenceResult) -> Void
+    ) {
+        guard !isTerminating, let accountID = effectiveRunAccountID else {
+            onStillPresentOrInconclusive(.inconclusive(reason: "no_account_or_terminating"))
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            let presence = await self.backend.verifyEndpointAbsentTwice(accountID: accountID, endpoint: endpoint)
+            guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID,
+                  self.pipelineMachine.activeEndpoint == endpoint else { return }
+            switch presence {
+            case .confirmedGone:
+                self.logCompute(.warning, "Authoritative double-check confirmed endpoint \(endpoint) gone (source=\(source))")
+                onConfirmedGone()
+            case .present, .inconclusive:
+                self.logCompute(.info, "Suppressed unconfirmed 404 from \(source) for \(endpoint): \(presence); preserving GPU & retrying")
+                self.recordTimelineMilestone(stage: "suppressed_false_404", detail: "source=\(source) presence=\(presence)")
+                onStillPresentOrInconclusive(presence)
+            }
+        }
+    }
+
+    // MARK: - Tunnel Effect Execution (Unified SSH/CF Error Handler + Phase 1 Self-Healing)
 
     private func handleTunnelChannelError(_ error: any Error, channel: ColabTunnelChannel, runID: UInt64, generation: UInt64, attempt: Int) {
         let genMatches = (channel == .ssh) ? (tunnelMachine.activeGeneration == generation) : (tunnelMachine.activeCloudflareGeneration == generation)
-        guard !Task.isCancelled, pipelineMachine.activeRunID == runID, genMatches else { return }
+        guard !Task.isCancelled, !isTerminating, pipelineMachine.activeRunID == runID, genMatches else { return }
         let msg = localizedBackendError(error)
         let prefix = (channel == .ssh) ? "ssh" : "cloudflare"
         if channel == .ssh { lastSSHErrorDetails = msg } else { lastCloudflareErrorDetails = msg }
@@ -2822,19 +3712,62 @@ public final class ComputeViewModel {
         if let err = error as? ComputeBackendError {
             switch err {
             case .sessionLost404:
-                lastErrorDetails = msg
-                recordTimelineMilestone(stage: "\(prefix)_error_404", detail: msg)
-                applyTunnelEffects(tunnelMachine.transition(.remoteNotFound404(generation: generation, channel: channel)), pipelineRunID: runID)
+                guard let endpoint = pipelineMachine.activeEndpoint else { return }
+                verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: "\(prefix)_tunnel") { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    let stillMatches = (channel == .ssh) ? (self.tunnelMachine.activeGeneration == generation) : (self.tunnelMachine.activeCloudflareGeneration == generation)
+                    guard stillMatches else { return }
+                    self.lastErrorDetails = msg
+                    self.recordTimelineMilestone(stage: "\(prefix)_error_404_confirmed", detail: msg)
+                    self.applyTunnelEffects(self.tunnelMachine.transition(.remoteNotFound404(generation: generation, channel: channel)), pipelineRunID: runID)
+                } onStillPresentOrInconclusive: { [weak self] _ in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    let stillMatches = (channel == .ssh) ? (self.tunnelMachine.activeGeneration == generation) : (self.tunnelMachine.activeCloudflareGeneration == generation)
+                    guard stillMatches else { return }
+                    let otherUsable = (channel == .ssh) ? self.tunnelMachine.isCloudflareActive : self.tunnelMachine.isSSHConnected
+                    if !otherUsable { self.lastErrorDetails = msg }
+                    if channel == .ssh {
+                        self.applyTunnelEffects(self.tunnelMachine.transition(.reconnectAttemptFailed(generation: generation, isHTTP404: false)), pipelineRunID: runID)
+                    } else {
+                        self.applyTunnelEffects(self.tunnelMachine.transition(.cloudflareFailed(generation: generation)), pipelineRunID: runID)
+                    }
+                }
                 return
             case .proxyGuardBlockedAssign:
                 lastErrorDetails = msg
                 recordTimelineMilestone(stage: "\(prefix)_proxy_guard_blocked", detail: msg)
                 applyTunnelEffects(tunnelMachine.transition(.proxyGuardBlockedAssign(generation: generation, channel: channel)), pipelineRunID: runID)
                 return
-            case .localPortInUse where channel == .ssh:
+            case .oauthAuthorizationRequired:
                 lastErrorDetails = msg
-                recordTimelineMilestone(stage: "ssh_port_in_use", detail: msg)
-                applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID)
+                invalidateCheckItem(.account)
+                recordTimelineMilestone(stage: "\(prefix)_oauth_required", detail: msg)
+                if channel == .ssh {
+                    applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID)
+                } else {
+                    applyTunnelEffects(tunnelMachine.transition(.cloudflareFailed(generation: generation)), pipelineRunID: runID)
+                }
+                return
+            case .keyringUnavailable:
+                lastErrorDetails = msg
+                invalidateCheckItem(.keyring)
+                recordTimelineMilestone(stage: "\(prefix)_keyring_unavailable", detail: msg)
+                if channel == .ssh {
+                    applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID)
+                } else {
+                    applyTunnelEffects(tunnelMachine.transition(.cloudflareFailed(generation: generation)), pipelineRunID: runID)
+                }
+                return
+            case .localPortInUse where channel == .ssh:
+                localPortInUseRetryCount += 1
+                lastErrorDetails = msg
+                recordTimelineMilestone(stage: "ssh_port_in_use", detail: "retry=\(localPortInUseRetryCount) \(msg)")
+                // Phase 1: allow up to 2 short-backoff retries for lingering local ssh process to exit before surfacing port conflict.
+                if localPortInUseRetryCount <= 2 {
+                    applyTunnelEffects(tunnelMachine.transition(.reconnectAttemptFailed(generation: generation, isHTTP404: false)), pipelineRunID: runID)
+                } else {
+                    applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID)
+                }
                 return
             default: break
             }
@@ -2843,8 +3776,8 @@ public final class ComputeViewModel {
         if !otherUsable { lastErrorDetails = msg }
         if channel == .ssh {
             recordTimelineMilestone(stage: "ssh_attempt_failed", detail: "attempt=\(attempt) \(msg)")
-            let ev: ColabTunnelMachine.Event = if case .reattaching = pipelineMachine.state { .sshFailed(generation: generation) } else { .reconnectAttemptFailed(generation: generation, isHTTP404: false) }
-            applyTunnelEffects(tunnelMachine.transition(ev), pipelineRunID: runID)
+            // Phase 1: `.reattaching` shares the full self-healing reconnect path instead of zero-retry `.sshFailed`!
+            applyTunnelEffects(tunnelMachine.transition(.reconnectAttemptFailed(generation: generation, isHTTP404: false)), pipelineRunID: runID)
         } else {
             recordTimelineMilestone(stage: "cloudflare_failed", detail: msg)
             applyTunnelEffects(tunnelMachine.transition(.cloudflareFailed(generation: generation)), pipelineRunID: runID)
@@ -2865,8 +3798,8 @@ public final class ComputeViewModel {
         for effect in effects {
             switch effect {
             case .spawnLocalSSHForward(let generation, let endpoint, let attempt):
-                guard !suppressReconnectSpawn else { continue }
-                guard let accountID = activeAccount?.id else {
+                guard !suppressReconnectSpawn, !isTerminating else { continue }
+                guard let accountID = effectiveRunAccountID else {
                     let msg = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     lastSSHErrorDetails = msg; lastErrorDetails = msg
                     applyTunnelEffects(tunnelMachine.transition(.sshFailed(generation: generation)), pipelineRunID: runID, suppressReconnectSpawn: true)
@@ -2874,27 +3807,34 @@ public final class ComputeViewModel {
                 }
                 let port = effectiveExecutionConfig.localPort, sessionName = activeSessionName
                 tasks.set(.sshTunnel, task: Task { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isTerminating else { return }
                     if attempt > 0 {
                         await self.backend.closeLocalTunnel(endpoint: endpoint)
-                        guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
-                        if self.enableIO {
-                            try? await Task.sleep(for: .seconds(min(8, attempt * 2)))
-                            guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
+                        if let overrideDelay = self.fastReconnectDelayOverride {
+                            try? await Task.sleep(for: overrideDelay)
+                        } else if self.enableIO {
+                            let delaySec = ColabTunnelMachine.fastReconnectDelaySeconds(forAttempt: attempt)
+                            try? await Task.sleep(for: .milliseconds(Int(delaySec * 1_000)))
                         }
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else { return }
                     }
                     do {
                         let handle = try await self.backend.openLocalTunnel(accountID: accountID, sessionName: sessionName, endpoint: endpoint, localPort: port, remotePort: port)
-                        guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else {
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeGeneration == generation else {
                             await self.backend.closeLocalTunnel(endpoint: endpoint); return
                         }
                         self.activeTunnelHandle = handle
                         self.lastSSHErrorDetails = nil
+                        self.localPortInUseRetryCount = 0
                         if case .reattaching = self.pipelineMachine.state {
                             let now = self.clockProvider()
-                            self.billingStartedAt = now
+                            if self.billingStartedAt == nil {
+                                self.billingStartedAt = self.activeRunLease?.endpoint == endpoint ? (self.activeRunLease?.acquiredAt ?? now) : now
+                            }
                             let effectiveMaxRun = self.effectiveActiveMaxRunMinutes
-                            self.watchdogDeadlineAt = effectiveMaxRun > 0 ? now.addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
+                            let baseStart = self.billingStartedAt ?? now
+                            self.watchdogDeadlineAt = effectiveMaxRun > 0 ? baseStart.addingTimeInterval(TimeInterval(effectiveMaxRun * 60)) : nil
                         }
                         self.recordTimelineMilestone(stage: "ssh_connected", detail: "port=\(handle.localPort) attempt=\(attempt)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.connectionEstablished(generation: generation)), pipelineRunID: runID)
@@ -2912,17 +3852,18 @@ public final class ComputeViewModel {
                 }
 
             case .startCloudflareTunnel(let generation, _):
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                guard !isTerminating else { continue }
+                guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
                     lastCloudflareErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     applyTunnelEffects(tunnelMachine.transition(.cloudflareFailed(generation: generation)), pipelineRunID: runID, suppressReconnectSpawn: true)
                     continue
                 }
                 let port = effectiveExecutionConfig.localPort, minutes = effectiveExecutionConfig.cloudflareExposureMinutes
                 tasks.set(.cloudflareExposure, task: Task { [weak self] in
-                    guard let self else { return }
+                    guard let self, !self.isTerminating else { return }
                     do {
                         let pub = try await self.backend.openCloudflareExposure(accountID: accountID, sessionName: sessionName, remotePort: port, exposureMinutes: minutes)
-                        guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeCloudflareGeneration == generation else { return }
+                        guard !Task.isCancelled, !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.tunnelMachine.activeCloudflareGeneration == generation else { return }
                         self.activePublicExposure = pub; self.lastCloudflareErrorDetails = nil
                         self.recordTimelineMilestone(stage: "cloudflare_active", detail: "sessionLifetime=\(pub.isSessionLifetime) port=\(port)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.cloudflareReady(generation: generation)), pipelineRunID: runID)
@@ -2934,30 +3875,60 @@ public final class ComputeViewModel {
             case .closeCloudflareTunnel:
                 tasks.cancel(.cloudflareExposure)
                 activePublicExposure = nil
-                guard !hasPendingCFStart else { continue }
-                if let accountID = activeAccount?.id, let sessionName = activeSessionName {
+                guard !hasPendingCFStart, !isTerminating else { continue }
+                if let accountID = effectiveRunAccountID, let sessionName = activeSessionName {
                     Task { [backend] in await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName) }
                 }
 
-            case .notifyTunnelReady:
+            case .scheduleBackgroundReconnect(let endpoint, let attempt, let delaySeconds):
+                guard !isTerminating else { continue }
+                let jitterFactor = 0.85 + 0.30 * min(1.0, max(0.0, jitterUnitProvider()))
+                let delay: Duration = backgroundReconnectDelayOverride ?? .milliseconds(max(100, Int(delaySeconds * jitterFactor * 1_000)))
+                recordTimelineMilestone(stage: "background_reconnect_scheduled", detail: "attempt=\(attempt) delay=\(Int(delaySeconds))s")
+                tasks.set(.backgroundTunnelReconnect, task: Task { [weak self] in
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled, let self, !self.isTerminating,
+                          self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == endpoint else { return }
+                    self.recordTimelineMilestone(stage: "background_reconnect_tick", detail: "attempt=\(attempt) endpoint=\(endpoint)")
+                    self.applyTunnelEffects(self.tunnelMachine.transition(.backgroundReconnectTick), pipelineRunID: runID)
+                    if case .channelUnavailable(let curRun, _) = self.pipelineMachine.state, curRun == runID {
+                        self.applyPipelineEffects(self.pipelineMachine.transition(.backgroundReconnectTick(runID: runID)))
+                    }
+                })
+
+            case .cancelBackgroundReconnect:
+                tasks.cancel(.backgroundTunnelReconnect)
+
+            case .notifyTunnelReady(let endpoint):
+                tasks.cancel(.backgroundTunnelReconnect)
                 recordTimelineMilestone(stage: "channel_ready", detail: "ssh=\(tunnelMachine.state.sshPhase) cf=\(tunnelMachine.state.cloudflarePhase.rawValue)")
                 switch pipelineMachine.state {
                 case .exposing(let activeID, _) where activeID == runID, .channelUnavailable(let activeID, _) where activeID == runID:
                     applyPipelineEffects(pipelineMachine.transition(.exposeSucceeded(runID: runID)))
-                case .recoveringTunnel(let activeID, let endpoint, _) where activeID == runID:
+                case .recoveringTunnel(let activeID, let ep, _) where activeID == runID:
                     applyPipelineEffects(pipelineMachine.transition(.tunnelRecovered(runID: runID)))
                     if !tasks.has(.meterTimer) { startMeterTimer() }
-                    ensureKernelHeartbeatRunning(runID: runID, endpoint: endpoint)
+                    ensureKernelHeartbeatRunning(runID: runID, endpoint: ep)
                     syncCodingAgentsForActiveDescriptor(runID: runID, resetStopCount: false)
                 case .reattaching(let activeID, _, _) where activeID == runID:
                     applyPipelineEffects(pipelineMachine.transition(.reattachSucceeded(runID: runID)))
+                    reconcileRemoteWorkloadAfterReattach(runID: runID, endpoint: endpoint)
                 default: break
                 }
 
             case .notifyAllChannelsRecovering:
                 recordTimelineMilestone(stage: "channels_recovering")
-                if case .ready(let activeID, _, _) = pipelineMachine.state, activeID == runID {
+                switch pipelineMachine.state {
+                case .ready(let activeID, _, _) where activeID == runID:
                     applyPipelineEffects(pipelineMachine.transition(.tunnelDropped(runID: runID, manual: false)))
+                case .channelUnavailable(let activeID, _) where activeID == runID:
+                    // Only promote `.channelUnavailable` -> `.recoveringTunnel` when SSH is actively reconnecting;
+                    // restarting Cloudflare while SSH is `.failed` MUST remain `.channelUnavailable` (CE #5) until a channel is usable.
+                    if tunnelMachine.state.sshPhase.isInFlight {
+                        applyPipelineEffects(pipelineMachine.transition(.tunnelDropped(runID: runID, manual: false)))
+                    }
+                default:
+                    break
                 }
 
             case .notifyAllChannelsUnavailable(let endpoint):
@@ -2976,6 +3947,10 @@ public final class ComputeViewModel {
                     }
                 case .reattaching(let activeID, _, _) where activeID == runID:
                     applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
+                    if pipelineMachine.isChannelUnavailable {
+                        if !tasks.has(.meterTimer) { startMeterTimer() }
+                        ensureKernelHeartbeatRunning(runID: runID, endpoint: endpoint)
+                    }
                 default: break
                 }
 
@@ -3012,7 +3987,7 @@ public final class ComputeViewModel {
 
     private func cancelDriveTasks(abortRemote: Bool = false) {
         tasks.cancel(.driveCountdown); tasks.cancel(.driveRequest)
-        if abortRemote, let accountID = activeAccount?.id, let sessionName = activeSessionName {
+        if abortRemote, !isTerminating, let accountID = effectiveRunAccountID, let sessionName = activeSessionName {
             Task { [backend] in await backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
         }
     }
@@ -3029,7 +4004,7 @@ public final class ComputeViewModel {
                         self.applyDriveConsentEffects(self.transitionDriveConsent(.tickSecondForGeneration(generation: generation)))
                     }
                 })
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
                     lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     applyDriveConsentEffects(transitionDriveConsent(.authLinkExpired(generation: generation))); return
                 }
@@ -3047,7 +4022,7 @@ public final class ComputeViewModel {
                     }
                 })
             case .verifyProcMountsFuseDrive(let generation):
-                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+                guard let accountID = effectiveRunAccountID, let sessionName = activeSessionName else {
                     lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     applyDriveConsentEffects(transitionDriveConsent(.mountVerificationCompleted(generation: generation, hasFuseDriveInProcMounts: false, hasMyDriveDirectory: false))); return
                 }
@@ -3124,16 +4099,23 @@ public final class ComputeViewModel {
                     self.applyOrphanEffects(self.orphanBannerMachine.transition(.bulkStopExpired(generation: generation)))
                 }
             case .stopExternalSession(let endpoint):
+                guard !isTerminating else { continue }
                 let stopGen = orphanBannerMachine.activeStopGeneration(for: endpoint)
-                guard let accountID = activeAccount?.id else {
+                let externalAcctID = externalSessionsByEndpoint[endpoint]?.accountID
+                guard let accountID = (externalAcctID?.isEmpty == false ? externalAcctID : nil) ?? activeAccount?.id else {
                     applyOrphanEffects(orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint, generation: stopGen))); return
                 }
                 let sessionName = externalSessionsByEndpoint[endpoint]?.sessionName
+                let releaseToken = UserReleaseToken(source: .orphanRowConfirmation, endpoint: endpoint)
                 tasks.setKeyed(.orphanStop(endpoint), task: Task { [weak self] in
-                    guard let self else { return }
-                    let verified = (try? await self.backend.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: false).verifiedStopped) ?? false
-                    guard !Task.isCancelled else { return }
+                    guard let self, !self.isTerminating else { return }
+                    let verified = (try? await self.backend.stopAndVerifySession(
+                        accountID: accountID, endpoint: endpoint, sessionName: sessionName,
+                        saveToDrive: false, releaseToken: releaseToken
+                    ).verifiedStopped) ?? false
+                    guard !Task.isCancelled, !self.isTerminating else { return }
                     if verified {
+                        if self.activeRunLease?.endpoint == endpoint { self.clearActiveRunLease() }
                         self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopVerified(endpoint: endpoint, generation: stopGen)))
                         try? await Task.sleep(for: .milliseconds(900))
                         guard !Task.isCancelled else { return }
@@ -3176,7 +4158,7 @@ public final class ComputeViewModel {
     // MARK: - 1Hz Running Meter, Cost Guards & Testing Hooks
 
     private var shouldKeepBillingMaintenanceAlive: Bool {
-        pipelineMachine.isRunning || (billingStartedAt != nil && { if case .exposing = pipelineMachine.state { true } else { false } }())
+        pipelineMachine.isRunning || pipelineMachine.isWorkloadFailed || (billingStartedAt != nil && { if case .exposing = pipelineMachine.state { true } else { false } }())
     }
 
     private func startMeterTimer() {
@@ -3187,7 +4169,7 @@ public final class ComputeViewModel {
             var patrolTicks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: tickInterval)
-                guard !Task.isCancelled, let self, self.meterTimerGeneration == gen, self.shouldKeepBillingMaintenanceAlive else { return }
+                guard !Task.isCancelled, let self, !self.isTerminating, self.meterTimerGeneration == gen, self.shouldKeepBillingMaintenanceAlive else { return }
                 let now = self.clockProvider()
                 let elapsed = max(0, Int(now.timeIntervalSince(self.billingStartedAt ?? self.runStartedAt ?? now)))
                 self.telemetry.liveElapsedSeconds = elapsed
@@ -3197,12 +4179,13 @@ public final class ComputeViewModel {
                 patrolTicks += 1
                 if patrolTicks % 2 == 0, self.tunnelMachine.isSSHConnected, case .ready(let runID, let endpoint, _) = self.pipelineMachine.state {
                     let expectedSSHGen = self.tunnelMachine.activeGeneration
-                    let alive = await self.backend.isLocalTunnelAlive(endpoint: endpoint)
-                    guard !Task.isCancelled, self.meterTimerGeneration == gen else { return }
+                    let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
+                    let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
+                    guard !Task.isCancelled, !self.isTerminating, self.meterTimerGeneration == gen else { return }
                     if !alive, self.tunnelMachine.isSSHConnected, self.tunnelMachine.activeGeneration == expectedSSHGen,
                        case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint {
-                        self.logCompute(.warning, "Local SSH tunnel process exited; entering automatic SSH reconnect")
-                        self.recordTimelineMilestone(stage: "ssh_patrol_drop", detail: "endpoint=\(endpoint)")
+                        self.logCompute(.warning, invalidated ? "ControlMaster tunnel invalidation signal received; rebuilding SSH tunnel" : "Local SSH tunnel liveness check failed; entering automatic SSH reconnect")
+                        self.recordTimelineMilestone(stage: invalidated ? "ssh_mux_invalidated" : "ssh_patrol_drop", detail: "endpoint=\(endpoint)")
                         self.applyTunnelEffects(self.tunnelMachine.transition(.connectionDropped(generation: expectedSSHGen)), pipelineRunID: runID)
                     }
                 }
@@ -3214,23 +4197,41 @@ public final class ComputeViewModel {
 
     @discardableResult
     public func evaluateRunningCostGuards(now: Date = Date()) -> Bool {
-        guard shouldKeepBillingMaintenanceAlive else { return false }
+        guard !isTerminating, shouldKeepBillingMaintenanceAlive else { return false }
         if let deadline = watchdogDeadlineAt {
             if now >= deadline {
-                logCompute(.warning, "Max run duration guard reached; winding down automatically")
-                confirmWindDownStop(reason: .maxRunLimitReached); return true
+                logCompute(.warning, "Explicit max run duration guard reached; winding down with guard token")
+                let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: pipelineMachine.activeEndpoint)
+                requestExplicitStop(token: token, reason: .maxRunLimitReached)
+                return true
             }
         } else {
             let effectiveMaxRunMinutes = effectiveActiveMaxRunMinutes
             if effectiveMaxRunMinutes > 0, liveElapsedSeconds >= effectiveMaxRunMinutes * 60 {
-                logCompute(.warning, "Max run minutes (\(effectiveMaxRunMinutes)m) reached; winding down automatically")
-                confirmWindDownStop(reason: .maxRunLimitReached); return true
+                logCompute(.warning, "Explicit max run minutes (\(effectiveMaxRunMinutes)m) reached; winding down with guard token")
+                let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: pipelineMachine.activeEndpoint)
+                requestExplicitStop(token: token, reason: .maxRunLimitReached)
+                return true
             }
         }
+        // Phase 0: Delta-based remaining balance calculation prevents double-deduction after mid-run usage snapshots,
+        // and alerts the user instead of silently terminating their GPU!
         if let base = usageSnapshot?.balanceCU ?? activeAccount?.lastKnownBalanceCU,
-           guardsConfig.balanceFloorCU > 0, (base - liveBilledCostCU) <= guardsConfig.balanceFloorCU {
-            logCompute(.warning, "Balance floor guard (\(guardsConfig.balanceFloorCU) CU) reached; winding down automatically")
-            confirmWindDownStop(reason: .balanceFloorReached); return true
+           guardsConfig.balanceFloorCU > 0 {
+            let incrementalCost = max(0.0, liveBilledCostCU - usageSnapshotBilledBaselineCU)
+            if (base - incrementalCost) <= guardsConfig.balanceFloorCU {
+                if !isBalanceFloorWarningActive {
+                    isBalanceFloorWarningActive = true
+                    logCompute(.warning, "Estimated remaining balance reached guard floor (\(guardsConfig.balanceFloorCU) CU); alerting user without auto-stopping GPU")
+                    HimalayaToastCenter.shared.show(
+                        l10nProvider().computeBalanceFloorAlertToast(floor: guardsConfig.balanceFloorCU),
+                        tone: .warning,
+                        deduplicationKey: "compute.balance.floor"
+                    )
+                }
+            } else if isBalanceFloorWarningActive {
+                isBalanceFloorWarningActive = false
+            }
         }
         return false
     }
@@ -3310,7 +4311,7 @@ public final class ComputeViewModel {
 
     public func triggerManualArtifactSync() {
         guard case .ready(let runID, let endpoint, _) = pipelineMachine.state,
-              let accountID = activeAccount?.id, let remoteDir = activeArtifactSyncRemoteDirectory, !isArtifactSyncInFlight else { return }
+              let accountID = effectiveRunAccountID, let remoteDir = activeArtifactSyncRemoteDirectory, !isArtifactSyncInFlight else { return }
         let request = makeArtifactSyncRequest(accountID: accountID, endpoint: endpoint, remoteDir: remoteDir)
         tasks.set(.manualArtifactSync, task: Task { [weak self] in
             guard let self else { return }
@@ -3359,9 +4360,9 @@ public final class ComputeViewModel {
 
     private func handleMaintenanceBackendError(
         _ error: any Error, runID: UInt64, endpoint: String, logPrefix: String,
-        onCancelled: () -> Void = {}, onTerminal: (String) -> Void = { _ in }, onTransient: (String) -> Void
+        onCancelled: () -> Void = {}, onTerminal: @escaping @MainActor (String) -> Void = { _ in }, onTransient: @escaping @MainActor (String) -> Void
     ) -> Bool {
-        guard !Task.isCancelled, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else {
+        guard !Task.isCancelled, !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else {
             onCancelled(); return false
         }
         if let err = error as? ComputeBackendError {
@@ -3374,10 +4375,16 @@ public final class ComputeViewModel {
                 applyPipelineEffects(pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: liveBilledCostCU)))
                 return false
             case .sessionLost404:
-                logCompute(.warning, "\(logPrefix) detected reclaimed remote runtime (404)")
-                onTerminal(localizedBackendError(err))
-                applyPipelineEffects(pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: liveBilledCostCU)))
-                return false
+                let detail = localizedBackendError(err)
+                verifySessionLost404Authoritatively(runID: runID, endpoint: endpoint, source: logPrefix) { [weak self] in
+                    guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                    self.logCompute(.warning, "\(logPrefix) confirmed reclaimed remote runtime (404)")
+                    onTerminal(detail)
+                    self.applyPipelineEffects(self.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)))
+                } onStillPresentOrInconclusive: { _ in
+                    onTransient(detail)
+                }
+                return true
             default:
                 let detail = localizedBackendError(err)
                 onTransient(detail)
@@ -3412,13 +4419,13 @@ public final class ComputeViewModel {
     }
 
     private func performSingleKernelHeartbeat(runID: UInt64, endpoint: String, interval: Duration) async -> Bool {
-        guard shouldKeepBillingMaintenanceAlive, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint,
-              let accountID = activeAccount?.id, let currentSession = activeSessionName, !currentSession.isEmpty else {
-            return shouldKeepBillingMaintenanceAlive && pipelineMachine.activeRunID == runID
+        guard !isTerminating, shouldKeepBillingMaintenanceAlive, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint,
+              let accountID = effectiveRunAccountID, let currentSession = activeSessionName, !currentSession.isEmpty else {
+            return !isTerminating && shouldKeepBillingMaintenanceAlive && pipelineMachine.activeRunID == runID
         }
         do {
             let result = try await backend.sendKernelHeartbeat(accountID: accountID, sessionName: currentSession, endpoint: endpoint)
-            guard !Task.isCancelled, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else { return false }
+            guard !Task.isCancelled, !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == endpoint else { return false }
             let nextCount = kernelHeartbeatPhase.beatCount + 1
             kernelHeartbeatPhase = .active(lastBeatAt: result.timestamp, beatCount: nextCount)
             if nextCount == 1 { logCompute(.info, "Guarded Colab kernel heartbeat verified (interval \(interval))") }
@@ -3438,9 +4445,9 @@ public final class ComputeViewModel {
         tasks.set(.artifactSyncLoop, task: Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: interval)
-                guard !Task.isCancelled, let self, self.artifactSyncConfig.enabled else { return }
+                guard !Task.isCancelled, let self, !self.isTerminating, self.artifactSyncConfig.enabled else { return }
                 guard case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == endpoint,
-                      let accountID = self.activeAccount?.id, let remoteDir = self.activeArtifactSyncRemoteDirectory else {
+                      let accountID = self.effectiveRunAccountID, let remoteDir = self.activeArtifactSyncRemoteDirectory else {
                     if !self.pipelineMachine.isRunning || self.pipelineMachine.activeRunID != runID { return }
                     continue
                 }
@@ -3463,18 +4470,32 @@ public final class ComputeViewModel {
         guard !isArtifactSyncInFlight else { return true }
         isArtifactSyncInFlight = true; let previousPhase = artifactSyncPhase; artifactSyncPhase = .syncing
         defer { isArtifactSyncInFlight = false }
+        let checkInvalidation: @MainActor () async -> Void = {
+            guard !self.isTerminating, self.pipelineMachine.activeRunID == runID, self.pipelineMachine.activeEndpoint == request.endpoint else { return }
+            if await self.backend.consumeTunnelInvalidationSignal(endpoint: request.endpoint),
+               self.tunnelMachine.isSSHConnected,
+               case .ready(let curRun, let curEP, _) = self.pipelineMachine.state, curRun == runID, curEP == request.endpoint {
+                self.logCompute(.warning, "Artifact sync detected dead ControlMaster socket; triggering primary SSH tunnel rebuild")
+                self.recordTimelineMilestone(stage: "artifact_sync_mux_invalidated", detail: "endpoint=\(request.endpoint)")
+                self.applyTunnelEffects(self.tunnelMachine.transition(.connectionDropped(generation: self.tunnelMachine.activeGeneration)), pipelineRunID: runID)
+            }
+        }
         do {
             let result = try await backend.syncRemoteArtifacts(request: request)
-            guard !Task.isCancelled, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == request.endpoint else {
+            guard !Task.isCancelled, !isTerminating, pipelineMachine.activeRunID == runID, pipelineMachine.activeEndpoint == request.endpoint else {
                 artifactSyncPhase = previousPhase; return false
             }
             recordSyncedArtifacts(result) { "Synced \($0) artifact(s) (\(Self.formatByteCount($1))) to local directory" }
             if result.downloadedFiles == 0 && isManual {
                 logCompute(.info, "Manual artifact sync complete (all \(result.skippedUpToDateFiles) files up to date)")
             }
-            artifactSyncPhase = .synced(lastResult: result); return true
+            artifactSyncPhase = .synced(lastResult: result)
+            await checkInvalidation()
+            return true
         } catch {
-            return handleMaintenanceBackendError(error, runID: runID, endpoint: request.endpoint, logPrefix: "Artifact sync", onCancelled: { self.artifactSyncPhase = previousPhase }, onTerminal: { self.artifactSyncPhase = .failed(detail: $0) }, onTransient: { self.artifactSyncPhase = .failed(detail: $0) })
+            let keepGoing = handleMaintenanceBackendError(error, runID: runID, endpoint: request.endpoint, logPrefix: "Artifact sync", onCancelled: { self.artifactSyncPhase = previousPhase }, onTerminal: { self.artifactSyncPhase = .failed(detail: $0) }, onTransient: { self.artifactSyncPhase = .failed(detail: $0) })
+            await checkInvalidation()
+            return keepGoing
         }
     }
 

@@ -1,9 +1,14 @@
 import Foundation
 import HimalayaCore
+import os
 
 /// Minimal preview/smoke-runner stub of `ComputeBackendService`.
 /// All test-only spy/fault-injection logic lives in `Tests/HimalayaPropertyTests/Support/MockComputeBackendService.swift`.
 public actor PreviewComputeBackendService: ComputeBackendService {
+    private let terminatingLock = OSAllocatedUnfairLock(initialState: false)
+    public nonisolated var isAppTerminating: Bool { terminatingLock.withLock { $0 } }
+    public nonisolated func markAppTerminating() { terminatingLock.withLock { $0 = true } }
+    private var activeLeaseChecker: (@Sendable (String) async -> Bool)?
     private var accounts: [ComputeAccountSummary]
     private var sessions: [ColabServerSession]
     private var secrets: [ComputeSecretKind: ComputeSecretMetadata]
@@ -78,8 +83,23 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func removeAccount(accountID: String) async throws {
-        try await pace(); accounts.removeAll { $0.id == accountID }
+        try await removeAccount(accountID: accountID, activeLease: nil)
+    }
+
+    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
+        try await pace()
+        if let activeLease, activeLease.accountID == accountID, activeLease.isValid {
+            throw ComputeBackendError.backendFailure(code: "active_run_lease_blocks_account_removal")
+        }
+        if let checker = activeLeaseChecker, await checker(accountID) {
+            throw ComputeBackendError.backendFailure(code: "active_run_lease_blocks_account_removal")
+        }
+        accounts.removeAll { $0.id == accountID }
         if !accounts.isEmpty && !accounts.contains(where: \.isActive) { accounts[0].isActive = true }
+    }
+
+    public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async {
+        activeLeaseChecker = checker
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
@@ -101,9 +121,32 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await pace(); return "adopted-\(endpoint)" }
 
     public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
         try await pace(); sessions.removeAll { $0.endpoint == endpoint }
         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
     }
+
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
+        }
+        return try await stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+
+    public func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult {
+        sessions.contains(where: { $0.accountID == accountID && $0.endpoint == endpoint }) ? .present : .confirmedGone
+    }
+
+    public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? {
+        try await pace()
+        return sessions.first(where: { $0.accountID == lease.accountID && $0.endpoint == lease.endpoint })
+    }
+
+    public func resetAssignWorkerPool() async {}
+    public func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
+    public func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
+    public func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
         try await pace(); return ComputeDriveMountChallenge(authorizationURL: URL(string: "https://accounts.google.com/o/oauth2/auth?scope=drive.preview")!, expiresAt: Date().addingTimeInterval(120))

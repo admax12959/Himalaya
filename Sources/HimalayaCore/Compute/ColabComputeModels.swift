@@ -23,7 +23,7 @@ private extension KeyedDecodingContainer {
 public enum ComputeRecipe: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
     case llm, comfyui, notebook
     public var id: String { rawValue }
-    public var defaultAccelerator: ColabAccelerator { switch self { case .llm: .a100; case .comfyui: .l4; case .notebook: .t4 } }
+    public var defaultAccelerator: ColabAccelerator { switch self { case .llm: .a100; case .comfyui: .a100; case .notebook: .t4 } }
     public var defaultRequire80GB: Bool { self == .llm }
     public var defaultModelID: String { switch self { case .llm: "qwen3-32b"; case .comfyui: "flux-dev"; case .notebook: "nb-blank" } }
     public var defaultLocalPort: Int { switch self { case .llm: 8000; case .comfyui: 8188; case .notebook: 8888 } }
@@ -1806,7 +1806,192 @@ public protocol SystemActivityAsserting: Sendable {
     @MainActor func updateActivity(mode: SystemActivityAssertionMode, reason: String)
 }
 
+/// Authoritative result of double-checking whether a remote Colab endpoint still exists via `list_assignments`.
+public enum ComputeEndpointPresenceResult: Sendable, Equatable, Hashable {
+    /// The endpoint is still present on the Colab control plane.
+    case present
+    /// Two consecutive clean `list_assignments` calls (with zero network/OAuth/keyring errors) confirmed the endpoint is absent.
+    case confirmedGone
+    /// Absence could not be proven authoritatively (network/proxy/OAuth/keyring/worker error). Never trigger `.sessionLost`.
+    case inconclusive(reason: String)
+}
+
+/// Snapshot of the currently serving (or candidate) remote inference process recorded in `/tmp/himalaya/workload.json`.
+public struct RemoteWorkloadServingInfo: Sendable, Equatable, Hashable, Codable {
+    public let recipe: String?
+    public let repo: String?
+    public let quant: String?
+    public let alias: String?
+    public let pid: Int32?
+    public let pgid: Int32?
+    public let starttime: String?
+    public let port: Int?
+    public let measuredVRAMGB: Double?
+    public let contextWindow: Int?
+
+    public init(
+        recipe: String? = nil,
+        repo: String? = nil,
+        quant: String? = nil,
+        alias: String? = nil,
+        pid: Int32? = nil,
+        pgid: Int32? = nil,
+        starttime: String? = nil,
+        port: Int? = nil,
+        measuredVRAMGB: Double? = nil,
+        contextWindow: Int? = nil
+    ) {
+        self.recipe = recipe
+        self.repo = repo
+        self.quant = quant
+        self.alias = alias
+        self.pid = pid
+        self.pgid = pgid
+        self.starttime = starttime
+        self.port = port
+        self.measuredVRAMGB = measuredVRAMGB
+        self.contextWindow = contextWindow
+    }
+}
+
+/// Authoritative remote workload/swap truth parsed from `/tmp/himalaya/workload.json` + live process/health probe.
+public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
+    public let epoch: Int
+    public let phase: String
+    public let stage: String?
+    public let progress: Double
+    public let downloadedGB: Double?
+    public let totalGB: Double?
+    public let oldServerStopped: Bool
+    public let measuredVRAMGB: Double?
+    public let serving: RemoteWorkloadServingInfo?
+    public let candidate: RemoteWorkloadServingInfo?
+    public let error: String?
+    public let rolledBack: Bool
+    public let isProcessAlive: Bool?
+    public let isHealthy: Bool?
+    public let updatedAtEpoch: Double?
+
+    public init(
+        epoch: Int,
+        phase: String,
+        stage: String? = nil,
+        progress: Double = 0.0,
+        downloadedGB: Double? = nil,
+        totalGB: Double? = nil,
+        oldServerStopped: Bool = false,
+        measuredVRAMGB: Double? = nil,
+        serving: RemoteWorkloadServingInfo? = nil,
+        candidate: RemoteWorkloadServingInfo? = nil,
+        error: String? = nil,
+        rolledBack: Bool = false,
+        isProcessAlive: Bool? = nil,
+        isHealthy: Bool? = nil,
+        updatedAtEpoch: Double? = nil
+    ) {
+        self.epoch = epoch
+        self.phase = phase
+        self.stage = stage
+        self.progress = progress.isFinite ? min(1.0, max(0.0, progress)) : 0.0
+        self.downloadedGB = downloadedGB
+        self.totalGB = totalGB
+        self.oldServerStopped = oldServerStopped
+        self.measuredVRAMGB = measuredVRAMGB
+        self.serving = serving
+        self.candidate = candidate
+        self.error = error
+        self.rolledBack = rolledBack
+        self.isProcessAlive = isProcessAlive
+        self.isHealthy = isHealthy
+        self.updatedAtEpoch = updatedAtEpoch
+    }
+
+    public static func parse(fromJSONObject obj: [String: Any]) -> RemoteWorkloadSnapshot? {
+        guard let phase = (obj["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !phase.isEmpty else {
+            return nil
+        }
+        func parseServing(_ raw: Any?) -> RemoteWorkloadServingInfo? {
+            guard let d = raw as? [String: Any] else { return nil }
+            return RemoteWorkloadServingInfo(
+                recipe: d["recipe"] as? String,
+                repo: d["repo"] as? String,
+                quant: d["quant"] as? String,
+                alias: d["alias"] as? String,
+                pid: (d["pid"] as? NSNumber)?.int32Value,
+                pgid: (d["pgid"] as? NSNumber)?.int32Value,
+                starttime: (d["starttime"] as? String) ?? (d["starttime"] as? NSNumber)?.stringValue,
+                port: (d["port"] as? NSNumber)?.intValue,
+                measuredVRAMGB: (d["measured_vram_gb"] as? NSNumber)?.doubleValue,
+                contextWindow: (d["context_window"] as? NSNumber)?.intValue
+            )
+        }
+        return RemoteWorkloadSnapshot(
+            epoch: (obj["epoch"] as? NSNumber)?.intValue ?? 0,
+            phase: phase,
+            stage: obj["stage"] as? String,
+            progress: (obj["progress"] as? NSNumber)?.doubleValue ?? 0.0,
+            downloadedGB: (obj["downloaded_gb"] as? NSNumber)?.doubleValue,
+            totalGB: (obj["total_gb"] as? NSNumber)?.doubleValue,
+            oldServerStopped: (obj["old_server_stopped"] as? Bool) ?? false,
+            measuredVRAMGB: (obj["measured_vram_gb"] as? NSNumber)?.doubleValue,
+            serving: parseServing(obj["serving"]),
+            candidate: parseServing(obj["candidate"]),
+            error: (obj["error"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            rolledBack: (obj["rolled_back"] as? Bool) ?? false,
+            isProcessAlive: obj["is_process_alive"] as? Bool,
+            isHealthy: obj["is_healthy"] as? Bool,
+            updatedAtEpoch: (obj["updated_at"] as? NSNumber)?.doubleValue
+        )
+    }
+
+    /// Maps this remote truth snapshot to a deterministic `ColabModelSwapMachine.ReconcileOutcome` for VM reconciliation.
+    public func toModelSwapReconcileOutcome(
+        target: ComputeModelSwapTarget,
+        previousConfig: ComputeDraftConfig
+    ) -> ColabModelSwapMachine.ReconcileOutcome {
+        let aliveAndHealthy = (isProcessAlive ?? (serving?.pid != nil)) && (isHealthy ?? (phase == "ready" || rolledBack))
+        let targetConfig = target.applying(to: previousConfig)
+        let targetAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: targetConfig)
+        let prevAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: previousConfig)
+
+        if aliveAndHealthy, let serving {
+            if let alias = serving.alias, alias == targetAlias {
+                return .targetLive(target)
+            }
+            if let alias = serving.alias, alias == prevAlias {
+                return .previousModelLive(rolledBack: rolledBack)
+            }
+            if rolledBack {
+                return .previousModelLive(rolledBack: true)
+            }
+            if phase == "ready" {
+                return .targetLive(target)
+            }
+        }
+        if rolledBack && (isProcessAlive ?? true) {
+            return .previousModelLive(rolledBack: true)
+        }
+        let errLower = (error ?? "").lowercased()
+        let reason: ColabModelSwapMachine.FailureReason
+        if errLower.contains("oom") || errLower.contains("exited_early") || errLower.contains("stuck_old_server") {
+            reason = .serverStartOrOOMFailed
+        } else if errLower.contains("warmup_timeout") || errLower.contains("healthcheck_timeout") {
+            reason = .healthCheckTimeout
+        } else if errLower.contains("download") || errLower.contains("hf_") || errLower.contains("disk_insufficient") {
+            reason = .downloadFailed
+        } else if phase == "cancelled" && oldServerStopped {
+            reason = .canceledAfterOldStopped
+        } else {
+            reason = .backendError
+        }
+        return .noServerRunning(reason: reason)
+    }
+}
+
 public protocol ComputeBackendService: Sendable {
+    var isAppTerminating: Bool { get }
+    func markAppTerminating()
+
     func listAccounts() async throws -> [ComputeAccountSummary]
     func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary?
     func beginAccountAuthorization(reauthorizingAccountID: String?) async throws -> ComputeOAuthBeginResult
@@ -1814,6 +1999,8 @@ public protocol ComputeBackendService: Sendable {
     func cancelAccountAuthorization() async
     func switchActiveAccount(accountID: String) async throws
     func removeAccount(accountID: String) async throws
+    func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws
+    func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async
 
     func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot
     func listServerSessions(accountID: String) async throws -> [ColabServerSession]
@@ -1824,12 +2011,17 @@ public protocol ComputeBackendService: Sendable {
     func unlockEndpointForReattach(_ endpoint: String) async
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult
+    func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult
+    func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession?
+    func resetAssignWorkerPool() async
 
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
     func cancelPendingDriveMount(accountID: String, sessionName: String) async
 
     func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws
+    func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot?
+    func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws
     func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult
     func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
@@ -1837,6 +2029,7 @@ public protocol ComputeBackendService: Sendable {
     func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
     func closeLocalTunnel(endpoint: String) async
     func isLocalTunnelAlive(endpoint: String) async -> Bool
+    func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool
     func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle
     func closeCloudflareExposure(accountID: String, sessionName: String) async
     func shutdownLocalSubprocessesOnly() async
@@ -1864,12 +2057,34 @@ public protocol ComputeBackendService: Sendable {
 public struct ComputeToolchainOperationUnsupportedError: Error, Sendable, Equatable { public init() {} }
 
 public extension ComputeBackendService {
+    var isAppTerminating: Bool { false }
+    func markAppTerminating() {}
+    func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
+        if let activeLease, activeLease.accountID == accountID, activeLease.isValid {
+            throw ComputeBackendError.backendFailure(code: "active_run_lease_blocks_account_removal")
+        }
+        try await removeAccount(accountID: accountID)
+    }
+    func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async {}
+
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else {
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
         guard releaseToken.authorizes(endpoint: endpoint) else {
             throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
         }
         return try await stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
     }
+
+    func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult {
+        .inconclusive(reason: "unsupported")
+    }
+    func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? { nil }
+    func resetAssignWorkerPool() async {}
+    func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
+    func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
+    func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
 
     func unlockEndpointForReattach(_ endpoint: String) async {}
     func inspectToolchain(requiresPySocks: Bool, forceRefresh: Bool) async throws -> ComputeToolchainReport { try await inspectToolchain(requiresPySocks: requiresPySocks) }

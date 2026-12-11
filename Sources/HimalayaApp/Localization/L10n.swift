@@ -6308,6 +6308,155 @@ public struct L10n: Sendable, Equatable {
             de: "Wechsle im Betrieb zu \(model)"
         )
     }
+    public var computeHotSwapBannerReconcilingTitle: String {
+        t(
+            en: "Reconciling remote model state…",
+            zhHans: "正在对账远端状态…",
+            zhHant: "正在對帳遠端狀態…",
+            ja: "リモートモデル状態を照合中…",
+            de: "Remote-Modellstatus wird abgeglichen…"
+        )
+    }
+    public var computeHotSwapBannerReconcilingBody: String {
+        t(
+            en: "Checking remote workload status to confirm which model is currently serving on your GPU.",
+            zhHans: "正在核对远端推理服务状态，确认当前 GPU 上实际运行的模型。",
+            zhHant: "正在核對遠端推論服務狀態，確認目前 GPU 上實際運行的模型。",
+            ja: "リモート推論サーバーの状態を確認し、GPU 上で現在稼働中のモデルを特定しています。",
+            de: "Remote-Workload-Status wird geprüft, um das aktuell aktive Modell auf der GPU zu bestätigen."
+        )
+    }
+    public var computeHotSwapRolledBackBadge: String {
+        t(
+            en: "Auto-rolled back to previous model",
+            zhHans: "已自动回滚至旧模型",
+            zhHant: "已自動回滾至舊模型",
+            ja: "旧モデルへ自動ロールバック済み",
+            de: "Automatisch auf vorheriges Modell zurückgesetzt"
+        )
+    }
+    public var computeHotSwapRolledBackBody: String {
+        t(
+            en: "The new model failed to start, so Himalaya automatically restored your previous model on the same GPU.",
+            zhHans: "新模型未能正常启动，Himalaya 已自动在同一张 GPU 上恢复原模型继续提供服务。",
+            zhHant: "新模型未能正常啟動，Himalaya 已自動在同一張 GPU 上恢復原模型繼續提供服務。",
+            ja: "新モデルの起動に失敗したため、同じ GPU 上で旧モデルを自動復元しました。",
+            de: "Das neue Modell konnte nicht gestartet werden; das vorherige Modell wurde automatisch auf derselben GPU wiederhergestellt."
+        )
+    }
+    public var computeHotSwapBadgeIncompatibleFormat: String {
+        t(en: "Needs GGUF", zhHans: "需 GGUF", zhHant: "需 GGUF", ja: "GGUF 必須", de: "GGUF nötig")
+    }
+    public var computeHotSwapBlockedIncompatibleFormatReason: String {
+        t(
+            en: "LLM inference requires a GGUF format repository.",
+            zhHans: "LLM 推理需要 GGUF 格式仓库。",
+            zhHant: "LLM 推論需要 GGUF 格式倉庫。",
+            ja: "LLM 推論には GGUF 形式のリポジトリが必要です。",
+            de: "Für LLM-Inferenz wird ein Repository im GGUF-Format benötigt."
+        )
+    }
+    public var computeTruthWorkloadFailed: String {
+        t(
+            en: "GPU active · deploy failed",
+            zhHans: "显卡运行中 · 部署失败",
+            zhHant: "顯示卡運行中 · 部署失敗",
+            ja: "GPU 稼働中 · デプロイ失敗",
+            de: "GPU aktiv · Bereitstellung fehlgeschlagen"
+        )
+    }
+    public var computeWorkloadFailedBannerTitle: String {
+        t(
+            en: "GPU Still Running — Deployment Failed",
+            zhHans: "GPU 仍在运行，部署失败",
+            zhHant: "GPU 仍在運行，部署失敗",
+            ja: "GPU は稼働中 — デプロイに失敗しました",
+            de: "GPU läuft weiter — Bereitstellung fehlgeschlagen"
+        )
+    }
+    public var computeWorkloadFailedBannerBody: String {
+        t(
+            en: "Your allocated GPU was preserved instead of being released. Retry deployment in place or release the GPU manually.",
+            zhHans: "已为你保留云端 GPU，未自动销毁。你可以直接原地重试部署，或手动确认释放 GPU。",
+            zhHant: "已為你保留雲端 GPU，未自動銷毀。你可以直接原地重試部署，或手動確認釋放 GPU。",
+            ja: "確保した GPU は自動解放せず保持しています。このまま再デプロイするか、手動で GPU を解放してください。",
+            de: "Deine zugewiesene GPU wurde erhalten statt freigegeben. Du kannst die Bereitstellung direkt erneut versuchen oder die GPU manuell freigeben."
+        )
+    }
+    public var computeWorkloadFailedDriveBody: String {
+        t(
+            en: "Google Drive mount timed out, but your GPU is still running. Retry mounting Drive, skip Drive to deploy directly, or release the GPU.",
+            zhHans: "Google Drive 挂载超时，但云端 GPU 仍在运行。你可以重试挂载、跳过 Drive 直接部署，或手动确认释放 GPU。",
+            zhHant: "Google Drive 掛載逾時，但雲端 GPU 仍在運行。你可以重試掛載、略過 Drive 直接部署，或手動確認釋放 GPU。",
+            ja: "Google Drive のマウントがタイムアウトしましたが GPU は稼働中です。再試行、Drive をスキップしてデプロイ、または GPU 解放を選択できます。",
+            de: "Das Einbinden von Google Drive hat das Zeitlimit überschritten, aber die GPU läuft weiter. Du kannst es erneut versuchen, Drive überspringen oder die GPU freigeben."
+        )
+    }
+    public var computeWorkloadRetryDeployAction: String {
+        t(en: "Retry Deployment", zhHans: "重试部署", zhHant: "重試部署", ja: "デプロイを再試行", de: "Bereitstellung wiederholen")
+    }
+    public var computeWorkloadRetryDriveAction: String {
+        t(en: "Retry Drive Mount", zhHans: "重试挂载 Drive", zhHant: "重試掛載 Drive", ja: "Drive マウントを再試行", de: "Drive-Mount wiederholen")
+    }
+    public var computeWorkloadSkipDriveDeployAction: String {
+        t(en: "Skip Drive & Deploy", zhHans: "跳过 Drive 直接部署", zhHant: "略過 Drive 直接部署", ja: "Drive をスキップしてデプロイ", de: "Drive überspringen & starten")
+    }
+    public var menuBarComputeWorkloadFailed: String {
+        t(en: "GPU active · deploy failed", zhHans: "GPU 运行中 · 部署失败", zhHant: "GPU 運行中 · 部署失敗", ja: "GPU 稼働中 · デプロイ失敗", de: "GPU aktiv · Fehler")
+    }
+    public func computeBalanceFloorAlertToast(floor: Double) -> String {
+        let f = String(format: "%.0f", floor)
+        return t(
+            en: "Estimated balance reached \(f) CU reminder floor (GPU kept running)",
+            zhHans: "预计余额已触及 \(f) CU 提醒线（已保留 GPU，未自动停机）",
+            zhHant: "預計餘額已觸及 \(f) CU 提醒線（已保留 GPU，未自動停機）",
+            ja: "推定残高が \(f) CU の警告ラインに達しました（GPU は稼働継続）",
+            de: "Geschätztes Guthaben erreichte \(f) CU Warngrenze (GPU läuft weiter)"
+        )
+    }
+    public func computeBalanceFloorWarningBanner(floor: Double) -> String {
+        let f = String(format: "%.0f", floor)
+        return t(
+            en: "Balance reached \(f) CU reminder floor — GPU stays running until you stop it.",
+            zhHans: "预计剩余额度已低于 \(f) CU 提醒线 — GPU 将继续保持运行，直到你手动停机释放。",
+            zhHant: "預計剩餘額度已低於 \(f) CU 提醒線 — GPU 將繼續保持運行，直到你手動停機釋放。",
+            ja: "推定残高が \(f) CU の警告ラインを下回りました — 手動停止するまで GPU は稼働し続けます。",
+            de: "Guthaben unter \(f) CU Warngrenze — GPU bleibt aktiv, bis du sie manuell stoppst."
+        )
+    }
+    public var computeScanAndReattachAction: String {
+        t(en: "Scan & Reattach", zhHans: "重新扫描接管", zhHant: "重新掃描接管", ja: "再スキャンして再接続", de: "Scannen & wiederverbinden")
+    }
+    public var computeVRAMFetchingLegend: String {
+        t(
+            en: "Fetching model VRAM metadata…",
+            zhHans: "正在获取模型显存元数据…",
+            zhHant: "正在取得模型顯存中繼資料…",
+            ja: "モデルの VRAM メタデータを取得中…",
+            de: "VRAM-Metadaten des Modells werden geladen…"
+        )
+    }
+    public var computeVRAMIncompatibleLLMGGUFLegend: String {
+        t(
+            en: "LLM inference requires a GGUF format repository",
+            zhHans: "LLM 推理需要 GGUF 格式仓库",
+            zhHant: "LLM 推論需要 GGUF 格式倉庫",
+            ja: "LLM 推論には GGUF 形式のリポジトリが必要です",
+            de: "LLM-Inferenz erfordert ein Repository im GGUF-Format"
+        )
+    }
+    public var computeBlockIncompatibleLLMFormat: String {
+        t(
+            en: "LLM inference requires a GGUF format repository — choose a GGUF model",
+            zhHans: "LLM 推理需要 GGUF 格式仓库，请更换 GGUF 模型",
+            zhHant: "LLM 推論需要 GGUF 格式倉庫，請更換 GGUF 模型",
+            ja: "LLM 推論には GGUF 形式が必要です — GGUF モデルを選択してください",
+            de: "LLM-Inferenz erfordert GGUF-Format — wähle ein GGUF-Modell"
+        )
+    }
+    public var computeFixChooseModelAction: String {
+        t(en: "Choose Model", zhHans: "更换模型", zhHant: "更換模型", ja: "モデルを変更", de: "Modell wählen")
+    }
     public var computeHotSwapCancelAction: String {
         t(
             en: "Cancel Swap",

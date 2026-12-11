@@ -218,7 +218,7 @@ struct ComputeSentenceComposerView: View {
     private func resolvedModelTokenVisual(isHotSwappableReceipt: Bool) -> ComputeTokenProgressVisual {
         guard isHotSwappableReceipt else { return tokenVisual(for: .model, skipped: false) }
         switch viewModel.modelSwapMachine.state {
-        case .swapping, .canceling: return .hotSwapping
+        case .swapping, .canceling, .reconciling: return .hotSwapping
         case .succeeded: return .hotSwapConfirmed
         case .idle, .failed: return .hotSwappable
         }

@@ -86,6 +86,8 @@ struct ComputeStageCardView: View {
             return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .channelUnavailable:
             return (HimalayaColor.statusAmber(isDark), "\(l10n.computeTruthChannelUnavailable) · \(rateStr) \(l10n.computeCUPerHourUnit)")
+        case .workloadFailed:
+            return (HimalayaColor.statusAmber(isDark), "\(l10n.computeTruthWorkloadFailed) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .recoveringTunnel:
             return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting)
         case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
@@ -113,7 +115,7 @@ struct ComputeStageCardView: View {
                 let estimate = idleEstimate ?? viewModel.currentVRAMEstimate
                 VStack(alignment: .leading, spacing: 18) {
                     ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .editable, isCompact: isCompact, precomputedEstimate: estimate)
-                    ComputeVRAMSpectrumView(estimate: estimate, l10n: l10n)
+                    ComputeVRAMSpectrumView(estimate: estimate, l10n: l10n, isFetchingMetadata: viewModel.isFetchingCurrentModelMetadata)
                     ComputeSniperStandbyRow(viewModel: viewModel, l10n: l10n, isCompact: isCompact, isDark: isDark)
                 }
             }
@@ -122,6 +124,8 @@ struct ComputeStageCardView: View {
                 ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .progress(activeStep: resolvedProgressStep()), isCompact: isCompact)
                 ComputeStartingProgressBlockView(viewModel: viewModel, telemetry: viewModel.telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark, accent: theme.accent, reduceMotion: reduceMotion)
             }
+        case .workloadFailed(_, _, let reason):
+            workloadFailedBody(reason: reason, isDark: isDark)
         case .ready, .recoveringTunnel:
             runningBody(isDark: isDark)
         case .channelUnavailable:
@@ -156,6 +160,9 @@ struct ComputeStageCardView: View {
 
         return VStack(alignment: .leading, spacing: 18) {
             ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
+            if viewModel.isBalanceFloorWarningActive && viewModel.guardsConfig.balanceFloorCU > 0 {
+                balanceFloorWarningCallout(isDark: isDark)
+            }
             if viewModel.modelSwapMachine.state != .idle {
                 ComputeModelSwapBannerView(viewModel: viewModel, l10n: l10n, isCompact: isCompact, isDark: isDark)
             }
@@ -196,11 +203,68 @@ struct ComputeStageCardView: View {
         }
     }
 
+    private func balanceFloorWarningCallout(isDark: Bool) -> some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        return ComputeTintedCallout(tint: amber, isDark: isDark, verticalPadding: 10, borderOpacity: 0.30) {
+            HStack(alignment: .top, spacing: 8) {
+                HimalayaIcon("exclamationmark.triangle.fill", size: 14).foregroundStyle(amber).padding(.top, 1).accessibilityHidden(true)
+                Text(l10n.computeBalanceFloorWarningBanner(floor: viewModel.guardsConfig.balanceFloorCU))
+                    .font(.system(size: 12.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private func workloadFailedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
+        let bodyText = (reason == .driveMountTimedOut) ? l10n.computeWorkloadFailedDriveBody : l10n.computeWorkloadFailedBannerBody
+        return VStack(alignment: .leading, spacing: 16) {
+            ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
+            if viewModel.isBalanceFloorWarningActive && viewModel.guardsConfig.balanceFloorCU > 0 {
+                balanceFloorWarningCallout(isDark: isDark)
+            }
+            ComputeTintedCallout(tint: amber, isDark: isDark, borderOpacity: 0.30) {
+                HStack(alignment: .top, spacing: 10) {
+                    HimalayaIcon("checkmark.shield.fill", size: 16).foregroundStyle(amber).padding(.top, 1).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.computeWorkloadFailedBannerTitle).font(.system(size: 14, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
+                        Text(bodyText).font(.system(size: 12.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            ComputeRunningMeterStripView(viewModel: viewModel, telemetry: viewModel.telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark)
+            HimalayaErrorCardView(summary: presentation.summary, details: presentation.details, showDetailsLabel: l10n.showDetails, hideDetailsLabel: l10n.hideDetails, copyHelpText: l10n.copyError)
+            HStack { ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n); Spacer(minLength: 0) }
+        }
+    }
+
+    private func workloadFailedFooter(reason: ColabPipelineFailureReason) -> some View {
+        let retryCluster = SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+            if reason == .driveMountTimedOut {
+                HimalayaPrimaryButton(l10n.computeWorkloadRetryDriveAction, systemImage: "arrow.clockwise") { viewModel.retryFailedWorkload() }
+                HimalayaSecondaryButton(l10n.computeWorkloadSkipDriveDeployAction, systemImage: "play.fill") { viewModel.skipDriveAndRetryBootstrap() }
+            } else {
+                HimalayaPrimaryButton(l10n.computeWorkloadRetryDeployAction, systemImage: "arrow.clockwise") { viewModel.retryFailedWorkload() }
+            }
+        }
+        return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 8) {
+            retryCluster
+        } trailing: {
+            HimalayaDestructiveButton(l10n.computeStopAndReleaseGPUAction, systemImage: "stop.fill", prominence: .subtle, fullWidth: isCompact) {
+                viewModel.presentStopConfirmation()
+            }
+        }
+    }
+
     private func channelUnavailableBody(isDark: Bool) -> some View {
         let green = HimalayaColor.statusGreen(isDark)
         let errorDetails = viewModel.resolvedChannelUnavailableErrorDetails(l10n: l10n)
         return VStack(alignment: .leading, spacing: 16) {
             ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
+            if viewModel.isBalanceFloorWarningActive && viewModel.guardsConfig.balanceFloorCU > 0 {
+                balanceFloorWarningCallout(isDark: isDark)
+            }
             if viewModel.modelSwapMachine.state != .idle {
                 ComputeModelSwapBannerView(viewModel: viewModel, l10n: l10n, isCompact: isCompact, isDark: isDark)
             }
@@ -228,9 +292,9 @@ struct ComputeStageCardView: View {
         let recoveryCluster = SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
             if cfFailed {
                 HimalayaPrimaryButton(l10n.computeChannelRetryCloudflareAction, systemImage: "cloud") { viewModel.retryOrEnableCloudflareChannel() }
-                HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.retrySSHChannel() }
+                HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.forceReconnectNow() }
             } else {
-                HimalayaPrimaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.retrySSHChannel() }
+                HimalayaPrimaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.forceReconnectNow() }
                 HimalayaSecondaryButton(l10n.computeChannelEnableCloudflareAction, systemImage: "cloud") { viewModel.retryOrEnableCloudflareChannel() }
             }
             ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n)
@@ -499,11 +563,20 @@ struct ComputeStageCardView: View {
                     }
                 }
             }
-        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
+        case .preflight, .allocating, .reattaching:
             HStack {
                 Spacer()
                 HimalayaSecondaryButton(l10n.computeCancelRun) { viewModel.requestCancelActiveRun() }.help("Esc")
             }
+        case .mountingDrive, .bootstrapping, .exposing:
+            HStack {
+                Spacer()
+                HimalayaDestructiveButton(l10n.computeStopAndReleaseGPUAction, systemImage: "stop.fill", prominence: .subtle) {
+                    viewModel.presentStopConfirmation()
+                }
+            }
+        case .workloadFailed(_, _, let reason):
+            workloadFailedFooter(reason: reason)
         case .canceling, .windingDown, .receipt:
             Color.clear.frame(height: 1)
         case .ready, .recoveringTunnel:
@@ -511,6 +584,7 @@ struct ComputeStageCardView: View {
         case .channelUnavailable:
             channelUnavailableFooter(isDark: isDark)
         case .sessionLost, .failed:
+            let isSessionLost: Bool = if case .sessionLost = viewModel.pipelineMachine.state { true } else { false }
             let sniperState = viewModel.sniperMachine.state
             if sniperState.isArmed {
                 sniperScheduleEditFooter(leadingTitle: l10n.computeAutoRetryStopShort) {
@@ -521,11 +595,17 @@ struct ComputeStageCardView: View {
             } else if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
                     HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero, fullWidth: true) { viewModel.rerunAfterSessionLost() }
+                    if isSessionLost {
+                        HimalayaSecondaryButton(l10n.computeScanAndReattachAction, systemImage: "antenna.radiowaves.left.and.right", fullWidth: true) { viewModel.scanAndReattachAfterSessionLost() }
+                    }
                     HimalayaSecondaryButton(l10n.computeReturnToStandby, fullWidth: true) { viewModel.resetFromTerminalState() }
                 }
             } else {
                 HStack(spacing: 10) {
                     HimalayaSecondaryButton(l10n.computeReturnToStandby) { viewModel.resetFromTerminalState() }
+                    if isSessionLost {
+                        HimalayaSecondaryButton(l10n.computeScanAndReattachAction, systemImage: "antenna.radiowaves.left.and.right") { viewModel.scanAndReattachAfterSessionLost() }
+                    }
                     Spacer()
                     HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero) { viewModel.rerunAfterSessionLost() }
                 }
@@ -582,10 +662,17 @@ struct ComputeStageCardView: View {
                 blockQuickFixButtons(reason)
             }
         case .requiresUnknownVRAMConfirmation(let rate, let runnableSeconds):
-            HStack(spacing: 7) {
-                HimalayaIcon("exclamationmark.triangle.fill", size: 13).foregroundStyle(HimalayaColor.statusAmber(isDark)).accessibilityHidden(true)
-                Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
-                    .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.statusAmber(isDark))
+            if viewModel.isFetchingCurrentModelMetadata || viewModel.isAwaitingMetadataBeforeLaunch {
+                HStack(spacing: 7) {
+                    LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
+                    Text(l10n.computeVRAMFetchingLegend).font(.system(size: 13)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                }
+            } else {
+                HStack(spacing: 7) {
+                    HimalayaIcon("exclamationmark.triangle.fill", size: 13).foregroundStyle(HimalayaColor.statusAmber(isDark)).accessibilityHidden(true)
+                    Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
+                        .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.statusAmber(isDark))
+                }
             }
         case .ready(let rate, let runnableSeconds):
             switch viewModel.footerNotice {
@@ -617,6 +704,7 @@ struct ComputeStageCardView: View {
         case .balanceUnknown(let floor): l10n.computeBlockBalanceUnknown(floor: floor)
         case .balanceBelowFloor(let bal, let floor): l10n.computeBlockBalanceFloor(balance: bal, floor: floor)
         case .insufficientVRAM(let req, let cap, _, _, _): l10n.computeBlockVRAMInsufficient(required: req, capacity: cap)
+        case .incompatibleModelFormat: l10n.computeBlockIncompatibleLLMFormat
         }
     }
 
@@ -655,6 +743,8 @@ struct ComputeStageCardView: View {
                     let title = gpu == .a100 ? l10n.computeFixUpgradeA100 : (gpu == .g4 ? l10n.computeFixUpgradeG4 : l10n.computeFixUpgradeGPU(gpu.cliFlagValue))
                     HimalayaSecondaryButton(title) { viewModel.selectAccelerator(gpu); if gpu == .a100 { viewModel.setRequire80GB(true) } }
                 }
+            case .incompatibleModelFormat:
+                HimalayaSecondaryButton(l10n.computeFixChooseModelAction) { viewModel.sendUXEvent(.openPopover(.model)) }
             }
         }
     }
@@ -716,7 +806,7 @@ struct ComputeStageCardView: View {
                     Divider()
                 }
                 Button(l10n.computeRenew2Hours) { viewModel.extendActiveSessionWatchdog() }
-                Button(l10n.computeReconnectTunnel) { viewModel.retrySSHChannel() }
+                Button(l10n.computeReconnectTunnel) { viewModel.forceReconnectNow() }
                 if viewModel.supportsArtifactSyncForActiveRecipe {
                     Divider()
                     Button(l10n.computeArtifactSyncNowAction) { viewModel.triggerManualArtifactSync() }.disabled(viewModel.artifactSyncPhase == .syncing)
@@ -902,7 +992,7 @@ private struct ComputeDualChannelPanelView: View {
             if phase == .connected {
                 HimalayaIconButton(systemImage: "doc.on.doc", helpText: l10n.computeCopySSHAddressHelp) { viewModel.copySSHAddress() }
             } else if phase == .failed || phase == .disabled {
-                HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.retrySSHChannel() }
+                HimalayaSecondaryButton(l10n.computeChannelRetrySSHAction, systemImage: "arrow.triangle.2.circlepath") { viewModel.forceReconnectNow() }
             }
         }
     }
@@ -1237,7 +1327,7 @@ private struct ComputeMeterRemainingLeaf: View {
 // MARK: - Pure-Shape VRAM Spectrum Bar (DisplayLink-Safe, Zero Canvas)
 
 struct ComputeVRAMSpectrumView: View {
-    let estimate: ComputeVRAMEstimate; let l10n: L10n
+    let estimate: ComputeVRAMEstimate; let l10n: L10n; var isFetchingMetadata: Bool = false
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -1257,11 +1347,24 @@ struct ComputeVRAMSpectrumView: View {
                     ComputeDiagonalStripesShape().stroke(HimalayaColor.textTertiary(isDark).opacity(0.45), lineWidth: 2).clipShape(barShape)
                 }
                 .frame(height: 6)
-                HStack(spacing: 6) {
-                    Text(l10n.computeVRAMUnknownLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark))
-                    if estimate.isConservativeWorstCase {
-                        Text("· \(l10n.computeVRAMConservativeNote)").font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                if isFetchingMetadata {
+                    HStack(spacing: 6) {
+                        LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
+                        Text(l10n.computeVRAMFetchingLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark))
                     }
+                } else {
+                    HStack(spacing: 6) {
+                        Text(l10n.computeVRAMUnknownLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        if estimate.isConservativeWorstCase {
+                            Text("· \(l10n.computeVRAMConservativeNote)").font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        }
+                    }
+                }
+            case .incompatibleFormat:
+                barShape.fill(HimalayaColor.statusRed(isDark).opacity(0.35)).frame(height: 6)
+                HStack(spacing: 6) {
+                    HimalayaIcon("exclamationmark.circle.fill", size: 12).foregroundStyle(HimalayaColor.statusRed(isDark)).accessibilityHidden(true)
+                    Text(l10n.computeVRAMIncompatibleLLMGGUFLegend).font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
                 }
             case .estimated(let b):
                 let segments = resolvedSegments(for: b, totalTrackWidth: barWidth, isDark: isDark)
@@ -1367,6 +1470,8 @@ private struct ComputeModelSwapBannerView: View {
                 inFlightCard(target: target, stage: stage, oldStillServing: oldStill, isCanceling: false)
             case .canceling(_, _, let target, let oldStill, _):
                 inFlightCard(target: target, stage: .downloading, oldStillServing: oldStill, isCanceling: true)
+            case .reconciling:
+                reconcilingCard()
             case .succeeded(_, _, let target):
                 let green = HimalayaColor.statusGreen(isDark)
                 ComputeTintedCallout(tint: green, isDark: isDark, verticalPadding: 14) {
@@ -1376,11 +1481,26 @@ private struct ComputeModelSwapBannerView: View {
                             .font(.system(size: 13, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            case .failed(_, _, _, let reason, let oldStill, _):
-                failedRecoveryCard(reason: reason, oldModelStillServing: oldStill)
+            case .failed(_, _, _, let reason, let oldStill, let rolledBack, _):
+                failedRecoveryCard(reason: reason, oldModelStillServing: oldStill, rolledBack: rolledBack)
             }
         }
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.modelSwapMachine.state)
+    }
+
+    private func reconcilingCard() -> some View {
+        let accent = theme.accent
+        return ComputeTintedCallout(tint: accent, isDark: isDark, verticalPadding: 14, fillOpacityDark: 0.10, fillOpacityLight: 0.06, borderOpacity: 0.24) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: accent)
+                    Text(l10n.computeHotSwapBannerReconcilingTitle)
+                        .font(.system(size: 13.5, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                }
+                Text(l10n.computeHotSwapBannerReconcilingBody)
+                    .font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
+            }
+        }
     }
 
     private func inFlightCard(target: ComputeModelSwapTarget, stage: ColabModelSwapMachine.Stage, oldStillServing: Bool, isCanceling: Bool) -> some View {
@@ -1409,7 +1529,7 @@ private struct ComputeModelSwapBannerView: View {
         }
     }
 
-    private func failedRecoveryCard(reason: ColabModelSwapMachine.FailureReason, oldModelStillServing: Bool) -> some View {
+    private func failedRecoveryCard(reason: ColabModelSwapMachine.FailureReason, oldModelStillServing: Bool, rolledBack: Bool) -> some View {
         let green = HimalayaColor.statusGreen(isDark)
         let tone = oldModelStillServing ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusRed(isDark)
         let summary = l10n.computeHotSwapFailureSummary(reason)
@@ -1420,11 +1540,16 @@ private struct ComputeModelSwapBannerView: View {
         return ComputeTintedCallout(tint: tone, isDark: isDark, verticalPadding: 14, fillOpacityDark: 0.10, fillOpacityLight: 0.06, borderOpacity: 0.28) {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 6) {
-                    HStack { ComputeStatusPill(text: l10n.computeHotSwapGPUPreservedPill, tint: green, isDark: isDark); Spacer(minLength: 4) }
+                    SentenceFlowLayout(horizontalSpacing: 6, lineSpacing: 6) {
+                        ComputeStatusPill(text: l10n.computeHotSwapGPUPreservedPill, tint: green, isDark: isDark)
+                        if rolledBack {
+                            ComputeStatusPill(text: l10n.computeHotSwapRolledBackBadge, tint: green, isDark: isDark)
+                        }
+                    }
                     if !hasDetails {
                         Text(summary).font(.system(size: 13.5, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
-                    Text(oldModelStillServing ? l10n.computeHotSwapFailedOldStillServingBody : l10n.computeHotSwapFailedOldStoppedBody)
+                    Text(rolledBack ? l10n.computeHotSwapRolledBackBody : (oldModelStillServing ? l10n.computeHotSwapFailedOldStillServingBody : l10n.computeHotSwapFailedOldStoppedBody))
                         .font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
                 }
                 if let details, !details.isEmpty {

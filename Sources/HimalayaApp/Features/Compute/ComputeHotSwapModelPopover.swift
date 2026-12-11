@@ -39,7 +39,7 @@ struct ComputeHotSwapModelPopover: View {
         let currentModelName = resolvedCurrentModelName(config: activeConfig)
 
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedCustomQuery = ComputeCustomModelEntry.normalizedRepoID(query)
+        let normalizedCustomQuery = CanonicalHFRepoID.normalize(query)
         let savedCustoms = viewModel.savedCustomModels(for: recipe)
         let effectiveQuant: QuantizationPreset = (recipe == .llm) ? selectedQuantization : activeConfig.quantization
 
@@ -58,7 +58,7 @@ struct ComputeHotSwapModelPopover: View {
         let pendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated) : nil
         let rawPendingVerdict = pendingTarget != nil ? viewModel.evaluateModelSwap(pendingTarget!, confirmedUnknownVRAM: false, knownGated: pendingKnownGated) : nil
         let subtitleText: String = if viewModel.pipelineMachine.isChannelUnavailable { l10n.computeHotSwapSubtitleChannelUnavailable }
-            else if case .failed(_, _, _, _, false, _) = viewModel.modelSwapMachine.state { l10n.computeHotSwapSubtitleOldStopped }
+            else if case .failed(_, _, _, _, false, _, _) = viewModel.modelSwapMachine.state { l10n.computeHotSwapSubtitleOldStopped }
             else { l10n.computeHotSwapSubtitleOnline }
 
         let onSelectRow: @MainActor @Sendable (ComputeHotSwapRowItem) -> Void = { [viewModel] item in
@@ -73,7 +73,7 @@ struct ComputeHotSwapModelPopover: View {
         }
         let onSelectHFRepo: @MainActor @Sendable (String, Bool) -> Void = { [viewModel] repoID, isGated in
             guard !viewModel.isModelHotSwapInFlight else { return }
-            guard let norm = ComputeCustomModelEntry.normalizedRepoID(repoID) else { return }
+            guard let norm = CanonicalHFRepoID.normalize(repoID) else { return }
             HimalayaHaptics.tap(); confirmedUnknownVRAM = false; selectedChoiceKnownGated = isGated
             let displayName = viewModel.customModelEntry(repoID: norm, recipe: recipe)?.displayName ?? ComputeCustomModelEntry.defaultDisplayName(for: norm)
             selectedChoice = .custom(repoID: norm, displayName: displayName)
@@ -142,7 +142,7 @@ struct ComputeHotSwapModelPopover: View {
         .onChange(of: searchText) { _, next in
             let currentRecipe = viewModel.effectiveExecutionConfig.recipe
             let trimmed = next.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let repoID = ComputeCustomModelEntry.normalizedRepoID(trimmed) {
+            if let repoID = CanonicalHFRepoID.normalize(trimmed) {
                 viewModel.clearHFModelSearch()
                 viewModel.ensureCustomModelMetadataLoaded(repoID: repoID, recipe: currentRecipe)
             } else if currentRecipe == .llm {
@@ -311,10 +311,12 @@ struct ComputeHotSwapModelPopover: View {
         var favoriteItems: [ComputeHotSwapRowItem] = []
         var nonFavCustom: [ComputeHotSwapRowItem] = []
         var nonFavBuiltIn: [ComputeHotSwapRowItem] = []
+        let activeCustomKey = activeCustomRepo.flatMap { CanonicalHFRepoID.cacheKey($0) }
         for entry in savedCustoms {
             guard query.isEmpty || entry.displayName.localizedCaseInsensitiveContains(query) || entry.repoID.localizedCaseInsensitiveContains(query) else { continue }
             let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: entry.repoID, quantization: effectiveQuant, displayName: entry.displayName)
-            let row = makeHotSwapRow(id: "custom:\(entry.id)", choice: .custom(repoID: entry.repoID, displayName: entry.displayName), title: entry.displayName, sub: entry.displayName == entry.repoID ? nil : entry.repoID, target: target, isCurrent: hasActiveCustom && activeCustomRepo == entry.repoID, activeConfig: activeConfig)
+            let isCurrent = hasActiveCustom && (activeCustomKey != nil ? activeCustomKey == CanonicalHFRepoID.cacheKey(entry.repoID) : activeCustomRepo == entry.repoID)
+            let row = makeHotSwapRow(id: "custom:\(entry.id)", choice: .custom(repoID: entry.repoID, displayName: entry.displayName), title: entry.displayName, sub: entry.displayName == entry.repoID ? nil : entry.repoID, target: target, isCurrent: isCurrent, activeConfig: activeConfig)
             if viewModel.isFavoriteCustomModel(repoID: entry.repoID, recipe: recipe) { favoriteItems.append(row) } else { nonFavCustom.append(row) }
         }
         for spec in ComputeModelCatalog.models(for: recipe) {
@@ -327,7 +329,8 @@ struct ComputeHotSwapModelPopover: View {
         if let repoID = normalizedCustomQuery, viewModel.customModelEntry(repoID: repoID, recipe: recipe) == nil {
             let displayName = ComputeCustomModelEntry.defaultDisplayName(for: repoID)
             let target = ComputeModelSwapTarget(recipe: recipe, modelID: activeConfig.modelID, customModelRepoID: repoID, quantization: effectiveQuant, displayName: displayName)
-            adHoc = makeHotSwapRow(id: "adhoc:\(repoID)", choice: .custom(repoID: repoID, displayName: displayName), title: "\(l10n.computeHotSwapUseCustomRepoPrefix): \(displayName)", sub: repoID, target: target, isCurrent: hasActiveCustom && activeCustomRepo == repoID, activeConfig: activeConfig)
+            let isCurrent = hasActiveCustom && (activeCustomKey != nil ? activeCustomKey == CanonicalHFRepoID.cacheKey(repoID) : activeCustomRepo == repoID)
+            adHoc = makeHotSwapRow(id: "adhoc:\(repoID)", choice: .custom(repoID: repoID, displayName: displayName), title: "\(l10n.computeHotSwapUseCustomRepoPrefix): \(displayName)", sub: repoID, target: target, isCurrent: isCurrent, activeConfig: activeConfig)
         }
         return (favoriteItems, nonFavCustom, nonFavBuiltIn, adHoc)
     }
@@ -365,15 +368,26 @@ struct ComputeHotSwapModelPopover: View {
                             .fixedSize()
                     }
                 }
+                let isFetchingTargetMeta = target.customModelRepoID.map { viewModel.isFetchingModelMetadata(for: $0) } ?? false
                 if isUnknown {
-                    HStack(spacing: 8) {
-                        Toggle(l10n.computeHotSwapConfirmUnknownToggle, isOn: $confirmedUnknownVRAM).labelsHidden().toggleStyle(HimalayaSwitchToggleStyle()).disabled(isBusy)
-                        Text(l10n.computeHotSwapConfirmUnknownToggle).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
+                    if isFetchingTargetMeta {
+                        HStack(spacing: 6) {
+                            LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
+                            Text(l10n.computeVRAMFetchingLegend).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            Toggle(l10n.computeHotSwapConfirmUnknownToggle, isOn: $confirmedUnknownVRAM).labelsHidden().toggleStyle(HimalayaSwitchToggleStyle()).disabled(isBusy)
+                            Text(l10n.computeHotSwapConfirmUnknownToggle).font(.system(size: 11.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                 }
                 switch verdict {
                 case .vramOverflow(let est):
                     Text(l10n.computeHotSwapBlockedOverflowReason(requiredGB: est.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "?", capacityGB: String(format: "%.0f", est.breakdown?.capacityGB ?? vramCapacityGB)))
+                        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark)).fixedSize(horizontal: false, vertical: true)
+                case .incompatibleModelFormat:
+                    Text(l10n.computeHotSwapBlockedIncompatibleFormatReason)
                         .font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark)).fixedSize(horizontal: false, vertical: true)
                 case .missingHFToken(let modelName):
                     HStack(alignment: .center, spacing: 8) {
@@ -388,10 +402,11 @@ struct ComputeHotSwapModelPopover: View {
                 HStack {
                     Spacer(minLength: 0)
                     HimalayaPrimaryButton(l10n.computeHotSwapActionButton, systemImage: "arrow.triangle.2.circlepath", isDisabled: !verdict.isAllowed || isBusy) {
-                        if let customRepo = target.customModelRepoID, viewModel.customModelEntry(repoID: customRepo, recipe: target.recipe) == nil {
+                        // Phase 2: Validate and start swap BEFORE persisting custom model entry so blocked/rejected swaps never pollute saved list.
+                        let started = viewModel.startModelHotSwap(target: target, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated)
+                        if started, let customRepo = target.customModelRepoID, viewModel.customModelEntry(repoID: customRepo, recipe: target.recipe) == nil {
                             _ = viewModel.addCustomModel(repoID: customRepo, displayName: target.displayName, recipe: target.recipe, selectImmediately: false)
                         }
-                        viewModel.startModelHotSwap(target: target, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated)
                     }
                 }
             }
@@ -451,6 +466,7 @@ struct ComputeHotSwapModelPopover: View {
         case .allowedWithTightWarning(let est): return (l10n.computeHotSwapBadgeTight(gb: est.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "?"), .tight, false)
         case .vramOverflow(let est): return (l10n.computeHotSwapBadgeOverflow(gb: est.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "?"), .overflow, true)
         case .missingHFToken: return (l10n.computeHotSwapBadgeNeedsHFToken, .missingToken, false)
+        case .incompatibleModelFormat: return (l10n.computeHotSwapBadgeIncompatibleFormat, .overflow, true)
         case .requiresUnknownVRAMConfirmation: return (l10n.computeHotSwapBadgeUnknownVRAM, .unknown, false)
         case .unsupportedRecipe, .recipeMismatch: return ("—", .unknown, true)
         }

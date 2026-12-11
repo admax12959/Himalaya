@@ -621,7 +621,7 @@ struct ColabToolchainGateTests {
         switch s {
         case .idle, .receipt, .failed: .allowed
         case .sessionLost: .sessionLostOnlyUninstallForbidden
-        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .channelUnavailable, .ready,
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready,
              .recoveringTunnel, .reattaching, .windingDown, .canceling: .blocked
         }
     }
@@ -2117,12 +2117,14 @@ struct ComputeUnlimitedGuardsAndNavigationTests {
         let fakeColab = root.appendingPathComponent("colab")
         let colabPy = """
         #!\(py.path)
-        import sys
+        import base64, re, sys
         args = sys.argv[1:]
         if "exec" in args:
             src = sys.stdin.read()
-            if "WATCHDOG_CFG_FILE" in src:
-                open("\(capturedBootstrap.path)", "w", encoding="utf-8").write(src)
+            if "WATCHDOG_CFG_FILE" in src or "HIMALAYA_SWAPD_LAUNCHED:" in src:
+                m = re.search(r'base64\\.b64decode\\("([A-Za-z0-9+/=]+)"\\)', src)
+                payload = base64.b64decode(m.group(1)).decode("utf-8") if m else src
+                open("\(capturedBootstrap.path)", "w", encoding="utf-8").write(payload)
                 print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"healthChecking","fraction":1.0}')
                 sys.exit(0)
             if "HIMALAYA_WATCHDOG_DEADLINE" in src:
@@ -2131,6 +2133,20 @@ struct ComputeUnlimitedGuardsAndNavigationTests {
         sys.exit(2)
         """
         try AtomicFileStore.writeAtomically(Data(colabPy.utf8), to: fakeColab, permissions: 0o700)
+
+        let colabPkgDir = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkgDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabPkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("class Client:\n    def assign(self, *args, **kwargs): return None\n".utf8),
+            to: colabPkgDir.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("import subprocess, sys\ndef main():\n    sys.exit(subprocess.run([\"\(fakeColab.path)\"] + sys.argv[1:]).returncode)\n".utf8),
+            to: colabPkgDir.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
 
         let baseEnv = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
         let snap = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true)
