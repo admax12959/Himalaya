@@ -32,6 +32,14 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private let logCategory: AppLogCategory
     private let startupHistoryScrubLock = OSAllocatedUnfairLock(initialState: false)
     private let toolchainCacheLock = OSAllocatedUnfairLock(initialState: CachedToolchainReportState())
+    private let terminatingFlag = OSAllocatedUnfairLock(initialState: false)
+
+    public var isAppTerminating: Bool { terminatingFlag.withLock { $0 } || cliRunner.isAppTerminating }
+
+    public func markAppTerminating() {
+        terminatingFlag.withLock { $0 = true }
+        cliRunner.markAppTerminating()
+    }
 
     public init(
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig,
@@ -97,13 +105,34 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func cancelAccountAuthorization() async { await slotCoordinator.cancelAccountAuthorization() }
     public func switchActiveAccount(accountID: String) async throws { try await slotCoordinator.switchActiveAccount(accountID: accountID) }
     public func removeAccount(accountID: String) async throws { try await slotCoordinator.removeAccount(accountID: accountID) }
+    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws { try await slotCoordinator.removeAccount(accountID: accountID, activeLease: activeLease) }
+    public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async { await slotCoordinator.setActiveLeaseChecker(checker) }
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot { try await withToolchainInvalidation { try await cliRunner.fetchUsage(accountID: accountID) } }
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] { try await withToolchainInvalidation { try await cliRunner.listServerSessions(accountID: accountID) } }
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult { try await withToolchainInvalidation { try await cliRunner.allocateSession(request: request) } }
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await cliRunner.adoptExternalSession(accountID: accountID, endpoint: endpoint) }
     public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async { await cliRunner.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint) }
     public func unlockEndpointForReattach(_ endpoint: String) async { await cliRunner.unlockEndpointForReattach(endpoint) }
-    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult { try await cliRunner.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive) }
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        if isAppTerminating {
+            await cliRunner.closeLocalTunnel(endpoint: endpoint)
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        return try await cliRunner.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+    public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        if isAppTerminating {
+            await cliRunner.closeLocalTunnel(endpoint: endpoint)
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        return try await cliRunner.stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive, releaseToken: releaseToken)
+    }
+    public func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult { await cliRunner.verifyEndpointAbsentTwice(accountID: accountID, endpoint: endpoint) }
+    public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? { try await cliRunner.recoverManagedSession(for: lease) }
+    public func resetAssignWorkerPool() async { await cliRunner.resetAssignWorkerPool() }
+    public func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { try await cliRunner.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName) }
+    public func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws { try await cliRunner.requestCancelRemoteSwap(accountID: accountID, endpoint: endpoint, sessionName: sessionName) }
+    public func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { await cliRunner.consumeTunnelInvalidationSignal(endpoint: endpoint) }
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge { try await cliRunner.requestDriveMount(accountID: accountID, sessionName: sessionName) }
     public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult { try await cliRunner.confirmDriveMountAndVerify(accountID: accountID, sessionName: sessionName) }
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async { await cliRunner.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
@@ -145,16 +174,23 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
 
     public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
         let key = Self.secretKey(for: kind)
-        return try await mapSecretErrors(defaultCode: "secret_save_failed") {
+        let metadata = try await mapSecretErrors(defaultCode: "secret_save_failed") {
             try await secretStore.setToken(value, for: key)
             let preview = (try await secretStore.tokenAsync(for: key)).flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
             logInfo("Updated compute secret metadata for \(kind.rawValue)")
             return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview)
         }
+        if kind == .huggingFace {
+            await hfCatalogClient.clearCache()
+        }
+        return metadata
     }
 
     public func removeSecret(kind: ComputeSecretKind) async throws {
         try await mapSecretErrors(defaultCode: "secret_remove_failed") { try await secretStore.setToken(nil, for: Self.secretKey(for: kind)) }
+        if kind == .huggingFace {
+            await hfCatalogClient.clearCache()
+        }
         logInfo("Removed compute secret for \(kind.rawValue)")
     }
 

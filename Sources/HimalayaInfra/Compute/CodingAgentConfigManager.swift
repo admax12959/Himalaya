@@ -1,11 +1,12 @@
 public import Foundation
 public import HimalayaCore
+import CryptoKit
 import Darwin
 import os
 
 public enum CodingAgentConfigError: Error, Sendable, Equatable {
     case symlinkRejected, invalidJSONRoot, invalidJSONSection(String), corruptedManagedFence
-    case conflictingUnmanagedTOML(String), readOnlyProtected, corruptedLedger, untrackedManagedResidue, ioFailed
+    case conflictingUnmanagedTOML(String), readOnlyProtected, corruptedLedger, untrackedManagedResidue, modifiedExternally, ioFailed
 }
 
 public actor CodingAgentConfigManager: CodingAgentBindingManaging {
@@ -35,7 +36,24 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     }
 
     private enum LedgerState { case unloaded, loaded(BindingLedger), corrupted(String) }
-    private struct PreparedFileMutation { let resolvedURL: URL; let data: Data; let permissions: mode_t }
+    private struct FileFingerprint: Equatable, Sendable {
+        let existed: Bool
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let sha256: Data?
+    }
+    private struct BackupWriteSpec: Sendable {
+        let backupURL: URL
+        let rawData: Data
+        let permissions: mode_t
+    }
+    private struct PreparedFileMutation {
+        let resolvedURL: URL
+        let data: Data
+        let permissions: mode_t
+        let expectedFingerprint: FileFingerprint
+        let backupOriginalBeforeWrite: BackupWriteSpec?
+    }
     private struct PreparedAgentImport { let agent: CodingAgentKind; let ledgerEntry: AgentLedgerEntry; let mutations: [PreparedFileMutation] }
     private enum ClaudeCleanupOutcome { case restoredCleanly, preservedUserEdits }
     private enum ResolvedLedgerOutcome { case loaded(BindingLedger), corrupted(String) }
@@ -52,6 +70,11 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.compute.agent-bindings")
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
+    private var beforeCommitHookForTesting: (@Sendable () async -> Void)?
+
+    internal func setBeforeCommitHookForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeCommitHookForTesting = hook
+    }
 
     public init(
         appSupportPaths: AppSupportPaths = AppSupportPaths(),
@@ -177,7 +200,20 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
                     }
                     needRollbackFlush = true; break
                 }
+                if item.mutations.isEmpty {
+                    imported.append(item.agent.rawValue)
+                    continue
+                }
+                if let hook = beforeCommitHookForTesting {
+                    await hook()
+                }
                 do { try commitPreparedMutations(item.mutations); imported.append(item.agent.rawValue) }
+                catch CodingAgentConfigError.modifiedExternally {
+                    working.bindings[item.agent.rawValue] = initialLedger.bindings[item.agent.rawValue]
+                    rolledBack.append(item.agent); needRollbackFlush = true
+                    overrides[item.agent] = (.modifiedByUser, "modified_by_user")
+                    logWarning("Aborted writing coding agent \(item.agent.rawValue) config due to concurrent external modification (TOCTOU guard)")
+                }
                 catch {
                     working.bindings[item.agent.rawValue] = initialLedger.bindings[item.agent.rawValue]
                     rolledBack.append(item.agent); needRollbackFlush = true
@@ -292,13 +328,25 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     }
 
     private func commitPreparedMutations(_ mutations: [PreparedFileMutation]) throws {
+        // Phase 2 TOCTOU Guard: verify every target file's mtime + SHA-256 matches its `prepare` snapshot before writing any file.
+        for m in mutations {
+            let currentFP = try captureFileFingerprint(at: m.resolvedURL)
+            guard currentFP == m.expectedFingerprint else {
+                throw CodingAgentConfigError.modifiedExternally
+            }
+        }
         var backups: [(url: URL, existed: Bool, data: Data?, perms: mode_t)] = []
         backups.reserveCapacity(mutations.count)
         do {
             for m in mutations {
                 var st = stat()
                 let ex = (lstat(m.resolvedURL.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG)
-                backups.append((m.resolvedURL, ex, ex ? (try? AtomicFileStore.readData(at: m.resolvedURL)) : nil, ex ? (st.st_mode & 0o777) : 0o600))
+                let origData = ex ? (try? AtomicFileStore.readData(at: m.resolvedURL)) : nil
+                let origPerms: mode_t = ex ? (st.st_mode & 0o777) : 0o600
+                backups.append((m.resolvedURL, ex, origData, origPerms))
+                if let bak = m.backupOriginalBeforeWrite, !FileManager.default.fileExists(atPath: bak.backupURL.path) {
+                    try writeRawAtomically(bak.rawData, to: bak.backupURL, permissions: bak.permissions)
+                }
                 try writeRawAtomically(m.data, to: m.resolvedURL, permissions: m.permissions)
             }
         } catch {
@@ -308,6 +356,20 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             }
             throw error
         }
+    }
+
+    private func captureFileFingerprint(at resolvedURL: URL) throws -> FileFingerprint {
+        var st = stat()
+        if lstat(resolvedURL.path, &st) != 0 {
+            if errno == ENOENT { return FileFingerprint(existed: false, mtimeSec: 0, mtimeNsec: 0, sha256: nil) }
+            throw CodingAgentConfigError.ioFailed
+        }
+        let fmt = st.st_mode & S_IFMT
+        if fmt == S_IFLNK { throw CodingAgentConfigError.symlinkRejected }
+        guard fmt == S_IFREG else { throw CodingAgentConfigError.ioFailed }
+        let raw = try readAtomicData(at: resolvedURL)
+        let digest = Data(SHA256.hash(data: raw))
+        return FileFingerprint(existed: true, mtimeSec: st.st_mtimespec.tv_sec, mtimeNsec: st.st_mtimespec.tv_nsec, sha256: digest)
     }
 
     // MARK: - Target Config File URLs
@@ -325,8 +387,11 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         descriptor: CodingAgentEndpointDescriptor, previousEntry: AgentLedgerEntry?, providerEntry: [String: Any], defaultSchemaURL: String? = nil
     ) throws -> PreparedAgentImport {
         let resolvedURL = try resolveConfigTargetURL(url, createMissingParents: true)
+        let fp = try captureFileFingerprint(at: resolvedURL)
+        let originalRawData: Data? = fp.existed ? (try readAtomicData(at: resolvedURL)) : nil
         var (root, perms, existedNow) = try readJSONObjectForWrite(at: resolvedURL, allowJSONC: allowJSONC)
         let existedBefore = previousEntry?.configFileExistedBefore ?? existedNow
+        let originalCanonical = existedNow ? (try? encodeJSONObject(root)) : nil
         if let schemaURL = defaultSchemaURL, !existedBefore, root["$schema"] == nil { root["$schema"] = schemaURL }
         var section: [String: Any]
         if let raw = root[sectionKey] {
@@ -335,7 +400,21 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         } else { section = [:] }
         section[CodingAgentEndpointDescriptor.providerID] = providerEntry
         root[sectionKey] = section
-        return PreparedAgentImport(agent: agent, ledgerEntry: makeLedgerEntry(agent: agent, descriptor: descriptor, configExistedBefore: existedBefore), mutations: [PreparedFileMutation(resolvedURL: resolvedURL, data: try encodeJSONObject(root), permissions: perms)])
+        let encoded = try encodeJSONObject(root)
+        let entry = makeLedgerEntry(agent: agent, descriptor: descriptor, configExistedBefore: existedBefore)
+        // Idempotent zero-perturbation skip: if alias & baseURL are unchanged and semantic JSON already matches (or raw bytes match), skip disk write.
+        let aliasAndURLUnchanged = previousEntry?.modelAlias == descriptor.modelAlias
+            && previousEntry?.openAIBaseURL == descriptor.openAIBaseURL
+            && previousEntry?.baseURLRoot == descriptor.baseURLRoot
+        if existedNow && ((originalRawData == encoded) || (aliasAndURLUnchanged && originalCanonical == encoded)) {
+            return PreparedAgentImport(agent: agent, ledgerEntry: entry, mutations: [])
+        }
+        let backupSpec: BackupWriteSpec? = (allowJSONC && existedNow && originalRawData != nil)
+            ? BackupWriteSpec(backupURL: resolvedURL.appendingPathExtension("himalaya.bak"), rawData: originalRawData!, permissions: perms)
+            : nil
+        return PreparedAgentImport(agent: agent, ledgerEntry: entry, mutations: [
+            PreparedFileMutation(resolvedURL: resolvedURL, data: encoded, permissions: perms, expectedFingerprint: fp, backupOriginalBeforeWrite: backupSpec)
+        ])
     }
 
     private func cleanupJSONProvider(url: URL, sectionKey: String, allowJSONC: Bool, fileExistedBefore: Bool?, isSyntheticEmpty: ([String: Any]) -> Bool) throws {
@@ -370,17 +449,25 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     private func prepareCodexImport(descriptor: CodingAgentEndpointDescriptor, previousEntry: AgentLedgerEntry?) throws -> PreparedAgentImport {
         let cfgURL = try resolveConfigTargetURL(codexConfigURL(), createMissingParents: true)
         let profURL = try resolveConfigTargetURL(codexProfileURL(), createMissingParents: true)
+        let cfgFP = try captureFileFingerprint(at: cfgURL)
+        let profFP = try captureFileFingerprint(at: profURL)
         let (cfgText, cfgPerms, cfgExisted) = try readUTF8ForWrite(at: cfgURL)
         let (profText, profPerms, profExisted) = try readUTF8ForWrite(at: profURL)
         try Self.validateNoUnmanagedCodexProviderConflict(in: cfgText)
         try Self.validateNoUnmanagedCodexProfileRootConflict(in: profText)
         let provBlock = [Self.managedFenceBegin, "[model_providers.\(CodingAgentEndpointDescriptor.codexProviderID)]", #"name = "Himalaya Colab""#, #"base_url = "\#(Self.escapeTOMLBasicString(descriptor.openAIBaseURL))""#, #"wire_api = "responses""#, "requires_openai_auth = false", "supports_websockets = false", Self.managedFenceEnd].joined(separator: "\n")
         let profBlock = [Self.managedFenceBegin, #"model_provider = "\#(CodingAgentEndpointDescriptor.codexProviderID)""#, #"model = "\#(Self.escapeTOMLBasicString(descriptor.modelAlias))""#, Self.managedFenceEnd].joined(separator: "\n")
+        let newCfgText = try Self.upsertManagedTOMLBlock(in: cfgText, block: provBlock)
+        let newProfText = try Self.upsertManagedTOMLBlock(in: profText, block: profBlock, prependTopLevel: true)
         let entry = makeLedgerEntry(agent: .codex, descriptor: descriptor, configExistedBefore: previousEntry?.configFileExistedBefore ?? cfgExisted, secondaryExistedBefore: previousEntry?.secondaryFileExistedBefore ?? profExisted)
-        return PreparedAgentImport(agent: .codex, ledgerEntry: entry, mutations: [
-            PreparedFileMutation(resolvedURL: cfgURL, data: Data(try Self.upsertManagedTOMLBlock(in: cfgText, block: provBlock).utf8), permissions: cfgPerms),
-            PreparedFileMutation(resolvedURL: profURL, data: Data(try Self.upsertManagedTOMLBlock(in: profText, block: profBlock, prependTopLevel: true).utf8), permissions: profPerms)
-        ])
+        var mutations: [PreparedFileMutation] = []
+        if !cfgExisted || newCfgText != cfgText {
+            mutations.append(PreparedFileMutation(resolvedURL: cfgURL, data: Data(newCfgText.utf8), permissions: cfgPerms, expectedFingerprint: cfgFP, backupOriginalBeforeWrite: nil))
+        }
+        if !profExisted || newProfText != profText {
+            mutations.append(PreparedFileMutation(resolvedURL: profURL, data: Data(newProfText.utf8), permissions: profPerms, expectedFingerprint: profFP, backupOriginalBeforeWrite: nil))
+        }
+        return PreparedAgentImport(agent: .codex, ledgerEntry: entry, mutations: mutations)
     }
 
     private func cleanupCodex(configExistedBefore: Bool?, profileExistedBefore: Bool?) throws {
@@ -500,7 +587,10 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
 
     private func prepareClaudeImport(descriptor: CodingAgentEndpointDescriptor, previousEntry: AgentLedgerEntry?) throws -> PreparedAgentImport {
         let url = try resolveConfigTargetURL(claudeSettingsURL(), createMissingParents: true)
+        let fp = try captureFileFingerprint(at: url)
+        let originalRawData: Data? = fp.existed ? (try readAtomicData(at: url)) : nil
         var (root, perms, existedNow) = try readJSONObjectForWrite(at: url, allowJSONC: false)
+        let originalCanonical = existedNow ? (try? encodeJSONObject(root)) : nil
         let envExisted = (root["env"] != nil)
         var envDict: [String: Any]
         if let raw = root["env"] {
@@ -524,8 +614,17 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         }
         for (k, v) in written { envDict[k] = v }
         root["env"] = envDict
+        let encoded = try encodeJSONObject(root)
         let entry = makeLedgerEntry(agent: .claudeCode, descriptor: descriptor, claudeEnvSnapshot: snap, configExistedBefore: previousEntry?.configFileExistedBefore ?? existedNow)
-        return PreparedAgentImport(agent: .claudeCode, ledgerEntry: entry, mutations: [PreparedFileMutation(resolvedURL: url, data: try encodeJSONObject(root), permissions: perms)])
+        let aliasAndURLUnchanged = previousEntry?.modelAlias == descriptor.modelAlias
+            && previousEntry?.openAIBaseURL == descriptor.openAIBaseURL
+            && previousEntry?.baseURLRoot == descriptor.baseURLRoot
+        if existedNow && ((originalRawData == encoded) || (aliasAndURLUnchanged && originalCanonical == encoded)) {
+            return PreparedAgentImport(agent: .claudeCode, ledgerEntry: entry, mutations: [])
+        }
+        return PreparedAgentImport(agent: .claudeCode, ledgerEntry: entry, mutations: [
+            PreparedFileMutation(resolvedURL: url, data: encoded, permissions: perms, expectedFingerprint: fp, backupOriginalBeforeWrite: nil)
+        ])
     }
 
     private func cleanupClaude(snapshot: ClaudeEnvSnapshot?, fileExistedBefore: Bool?) throws -> ClaudeCleanupOutcome {
@@ -767,6 +866,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         case .readOnlyProtected: return "readonly_protected"
         case .corruptedLedger: return "corrupted_ledger"
         case .untrackedManagedResidue: return "untracked_managed_residue"
+        case .modifiedExternally: return "modified_by_user"
         case .ioFailed: return "io_failed"
         }
     }

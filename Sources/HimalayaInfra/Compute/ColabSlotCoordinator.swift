@@ -144,6 +144,7 @@ public actor ColabSlotCoordinator {
     private var inFlightBeginCollector: OAuthSessionStreamCollector?
     private var inFlightBeginProcess: StreamingProcessSession?
     private var lastBridgeCallTimedOut = false
+    private var activeLeaseChecker: (@Sendable (String) async -> Bool)?
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -158,6 +159,7 @@ public actor ColabSlotCoordinator {
         oauthURLTimeout: Duration = .seconds(15),
         oauthCompleteTimeout: Duration = .seconds(30),
         persistenceQueue: FIFOPersistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.compute.accounts.fifo"),
+        activeLeaseChecker: (@Sendable (String) async -> Bool)? = nil,
         logCenter: AppLogCenter? = .shared,
         logCategory: AppLogCategory = .compute
     ) {
@@ -172,12 +174,14 @@ public actor ColabSlotCoordinator {
         self.oauthURLTimeout = oauthURLTimeout
         self.oauthCompleteTimeout = oauthCompleteTimeout
         self.persistenceQueue = persistenceQueue
+        self.activeLeaseChecker = activeLeaseChecker
         self.logCenter = logCenter
         self.logCategory = logCategory
     }
 
     public var isOAuthInProgress: Bool { pendingOAuth != nil || inFlightBeginCollector != nil }
     public func invalidateActiveSlotVerification() { verifiedActiveSlotID = nil }
+    public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) { activeLeaseChecker = checker }
 
     public func prepareAccountSlot(accountID: String) async throws -> URL {
         try await slotLock.withLock { try await ensureActiveSlotUnlocked(accountID: accountID, forceBridgeCheck: false) }
@@ -581,8 +585,24 @@ public actor ColabSlotCoordinator {
     }
 
     public func removeAccount(accountID: String) async throws {
+        try await removeAccount(accountID: accountID, activeLease: nil)
+    }
+
+    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
         try await slotLock.withLock {
             guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
+            if let lease = activeLease, lease.isValid, lease.accountID == accountID {
+                logWarning("Refused to remove account \(accountID) because an active run lease exists for endpoint \(lease.endpoint)")
+                throw ComputeBackendError.backendFailure(code: "account_has_active_session")
+            }
+            if let checker = activeLeaseChecker, await checker(accountID) {
+                logWarning("Refused to remove account \(accountID) because active lease checker reported a live session")
+                throw ComputeBackendError.backendFailure(code: "account_has_active_session")
+            }
+            if hasActiveManagedStateEntriesOnDisk(accountID: accountID) {
+                logWarning("Refused to remove account \(accountID) because colab-state.json still tracks active managed session(s)")
+                throw ComputeBackendError.backendFailure(code: "account_has_active_session")
+            }
             let existing = try await registryLock.withLock { try loadAccountsUnlocked() }
             guard let removeIdx = existing.firstIndex(where: { $0.id == accountID }) else { return }
             let knownIDs = existing.map(\.id)
@@ -608,6 +628,24 @@ public actor ColabSlotCoordinator {
                 if FileManager.default.fileExists(atPath: dirURL.path) { try? FileManager.default.removeItem(at: dirURL) }
             }
             logInfo("Removed isolated compute account slot \(accountID)")
+        }
+    }
+
+    private func hasActiveManagedStateEntriesOnDisk(accountID: String) -> Bool {
+        guard let stateURL = try? paths.computeAccountStateFileURL(accountID: accountID),
+              FileManager.default.fileExists(atPath: stateURL.path) else { return false }
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: stateURL)
+            let data = try AtomicFileStore.readData(at: stateURL)
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+            return obj.values.contains { raw in
+                guard let entry = raw as? [String: Any],
+                      let endpoint = (entry["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                return !endpoint.isEmpty
+            }
+        } catch {
+            // Fail-closed: if state file exists and cannot be inspected safely, refuse destructive directory removal.
+            return true
         }
     }
 
@@ -806,12 +844,13 @@ public actor ColabSlotCoordinator {
     static func mapCLIError(stdout: String, stderr: String, exitCode: Int32) -> ComputeBackendError {
         let combined = "\(stdout)\n\(stderr)".lowercased()
         let hasCode: (String) -> Bool = { ComputeInfraHelpers.matchesHTTPStatusCode(combined, code: $0) }
+        if combined.contains("[himalaya-keyring-error]") { return .keyringUnavailable }
         if combined.contains("missing dependencies for socks support") || combined.contains("missing_pysocks") { return .socks5MissingPySocks }
         if combined.contains("appears to be lost") || (combined.contains("session") && combined.contains("404/401")) { return .sessionLost404 }
         if combined.contains("to authorize colab-cli") || combined.contains("unauthorized") || combined.contains("invalid_grant") || hasCode("401") { return .oauthAuthorizationRequired }
         if combined.contains("allocation refused (precondition failed)") || combined.contains("precondition failed") || hasCode("412") { return .allocationRefused412 }
         if combined.contains("backend rejected accelerator") || hasCode("400") { return .acceleratorRejected400 }
-        if hasCode("404") || combined.contains("not_found") || (combined.contains("session") && combined.contains("not found")) { return .sessionLost404 }
+        if ComputeInfraHelpers.matchesContextualColab404(combined) { return .sessionLost404 }
         if hasCode("429") || combined.contains("too many requests") || combined.contains("rate limit") { return .sshConcurrencyLimit429 }
         if hasCode("503") || combined.contains("service unavailable") || combined.contains("readtimeout") || combined.contains("read timed out") { return .allocationCapacity503 }
         if combined.contains("bad gateway") || combined.contains("gateway timeout") || hasCode("502") || hasCode("504") { return .gatewayTimeout502_504 }

@@ -1269,4 +1269,103 @@ struct CodingAgentBindingTests {
             #expect(restoredEnv["KEEP_ME"] as? Bool == true)
         }
     }
+
+    // MARK: - 12. Phase 2 HA Hardening: Idempotent Skip Write, TOCTOU Conflict Guard & JSONC `.himalaya.bak` Backup
+
+    @Test("CodingAgentConfigManager skips unchanged writes idempotently, aborts on TOCTOU concurrent edit as .modifiedByUser, and atomically backs up JSONC to .himalaya.bak")
+    func codingAgentIdempotentSkipTOCTOUAndJSONCBackup() async throws {
+        // 1. Idempotent skip write: re-importing identical alias & baseURL leaves inode + mtime untouched across all 4 agents
+        do {
+            let sb = try makeSandbox("idempotent-skip")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let desc = makeDescriptor(endpointID: "m-s-idem-1", port: 8000, alias: "himalaya-qwen3-32b")
+            let first = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: desc)
+            for agent in CodingAgentKind.allCases {
+                #expect(first[agent]?.phase == .imported)
+            }
+
+            let trackedURLs = [
+                sb.manager.piModelsURL(),
+                sb.manager.opencodeConfigURL(),
+                sb.manager.codexConfigURL(),
+                sb.manager.codexProfileURL(),
+                sb.manager.claudeSettingsURL()
+            ]
+            var beforeStats: [URL: (ino: ino_t, sec: Int, nsec: Int)] = [:]
+            for url in trackedURLs {
+                var st = stat()
+                #expect(lstat(url.path, &st) == 0)
+                beforeStats[url] = (st.st_ino, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec)
+            }
+
+            try await Task.sleep(for: .milliseconds(30))
+            // Second import with identical alias & baseURL (even with a new endpointID after reattach) MUST NOT rewrite config files!
+            let secondDesc = makeDescriptor(endpointID: "m-s-idem-2", port: 8000, alias: "himalaya-qwen3-32b")
+            let second = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: secondDesc)
+            for agent in CodingAgentKind.allCases {
+                #expect(second[agent]?.phase == .imported)
+            }
+            for url in trackedURLs {
+                var st = stat()
+                #expect(lstat(url.path, &st) == 0)
+                let prev = try #require(beforeStats[url])
+                #expect(st.st_ino == prev.ino, "Idempotent re-import must not atomically replace unchanged \(url.lastPathComponent)")
+                #expect(st.st_mtimespec.tv_sec == prev.sec && st.st_mtimespec.tv_nsec == prev.nsec, "Idempotent re-import must not alter mtime of \(url.lastPathComponent)")
+            }
+        }
+
+        // 2. TOCTOU protection: concurrent external edit between prepare & commit aborts write, preserves user content, and reports .modifiedByUser
+        do {
+            let sb = try makeSandbox("toctou-guard")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let piURL = sb.manager.piModelsURL()
+            try AtomicFileStore.writeAtomically(Data(#"{"providers":{"user":{"baseUrl":"https://api.example"}}}"#.utf8), to: piURL, permissions: 0o600)
+
+            let concurrentUserEdit = #"{"providers":{"user":{"baseUrl":"https://edited-mid-flight.example"}}}"# + "\n"
+            await sb.manager.setBeforeCommitHookForTesting {
+                try? AtomicFileStore.writeAtomically(Data(concurrentUserEdit.utf8), to: piURL, permissions: 0o600)
+            }
+            let res = await sb.manager.importBindings(agents: [.pi], descriptor: makeDescriptor(endpointID: "m-s-toctou", port: 8000, alias: "himalaya-qwen3-32b"))
+            await sb.manager.setBeforeCommitHookForTesting(nil)
+
+            #expect(res[.pi]?.phase == .modifiedByUser)
+            #expect(res[.pi]?.detailMessage == "modified_by_user")
+            let onDisk = String(decoding: try Data(contentsOf: piURL), as: UTF8.self)
+            #expect(onDisk == concurrentUserEdit, "TOCTOU guard must preserve user's concurrent edit without overwriting")
+        }
+
+        // 3. JSONC `.himalaya.bak` atomic backup on first OpenCode rewrite, preserved across subsequent model swaps
+        do {
+            let sb = try makeSandbox("jsonc-bak")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let opencodeURL = sb.manager.opencodeConfigURL()
+            let backupURL = opencodeURL.appendingPathExtension("himalaya.bak")
+            let originalJSONC = """
+            {
+              // User's original OpenCode JSONC comment
+              "provider": {
+                "existing": {
+                  "name": "Existing Provider",
+                },
+              },
+            }
+            """
+            try AtomicFileStore.writeAtomically(Data(originalJSONC.utf8), to: opencodeURL, permissions: 0o600)
+
+            let first = await sb.manager.importBindings(agents: [.opencode], descriptor: makeDescriptor(endpointID: "m-s-jsonc-1", port: 8000, alias: "himalaya-model-a"))
+            #expect(first[.opencode]?.phase == .imported)
+            #expect(FileManager.default.fileExists(atPath: backupURL.path), "First JSONC rewrite must create .himalaya.bak")
+            let bakContent1 = String(decoding: try Data(contentsOf: backupURL), as: UTF8.self)
+            #expect(bakContent1 == originalJSONC, ".himalaya.bak must preserve exact original JSONC bytes including comments")
+
+            // Subsequent swap with new alias must NOT clobber original .himalaya.bak
+            let second = await sb.manager.importBindings(agents: [.opencode], descriptor: makeDescriptor(endpointID: "m-s-jsonc-1", port: 8000, alias: "himalaya-model-b"))
+            #expect(second[.opencode]?.phase == .imported)
+            let bakContent2 = String(decoding: try Data(contentsOf: backupURL), as: UTF8.self)
+            #expect(bakContent2 == originalJSONC, "Subsequent swaps must preserve original user .himalaya.bak untouched")
+        }
+    }
 }

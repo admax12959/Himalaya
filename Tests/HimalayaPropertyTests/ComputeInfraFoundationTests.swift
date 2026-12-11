@@ -809,7 +809,10 @@ struct ComputeInfraFoundationTests {
             environment: ["PYTHONPATH": siteIsolated.path],
             timeout: .seconds(15)
         )
-        #expect(slotMissing.exitCode == 3)
+        // Phase 1: slot keyring failure exits 4 with `[himalaya-keyring-error]`, strictly separated from Client.assign exit 3.
+        #expect(slotMissing.exitCode == 4)
+        #expect(slotMissing.stderr.contains("[himalaya-keyring-error]"))
+        #expect(!slotMissing.stderr.contains("[himalaya-proxy-guard]"))
         #expect(!slotMissing.stdout.contains("ACTIVE_A_SECRET"))
     }
 
@@ -1812,5 +1815,179 @@ struct ComputeInfraFoundationTests {
         try await Task.sleep(for: .milliseconds(80))
         let fdsAfterTerminate = countOpenFDs()
         #expect(fdsAfterTerminate <= baselineFDs + 4, "Terminate branch leaked FDs (baseline=\(baselineFDs), after=\(fdsAfterTerminate))")
+    }
+
+    @Test("16. Phase 1 HA: OpenSSH ServerAliveInterval=5/CountMax=2, proxy_guard SO_KEEPALIVE without ping_interval, State.prune_session no-op, keyring exit 4 vs assign exit 3, and network RefreshError -> proxy_offline")
+    func phase1ProxyGuardKeepalivePruneSealAndNetworkRefreshError() async throws {
+        // 1. OpenSSH tunnel & exec defaults tightened to 5s × 2 = 10s
+        let tunnelSpec = OpenSSHTunnelSpec(localPort: 8000, remotePort: 8000, proxyCommand: "echo hi")
+        #expect(tunnelSpec.serverAliveIntervalSeconds == 5)
+        #expect(tunnelSpec.serverAliveCountMax == 2)
+        let tunnelArgs = try OpenSSHTunnelCommandBuilder.buildArguments(spec: tunnelSpec)
+        #expect(tunnelArgs.contains("ServerAliveInterval=5"))
+        #expect(tunnelArgs.contains("ServerAliveCountMax=2"))
+
+        let execSpec = OpenSSHExecSpec(proxyCommand: "echo hi", remoteCommand: "true")
+        #expect(execSpec.serverAliveIntervalSeconds == 5)
+        #expect(execSpec.serverAliveCountMax == 2)
+        let execArgs = try OpenSSHTunnelCommandBuilder.buildExecArguments(spec: execSpec)
+        #expect(execArgs.contains("ServerAliveInterval=5"))
+        #expect(execArgs.contains("ServerAliveCountMax=2"))
+
+        let dir = try makeTempDir("phase1-proxy-guard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let py = try python3URL()
+
+        // 2. proxy_guard.py real Python sandbox:
+        //    - SO_KEEPALIVE injected into websocket.WebSocket.connect sockopt, NEVER passing ping_interval/ping_timeout
+        //    - State.prune_session & common.state.prune_session sealed to no-op (state dict preserved on 404/401)
+        //    - Keyring read exception exits 4 with [himalaya-keyring-error] (distinct from Client.assign exit 3)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let colabDir = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Client:
+                def assign(self, *args, **kwargs):
+                    return "UNBLOCKED"
+            """.utf8),
+            to: colabDir.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            SESSIONS = {"my-gpu": {"endpoint": "m-s-alive-1"}}
+            class State:
+                def prune_session(self, name):
+                    SESSIONS.pop(name, None)
+                    raise AssertionError("State.prune_session should have been sealed to no-op")
+            state = State()
+            """.utf8),
+            to: colabDir.appendingPathComponent("common.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class WebSocket:
+                def connect(self, url, **opts):
+                    if "ping_interval" in opts or "ping_timeout" in opts:
+                        raise TypeError("WebSocket.connect() got an unexpected keyword argument 'ping_interval'")
+                    return {"url": url, "opts": opts}
+            """.utf8),
+            to: siteDir.appendingPathComponent("websocket.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import os
+            def get_password(svc, user):
+                if os.environ.get("SIMULATE_KEYRING_BOOM") == "1":
+                    raise RuntimeError("keychain locked")
+                if svc == "dev.himalaya.colab.slot" and user == "acct-ok":
+                    return '{"token":"t","refresh_token":"r","client_id":"c"}'
+                return None
+            def set_password(svc, user, val): pass
+            def delete_password(svc, user): pass
+            """.utf8),
+            to: siteDir.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, socket, websocket
+            import colab_cli.common as common
+            def main():
+                # Trigger prune_session on both instance and fresh State() — must be no-op!
+                common.state.prune_session("my-gpu")
+                common.State().prune_session("my-gpu")
+                assert "my-gpu" in common.SESSIONS, "prune_session wiped session!"
+                ws = websocket.WebSocket()
+                r1 = ws.connect("wss://colab.example/tun")
+                r2 = ws.connect("wss://colab.example/tun", sockopt=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)])
+                print(json.dumps({
+                    "sessions_preserved": "my-gpu" in common.SESSIONS,
+                    "r1_suppress_origin": r1["opts"].get("suppress_origin"),
+                    "r1_sockopt": r1["opts"].get("sockopt"),
+                    "r1_has_ping": ("ping_interval" in r1["opts"]) or ("ping_timeout" in r1["opts"]),
+                    "r2_sockopt": r2["opts"].get("sockopt"),
+                    "sol_socket": socket.SOL_SOCKET,
+                    "so_keepalive": socket.SO_KEEPALIVE,
+                }))
+            """.utf8),
+            to: colabDir.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
+
+        let guardRun = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.proxyGuard, "--himalaya-account-id", "acct-ok", "exec", "-s", "my-gpu"],
+            environment: ["PYTHONPATH": siteDir.path],
+            timeout: .seconds(15)
+        )
+        #expect(guardRun.exitCode == 0, "proxy_guard failed: \(guardRun.stderr)")
+        let guardData = try #require(guardRun.stdout.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8))
+        let guardJSON = try #require(try JSONSerialization.jsonObject(with: guardData) as? [String: Any])
+        #expect(guardJSON["sessions_preserved"] as? Bool == true)
+        #expect(guardJSON["r1_suppress_origin"] as? Bool == true)
+        #expect(guardJSON["r1_has_ping"] as? Bool == false)
+        let solSocket = try #require((guardJSON["sol_socket"] as? NSNumber)?.intValue)
+        let soKeepalive = try #require((guardJSON["so_keepalive"] as? NSNumber)?.intValue)
+        let r1Sockopt = try #require(guardJSON["r1_sockopt"] as? [[Int]])
+        let r2Sockopt = try #require(guardJSON["r2_sockopt"] as? [[Int]])
+        #expect(r1Sockopt.contains([solSocket, soKeepalive, 1]))
+        #expect(r2Sockopt.contains([solSocket, soKeepalive, 1]))
+        #expect(r2Sockopt.count == 2)
+
+        // Keyring exception exits 4 with [himalaya-keyring-error] (never exit 3)
+        let keyringBoom = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.proxyGuard, "--himalaya-account-id", "acct-ok", "exec", "-s", "my-gpu"],
+            environment: ["PYTHONPATH": siteDir.path, "SIMULATE_KEYRING_BOOM": "1"],
+            timeout: .seconds(15)
+        )
+        #expect(keyringBoom.exitCode == 4)
+        #expect(keyringBoom.stderr.contains("[himalaya-keyring-error]"))
+        #expect(!keyringBoom.stderr.contains("[himalaya-proxy-guard]"))
+
+        // 3. colabAssignWorker distinguishes network-caused RefreshError (-> proxy_offline) from revoked OAuth RefreshError (-> oauth_authorization_required)
+        let workerEval = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, sys
+                src = sys.argv[1]
+                tree = ast.parse(src)
+                ns = {}
+                exec(compile(ast.Module(body=[n for n in tree.body if not isinstance(n, ast.If)], type_ignores=[]), "<worker>", "exec"), ns, ns)
+                class RefreshError(Exception): pass
+                class ProxyError(Exception): pass
+                class ConnectionError(Exception): pass
+                # Network-caused RefreshError (chained ProxyError / ConnectionError / URLError / timeout)
+                e1 = RefreshError("Unable to refresh token")
+                e1.__cause__ = ProxyError("Cannot connect to proxy 127.0.0.1:7890")
+                p1 = ns["_err_pl"]("r1", "sessions", e1)
+                assert p1.get("error_code") == "proxy_offline", f"Expected proxy_offline, got {p1}"
+                assert p1.get("is_proxy_error") is True, f"Expected is_proxy_error=True, got {p1}"
+                assert p1.get("status_code") is None, f"Expected status_code=None, got {p1}"
+
+                e2 = RefreshError(ConnectionError("Connection refused"))
+                p2 = ns["_err_pl"]("r2", "usage", e2)
+                assert p2.get("error_code") == "proxy_offline", f"Expected proxy_offline for arg-wrapped ConnectionError, got {p2}"
+
+                # Genuine OAuth revocation RefreshError MUST still map to oauth_authorization_required
+                e3 = RefreshError("invalid_grant: Token has been expired or revoked.")
+                p3 = ns["_err_pl"]("r3", "sessions", e3)
+                assert p3.get("error_code") == "oauth_authorization_required", f"Expected oauth_authorization_required, got {p3}"
+                assert p3.get("status_code") == 401
+                print("WORKER_REFRESH_CLASSIFICATION_OK")
+                """,
+                ColabPythonBridgeScripts.colabAssignWorker
+            ],
+            timeout: .seconds(15)
+        )
+        #expect(workerEval.exitCode == 0, "worker refresh classification failed: \(workerEval.stderr)")
+        #expect(workerEval.stdout.contains("WORKER_REFRESH_CLASSIFICATION_OK"))
     }
 }

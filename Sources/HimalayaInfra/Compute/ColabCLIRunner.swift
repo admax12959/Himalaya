@@ -18,8 +18,192 @@ public struct ActiveColabTunnelRecord: Sendable, Equatable {
     }
 }
 
+/// Authoritative result of double-checking whether a remote Colab endpoint still exists via `list_assignments`.
+public enum ComputeEndpointPresenceResult: Sendable, Equatable, Hashable {
+    /// The endpoint is still present on the Colab control plane.
+    case present
+    /// Two consecutive clean `list_assignments` calls (with zero network/OAuth/keyring errors) confirmed the endpoint is absent.
+    case confirmedGone
+    /// Absence could not be proven authoritatively (network/proxy/OAuth/keyring/worker error). Never trigger `.sessionLost`.
+    case inconclusive(reason: String)
+}
+
+/// Snapshot of the currently serving (or candidate) remote inference process recorded in `/tmp/himalaya/workload.json`.
+public struct RemoteWorkloadServingInfo: Sendable, Equatable, Hashable, Codable {
+    public let recipe: String?
+    public let repo: String?
+    public let quant: String?
+    public let alias: String?
+    public let pid: Int32?
+    public let pgid: Int32?
+    public let starttime: String?
+    public let port: Int?
+    public let measuredVRAMGB: Double?
+    public let contextWindow: Int?
+
+    public init(
+        recipe: String? = nil,
+        repo: String? = nil,
+        quant: String? = nil,
+        alias: String? = nil,
+        pid: Int32? = nil,
+        pgid: Int32? = nil,
+        starttime: String? = nil,
+        port: Int? = nil,
+        measuredVRAMGB: Double? = nil,
+        contextWindow: Int? = nil
+    ) {
+        self.recipe = recipe
+        self.repo = repo
+        self.quant = quant
+        self.alias = alias
+        self.pid = pid
+        self.pgid = pgid
+        self.starttime = starttime
+        self.port = port
+        self.measuredVRAMGB = measuredVRAMGB
+        self.contextWindow = contextWindow
+    }
+}
+
+/// Authoritative remote workload/swap truth parsed from `/tmp/himalaya/workload.json` + live process/health probe.
+public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
+    public let epoch: Int
+    public let phase: String
+    public let stage: String?
+    public let progress: Double
+    public let downloadedGB: Double?
+    public let totalGB: Double?
+    public let oldServerStopped: Bool
+    public let measuredVRAMGB: Double?
+    public let serving: RemoteWorkloadServingInfo?
+    public let candidate: RemoteWorkloadServingInfo?
+    public let error: String?
+    public let rolledBack: Bool
+    public let isProcessAlive: Bool?
+    public let isHealthy: Bool?
+    public let updatedAtEpoch: Double?
+
+    public init(
+        epoch: Int,
+        phase: String,
+        stage: String? = nil,
+        progress: Double = 0.0,
+        downloadedGB: Double? = nil,
+        totalGB: Double? = nil,
+        oldServerStopped: Bool = false,
+        measuredVRAMGB: Double? = nil,
+        serving: RemoteWorkloadServingInfo? = nil,
+        candidate: RemoteWorkloadServingInfo? = nil,
+        error: String? = nil,
+        rolledBack: Bool = false,
+        isProcessAlive: Bool? = nil,
+        isHealthy: Bool? = nil,
+        updatedAtEpoch: Double? = nil
+    ) {
+        self.epoch = epoch
+        self.phase = phase
+        self.stage = stage
+        self.progress = progress.isFinite ? min(1.0, max(0.0, progress)) : 0.0
+        self.downloadedGB = downloadedGB
+        self.totalGB = totalGB
+        self.oldServerStopped = oldServerStopped
+        self.measuredVRAMGB = measuredVRAMGB
+        self.serving = serving
+        self.candidate = candidate
+        self.error = error
+        self.rolledBack = rolledBack
+        self.isProcessAlive = isProcessAlive
+        self.isHealthy = isHealthy
+        self.updatedAtEpoch = updatedAtEpoch
+    }
+
+    public static func parse(fromJSONObject obj: [String: Any]) -> RemoteWorkloadSnapshot? {
+        guard let phase = (obj["phase"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !phase.isEmpty else {
+            return nil
+        }
+        func parseServing(_ raw: Any?) -> RemoteWorkloadServingInfo? {
+            guard let d = raw as? [String: Any] else { return nil }
+            return RemoteWorkloadServingInfo(
+                recipe: d["recipe"] as? String,
+                repo: d["repo"] as? String,
+                quant: d["quant"] as? String,
+                alias: d["alias"] as? String,
+                pid: (d["pid"] as? NSNumber)?.int32Value,
+                pgid: (d["pgid"] as? NSNumber)?.int32Value,
+                starttime: (d["starttime"] as? String) ?? (d["starttime"] as? NSNumber)?.stringValue,
+                port: (d["port"] as? NSNumber)?.intValue,
+                measuredVRAMGB: (d["measured_vram_gb"] as? NSNumber)?.doubleValue,
+                contextWindow: (d["context_window"] as? NSNumber)?.intValue
+            )
+        }
+        return RemoteWorkloadSnapshot(
+            epoch: (obj["epoch"] as? NSNumber)?.intValue ?? 0,
+            phase: phase,
+            stage: obj["stage"] as? String,
+            progress: (obj["progress"] as? NSNumber)?.doubleValue ?? 0.0,
+            downloadedGB: (obj["downloaded_gb"] as? NSNumber)?.doubleValue,
+            totalGB: (obj["total_gb"] as? NSNumber)?.doubleValue,
+            oldServerStopped: (obj["old_server_stopped"] as? Bool) ?? false,
+            measuredVRAMGB: (obj["measured_vram_gb"] as? NSNumber)?.doubleValue,
+            serving: parseServing(obj["serving"]),
+            candidate: parseServing(obj["candidate"]),
+            error: (obj["error"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+            rolledBack: (obj["rolled_back"] as? Bool) ?? false,
+            isProcessAlive: obj["is_process_alive"] as? Bool,
+            isHealthy: obj["is_healthy"] as? Bool,
+            updatedAtEpoch: (obj["updated_at"] as? NSNumber)?.doubleValue
+        )
+    }
+
+    /// Maps this remote truth snapshot to a deterministic `ColabModelSwapMachine.ReconcileOutcome` for Wave 3 VM reconciliation.
+    public func toModelSwapReconcileOutcome(
+        target: ComputeModelSwapTarget,
+        previousConfig: ComputeDraftConfig
+    ) -> ColabModelSwapMachine.ReconcileOutcome {
+        let aliveAndHealthy = (isProcessAlive ?? (serving?.pid != nil)) && (isHealthy ?? (phase == "ready" || rolledBack))
+        let targetConfig = target.applying(to: previousConfig)
+        let targetAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: targetConfig)
+        let prevAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: previousConfig)
+
+        if aliveAndHealthy, let serving {
+            if let alias = serving.alias, alias == targetAlias {
+                return .targetLive(target)
+            }
+            if let alias = serving.alias, alias == prevAlias {
+                return .previousModelLive(rolledBack: rolledBack)
+            }
+            if rolledBack {
+                return .previousModelLive(rolledBack: true)
+            }
+            if phase == "ready" {
+                return .targetLive(target)
+            }
+        }
+        if rolledBack && (isProcessAlive ?? true) {
+            return .previousModelLive(rolledBack: true)
+        }
+        let errLower = (error ?? "").lowercased()
+        let reason: ColabModelSwapMachine.FailureReason
+        if errLower.contains("oom") || errLower.contains("exited_early") || errLower.contains("stuck_old_server") {
+            reason = .serverStartOrOOMFailed
+        } else if errLower.contains("warmup_timeout") || errLower.contains("healthcheck_timeout") {
+            reason = .healthCheckTimeout
+        } else if errLower.contains("download") || errLower.contains("hf_") || errLower.contains("disk_insufficient") {
+            reason = .downloadFailed
+        } else if phase == "cancelled" && oldServerStopped {
+            reason = .canceledAfterOldStopped
+        } else {
+            reason = .backendError
+        }
+        return .noServerRunning(reason: reason)
+    }
+}
+
 /// Abstract execution boundary for Colab CLI, Python bridges, local SSH tunnels, and SSH key checks.
 public protocol ColabCLIRunning: Sendable {
+    var isAppTerminating: Bool { get }
+    func markAppTerminating()
     func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot
     func listServerSessions(accountID: String) async throws -> [ColabServerSession]
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
@@ -27,16 +211,23 @@ public protocol ColabCLIRunning: Sendable {
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
     func unlockEndpointForReattach(_ endpoint: String) async
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult
+    func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult
+    func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult
+    func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession?
+    func resetAssignWorkerPool() async
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
     func cancelPendingDriveMount(accountID: String, sessionName: String) async
     func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws
+    func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot?
+    func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws
     func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult
     func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult
     func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle
     func closeLocalTunnel(endpoint: String) async
     func isLocalTunnelAlive(endpoint: String) async -> Bool
+    func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool
     func lockTunnelForShutdown(endpoint: String) async
     func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord?
     func isTunnelLockedForShutdown(endpoint: String) async -> Bool
@@ -49,7 +240,22 @@ public protocol ColabCLIRunning: Sendable {
 }
 
 public extension ColabCLIRunning {
+    var isAppTerminating: Bool { false }
+    func markAppTerminating() {}
     func unlockEndpointForReattach(_ endpoint: String) async {}
+    func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
+        }
+        return try await stopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+    func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult { .inconclusive(reason: "unsupported") }
+    func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? { nil }
+    func resetAssignWorkerPool() async {}
+    func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
+    func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
+    func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
     func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
         try await bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: false, onProgress: onProgress)
     }
@@ -194,7 +400,7 @@ private enum AssignWorkerCommand: Sendable {
     case usage, sessions
     case assign(sessionName: String, accelerator: String, variant: String, highMem: Bool, requestTimeoutSeconds: Int, notebookHash: String)
     case persistSession(AssignWorkerSessionPayload)
-    case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?)
+    case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?, strictNBHOnly: Bool = false, pendingSessionPrefix: String? = nil)
     case unassign(endpoint: String)
     case unassignAndVerify(endpoint: String, skipUnassign: Bool, skipVerify: Bool, verifyTimeoutSeconds: Double, verifyPollIntervalSeconds: Double)
 
@@ -208,11 +414,13 @@ private enum AssignWorkerCommand: Sendable {
         case .persistSession(let p):
             obj["cmd"] = "persist_session"; obj["session_name"] = p.sessionName; obj["endpoint"] = p.endpoint; obj["accelerator"] = p.accelerator; obj["variant"] = p.variant; obj["machine_shape"] = p.machineShape; obj["runtime_proxy_url"] = p.runtimeProxyURL; obj["runtime_proxy_token"] = p.runtimeProxyToken
             if let exp = p.tokenExpiresAtISO { obj["token_expires_at_iso"] = exp }
-        case .reconcile(let claim, let known, let acc, let hm, let nbh):
+        case .reconcile(let claim, let known, let acc, let hm, let nbh, let strictNBH, let pendingPrefix):
             obj["cmd"] = "reconcile"; obj["known_endpoints"] = known; obj["expected_high_mem"] = hm; obj["expected_variant"] = "GPU"
             if let claim { obj["claim_session_name"] = claim }
             if let acc { obj["expected_accelerator"] = acc }
             if let nbh { obj["notebook_hash"] = nbh }
+            if strictNBH { obj["strict_nbh_only"] = true }
+            if let pendingPrefix, !pendingPrefix.isEmpty { obj["pending_session_prefix"] = pendingPrefix }
         case .unassign(let ep): obj["cmd"] = "unassign"; obj["endpoint"] = ep; obj["skip_state_remove"] = true
         case .unassignAndVerify(let ep, let su, let sv, let vt, let vp):
             obj["cmd"] = "unassign_and_verify"; obj["endpoint"] = ep; obj["skip_unassign"] = su; obj["skip_verify"] = sv; obj["skip_state_remove"] = true; obj["verify_timeout_sec"] = vt; obj["verify_poll_interval_sec"] = vp
@@ -361,6 +569,7 @@ private actor AssignWorkerProcess {
     }
 
     static func mapErrorResponse(_ resp: AssignWorkerResponse) -> ComputeBackendError {
+        if resp.errorCode == "proxy_offline" { return .proxyOffline }
         if resp.errorCode == "oauth_authorization_required" || resp.statusCode == 401 || resp.bodyCodes.contains("UNAUTHENTICATED") || resp.errorCode == "slot_not_found" { return .oauthAuthorizationRequired }
         if resp.errorCode == "keyring_timeout" || resp.errorCode == "keyring_unavailable" { return .keyringUnavailable }
         if resp.statusCode == 412 || resp.bodyCodes.contains("TooManyAssignments") || resp.bodyCodes.contains("PreconditionFailed") { return .precondition412(activeAssignments: nil) }
@@ -402,13 +611,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return teardownSignalPrefixedRegex?.firstMatch(in: trimmed, range: range) != nil
     }
 
-    private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String? }
+    private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String?; var controlMasterInvalidated: Bool = false }
     private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let stderrTail: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
     private struct ProxyGuardDiskCache { let url: URL; let dev: dev_t; let ino: ino_t; let size: off_t; let mtimeSec: Int; let mtimeNsec: Int }
 
     public nonisolated let paths: AppSupportPaths
     public nonisolated let homeDirectoryURL: URL
 
+    private let terminatingFlag = OSAllocatedUnfairLock(initialState: false)
     private let slotCoordinator: ColabSlotCoordinator
     private let secretStore: ComputeSecretStore
     private let proxyConfigProvider: @Sendable () -> ProxyConfig
@@ -422,11 +632,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let tunnelStartupGracePeriod: Duration
     private let driveChallengeTimeout: Duration
     private let driveConfirmTimeout: Duration
+    private let endpointAbsenceRecheckDelay: Duration
+    private let workloadPollInterval: Duration
+    private let workloadIdleTimeout: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
     private let accountStateLocks = KeyedAsyncMutex<String>()
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
+    private var invalidatedTunnelEndpoints: Set<String> = []
     private var activeArtifactSyncSessions: [UUID: (endpoint: String, session: StreamingProcessSession)] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
     private var pendingDriveMounts: [String: PendingDriveMountEntry] = [:]
@@ -442,6 +656,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var knownServerEndpointsByAccount: [String: Set<String>] = [:]
     private var cachedProxyGuard: ProxyGuardDiskCache?
 
+    public nonisolated var isAppTerminating: Bool { terminatingFlag.withLock { $0 } }
+
+    public nonisolated func markAppTerminating() {
+        terminatingFlag.withLock { $0 = true }
+    }
+
     public init(
         paths: AppSupportPaths = AppSupportPaths(), slotCoordinator: ColabSlotCoordinator, secretStore: ComputeSecretStore,
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig, toolchainProvider: @escaping @Sendable () async -> ColabToolchainSnapshot,
@@ -451,6 +671,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         processInspector: ManagedProcessInspector = .live(), stopVerificationTimeout: Duration = .seconds(12),
         stopVerificationPollInterval: Duration = .milliseconds(250), tunnelStartupGracePeriod: Duration = ColabCLIRunner.defaultTunnelStartupGracePeriod,
         driveChallengeTimeout: Duration = .seconds(20), driveConfirmTimeout: Duration = .seconds(60),
+        endpointAbsenceRecheckDelay: Duration = .milliseconds(300),
+        workloadPollInterval: Duration = .milliseconds(1_500),
+        workloadIdleTimeout: Duration = .seconds(180),
         logCenter: AppLogCenter? = .shared, logCategory: AppLogCategory = .compute
     ) {
         self.paths = paths; self.slotCoordinator = slotCoordinator; self.secretStore = secretStore
@@ -459,7 +682,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         self.sshKeygenExecutableURL = sshKeygenExecutableURL.standardizedFileURL; self.processInspector = processInspector
         self.stopVerificationTimeout = stopVerificationTimeout; self.stopVerificationPollInterval = stopVerificationPollInterval
         self.tunnelStartupGracePeriod = tunnelStartupGracePeriod; self.driveChallengeTimeout = driveChallengeTimeout
-        self.driveConfirmTimeout = driveConfirmTimeout; self.logCenter = logCenter; self.logCategory = logCategory
+        self.driveConfirmTimeout = driveConfirmTimeout
+        self.endpointAbsenceRecheckDelay = max(.zero, endpointAbsenceRecheckDelay)
+        self.workloadPollInterval = max(.milliseconds(50), workloadPollInterval)
+        self.workloadIdleTimeout = max(.seconds(5), workloadIdleTimeout)
+        self.logCenter = logCenter; self.logCategory = logCategory
     }
 
     public static func buildSubprocessEnvironment(proxyConfig: ProxyConfig, baseEnvironment: [String: String], homeDirectory: URL, certifiBundlePath: String? = nil, extraEnvironment: [String: String] = [:]) throws -> [String: String] {
@@ -469,6 +696,139 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private func withAccountStateLock<T: Sendable>(accountID: String, _ op: @Sendable () async throws -> T) async throws -> T {
         do { return try await accountStateLocks.withLock(for: accountID, op) }
         catch is CancellationError { throw ComputeBackendError.cancelled }
+    }
+
+    /// Unified guarded `colab exec` runner routing through `proxy_guard.py --himalaya-account-id`
+    /// without holding `withAccountStateLock` across network I/O.
+    private func runGuardedColabExec(
+        accountID: String,
+        cliPythonURL: URL,
+        stateFileURL: URL,
+        sessionName: String,
+        extraExecArguments: [String] = [],
+        environment: [String: String],
+        timeout: Duration = .seconds(25),
+        stdinPayload: String,
+        onStdoutLine: (@Sendable (String) -> Void)? = nil
+    ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
+        var args = [
+            proxyGuardURL.path,
+            "--himalaya-account-id", accountID,
+            "--config", stateFileURL.path,
+            "exec", "-s", sessionName
+        ]
+        args.append(contentsOf: extraExecArguments)
+        return try await Self.runStreamingCommand(
+            executable: cliPythonURL,
+            arguments: args,
+            environment: environment,
+            timeout: timeout,
+            abortOnNonInteractiveOAuthPrompt: true,
+            stdinPayload: stdinPayload,
+            onStdoutLine: onStdoutLine
+        )
+    }
+
+    private static func classifyProxyGuardExit(exitCode: Int32, combinedLower: String) -> ComputeBackendError? {
+        if exitCode == 4 || combinedLower.contains("[himalaya-keyring-error]") {
+            return .keyringUnavailable
+        }
+        if exitCode == 3 || combinedLower.contains("[himalaya-proxy-guard]") || combinedLower.contains("blocked forbidden client.assign") {
+            return .proxyGuardBlockedAssign
+        }
+        return nil
+    }
+
+    /// Explicitly shuts down any resident `AssignWorkerProcess` so network/proxy transitions never reuse stale connections.
+    public func resetAssignWorkerPool() async {
+        assignWorkerGeneration &+= 1
+        if let inflight = inFlightAssignWorkerStart {
+            inFlightAssignWorkerStart = nil
+            inflight.task.cancel()
+            if let w = try? await inflight.task.value { await w.shutdown() }
+        }
+        if let active = activeAssignWorker {
+            activeAssignWorker = nil
+            await active.worker.shutdown()
+        }
+    }
+
+    /// Authoritative double-check confirming whether `endpoint` is truly absent from Colab's control plane.
+    /// Only returns `.confirmedGone` after TWO consecutive clean `list_assignments` calls exclude `endpoint`.
+    /// Any network, proxy, OAuth, keyring, or cancellation failure returns `.inconclusive`.
+    public func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult {
+        guard Self.isValidEndpoint(endpoint) else {
+            return .inconclusive(reason: "invalid_endpoint")
+        }
+        for attempt in 1...2 {
+            if Task.isCancelled { return .inconclusive(reason: "cancelled") }
+            do {
+                let sessions = try await listServerSessions(accountID: accountID)
+                if sessions.contains(where: { $0.endpoint == endpoint }) {
+                    return .present
+                }
+            } catch let err as ComputeBackendError {
+                return .inconclusive(reason: "\(err)")
+            } catch {
+                return .inconclusive(reason: "error_\(type(of: error))")
+            }
+            if attempt == 1 && endpointAbsenceRecheckDelay > .zero {
+                do { try await Task.sleep(for: endpointAbsenceRecheckDelay) }
+                catch { return .inconclusive(reason: "cancelled") }
+            }
+        }
+        return .confirmedGone
+    }
+
+    /// Cross-account restart recovery for a persisted `ActiveRunLease`.
+    /// Queries the lease's owning account directly and ensures `colab-state.json` maps the endpoint so SSH/exec can reattach.
+    public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? {
+        guard lease.isValid, Self.isValidEndpoint(lease.endpoint) else { return nil }
+        let sessions = try await listServerSessions(accountID: lease.accountID)
+        guard let matched = sessions.first(where: { $0.endpoint == lease.endpoint }) else { return nil }
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: lease.accountID)
+        let resolvedName: String
+        if let existingName = matched.sessionName, !existingName.isEmpty {
+            resolvedName = existingName
+            try await withAccountStateLock(accountID: lease.accountID) {
+                var rootObj = Self.readRawStateJSON(at: stateFileURL)
+                let alreadyMapped = rootObj.values.contains { ($0 as? [String: Any])?["endpoint"] as? String == lease.endpoint }
+                if !alreadyMapped {
+                    rootObj[existingName] = [
+                        "name": existingName, "endpoint": lease.endpoint, "token": "", "url": "",
+                        "variant": "GPU", "accelerator": (matched.accelerator ?? lease.accelerator).cliFlagValue,
+                        "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
+                    ]
+                    try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+                }
+            }
+        } else if let leaseName = lease.sessionName, !leaseName.isEmpty {
+            resolvedName = leaseName
+            try await withAccountStateLock(accountID: lease.accountID) {
+                var rootObj = Self.readRawStateJSON(at: stateFileURL)
+                rootObj[leaseName] = [
+                    "name": leaseName, "endpoint": lease.endpoint, "token": "", "url": "",
+                    "variant": "GPU", "accelerator": (matched.accelerator ?? lease.accelerator).cliFlagValue,
+                    "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
+                ]
+                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            }
+        } else {
+            resolvedName = try await adoptExternalSession(accountID: lease.accountID, endpoint: lease.endpoint)
+        }
+        lockedShutdownEndpoints.remove(lease.endpoint)
+        return ColabServerSession(
+            endpoint: matched.endpoint,
+            sessionName: resolvedName,
+            accelerator: matched.accelerator ?? lease.accelerator,
+            hardwareLabel: matched.hardwareLabel,
+            isHighMem: matched.isHighMem,
+            origin: .managedByHimalaya,
+            estimatedCUPerHour: matched.estimatedCUPerHour,
+            ageMinutes: matched.ageMinutes,
+            accountID: lease.accountID
+        )
     }
 
     // MARK: - Unified CLI Runner Helper
@@ -631,28 +991,53 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let measuredGB: Double
         if request.requiresBlockingVRAMProbe {
             let vramProbeScript = "import subprocess, sys\ntry:\n    out = subprocess.check_output(['nvidia-smi','--query-gpu=memory.total','--format=csv,noheader,nounits'],text=True,timeout=15).strip().splitlines()[0].strip()\n    print('HIMALAYA_VRAM_MIB:' + out)\nexcept Exception as exc:\n    print('HIMALAYA_VRAM_ERR:' + type(exc).__name__); sys.exit(1)\n"
-            let vramExec: (stdout: String, stderr: String, exit: StreamingProcessExitResult)
+            let vramExec: (stdout: String, stderr: String, exit: StreamingProcessExitResult)?
             do {
-                vramExec = try await Self.runStreamingCommand(
-                    executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", uniqueSessionName],
-                    environment: env, timeout: .seconds(30), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: vramProbeScript
+                vramExec = try await runGuardedColabExec(
+                    accountID: request.accountID,
+                    cliPythonURL: cliPythonURL,
+                    stateFileURL: stateFileURL,
+                    sessionName: uniqueSessionName,
+                    environment: env,
+                    timeout: .seconds(30),
+                    stdinPayload: vramProbeScript
                 )
             } catch {
-                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
-                throw error
+                if isAppTerminating {
+                    logInfo("App terminating during 80GB VRAM probe for \(uniqueSessionName); preserving endpoint \(endpoint) without unassign")
+                    throw ComputeBackendError.cancelled
+                }
+                logCenter?.warning(category: logCategory, source: "Compute", "80GB VRAM probe execution failed for \(uniqueSessionName); preserving allocated instance without 40GB fallback release")
+                vramExec = nil
             }
-            if vramExec.exit.oauthPromptDetected {
-                await slotCoordinator.invalidateActiveSlotVerification()
-                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
-                throw ComputeBackendError.oauthAuthorizationRequired
+            if let vramExec {
+                if vramExec.exit.oauthPromptDetected {
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                    if !isAppTerminating {
+                        await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
+                    }
+                    throw ComputeBackendError.oauthAuthorizationRequired
+                }
+                if vramExec.exit.cancelled || Task.isCancelled {
+                    if !isAppTerminating {
+                        await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
+                    } else {
+                        logInfo("App terminating during 80GB VRAM probe cancel for \(uniqueSessionName); preserving endpoint \(endpoint)")
+                    }
+                    throw ComputeBackendError.cancelled
+                }
+                if let parsedGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout) {
+                    measuredGB = parsedGB
+                } else {
+                    // Phase 0 Red Line: never fall back to 40GB worst-case and trigger auto-release on probe parse failure/timeout.
+                    logCenter?.warning(category: logCategory, source: "Compute", "80GB VRAM probe returned unparseable output for \(uniqueSessionName) (exit=\(vramExec.exit.exitCode), timedOut=\(vramExec.exit.timedOut)); preserving instance with nominal usable VRAM \(request.accelerator.usableVRAMGiB) GiB")
+                    measuredGB = request.accelerator.usableVRAMGiB
+                }
+            } else {
+                measuredGB = request.accelerator.usableVRAMGiB
             }
-            if vramExec.exit.cancelled || Task.isCancelled {
-                await unassignGhostEndpointsBounded(endpoints: [endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
-                throw ComputeBackendError.cancelled
-            }
-            measuredGB = Self.parseMeasuredVRAMGB(stdout: vramExec.stdout) ?? request.accelerator.conservativeWorstCaseVRAMGB
         } else {
-            measuredGB = request.accelerator.conservativeWorstCaseVRAMGB
+            measuredGB = request.accelerator.conservativeUsableVRAMGiB
         }
 
         lockedShutdownEndpoints.remove(endpoint)
@@ -765,6 +1150,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
             let resp = try await worker.send(cmd, timeout: cmdTimeout)
             if resp.ok, let payload = resp.session {
                 if Task.isCancelled {
+                    if isAppTerminating {
+                        await persistSessionRecordDirectly(accountID: request.accountID, payload: payload, stateFileURL: stateFileURL)
+                        logInfo("App terminating after GPU allocation \(payload.endpoint); persisted session \(payload.sessionName) for restart reattach (zero unassign)")
+                        throw ComputeBackendError.cancelled
+                    }
                     await unassignGhostEndpointsBounded(endpoints: [payload.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
                     throw ComputeBackendError.cancelled
                 }
@@ -781,7 +1171,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 throw mapped
             }
             if Task.isCancelled {
-                await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+                await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
                 throw ComputeBackendError.cancelled
             }
             if let rec = try await reconcileWithWorker(
@@ -796,7 +1186,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         } catch let e where (e is CancellationError || (e as? ComputeBackendError) == .cancelled || Task.isCancelled) {
             if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
             await worker.terminateNow()
-            await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+            await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         } catch is AssignWorkerTimeoutError {
             if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
@@ -826,16 +1216,35 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return (resp.session?.endpoint, resp.activeAssignments)
     }
 
+    private func persistSessionRecordDirectly(accountID: String, payload: AssignWorkerSessionPayload, stateFileURL: URL) async {
+        _ = try? await withAccountStateLock(accountID: accountID) {
+            var rootObj = Self.readRawStateJSON(at: stateFileURL)
+            var entry: [String: Any] = [
+                "name": payload.sessionName,
+                "endpoint": payload.endpoint,
+                "token": payload.runtimeProxyToken,
+                "url": payload.runtimeProxyURL,
+                "variant": payload.variant,
+                "accelerator": payload.accelerator,
+                "machine_shape": payload.machineShape
+            ]
+            if let exp = payload.tokenExpiresAtISO { entry["token_expires_at"] = exp }
+            rootObj[payload.sessionName] = entry
+            try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+        }
+    }
+
     private func reconcileAndUnassignOnCancel(
-        workerKey: AssignWorkerKey, accountID: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
+        workerKey: AssignWorkerKey, accountID: String, pendingSessionName: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
         notebookHash: String?, knownEndpoints: Set<String>, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async {
         await Task {
             await withTaskGroup(of: Void.self) { group in
                 group.addTask {
                     await self.performReconcileAndUnassignOnCancel(
-                        workerKey: workerKey, accountID: accountID, expectedAccelerator: expectedAccelerator,
-                        expectedHighMem: expectedHighMem, notebookHash: notebookHash, knownEndpoints: knownEndpoints,
+                        workerKey: workerKey, accountID: accountID, pendingSessionName: pendingSessionName,
+                        expectedAccelerator: expectedAccelerator, expectedHighMem: expectedHighMem,
+                        notebookHash: notebookHash, knownEndpoints: knownEndpoints,
                         cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment
                     )
                 }
@@ -847,22 +1256,66 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func performReconcileAndUnassignOnCancel(
-        workerKey: AssignWorkerKey, accountID: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
+        workerKey: AssignWorkerKey, accountID: String, pendingSessionName: String, expectedAccelerator: ColabAccelerator, expectedHighMem: Bool,
         notebookHash: String?, knownEndpoints: Set<String>, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async {
-        if !assignWorkerImportUnsupportedKeys.contains(workerKey),
-           let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
-           let resp = try? await worker.send(.reconcile(claimSessionName: nil, knownEndpoints: Array(knownEndpoints), expectedAccelerator: expectedAccelerator.cliFlagValue, expectedHighMem: expectedHighMem, notebookHash: notebookHash), timeout: .seconds(8)),
-           resp.ok
-        {
-            for ep in resp.newMatchingEndpoints {
-                _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
-                knownServerEndpointsByAccount[accountID]?.remove(ep)
+        // Phase 0 Hard Red Line: when the app is terminating (e.g. update restart), NEVER unassign a freshly acquired GPU.
+        // Instead, claim/persist the endpoint into `colab-state.json` so the restarted app automatically reattaches.
+        if isAppTerminating {
+            if !assignWorkerImportUnsupportedKeys.contains(workerKey),
+               let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+            {
+                let supportsNBH = await worker.supportsNBHReconcile
+                if let resp = try? await worker.send(
+                    .reconcile(
+                        claimSessionName: pendingSessionName,
+                        knownEndpoints: Array(knownEndpoints),
+                        expectedAccelerator: expectedAccelerator.cliFlagValue,
+                        expectedHighMem: expectedHighMem,
+                        notebookHash: notebookHash,
+                        strictNBHOnly: supportsNBH && notebookHash != nil,
+                        pendingSessionPrefix: pendingSessionName
+                    ),
+                    timeout: .seconds(4)
+                ), resp.ok, let claimed = resp.session {
+                    await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+                    logInfo("App terminating during allocation cancel: persisted endpoint \(claimed.endpoint) as \(pendingSessionName) for restart reattach (zero unassign)")
+                }
             }
             return
         }
+
+        if !assignWorkerImportUnsupportedKeys.contains(workerKey),
+           let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+        {
+            let supportsNBH = await worker.supportsNBHReconcile
+            if let resp = try? await worker.send(
+                .reconcile(
+                    claimSessionName: nil,
+                    knownEndpoints: Array(knownEndpoints),
+                    expectedAccelerator: expectedAccelerator.cliFlagValue,
+                    expectedHighMem: expectedHighMem,
+                    notebookHash: notebookHash,
+                    strictNBHOnly: supportsNBH && notebookHash != nil,
+                    pendingSessionPrefix: pendingSessionName
+                ),
+                timeout: .seconds(8)
+            ), resp.ok {
+                for ep in resp.newMatchingEndpoints {
+                    guard !isAppTerminating else { return }
+                    _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
+                    knownServerEndpointsByAccount[accountID]?.remove(ep)
+                }
+                return
+            }
+        }
+        // Narrowed fallback: ONLY match sessions explicitly matching `pendingSessionName` (or its prefix).
+        // NEVER blind-match unnamed/browser sessions purely by accelerator type.
+        guard !isAppTerminating else { return }
         if let sessions = try? await listServerSessions(accountID: accountID) {
-            for s in sessions where !knownEndpoints.contains(s.endpoint) && (s.accelerator == nil || s.accelerator == expectedAccelerator) {
+            for s in sessions where !knownEndpoints.contains(s.endpoint) {
+                guard !isAppTerminating else { return }
+                guard let name = s.sessionName, name == pendingSessionName || name.hasPrefix(pendingSessionName) else { continue }
                 _ = try? await runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: s.endpoint, accountID: accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
                 knownServerEndpointsByAccount[accountID]?.remove(s.endpoint)
             }
@@ -870,8 +1323,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func unassignGhostEndpointsBounded(endpoints: [String], workerKey: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async {
+        guard !isAppTerminating else {
+            logInfo("App terminating: suppressed unassignGhostEndpointsBounded for \(endpoints.count) endpoint(s)")
+            return
+        }
         await Task {
             for ep in endpoints where Self.isValidEndpoint(ep) {
+                guard !self.isAppTerminating else { return }
                 if let active = self.activeAssignWorker, active.key == workerKey {
                     _ = try? await active.worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
                 } else {
@@ -894,7 +1352,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         if newResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if newResult.exit.cancelled || Task.isCancelled {
             let key = AssignWorkerKey(accountID: request.accountID, proxyConfigFingerprint: "", colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
-            await reconcileAndUnassignOnCancel(workerKey: key, accountID: request.accountID, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+            await reconcileAndUnassignOnCancel(workerKey: key, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         }
         if newResult.exit.timedOut {
@@ -963,13 +1421,47 @@ public actor ColabCLIRunner: ColabCLIRunning {
         lockedShutdownEndpoints.remove(endpoint)
     }
 
+    public func stopAndVerifySession(
+        accountID: String,
+        endpoint: String,
+        sessionName: String?,
+        saveToDrive: Bool,
+        releaseToken: UserReleaseToken
+    ) async throws -> ComputeStopVerificationResult {
+        if isAppTerminating {
+            await closeLocalTunnel(endpoint: endpoint)
+            logInfo("App terminating: blocked remote unassign in stopAndVerifySession(releaseToken:) for \(endpoint)")
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        guard releaseToken.authorizes(endpoint: endpoint) else {
+            throw ComputeBackendError.backendFailure(code: "release_token_endpoint_mismatch")
+        }
+        return try await performStopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+
     public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        if isAppTerminating {
+            await closeLocalTunnel(endpoint: endpoint)
+            logInfo("App terminating: blocked remote unassign in stopAndVerifySession for \(endpoint)")
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        return try await performStopAndVerifySession(accountID: accountID, endpoint: endpoint, sessionName: sessionName, saveToDrive: saveToDrive)
+    }
+
+    private func performStopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+        guard !isAppTerminating else {
+            await closeLocalTunnel(endpoint: endpoint)
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
         guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
         await lockTunnelForShutdown(endpoint: endpoint)
         knownServerEndpointsByAccount[accountID]?.remove(endpoint)
         if let sessionName {
             measuredVRAMGBBySession.removeValue(forKey: sessionName)
             await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
+        }
+        guard !isAppTerminating else {
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
         }
 
         let proxyConfig = proxyConfigProvider()
@@ -981,13 +1473,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let isOAuthPending = await slotCoordinator.isOAuthInProgress
         let useDirectBridge = (sessionName == nil) || isCrossAccount || isOAuthPending
 
-        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending,
-           let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending, !isAppTerminating,
+           let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         {
-            _ = try? await Self.runStreamingCommand(
-                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-                environment: env, timeout: .seconds(8), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: "import os\nos.sync()\n"
+            _ = try? await runGuardedColabExec(
+                accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+                sessionName: sessionName, environment: env, timeout: .seconds(8),
+                stdinPayload: "import os\nos.sync()\n"
             )
+        }
+        guard !isAppTerminating else {
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
         }
 
         // Fast path: reuse warm persistent worker for single-process unassign + verification when available.
@@ -1001,6 +1497,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
             {
                 let cmdTimeout = Duration.seconds(Int64(max(25.0, ceil(verifySec) + 15.0)))
+                guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
                 if let resp = try? await worker.send(.unassignAndVerify(endpoint: endpoint, skipUnassign: false, skipVerify: false, verifyTimeoutSeconds: verifySec, verifyPollIntervalSeconds: pollSec), timeout: cmdTimeout) {
                     if resp.ok {
                         await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
@@ -1014,6 +1511,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
 
+        guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
         if useDirectBridge {
             let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
             let bridgeResult = try await runUnassignEndpointBridge(
@@ -1027,6 +1525,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: bridgeResult.verifiedAbsent)
         } else if let sessionName {
             let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+            guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
             let stopOutcome = try await Self.runStreamingCommand(
                 executable: colabURL, arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
                 environment: env, timeout: .seconds(25), abortOnNonInteractiveOAuthPrompt: true
@@ -1206,16 +1705,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: "/content/drive")
-        let checkResult = try await Self.runStreamingCommand(
-            executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-            environment: env, timeout: .seconds(25), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: verifyScript
+        let checkResult = try await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, environment: env, timeout: .seconds(25), stdinPayload: verifyScript
         )
         if checkResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if checkResult.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: checkResult.exit.exitCode, combinedLower: "\(checkResult.stdout)\n\(checkResult.stderr)".lowercased()) {
+            throw guardErr
+        }
         if checkResult.exit.timedOut { throw ComputeBackendError.proxyOffline }
         if checkResult.stdout.contains("HIMALAYA_DRIVE_CHECK:") { return Self.parseDriveVerificationResult(stdout: checkResult.stdout) }
         if checkResult.exit.exitCode != 0 { throw ColabSlotCoordinator.mapCLIError(stdout: checkResult.stdout, stderr: checkResult.stderr, exitCode: checkResult.exit.exitCode) }
@@ -1248,7 +1750,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         var injectedEnv: [String: String] = [:]
@@ -1259,21 +1761,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // `<= 0` means "no max-run limit" (ComputeGuardsConfig.unlimitedMaxRunMinutes); finite values keep the 15 min floor.
         let maxRunMinutes = maxRunMinutesOverride.map { $0 <= 0 ? ComputeGuardsConfig.unlimitedMaxRunMinutes : max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
             ?? min(Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL), ComputeGuardsConfig.maxRunMinutesLimit)
-        let remoteScript = Self.buildRemoteWorkloadScript(
-            prelude: prelude, config: config, maxRunMinutes: maxRunMinutes,
+        let swapdScript = Self.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}", config: config, maxRunMinutes: maxRunMinutes,
             measuredVRAMGB: measuredVRAMGBBySession[sessionName], preserveWatchdogDeadline: preserveWatchdogDeadline
         )
+        let launcherScript = Self.buildDetachedSwapLauncherScript(prelude: prelude, swapdScript: swapdScript)
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
 
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.05))
         let (progressStream, progressCont) = AsyncStream.makeStream(of: ComputeWorkloadProgress.self)
         let coord = slotCoordinator, lc = logCenter, cat = logCategory
-        let execTask = Task<Void, any Error> {
+        let launchTask = Task<Int?, any Error> {
             defer { progressCont.finish() }
-            try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: secretValues) {
-                let stateFileURL = try await coord.prepareAccountSlot(accountID: accountID)
+            return try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: secretValues) {
+                let stateFileURL = try await coord.ensureAccountExistsAndStateFileURL(accountID: accountID)
                 let out = try await Self.runStreamingCommand(
-                    executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "0"],
-                    environment: env, timeout: .seconds(600), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript,
+                    executable: cliPythonURL,
+                    arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "30"],
+                    environment: env, timeout: .seconds(45), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: launcherScript,
                     onStdoutLine: { line in
                         if let p = Self.parseWorkloadProgress(from: line) { progressCont.yield(p) }
                         else if let v = Self.parseMeasuredVRAMGB(stdout: line) {
@@ -1283,6 +1788,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 )
                 if out.exit.oauthPromptDetected { await coord.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
                 if out.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+                if let guardErr = Self.classifyProxyGuardExit(exitCode: out.exit.exitCode, combinedLower: "\(out.stdout)\n\(out.stderr)".lowercased()) {
+                    throw guardErr
+                }
                 if out.exit.timedOut { throw ComputeBackendError.backendFailure(code: "workload_bootstrap_timeout") }
                 let hasRemoteErr = Self.parseStructuredWorkloadError(stdout: out.stdout, stderr: out.stderr, extraSecrets: secretValues) != nil
                     || Self.hasRemoteExecutionErrorOutput(stdout: out.stdout, stderr: out.stderr)
@@ -1292,6 +1800,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     if mapped == .oauthAuthorizationRequired { await coord.invalidateActiveSlotVerification() }
                     throw mapped
                 }
+                return Self.parseSwapdLaunchedEpoch(stdout: out.stdout)
             }
         }
 
@@ -1304,19 +1813,310 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     ? ComputeWorkloadProgress(stage: update.stage, fractionCompleted: update.fractionCompleted, downloadedGB: update.downloadedGB, totalGB: update.totalGB, measuredVRAMGB: update.measuredVRAMGB, oldServerStopped: true)
                     : update)
             }
-        } onCancel: { execTask.cancel() }
+        } onCancel: { launchTask.cancel() }
 
-        try await execTask.value
+        let launchedEpoch = try await launchTask.value
+
+        // Detached mode: poll `/tmp/himalaya/workload.json` with short execs & no-progress idle timeout (frees Jupyter queue).
+        if let launchedEpoch {
+            var lastProgressAt = ContinuousClock.now
+            var lastSignature = ""
+            while true {
+                if Task.isCancelled {
+                    if !isAppTerminating {
+                        try? await requestCancelRemoteSwap(accountID: accountID, endpoint: "", sessionName: sessionName)
+                    }
+                    throw ComputeBackendError.cancelled
+                }
+                if ContinuousClock.now - lastProgressAt >= workloadIdleTimeout {
+                    if !isAppTerminating {
+                        try? await requestCancelRemoteSwap(accountID: accountID, endpoint: "", sessionName: sessionName)
+                    }
+                    throw ComputeBackendError.backendFailure(code: "workload_bootstrap_idle_timeout")
+                }
+
+                let snapshot: RemoteWorkloadSnapshot?
+                do {
+                    snapshot = try await reconcileRemoteWorkload(accountID: accountID, endpoint: "", sessionName: sessionName)
+                } catch let err as ComputeBackendError {
+                    switch err {
+                    case .cancelled:
+                        if !isAppTerminating {
+                            try? await requestCancelRemoteSwap(accountID: accountID, endpoint: "", sessionName: sessionName)
+                        }
+                        throw err
+                    case .oauthAuthorizationRequired, .keyringUnavailable, .proxyGuardBlockedAssign, .sessionLost404:
+                        throw err
+                    default:
+                        // Transient poll error: keep waiting within idle budget without killing healthy remote swapd.
+                        snapshot = nil
+                    }
+                }
+
+                if let snap = snapshot {
+                    if let vram = snap.measuredVRAMGB ?? snap.serving?.measuredVRAMGB {
+                        measuredVRAMGBBySession[sessionName] = vram
+                    }
+                    if snap.oldServerStopped { sawOldServerStopped = true }
+                    if snap.epoch > launchedEpoch {
+                        throw ComputeBackendError.cancelled
+                    }
+                    if snap.epoch == launchedEpoch {
+                        let sig = "\(snap.phase)|\(snap.stage ?? "")|\(String(format: "%.3f", snap.progress))|\(snap.downloadedGB.map { String(format: "%.3f", $0) } ?? "")|\(snap.oldServerStopped)"
+                        if sig != lastSignature {
+                            lastSignature = sig
+                            lastProgressAt = ContinuousClock.now
+                            let stage = snap.stage.flatMap(ComputeWorkloadStage.init(rawValue:)) ?? Self.stageForSwapPhase(snap.phase)
+                            onProgress(ComputeWorkloadProgress(
+                                stage: stage,
+                                fractionCompleted: snap.progress,
+                                downloadedGB: snap.downloadedGB,
+                                totalGB: snap.totalGB,
+                                measuredVRAMGB: snap.measuredVRAMGB ?? snap.serving?.measuredVRAMGB,
+                                oldServerStopped: sawOldServerStopped || snap.oldServerStopped
+                            ))
+                        }
+                        if snap.phase == "ready" {
+                            break
+                        }
+                        if snap.phase == "cancelled" {
+                            throw ComputeBackendError.cancelled
+                        }
+                        if snap.phase == "failed" {
+                            let rawErr = snap.error ?? "workload_failed"
+                            let code = snap.rolledBack ? "\(rawErr) | rolled_back=true" : rawErr
+                            throw ComputeBackendError.backendFailure(code: code)
+                        }
+                    }
+                }
+
+                do { try await Task.sleep(for: workloadPollInterval) }
+                catch {
+                    if !isAppTerminating {
+                        try? await requestCancelRemoteSwap(accountID: accountID, endpoint: "", sessionName: sessionName)
+                    }
+                    throw ComputeBackendError.cancelled
+                }
+            }
+        }
+
         onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: sawOldServerStopped))
+    }
+
+    /// Reads authoritative remote `/tmp/himalaya/workload.json` + live PID/health verification in a fast (<1s) guarded exec.
+    public func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? {
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        if !endpoint.isEmpty, lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
+
+        let proxyConfig = proxyConfigProvider()
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+
+        let res = try await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, extraExecArguments: ["--timeout", "15"],
+            environment: env, timeout: .seconds(20),
+            stdinPayload: Self.remoteWorkloadReconcileScript
+        )
+        if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if res.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
+            throw guardErr
+        }
+        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        guard res.exit.exitCode == 0 else {
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
+            throw mapped
+        }
+        return Self.parseRemoteWorkloadSnapshot(stdout: res.stdout)
+    }
+
+    /// Signals remote `swapd.py` to cancel cleanly at its next boundary by writing `/tmp/himalaya/swap.cancel`.
+    public func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
+        let proxyConfig = proxyConfigProvider()
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+
+        let res = try await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, extraExecArguments: ["--timeout", "10"],
+            environment: env, timeout: .seconds(15),
+            stdinPayload: Self.remoteSwapCancelScript
+        )
+        if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if res.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
+            throw guardErr
+        }
+        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if res.exit.exitCode != 0 {
+            throw ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+        }
+    }
+
+    private static func stageForSwapPhase(_ phase: String) -> ComputeWorkloadStage {
+        switch phase {
+        case "downloading": return .pullingModel
+        case "stopping_old", "starting": return .startingServer
+        case "health_checking", "ready": return .healthChecking
+        default: return .installingWatchdog
+        }
+    }
+
+    static func parseSwapdLaunchedEpoch(stdout: String) -> Int? {
+        for line in stdout.components(separatedBy: .newlines).reversed() {
+            guard let r = line.range(of: "HIMALAYA_SWAPD_LAUNCHED:"),
+                  let data = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let epoch = (obj["epoch"] as? NSNumber)?.intValue, epoch > 0 else { continue }
+            return epoch
+        }
+        return nil
+    }
+
+    static func parseRemoteWorkloadSnapshot(stdout: String) -> RemoteWorkloadSnapshot? {
+        for line in stdout.components(separatedBy: .newlines).reversed() {
+            guard let r = line.range(of: "HIMALAYA_WORKLOAD_STATE:"),
+                  let data = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            if (obj["absent"] as? Bool) == true { return nil }
+            return RemoteWorkloadSnapshot.parse(fromJSONObject: obj)
+        }
+        return nil
+    }
+
+    static let remoteWorkloadReconcileScript: String = #"""
+import json, os, socket, urllib.request
+STATE_DIR = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+PROC_ROOT = os.environ.get("HIMALAYA_PROC_ROOT", "/proc")
+WL_PATH = os.path.join(STATE_DIR, "workload.json")
+def _read_st(pid):
+    try:
+        raw = open(f"{PROC_ROOT}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+        rp = raw.rfind(")")
+        if rp >= 0:
+            fs = raw[rp + 2:].split()
+            if len(fs) > 19: return fs[19]
+    except OSError: pass
+    return None
+def _is_alive(pid, expected_st=None):
+    if not isinstance(pid, int) or pid <= 1: return False
+    try:
+        raw = open(f"{PROC_ROOT}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+        rp = raw.rfind(")")
+        if rp >= 0:
+            fs = raw[rp + 2:].split()
+            if fs and fs[0] == "Z": return False
+            if expected_st and len(fs) > 19 and fs[19] != str(expected_st): return False
+    except OSError: pass
+    try: os.kill(pid, 0); return True
+    except PermissionError: return True
+    except OSError: return False
+if not os.path.isfile(WL_PATH):
+    print('HIMALAYA_WORKLOAD_STATE:{"absent":true}', flush=True)
+else:
+    data = json.load(open(WL_PATH, "r", encoding="utf-8"))
+    srv = data.get("serving") if isinstance(data.get("serving"), dict) else None
+    alive = _is_alive(srv.get("pid"), srv.get("starttime")) if srv else False
+    healthy = False
+    if alive and srv and isinstance(srv.get("port"), int) and srv["port"] > 0:
+        port = int(srv["port"])
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1.5):
+                if srv.get("recipe") == "llm":
+                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2.0) as r:
+                        if r.status == 200:
+                            alias = srv.get("alias")
+                            if alias:
+                                with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2.0) as mr:
+                                    mj = json.loads(mr.read().decode("utf-8", errors="replace"))
+                                    ids = [m.get("id") for m in (mj.get("data") or []) if isinstance(m, dict)]
+                                    healthy = (alias in ids) if ids else True
+                            else:
+                                healthy = True
+                else:
+                    healthy = True
+        except Exception:
+            healthy = False
+    data["is_process_alive"] = alive
+    data["is_healthy"] = healthy
+    print("HIMALAYA_WORKLOAD_STATE:" + json.dumps(data, separators=(",", ":")), flush=True)
+"""#
+
+    static let remoteSwapCancelScript: String = #"""
+import fcntl, json, os
+STATE_DIR = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+os.makedirs(STATE_DIR, exist_ok=True)
+EPOCH_FILE = os.path.join(STATE_DIR, "swap.epoch")
+CANCEL_FILE = os.path.join(STATE_DIR, "swap.cancel")
+META_LOCK = os.path.join(STATE_DIR, "epoch.lock")
+with open(META_LOCK, "a+", encoding="utf-8") as lfh:
+    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX)
+    cur = 0
+    if os.path.isfile(EPOCH_FILE):
+        try: cur = int(open(EPOCH_FILE, "r", encoding="utf-8").read().strip())
+        except Exception: cur = 0
+    tmp = CANCEL_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as cfh:
+        cfh.write(f"{cur}\n"); cfh.flush(); os.fsync(cfh.fileno())
+    os.replace(tmp, CANCEL_FILE)
+print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", ":")), flush=True)
+"""#
+
+    static func buildDetachedSwapLauncherScript(prelude: String, swapdScript: String) -> String {
+        let b64 = Data(swapdScript.utf8).base64EncodedString()
+        return """
+        \(prelude)
+        import base64, fcntl, json, os, subprocess, sys
+        STATE_DIR = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+        LOGS_DIR = os.path.join(STATE_DIR, "logs")
+        os.makedirs(LOGS_DIR, exist_ok=True)
+        os.chmod(STATE_DIR, 0o700)
+        EPOCH_FILE = os.path.join(STATE_DIR, "swap.epoch")
+        META_LOCK = os.path.join(STATE_DIR, "epoch.lock")
+        SWAPD_FILE = os.path.join(STATE_DIR, "swapd.py")
+        with open(META_LOCK, "a+", encoding="utf-8") as _lfh:
+            fcntl.flock(_lfh.fileno(), fcntl.LOCK_EX)
+            _cur = 0
+            if os.path.isfile(EPOCH_FILE):
+                try: _cur = int(open(EPOCH_FILE, "r", encoding="utf-8").read().strip())
+                except Exception: _cur = 0
+            _epoch = _cur + 1
+            _etmp = EPOCH_FILE + ".tmp"
+            with open(_etmp, "w", encoding="utf-8") as _efh:
+                _efh.write(f"{_epoch}\\n"); _efh.flush(); os.fsync(_efh.fileno())
+            os.replace(_etmp, EPOCH_FILE)
+            _stmp = SWAPD_FILE + f".tmp.{_epoch}"
+            with open(_stmp, "wb") as _sfh:
+                _sfh.write(base64.b64decode("\(b64)")); _sfh.flush(); os.fsync(_sfh.fileno())
+            os.chmod(_stmp, 0o700)
+            os.replace(_stmp, SWAPD_FILE)
+        _env_path = os.path.join(STATE_DIR, f".env.{_epoch}.json")
+        _fd = os.open(_env_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(_fd, "w", encoding="utf-8") as _efh:
+            json.dump(_himalaya_env, _efh)
+            _efh.flush(); os.fsync(_efh.fileno())
+        _dlog = os.path.join(LOGS_DIR, f"swapd-epoch-{_epoch}.log")
+        with open(_dlog, "a", encoding="utf-8") as _dlfh:
+            _proc = subprocess.Popen(
+                [sys.executable, SWAPD_FILE, "--daemon", "--epoch", str(_epoch), "--env-file", _env_path],
+                stdin=subprocess.DEVNULL, stdout=_dlfh, stderr=subprocess.STDOUT, start_new_session=True
+            )
+        print("HIMALAYA_SWAPD_LAUNCHED:" + json.dumps({"epoch": _epoch, "pid": _proc.pid}, separators=(",", ":")), flush=True)
+        """
     }
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
         do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         let clamped = max(60, min(additionalSeconds, 43_200))
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         let script = """
         import json, os, time
         dp, hp, cp = "/tmp/himalaya-watchdog.deadline", "/tmp/himalaya-heartbeat", "/tmp/himalaya-watchdog.json"
@@ -1341,10 +2141,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
             except Exception: pass
             print(f"HIMALAYA_WATCHDOG_DEADLINE:{upd:.2f}")
         """
-        let res = try await runColabCLI(
-            accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-            environment: env, commandLabel: "colab exec (watchdog)", stdinPayload: script
+        let res = try await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, environment: env, timeout: .seconds(20), stdinPayload: script
         )
+        if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if res.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
+            throw guardErr
+        }
+        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        guard res.exit.exitCode == 0 else {
+            logCLIErrorSummary(command: "colab exec (watchdog)", exitCode: res.exit.exitCode, stdout: res.stdout, stderr: res.stderr)
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
+            throw mapped
+        }
         if Self.hasRemoteExecutionErrorOutput(stdout: res.stdout, stderr: res.stderr) {
             throw Self.classifyBootstrapFailure(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
         }
@@ -1359,33 +2171,29 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
-        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
+        if Task.isCancelled || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
 
-        return try await withAccountStateLock(accountID: accountID) { [self] in
-            if Task.isCancelled { throw ComputeBackendError.cancelled }
-            if await self.isTunnelLockedForShutdown(endpoint: endpoint) { throw ComputeBackendError.cancelled }
-            let result = try await Self.runStreamingCommand(
-                executable: cliPythonURL,
-                arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "15"],
-                environment: env, timeout: .seconds(20), abortOnNonInteractiveOAuthPrompt: true,
-                stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
-            )
-            if result.exit.oauthPromptDetected { await self.slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
-            if result.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
-            let lower = "\(result.stdout)\n\(result.stderr)".lowercased()
-            if result.exit.exitCode == 3 || lower.contains("himalaya-proxy-guard") || lower.contains("blocked forbidden client.assign") {
-                throw ComputeBackendError.proxyGuardBlockedAssign
-            }
-            if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
-            guard result.exit.exitCode == 0 else {
-                await self.logCLIErrorSummary(command: "colab exec (kernel heartbeat)", exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
-                let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
-                if mapped == .oauthAuthorizationRequired { await self.slotCoordinator.invalidateActiveSlotVerification() }
-                throw mapped
-            }
-            guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else { throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified") }
-            return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
+        // Phase 1: NEVER hold `withAccountStateLock` across network `colab exec` (prevents 20s state lock starvation).
+        let result = try await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, extraExecArguments: ["--timeout", "15"],
+            environment: env, timeout: .seconds(20), stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
+        )
+        if result.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+        if result.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        let lower = "\(result.stdout)\n\(result.stderr)".lowercased()
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: result.exit.exitCode, combinedLower: lower) {
+            throw guardErr
         }
+        if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        guard result.exit.exitCode == 0 else {
+            logCLIErrorSummary(command: "colab exec (kernel heartbeat)", exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
+            let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
+            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
+            throw mapped
+        }
+        guard result.stdout.contains("HIMALAYA_KERNEL_HEARTBEAT_OK") else { throw ComputeBackendError.backendFailure(code: "kernel_heartbeat_unverified") }
+        return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
     }
 
     // MARK: - Guarded Incremental Artifact Sync (SSH ControlMaster Multiplexing + Compression)
@@ -1458,6 +2266,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 }()
                 if isMuxFailure {
                     _ = Darwin.unlink(ctrlPath)
+                    invalidatedTunnelEndpoints.insert(request.endpoint)
+                    if var entry = activeTunnels[request.endpoint] {
+                        entry.controlMasterInvalidated = true
+                        activeTunnels[request.endpoint] = entry
+                    }
+                    logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Detected dead SSH ControlMaster socket during artifact sync for \(request.endpoint); flagged tunnel for rebuild")
                     let elapsed = Int(Self.durationSeconds(ContinuousClock.now - muxStart).rounded(.down))
                     directTimeoutSeconds = max(1, request.timeoutSeconds - elapsed)
                 } else { throw err }
@@ -1528,14 +2342,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         if finalExit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if finalExit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
         let lowerStderr = stderrText.lowercased()
-        if finalExit.exitCode == 3 || lowerStderr.contains("himalaya-proxy-guard") || lowerStderr.contains("blocked forbidden client.assign") {
-            throw ComputeBackendError.proxyGuardBlockedAssign
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: finalExit.exitCode, combinedLower: lowerStderr) {
+            throw guardErr
         }
         if finalExit.timedOut { throw ComputeBackendError.proxyOffline }
         guard finalExit.exitCode == 0 else {
             logCLIErrorSummary(command: "ssh artifact sync", exitCode: finalExit.exitCode, stdout: "", stderr: stderrText)
-            if lowerStderr.contains("404") || lowerStderr.contains("not found") || lowerStderr.contains("appears to be lost") { throw ComputeBackendError.sessionLost404 }
-            if lowerStderr.contains("429") || lowerStderr.contains("too many") { throw ComputeBackendError.sshConcurrencyLimit429 }
+            if ComputeInfraHelpers.matchesContextualColab404(lowerStderr) { throw ComputeBackendError.sessionLost404 }
+            if ComputeInfraHelpers.matchesHTTPStatusCode(lowerStderr, code: "429") || lowerStderr.contains("too many requests") || lowerStderr.contains("rate limit") { throw ComputeBackendError.sshConcurrencyLimit429 }
             throw ComputeBackendError.backendFailure(code: "artifact_sync_exit_\(finalExit.exitCode)")
         }
         guard let summary = receiver.summary, summary.ok else { throw ComputeBackendError.backendFailure(code: "artifact_sync_unverified") }
@@ -1591,6 +2405,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard Self.isLoopbackPortAvailable(localPort) else { throw ComputeBackendError.localPortInUse(localPort) }
 
         let proxyConfig = proxyConfigProvider()
+        if proxyConfig.usesExternalProxy {
+            let proxyHost = proxyConfig.normalizedHost.isEmpty ? "127.0.0.1" : proxyConfig.normalizedHost
+            let proxyPort = proxyConfig.portMode == .split && proxyConfig.supportsHTTPProxy
+                ? proxyConfig.effectiveHttpsPort
+                : proxyConfig.effectiveSocksPort
+            let reachable = await Task.detached(priority: .userInitiated) {
+                ComputeInfraHelpers.isTCPPortReachable(host: proxyHost, port: proxyPort, timeoutMs: 500)
+            }.value
+            guard reachable else {
+                logCenter?.warning(category: logCategory, source: "ComputeTunnel", "External proxy \(proxyHost):\(proxyPort) failed 500ms TCP preflight; failing fast with proxyOffline")
+                throw ComputeBackendError.proxyOffline
+            }
+        }
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
@@ -1667,7 +2494,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         case .exited(let earlyExit):
             await drainTask.value
             if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
-            throw Self.mapTunnelFailure(exitResult: earlyExit, stderr: lifecycleCollector.joinedStderr(), localPort: localPort, homeDirectory: homeDirectoryURL)
+            let earlyStderr = lifecycleCollector.joinedStderr()
+            if let specific = Self.mapSpecificTunnelFailure(exitResult: earlyExit, stderr: earlyStderr, localPort: localPort) { throw specific }
+            if Self.isLocalProxyRefusal(stderr: earlyStderr, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
+            throw Self.mapTunnelFailure(exitResult: earlyExit, stderr: earlyStderr, localPort: localPort, homeDirectory: homeDirectoryURL)
         case .graceElapsed where !Self.isLoopbackPortReachable(localPort):
             let exitResult = await abortTunnelSession()
             await drainTask.value
@@ -1693,8 +2523,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         await closeLocalTunnel(endpoint: endpoint)
+        invalidatedTunnelEndpoints.remove(endpoint)
         let record = ActiveColabTunnelRecord(endpoint: endpoint, localPort: localPort, remotePort: remotePort, pid: session.pid, identitySnapshot: session.identitySnapshot)
-        activeTunnels[endpoint] = ActiveTunnelEntry(record: record, session: session, lifecycleCollector: lifecycleCollector, drainTask: drainTask, controlSocketPath: controlSocketPath)
+        activeTunnels[endpoint] = ActiveTunnelEntry(record: record, session: session, lifecycleCollector: lifecycleCollector, drainTask: drainTask, controlSocketPath: controlSocketPath, controlMasterInvalidated: false)
         guard let localURL = URL(string: "http://127.0.0.1:\(localPort)") else {
             await closeLocalTunnel(endpoint: endpoint)
             throw ComputeBackendError.localPortInUse(localPort)
@@ -1704,6 +2535,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     public func closeLocalTunnel(endpoint: String) async {
+        invalidatedTunnelEndpoints.remove(endpoint)
         guard let entry = activeTunnels.removeValue(forKey: endpoint) else { return }
         entry.lifecycleCollector.markIntentionalClose()
         entry.session.closeStdin()
@@ -1720,9 +2552,36 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public func isLocalTunnelAlive(endpoint: String) async -> Bool {
         guard let entry = activeTunnels[endpoint] else { return false }
-        if entry.session.isSameProcessAlive() && Self.isLoopbackPortReachable(entry.record.localPort) { return true }
-        await closeLocalTunnel(endpoint: endpoint)
-        return false
+        if entry.controlMasterInvalidated || invalidatedTunnelEndpoints.contains(endpoint) {
+            await closeLocalTunnel(endpoint: endpoint)
+            return false
+        }
+        guard entry.session.isSameProcessAlive() && Self.isLoopbackPortReachable(entry.record.localPort) else {
+            await closeLocalTunnel(endpoint: endpoint)
+            return false
+        }
+        if let ctrlPath = entry.controlSocketPath {
+            guard FileManager.default.fileExists(atPath: ctrlPath) else {
+                await closeLocalTunnel(endpoint: endpoint)
+                return false
+            }
+            let checkOut = await AsyncProcessRunner.run(
+                executable: sshExecutableURL,
+                arguments: ["-O", "check", "-S", ctrlPath, "-F", "/dev/null", "-o", "BatchMode=yes", "root@colab-runtime"],
+                environment: nil,
+                timeout: .milliseconds(1_500)
+            )
+            if checkOut.timedOut || checkOut.exitCode != 0 {
+                logCenter?.warning(category: logCategory, source: "ComputeTunnel", "SSH ControlMaster liveness check failed for \(endpoint) (exit=\(checkOut.exitCode), timedOut=\(checkOut.timedOut)); tearing down half-open tunnel")
+                await closeLocalTunnel(endpoint: endpoint)
+                return false
+            }
+        }
+        return true
+    }
+
+    public func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool {
+        invalidatedTunnelEndpoints.remove(endpoint) != nil
     }
 
     public func lockTunnelForShutdown(endpoint: String) async {
@@ -1747,7 +2606,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let cfToken = (try? secretStore.token(for: .cloudflareTunnelToken)).flatMap { $0.isEmpty ? nil : $0 }
@@ -1896,15 +2755,20 @@ public actor ColabCLIRunner: ColabCLIRunning {
         """
 
         let coord = slotCoordinator
+        let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
         let execOutcome = try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: injectedSecrets) {
-            let stateFileURL = try await coord.prepareAccountSlot(accountID: accountID)
+            let stateFileURL = try await coord.ensureAccountExistsAndStateFileURL(accountID: accountID)
             return try await Self.runStreamingCommand(
-                executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
+                executable: cliPythonURL,
+                arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
                 environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
             )
         }
         if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if execOutcome.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if let guardErr = Self.classifyProxyGuardExit(exitCode: execOutcome.exit.exitCode, combinedLower: "\(execOutcome.stdout)\n\(execOutcome.stderr)".lowercased()) {
+            throw guardErr
+        }
 
         let errTrim = execOutcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let outTrim = execOutcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1929,14 +2793,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async {
+        // Phase 0/1: never close remote Cloudflare tunnel during app termination (local-only teardown).
+        guard !isAppTerminating else { return }
         guard (try? ColabHistoryRedactor.validateSessionName(sessionName)) != nil else { return }
         let proxyConfig = proxyConfigProvider()
-        guard let (colabURL, _, certifi) = try? await resolveValidatedToolchain(for: proxyConfig),
+        guard let (_, cliPythonURL, certifi) = try? await resolveValidatedToolchain(for: proxyConfig),
               let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi),
-              let stateFileURL = try? await slotCoordinator.prepareAccountSlot(accountID: accountID) else { return }
-        _ = try? await Self.runStreamingCommand(
-            executable: colabURL, arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
-            environment: env, timeout: .seconds(15), abortOnNonInteractiveOAuthPrompt: true,
+              let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID) else { return }
+        _ = try? await runGuardedColabExec(
+            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+            sessionName: sessionName, environment: env, timeout: .seconds(15),
             stdinPayload: ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: "/tmp/himalaya-cloudflared.pid", graceSeconds: 3.0)
         )
     }
@@ -2280,6 +3146,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { Darwin.close(fd) }
+        var reuse: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
         addr.sin_port = in_port_t(UInt16(port).bigEndian); addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
@@ -2327,14 +3195,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private static func mapSpecificTunnelFailure(exitResult: StreamingProcessExitResult, stderr: String, localPort: Int) -> ComputeBackendError? {
         if exitResult.oauthPromptDetected { return .oauthAuthorizationRequired }
         let lower = stderr.lowercased()
-        if exitResult.exitCode == 3 || lower.contains("himalaya-proxy-guard") || lower.contains("blocked forbidden client.assign") { return .proxyGuardBlockedAssign }
+        if let guardErr = classifyProxyGuardExit(exitCode: exitResult.exitCode, combinedLower: lower) { return guardErr }
         if lower.contains("address already in use") || lower.contains("could not request local forwarding") || lower.contains("cannot listen to port") { return .localPortInUse(localPort) }
         if ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "403") || lower.contains("forbidden") { return .backendFailure(code: "ssh_tunnel_forbidden_403") }
-        let hasRemoteNotFound = lower.components(separatedBy: .newlines).contains { l in
-            l.contains("not found") && !l.contains("identity file") && !l.contains("command not found")
-                && (l.contains("session") || l.contains("endpoint") || l.contains("assignment") || l.contains("http"))
-        }
-        if lower.contains("appears to be lost") || lower.contains("404/401") || lower.contains("not_found") || ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "404") || hasRemoteNotFound {
+        if ComputeInfraHelpers.matchesContextualColab404(lower) {
             return .sessionLost404
         }
         if ComputeInfraHelpers.matchesHTTPStatusCode(lower, code: "429") || lower.contains("too many requests") || lower.contains("rate limit") { return .sshConcurrencyLimit429 }
@@ -2367,8 +3231,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     private static func readLocalManagedSessionMap(stateFileURL: URL) -> [String: String] {
         var byEp: [String: String] = [:]
-        for (name, raw) in readRawStateJSON(at: stateFileURL) where !name.hasPrefix(adoptedExternalSessionPrefix) {
+        let rawMap = readRawStateJSON(at: stateFileURL)
+        // First pass: native managed session names; second pass: include `himalaya-adopt-` entries so restart recovery preserves adopted instances.
+        for (name, raw) in rawMap where !name.hasPrefix(adoptedExternalSessionPrefix) {
             if let d = raw as? [String: Any], let ep = d["endpoint"] as? String, !ep.isEmpty { byEp[ep] = name }
+        }
+        for (name, raw) in rawMap where name.hasPrefix(adoptedExternalSessionPrefix) {
+            if let d = raw as? [String: Any], let ep = d["endpoint"] as? String, !ep.isEmpty, byEp[ep] == nil {
+                byEp[ep] = name
+            }
         }
         return byEp
     }
@@ -2605,7 +3476,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     static func estimatedKVCacheBudgetGB(forContextWindow cw: Int) -> Double { cw <= 16_384 ? 1.5 : (cw <= 32_768 ? 3.0 : 6.0) }
     static func computeVRAMBudgetGB(capacityGB: Double, contextWindow: Int) -> Double {
-        max(1.0, (capacityGB - ComputeVRAMEstimator.systemOverheadGB - estimatedKVCacheBudgetGB(forContextWindow: contextWindow)) * 0.90)
+        max(1.0, ComputeVRAMEstimator.maxWeightsBudgetGiB(
+            capacityGiB: capacityGB,
+            kvCacheGiB: estimatedKVCacheBudgetGB(forContextWindow: contextWindow)
+        ))
     }
 
     private static func parseCloudflareURL(stdout: String) -> URL? {
@@ -2654,13 +3528,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return config.quantization
         }()
         let vramCap: Double = (measuredVRAMGB.flatMap { $0.isFinite && $0 > 0 ? $0 : nil })
-            ?? ((config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB) ? config.accelerator.conservativeWorstCaseVRAMGB : config.accelerator.nominalVRAMGB)
+            ?? ((config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB) ? config.accelerator.conservativeUsableVRAMGiB : config.accelerator.usableVRAMGiB)
         let vramBudgetGB = computeVRAMBudgetGB(capacityGB: vramCap, contextWindow: contextWindow)
         let safeQuant = effectiveQuant.rawValue.replacingOccurrences(of: "\"", with: "")
 
         let commonScript = """
         \(prelude)
-        import concurrent.futures, errno, json, os, re, shutil, signal, socket, subprocess, sys, textwrap, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
+        import concurrent.futures, errno, fcntl, json, os, re, shutil, signal, socket, subprocess, sys, textwrap, threading, time, urllib.error, urllib.parse, urllib.request, zipfile
+
+        STATE_DIR = os.environ.get("HIMALAYA_STATE_DIR", "/tmp/himalaya")
+        PROC_ROOT = os.environ.get("HIMALAYA_PROC_ROOT", "/proc")
+        LOGS_DIR = os.path.join(STATE_DIR, "logs")
+        SWAP_LOCK_FILE = os.path.join(STATE_DIR, "swap.lock")
+        SWAP_EPOCH_FILE = os.path.join(STATE_DIR, "swap.epoch")
+        SWAP_CANCEL_FILE = os.path.join(STATE_DIR, "swap.cancel")
+        WORKLOAD_JSON_FILE = os.path.join(STATE_DIR, "workload.json")
+        PREV_SPEC_FILE = os.path.join(STATE_DIR, "prev_spec.json")
 
         WATCHDOG_PID_FILE = "/tmp/himalaya-watchdog.pid"
         WATCHDOG_CFG_FILE = "/tmp/himalaya-watchdog.json"
@@ -2679,8 +3562,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         CONTEXT_WINDOW = \(contextWindow)
         QUANT_PREF = "\(safeQuant)"
         QUANT_IS_AUTO = \((config.recipe == .llm && config.quantization == .auto) ? "True" : "False")
+        SELECTED_QUANT = QUANT_PREF
         VRAM_BUDGET_GB = \(String(format: "%.2f", vramBudgetGB))
-        SYSTEM_OVERHEAD_GB = \(String(format: "%.2f", ComputeVRAMEstimator.systemOverheadGB))
+        SYSTEM_OVERHEAD_GB = \(String(format: "%.2f", ComputeVRAMEstimator.baseSystemOverheadGiB))
+        WEIGHTS_OVERHEAD_RATIO = \(String(format: "%.2f", ComputeVRAMEstimator.weightsOverheadRatio))
+        AUTO_HEADROOM_RATIO = \(String(format: "%.2f", ComputeVRAMEstimator.autoQuantSafetyHeadroomRatio))
         MOUNT_DRIVE = \(config.mountDrive ? "True" : "False")
         PORT = \(config.localPort)
         IDLE_TIMEOUT_S = \(config.idleShutdownMinutes <= 0 ? 0 : max(300, config.idleShutdownMinutes * 60))
@@ -2690,11 +3576,136 @@ public actor ColabCLIRunner: ColabCLIRunning {
         DOWNLOAD_PROGRESS_POLL_S = 1.5
         DOWNLOAD_HEARTBEAT_INTERVAL_S = 20.0
         MULTI_RANGE_MIN_BYTES = 64 * 1024 * 1024
+        STOP_WAIT_TIMEOUT_S = 30.0
+        GPU_MEM_RELEASED_MIB = 1500.0
         FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
         _EMIT_LOCK = threading.Lock()
         _OLD_SERVER_STOPPED = False
+        _MY_EPOCH = 0
+        _MEASURED_VRAM_GB = None
+        _PREV_SERVING_SPEC = None
+        _CURRENT_SERVING_SPEC = None
+        _CURRENT_CANDIDATE_SPEC = None
+        _LAST_STAGE = "installingWatchdog"
+        _LAST_FRACTION = 0.0
+        _LAST_DL_GB = None
+        _LAST_TOTAL_GB = None
+
+        class _SwapPreemptedError(Exception): pass
+        class _SwapCancelledError(Exception): pass
+        class _WorkloadFailureError(Exception):
+            def __init__(self, code, detail=""):
+                super().__init__(detail or code)
+                self.code = code
+                self.detail = detail
+
+        def _atomic_write_json(path, obj):
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            tmp = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(obj, fh, separators=(",", ":"), sort_keys=True)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, path)
+
+        def _read_json_safe(path):
+            if not os.path.isfile(path): return None
+            try:
+                val = json.load(open(path, "r", encoding="utf-8"))
+                return val if isinstance(val, dict) else None
+            except Exception: return None
+
+        def _read_int_file(path, default=0):
+            if not os.path.isfile(path): return default
+            try: return int(open(path, "r", encoding="utf-8").read().strip())
+            except Exception: return default
+
+        def _is_preempted(my_epoch=None):
+            ep = _MY_EPOCH if my_epoch is None else int(my_epoch)
+            if ep <= 0: return False
+            return _read_int_file(SWAP_EPOCH_FILE, 0) > ep
+
+        def _is_cancelled(my_epoch=None):
+            ep = _MY_EPOCH if my_epoch is None else int(my_epoch)
+            if ep <= 0: return False
+            if os.path.isfile(f"{SWAP_CANCEL_FILE}.{ep}"): return True
+            return _read_int_file(SWAP_CANCEL_FILE, 0) >= ep
+
+        def _check_epoch_or_cancel(my_epoch=None):
+            if _is_preempted(my_epoch): raise _SwapPreemptedError("epoch_preempted")
+            if _is_cancelled(my_epoch): raise _SwapCancelledError("swap_cancelled")
+
+        def _read_proc_starttime(pid):
+            if pid is None or pid <= 1: return None
+            proc_root = globals().get("PROC_ROOT", "/proc")
+            try:
+                raw = open(f"{proc_root}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                if rp >= 0:
+                    fs = raw[rp + 2:].split()
+                    if len(fs) > 19: return fs[19]
+            except OSError: pass
+            return None
+
+        def _read_proc_pgid(pid):
+            if pid is None or pid <= 1: return None
+            proc_root = globals().get("PROC_ROOT", "/proc")
+            try:
+                raw = open(f"{proc_root}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                rp = raw.rfind(")")
+                if rp >= 0:
+                    fs = raw[rp + 2:].split()
+                    if len(fs) >= 3: return int(fs[2])
+            except Exception: pass
+            try: return os.getpgid(pid)
+            except OSError: return None
+
+        def _query_gpu_memory_used_mib():
+            try:
+                out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"], text=True, timeout=5).strip()
+                vals = [float(ln.strip()) for ln in out.splitlines() if ln.strip()]
+                return max(vals) if vals else None
+            except Exception: return None
+
+        def _can_bind_loopback_port(port):
+            try:
+                with socket.create_connection(("127.0.0.1", int(port)), timeout=0.15):
+                    return False
+            except OSError:
+                pass
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind(("127.0.0.1", int(port)))
+                return True
+            except OSError:
+                return False
+            finally:
+                try: s.close()
+                except OSError: pass
+
+        def _write_workload_state(phase, stage=None, progress=None, serving=None, candidate=None, error=None, rolled_back=False):
+            if _MY_EPOCH > 0 and _is_preempted(_MY_EPOCH): return
+            cur = _read_json_safe(WORKLOAD_JSON_FILE) or {}
+            eff_serving = cur.get("serving") if serving is None else (None if serving is False else serving)
+            payload = {
+                "epoch": _MY_EPOCH,
+                "phase": phase,
+                "stage": stage or _LAST_STAGE,
+                "progress": round(max(0.0, min(1.0, float(_LAST_FRACTION if progress is None else progress))), 4),
+                "downloaded_gb": _LAST_DL_GB,
+                "total_gb": _LAST_TOTAL_GB,
+                "old_server_stopped": bool(_OLD_SERVER_STOPPED),
+                "measured_vram_gb": _MEASURED_VRAM_GB,
+                "serving": eff_serving,
+                "candidate": candidate,
+                "error": error,
+                "rolled_back": bool(rolled_back),
+                "updated_at": round(time.time(), 3),
+            }
+            _atomic_write_json(WORKLOAD_JSON_FILE, payload)
 
         def _sanitize_err_detail(detail, limit=240):
             if not detail: return ""
@@ -2708,6 +3719,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         def _fail(code, detail=""):
             sc = re.sub(r"[^a-z0-9_-]", "_", str(code or "workload_failed").lower()).strip("_") or "workload_failed"
             sd = _sanitize_err_detail(detail)
+            if globals().get("_SWAP_MANAGED_MODE", False):
+                raise _WorkloadFailureError(sc, sd)
             sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{sc}" + (f" | {sd}" if sd else "") + "\\n")
             sys.stderr.flush(); sys.exit(1)
 
@@ -2716,34 +3729,48 @@ public actor ColabCLIRunner: ColabCLIRunning {
             lower = str(text or "").lower()
             return any(m in lower for m in ("out of memory", "cudamalloc", "cuda error", "failed to allocate", "cublas_status_alloc_failed", "ggml_backend_cuda_buffer_type_alloc_buffer", "exit:-9", "exit:137"))
 
-        def _fail_from_exception(exc):
+        def _classify_exception_code(exc):
+            if isinstance(exc, _WorkloadFailureError): return exc.code, exc.detail
             if isinstance(exc, urllib.error.HTTPError):
                 c, r = getattr(exc, "code", None), getattr(exc, "reason", "") or str(exc)
-                _fail({401: "hf_auth_401", 403: "hf_auth_403", 404: "hf_not_found_404"}.get(c, "download_failed"), f"HTTP {c} {r}")
+                return {401: "hf_auth_401", 403: "hf_auth_403", 404: "hf_not_found_404"}.get(c, "download_failed"), f"HTTP {c} {r}"
             if isinstance(exc, (TimeoutError, socket.timeout, urllib.error.URLError)):
-                _fail("download_timeout", f"{type(exc).__name__}: {exc}")
+                return "download_timeout", f"{type(exc).__name__}: {exc}"
             if isinstance(exc, OSError) and (getattr(exc, "errno", None) == errno.ENOSPC or "no space left on device" in str(exc).lower()):
-                _fail("disk_insufficient", str(exc))
+                return "disk_insufficient", str(exc)
             msg, lower, en = str(exc or ""), str(exc or "").lower(), type(exc).__name__.lower()
-            if any(k in lower for k in ("no_gguf_files_in_repo", "no_gguf_in_repo", "no_comfyui_checkpoint_in_repo")): _fail("hf_not_found_404", msg)
-            if "disk_insufficient" in lower or "no space left on device" in lower: _fail("disk_insufficient", msg)
-            if _is_oom_failure(None, msg): _fail("server_start_oom", msg)
-            if "timed out" in lower or "timeout" in lower: _fail("download_timeout", f"{type(exc).__name__}: {msg}")
+            if "stuck_old_server" in lower: return "stuck_old_server", msg
+            if any(k in lower for k in ("no_gguf_files_in_repo", "no_gguf_in_repo", "no_comfyui_checkpoint_in_repo")): return "hf_not_found_404", msg
+            if "disk_insufficient" in lower or "no space left on device" in lower: return "disk_insufficient", msg
+            if _is_oom_failure(None, msg): return "server_start_oom", msg
+            if "timed out" in lower or "timeout" in lower: return "download_timeout", f"{type(exc).__name__}: {msg}"
             if any(k in lower for k in ("unable_to_download_prebuilt_llama_server", "incomplete_download", "download")) or en in ("incompleteread", "remotedisconnected", "badstatusline"):
-                _fail("download_failed", msg or type(exc).__name__)
-            _fail("workload_failed", f"{type(exc).__name__}: {msg}")
+                return "download_failed", msg or type(exc).__name__
+            return "workload_failed", f"{type(exc).__name__}: {msg}"
+
+        def _fail_from_exception(exc):
+            code, detail = _classify_exception_code(exc)
+            _fail(code, detail)
 
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None, old_server_stopped=None):
-            global _OLD_SERVER_STOPPED
+            global _OLD_SERVER_STOPPED, _LAST_STAGE, _LAST_FRACTION, _LAST_DL_GB, _LAST_TOTAL_GB
             with _EMIT_LOCK:
                 cur = bool(globals().get("_OLD_SERVER_STOPPED", False))
                 if old_server_stopped is True: _OLD_SERVER_STOPPED = True; cur = True
-                pl = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
+                _LAST_STAGE = stage
+                _LAST_FRACTION = max(0.0, min(1.0, float(fraction)))
+                if downloaded_gb is not None: _LAST_DL_GB = round(float(downloaded_gb), 2)
+                if total_gb is not None: _LAST_TOTAL_GB = round(float(total_gb), 2)
+                pl = {"stage": stage, "fraction": _LAST_FRACTION}
                 if downloaded_gb is not None: pl["downloaded_gb"] = round(float(downloaded_gb), 2)
                 if total_gb is not None: pl["total_gb"] = round(float(total_gb), 2)
                 if cur: pl["old_server_stopped"] = True
                 sys.stdout.write("HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(pl, separators=(",", ":")) + "\\n")
                 sys.stdout.flush()
+                if globals().get("_SWAP_MANAGED_MODE", False):
+                    phase_map = {"installingWatchdog": "downloading", "pullingModel": "downloading", "startingServer": "starting", "healthChecking": "health_checking"}
+                    try: _write_workload_state(phase_map.get(stage, "downloading"), stage=stage, progress=_LAST_FRACTION, candidate=_CURRENT_CANDIDATE_SPEC)
+                    except Exception: pass
 
         def _touch_heartbeat():
             try: open(HEARTBEAT_FILE, "w", encoding="utf-8").write(f"{time.time():.2f}\\n")
@@ -2761,20 +3788,37 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 return pid if pid > 1 else None
             except Exception: return None
 
-        def _is_pid_alive(pid):
+        def _is_pid_alive(pid, expected_starttime=None):
             if pid is None or pid <= 1: return False
+            proc_root = globals().get("PROC_ROOT", "/proc")
             try:
                 wp, _ = os.waitpid(pid, os.WNOHANG)
                 if wp == pid: return False
             except (ChildProcessError, OSError): pass
             try:
-                raw = open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
+                raw = open(f"{proc_root}/{pid}/stat", "r", encoding="utf-8", errors="ignore").read()
                 rp = raw.rfind(")")
-                if rp >= 0 and raw[rp + 2:].lstrip().startswith("Z"): return False
+                if rp >= 0:
+                    fs = raw[rp + 2:].split()
+                    if fs and fs[0] == "Z": return False
+                    if expected_starttime is not None and len(fs) > 19 and fs[19] != str(expected_starttime):
+                        return False
             except OSError: pass
             try: os.kill(pid, 0); return True
             except PermissionError: return True
             except OSError: return False
+
+        def _is_pgroup_alive(pgid):
+            if pgid is None or pgid <= 1: return False
+            try:
+                os.killpg(pgid, 0)
+                return True
+            except PermissionError:
+                return True
+            except ProcessLookupError:
+                return False
+            except OSError:
+                return False
 
         def _read_existing_watchdog_deadline():
             if not os.path.isfile(WATCHDOG_DEADLINE_FILE): return None
@@ -2783,28 +3827,62 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 return v if (v > 0 and v == v and v != float("inf")) else None
             except Exception: return None
 
-        def _stop_pid_file(pid_path, grace_s=3.0):
+        def _stop_process_group_verified(pid, pgid=None, expected_starttime=None, port=None, grace_s=3.0, wait_timeout_s=None, check_gpu_mem=True):
+            my_pid, my_pgid = os.getpid(), os.getpgrp()
+            if pid is None or pid <= 1 or pid == my_pid: return True
+            # PID-reuse protection: if starttime is known and /proc/<pid>/stat reports a different starttime, refuse to signal.
+            if expected_starttime is not None:
+                actual_st = _read_proc_starttime(pid)
+                if actual_st is not None and str(actual_st) != str(expected_starttime):
+                    return True
+            target_pgid = pgid if (isinstance(pgid, int) and pgid > 1 and pgid != my_pgid) else _read_proc_pgid(pid)
+            if target_pgid == my_pgid: target_pgid = None
+            pre_gpu_mib = _query_gpu_memory_used_mib() if check_gpu_mem else None
+            def _send_sig(sig):
+                if target_pgid and target_pgid > 1 and target_pgid != my_pgid:
+                    try: os.killpg(target_pgid, sig); return
+                    except ProcessLookupError: return
+                    except PermissionError: pass
+                try: os.kill(pid, sig)
+                except (ProcessLookupError, PermissionError): pass
+            if _is_pid_alive(pid, expected_starttime) or (target_pgid and _is_pgroup_alive(target_pgid)):
+                _send_sig(signal.SIGTERM)
+                dl = time.monotonic() + max(0.2, float(grace_s))
+                while time.monotonic() < dl:
+                    if not _is_pid_alive(pid, expected_starttime) and (not target_pgid or not _is_pgroup_alive(target_pgid)):
+                        break
+                    time.sleep(0.1)
+                if _is_pid_alive(pid, expected_starttime) or (target_pgid and _is_pgroup_alive(target_pgid)):
+                    _send_sig(signal.SIGKILL)
+            # 3-condition release wait (<=30s): (1) process group gone, (2) port bindable, (3) GPU memory dropped.
+            budget = float(globals().get("STOP_WAIT_TIMEOUT_S", 30.0) if wait_timeout_s is None else wait_timeout_s)
+            wait_dl = time.monotonic() + max(0.5, budget)
+            mem_threshold = float(globals().get("GPU_MEM_RELEASED_MIB", 1500.0))
+            while True:
+                pg_gone = (not _is_pid_alive(pid, expected_starttime)) and (not target_pgid or not _is_pgroup_alive(target_pgid))
+                port_free = True if (not port or port <= 0) else _can_bind_loopback_port(port)
+                gpu_ok = True
+                if check_gpu_mem and pre_gpu_mib is not None and pre_gpu_mib > mem_threshold:
+                    cur_mib = _query_gpu_memory_used_mib()
+                    if cur_mib is not None and cur_mib > mem_threshold and cur_mib > (pre_gpu_mib * 0.75):
+                        gpu_ok = False
+                if pg_gone and port_free and gpu_ok:
+                    return True
+                if time.monotonic() >= wait_dl:
+                    return False
+                time.sleep(0.15)
+
+        def _stop_pid_file(pid_path, grace_s=3.0, verify_port=None, verify_gpu=False, expected_starttime=None, pgid=None):
             old_pid = _read_pid_file(pid_path)
-            if old_pid is None or old_pid == os.getpid(): return
-            if _is_pid_alive(old_pid):
-                try: os.kill(old_pid, signal.SIGTERM)
-                except (ProcessLookupError, PermissionError):
-                    try: os.remove(pid_path)
-                    except OSError: pass
-                    return
-                for sig, wait_s in ((None, grace_s), (signal.SIGKILL, 2.0)):
-                    if sig is not None:
-                        if not _is_pid_alive(old_pid): break
-                        try: os.kill(old_pid, sig)
-                        except (ProcessLookupError, PermissionError): break
-                    dl = time.monotonic() + wait_s
-                    while time.monotonic() < dl:
-                        if not _is_pid_alive(old_pid): break
-                        time.sleep(0.1)
-                    else: continue
-                    break
-            try: os.remove(pid_path)
-            except OSError: pass
+            if old_pid is None or old_pid == os.getpid(): return True
+            ok = _stop_process_group_verified(
+                old_pid, pgid=pgid, expected_starttime=expected_starttime,
+                port=verify_port, grace_s=grace_s, check_gpu_mem=verify_gpu
+            )
+            if ok:
+                try: os.remove(pid_path)
+                except OSError: pass
+            return ok
 
         def _open_file_paths_for_pid(pid):
             open_paths = set()
@@ -3030,9 +4108,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             base_headers = {"User-Agent": "Himalaya/Compute"}
             if hf_token: base_headers["Authorization"] = f"Bearer {hf_token}"
 
-            # Parallel 4-range download for large fresh files (>=64 MB) using distinct per-chunk files (zero sparse truncate).
+            # Parallel 4-range resumable download for large files (>=64 MB) using per-shard `.part.<idx>` files.
+            # Interruption preserves completed/partial `.part.<idx>` shards so retries resume instead of restarting from 0.
             min_multi = int(globals().get("MULTI_RANGE_MIN_BYTES", 64 * 1024 * 1024))
-            if existing == 0 and expected_size and expected_size >= min_multi:
+            chunk_paths_candidate = [f"{dest}.part.{i}" for i in range(4)]
+            has_existing_shards = any(os.path.isfile(p) for p in chunk_paths_candidate)
+            if (existing == 0 or has_existing_shards) and expected_size and expected_size >= min_multi:
                 supports_ranges = False
                 try:
                     hreq = urllib.request.Request(url, headers=base_headers, method="HEAD")
@@ -3044,22 +4125,31 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     n_workers = 4
                     chunk_span = expected_size // n_workers
                     ranges = [(i * chunk_span, (expected_size - 1) if i == n_workers - 1 else ((i + 1) * chunk_span - 1)) for i in range(n_workers)]
-                    chunk_paths = [f"{dest}.mchunk.{i}" for i in range(n_workers)]
+                    chunk_paths = [f"{dest}.part.{i}" for i in range(n_workers)]
                     assembled = dest + ".assembled"
-                    for p in chunk_paths + [assembled]:
-                        try: os.remove(p)
-                        except OSError: pass
+                    try: os.remove(assembled)
+                    except OSError: pass
                     try:
                         def _dl_range(idx, s, e):
                             cpath, exp_len = chunk_paths[idx], e - s + 1
-                            rh = dict(base_headers); rh["Range"] = f"bytes={s}-{e}"
+                            cur_have = os.path.getsize(cpath) if os.path.isfile(cpath) else 0
+                            if cur_have == exp_len: return
+                            if cur_have > exp_len:
+                                try: os.remove(cpath)
+                                except OSError: pass
+                                cur_have = 0
+                            req_start = s + cur_have
+                            rh = dict(base_headers); rh["Range"] = f"bytes={req_start}-{e}"
                             with urllib.request.urlopen(urllib.request.Request(url, headers=rh), timeout=120) as r:
                                 if getattr(r, "status", None) != 206: raise RuntimeError("range_not_206")
                                 cr = r.headers.get("Content-Range") if getattr(r, "headers", None) else None
-                                if _parse_content_range_start(cr) != s: raise RuntimeError(f"range_start_mismatch:{cr}")
-                                written = 0
-                                with open(cpath, "wb") as wfh:
+                                if _parse_content_range_start(cr) != req_start: raise RuntimeError(f"range_start_mismatch:{cr}")
+                                written = cur_have
+                                mode = "ab" if cur_have > 0 else "wb"
+                                chk_fn = globals().get("_check_epoch_or_cancel")
+                                with open(cpath, mode) as wfh:
                                     while True:
+                                        if callable(chk_fn): chk_fn()
                                         buf = r.read(1_048_576)
                                         if not buf: break
                                         wfh.write(buf); written += len(buf)
@@ -3083,10 +4173,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             try: os.remove(p)
                             except OSError: pass
                         os.replace(assembled, dest); return
+                    except (_SwapPreemptedError, _SwapCancelledError):
+                        try: os.remove(assembled)
+                        except OSError: pass
+                        raise
                     except Exception:
-                        for p in chunk_paths + [assembled]:
-                            try: os.remove(p)
-                            except OSError: pass
+                        # Preserve `.part.<idx>` shards for resumable retry; only discard partial assembled file.
+                        try: os.remove(assembled)
+                        except OSError: pass
+                        if any(os.path.isfile(p) and os.path.getsize(p) > 0 for p in chunk_paths):
+                            raise
                         existing = 0
 
             def _fetch(offset):
@@ -3110,8 +4206,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 cln = int(cl) if (cl and str(cl).isdigit()) else None
                 resuming = existing > 0 and (st == 206 or (st is None and cr is not None)) and (crs is None or crs == existing)
                 exp_total = expected_size if (expected_size and expected_size > 0) else (crt if (resuming and crt) else (cln if (not resuming and cln and cln > 0) else ((existing + cln) if (resuming and cln and cln > 0) else None)))
+                chk_fn = globals().get("_check_epoch_or_cancel")
                 with open(tmp_dest, "ab" if resuming else "wb") as out_fh:
                     while True:
+                        if callable(chk_fn): chk_fn()
                         chunk = resp.read(1_048_576)
                         if not chunk: break
                         out_fh.write(chunk)
@@ -3138,16 +4236,36 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     _dl(f)
                     if on_file_complete: on_file_complete()
 
-        def _spawn_logged_proc(cmd, cwd=None, env=None):
-            with open(WORKLOAD_LOG_FILE, "w", encoding="utf-8") as lfh:
-                return subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+        def _epoch_log_file(suffix=""):
+            ep = int(globals().get("_MY_EPOCH", 0) or 0)
+            if ep > 0:
+                os.makedirs(LOGS_DIR, exist_ok=True)
+                tag = f"workload-epoch-{ep}" + (f"-{suffix}" if suffix else "") + ".log"
+                return os.path.join(LOGS_DIR, tag)
+            return WORKLOAD_LOG_FILE
+
+        def _spawn_logged_proc(cmd, cwd=None, env=None, log_suffix=""):
+            log_path = _epoch_log_file(log_suffix)
+            os.makedirs(os.path.dirname(log_path) or ".", exist_ok=True)
+            with open(log_path, "a", encoding="utf-8") as lfh:
+                proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+            # Keep WORKLOAD_LOG_FILE pointing at current epoch log without truncating previous epoch logs.
+            if log_path != WORKLOAD_LOG_FILE:
+                try:
+                    tmp_ln = WORKLOAD_LOG_FILE + ".ln.tmp"
+                    if os.path.lexists(tmp_ln): os.remove(tmp_ln)
+                    os.symlink(log_path, tmp_ln)
+                    os.replace(tmp_ln, WORKLOAD_LOG_FILE)
+                except OSError: pass
+            return proc
 
         def _dump_workload_log_tail():
-            try:
-                tail = open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace").readlines()[-20:]
-                if tail:
-                    txt = "".join(tail); sys.stderr.write(txt + "\\n"); return txt
-            except OSError: pass
+            for lp in (_epoch_log_file(), WORKLOAD_LOG_FILE):
+                try:
+                    tail = open(lp, "r", encoding="utf-8", errors="replace").readlines()[-20:]
+                    if tail:
+                        txt = "".join(tail); sys.stderr.write(txt + "\\n"); return txt
+                except OSError: continue
             return ""
 
         def _check_proc_alive_or_fail(proc):
@@ -3180,9 +4298,33 @@ public actor ColabCLIRunner: ColabCLIRunning {
             _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
 
         def _stop_old_and_prepare_start():
+            global _PREV_SERVING_SPEC
+            _check_epoch_or_cancel()
+            existing_state = _read_json_safe(WORKLOAD_JSON_FILE) or {}
+            prev_srv = existing_state.get("serving") if isinstance(existing_state.get("serving"), dict) else None
+            if prev_srv:
+                _PREV_SERVING_SPEC = dict(prev_srv)
+                try: _atomic_write_json(PREV_SPEC_FILE, _PREV_SERVING_SPEC)
+                except Exception: pass
             _emit("startingServer", 0.82, old_server_stopped=True)
             _remove_workload_ready_file()
-            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
+            stopped_ok = True
+            if prev_srv and isinstance(prev_srv.get("pid"), int):
+                stopped_ok = _stop_process_group_verified(
+                    int(prev_srv["pid"]),
+                    pgid=prev_srv.get("pgid"),
+                    expected_starttime=prev_srv.get("starttime"),
+                    port=prev_srv.get("port") or PORT,
+                    grace_s=3.0,
+                    check_gpu_mem=True,
+                )
+                if stopped_ok:
+                    try: os.remove(WORKLOAD_PID_FILE)
+                    except OSError: pass
+            else:
+                stopped_ok = _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0, verify_port=PORT, verify_gpu=True)
+            if not stopped_ok:
+                _fail("stuck_old_server", f"old server failed to release pid/port({PORT})/gpu within {STOP_WAIT_TIMEOUT_S}s")
             _touch_heartbeat()
         """
 
@@ -3317,21 +4459,26 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     tree = json.loads(resp.read().decode("utf-8"))
                 ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and not _is_aux_gguf(i.get("path", ""))]
                 if not ggufs: raise RuntimeError("no_gguf_files_in_repo")
-                matched, budget = [], (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb and vram_budget_gb > 0) else None
-                if quant_pref and quant_pref.lower() != "auto":
+                matched, budget, chosen_quant = [], (vram_budget_gb * 1_073_741_824.0) if (vram_budget_gb and vram_budget_gb > 0) else None, None
+                is_auto_mode = (not quant_pref) or (quant_pref.lower() == "auto")
+                if not is_auto_mode:
                     matched = _match_quant(ggufs, quant_pref.upper())
-                    if matched and allow_budget_downgrade and budget is not None and sum(s for _, s in _pick_best_stem(matched)) > budget: matched = []
-                if not matched and budget is not None and ((not quant_pref) or quant_pref.lower() == "auto" or allow_budget_downgrade):
+                    if matched:
+                        chosen_quant = quant_pref.upper()
+                        # Phase 3 Red Line: NEVER silently downgrade an explicitly selected quantization unless allow_budget_downgrade is True (.auto).
+                        if allow_budget_downgrade and budget is not None and sum(s for _, s in _pick_best_stem(matched)) > budget:
+                            matched = []; chosen_quant = None
+                if not matched and budget is not None and (is_auto_mode or allow_budget_downgrade):
                     for cq in ("Q8_0", "Q6_K", "Q5_K_M", "Q4_K_M", "Q4_0", "Q3_K_M"):
                         cr = _match_quant(ggufs, cq)
                         if cr:
                             grp = _pick_best_stem(cr)
                             gb = sum(s for _, s in grp)
-                            if 0 < gb <= budget: matched = grp; break
+                            if 0 < gb <= budget: matched = grp; chosen_quant = cq; break
                 if not matched:
                     for fb in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
                         matched = _match_quant(ggufs, fb)
-                        if matched: break
+                        if matched: chosen_quant = fb; break
                 if not matched:
                     by_stem = {}
                     for p, s in ggufs: by_stem.setdefault(_gguf_shard_stem(p), []).append((p, s))
@@ -3339,6 +4486,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     matched = by_stem[best_fb]
                 chosen = sorted(_pick_best_stem(matched), key=lambda x: x[0])
                 sm = {p: int(s or 0) for p, s in chosen}
+                if chosen_quant: globals()["SELECTED_QUANT"] = chosen_quant
                 return [p for p, _ in chosen], sum(sm.values()), sm
 
             def _compute_gguf_transfer_state(files, models_dir, size_map):
@@ -3359,10 +4507,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             pu = min(ps, exp) if (exp > 0 and 0 < ps <= exp) else (ps if (exp <= 0 and ps > 0) else 0)
                         except OSError: pu = 0
                     mchunk_prefix = os.path.basename(fp) + ".mchunk."
+                    part_shard_prefix = os.path.basename(fp) + ".part."
                     try:
                         fdir = os.path.dirname(fp) or "."
                         for entry in os.listdir(fdir):
-                            if entry.startswith(mchunk_prefix):
+                            if entry.startswith(mchunk_prefix) or entry.startswith(part_shard_prefix):
                                 cp = os.path.join(fdir, entry)
                                 if os.path.isfile(cp):
                                     try: pu += os.path.getsize(cp)
@@ -3419,6 +4568,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 except Exception: pass
                 cmd = [llama_bin, "--host", "127.0.0.1", "--port", str(PORT), "-m", os.path.join(models_dir, files[0]), "--alias", MODEL_ALIAS, "--jinja", "-ngl", "99", "-c", str(CONTEXT_WINDOW), "-fa", "on", "-np", "1"]
                 if supports_kv: cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
+                globals()["_LAST_LAUNCH_CMD"] = cmd
+                globals()["_LAST_LAUNCH_CWD"] = None
+                globals()["_LAST_LAUNCH_LD"] = srv_env.get("LD_LIBRARY_PATH")
                 return _spawn_logged_proc(cmd, env=srv_env)
             """
         case .comfyui:
@@ -3480,9 +4632,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         try: total += os.path.getsize(part_path)
                         except OSError: pass
                     mchunk_prefix = os.path.basename(dest) + ".mchunk."
+                    part_shard_prefix = os.path.basename(dest) + ".part."
                     try:
                         for entry in os.listdir(ckpt_dir):
-                            if entry.startswith(mchunk_prefix):
+                            if entry.startswith(mchunk_prefix) or entry.startswith(part_shard_prefix):
                                 cp = os.path.join(ckpt_dir, entry)
                                 if os.path.isfile(cp):
                                     try: total += os.path.getsize(cp)
@@ -3538,6 +4691,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
                 if has_drive:
                     od = os.path.join(dmd, "Himalaya", "ComfyUI"); os.makedirs(od, exist_ok=True); cmd.extend(["--output-directory", od])
+                globals()["_LAST_LAUNCH_CMD"] = cmd
+                globals()["_LAST_LAUNCH_CWD"] = comfy_dir
+                globals()["_LAST_LAUNCH_LD"] = None
                 return _spawn_logged_proc(cmd, cwd=comfy_dir)
             """
         case .notebook:
@@ -3548,57 +4704,238 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 _stop_old_and_prepare_start()
                 sub = "lab" if subprocess.run([sys.executable, "-m", "jupyter", "lab", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 else "notebook"
                 cmd = [sys.executable, "-m", "jupyter", sub, "--ip=127.0.0.1", f"--port={PORT}", "--no-browser", "--allow-root", "--ServerApp.token=", "--NotebookApp.token=", "--notebook-dir=/content"]
+                globals()["_LAST_LAUNCH_CMD"] = cmd
+                globals()["_LAST_LAUNCH_CWD"] = "/content"
+                globals()["_LAST_LAUNCH_LD"] = None
                 return _spawn_logged_proc(cmd, cwd="/content")
             """
         }
 
         let tailScript = """
 
-        def _wait_for_port_ready(proc, port, check_http_health=False, timeout_s=300.0):
+        def _verify_llm_models_alias(port, expected_alias):
+            try:
+                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/v1/models", method="GET"), timeout=3.0) as mr:
+                    if mr.status != 200: return False
+                    payload = json.loads(mr.read().decode("utf-8", errors="replace"))
+                    items = payload.get("data") if isinstance(payload, dict) else None
+                    if not isinstance(items, list) or not items: return False
+                    ids = [it.get("id") for it in items if isinstance(it, dict) and isinstance(it.get("id"), str)]
+                    return (expected_alias in ids) if expected_alias else bool(ids)
+            except Exception:
+                return False
+
+        def _wait_for_port_ready(proc, port, check_http_health=False, timeout_s=300.0, expected_alias=None, run_warmup=True):
             _emit("healthChecking", 0.9)
             dl = time.monotonic() + timeout_s
+            alias_to_check = MODEL_ALIAS if expected_alias is None else expected_alias
             while time.monotonic() < dl:
+                _check_epoch_or_cancel()
                 _check_proc_alive_or_fail(proc)
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=2.0):
-                        if check_http_health:
-                            try:
-                                with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET"), timeout=2.0) as r:
-                                    if r.status != 200: time.sleep(0.2); continue
-                            except Exception: time.sleep(0.2); continue
+                        pass
+                    if check_http_health:
+                        try:
+                            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET"), timeout=2.0) as r:
+                                if r.status != 200: time.sleep(0.2); continue
+                        except Exception: time.sleep(0.2); continue
+                        if not _verify_llm_models_alias(port, alias_to_check):
+                            time.sleep(0.2); continue
+                        if run_warmup and callable(globals().get("_warmup_llm_inference")):
                             _warmup_llm_inference(proc, port, max(30.0, min(180.0, dl - time.monotonic())))
-                        _check_proc_alive_or_fail(proc)
-                        _touch_heartbeat()
-                        open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
-                        _emit("healthChecking", 1.0)
-                        with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
-                        return
+                    _check_proc_alive_or_fail(proc)
+                    _touch_heartbeat()
+                    open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
+                    _emit("healthChecking", 1.0)
+                    with _EMIT_LOCK: sys.stdout.write("HIMALAYA_WORKLOAD_READY\\n"); sys.stdout.flush()
+                    return
                 except OSError: time.sleep(0.2)
             _dump_workload_log_tail(); _fail("warmup_timeout", "workload_healthcheck_timeout")
 
         def _probe_remote_vram_and_tune():
-            global CONTEXT_WINDOW, VRAM_BUDGET_GB
+            global CONTEXT_WINDOW, VRAM_BUDGET_GB, _MEASURED_VRAM_GB
             try:
                 out = subprocess.check_output(["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"], text=True, timeout=15).strip().splitlines()[0].strip()
                 mib = float(out)
                 if mib > 0:
                     with _EMIT_LOCK: sys.stdout.write(f"HIMALAYA_VRAM_MIB:{out}\\n"); sys.stdout.flush()
                     mgb = round(mib / 1024.0, 1)
+                    _MEASURED_VRAM_GB = mgb
                     CONTEXT_WINDOW, kv = (16384, 1.5) if mgb < 20.0 else ((32768, 3.0) if mgb < 38.0 else (65536, 6.0))
-                    VRAM_BUDGET_GB = max(1.0, (mgb - SYSTEM_OVERHEAD_GB - kv) * 0.90)
+                    # Single-source VRAM budget formula aligned with Swift ComputeVRAMEstimator.maxWeightsBudgetGiB:
+                    # weightsGiB + kvGiB + (1.2 + 0.03 * weightsGiB) <= capacityGiB * 0.96
+                    headroom = float(globals().get("AUTO_HEADROOM_RATIO", 0.96))
+                    w_ratio = float(globals().get("WEIGHTS_OVERHEAD_RATIO", 0.03))
+                    remaining = (mgb * headroom) - kv - SYSTEM_OVERHEAD_GB
+                    VRAM_BUDGET_GB = round(max(1.0, remaining / (1.0 + w_ratio)), 1)
             except Exception: pass
 
-        def _main():
-            try:
-                if PORT == 8080: _fail("forbidden_colab_port_8080")
-                _probe_remote_vram_and_tune()
-                _install_watchdog()
-                proc = _start_recipe()
-                open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
-                _wait_for_port_ready(proc, PORT, check_http_health=(RECIPE == "llm"))
-            except Exception as exc: _fail_from_exception(exc)
+        def _build_serving_spec(proc, cmd=None, cwd=None, ld_path=None):
+            pgid = _read_proc_pgid(proc.pid) or proc.pid
+            return {
+                "recipe": RECIPE,
+                "repo": MODEL_REPO,
+                "quant": globals().get("SELECTED_QUANT") or QUANT_PREF,
+                "alias": MODEL_ALIAS,
+                "pid": proc.pid,
+                "pgid": pgid,
+                "starttime": _read_proc_starttime(proc.pid),
+                "port": PORT,
+                "measured_vram_gb": _MEASURED_VRAM_GB,
+                "context_window": CONTEXT_WINDOW,
+                "cmd": list(cmd) if cmd else None,
+                "cwd": cwd,
+                "env_ld_library_path": ld_path,
+            }
 
-        _main()
+        def _rollback_previous_server(failed_proc, prev_spec, wait_timeout_s=None):
+            wt = float(globals().get("STOP_WAIT_TIMEOUT_S", 30.0) if wait_timeout_s is None else wait_timeout_s)
+            if failed_proc is not None:
+                _stop_process_group_verified(
+                    failed_proc.pid, pgid=_read_proc_pgid(failed_proc.pid),
+                    expected_starttime=_read_proc_starttime(failed_proc.pid),
+                    port=PORT, grace_s=2.0, wait_timeout_s=wt, check_gpu_mem=True
+                )
+            if not isinstance(prev_spec, dict) or not prev_spec.get("cmd"):
+                return None
+            rb_env = dict(os.environ)
+            if prev_spec.get("env_ld_library_path"):
+                rb_env["LD_LIBRARY_PATH"] = str(prev_spec["env_ld_library_path"])
+            try:
+                rb_proc = _spawn_logged_proc(prev_spec["cmd"], cwd=prev_spec.get("cwd"), env=rb_env, log_suffix="rollback")
+                open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{rb_proc.pid}\\n")
+                rb_port = int(prev_spec.get("port") or PORT)
+                rb_recipe = str(prev_spec.get("recipe") or RECIPE)
+                rb_alias = prev_spec.get("alias")
+                dl = time.monotonic() + max(5.0, wt)
+                while time.monotonic() < dl:
+                    if rb_proc.poll() is not None: return None
+                    try:
+                        with socket.create_connection(("127.0.0.1", rb_port), timeout=1.5):
+                            pass
+                        if rb_recipe == "llm":
+                            with urllib.request.urlopen(f"http://127.0.0.1:{rb_port}/health", timeout=2.0) as r:
+                                if r.status != 200: time.sleep(0.2); continue
+                            if rb_alias and not _verify_llm_models_alias(rb_port, rb_alias):
+                                time.sleep(0.2); continue
+                        restored = dict(prev_spec)
+                        restored["pid"] = rb_proc.pid
+                        restored["pgid"] = _read_proc_pgid(rb_proc.pid) or rb_proc.pid
+                        restored["starttime"] = _read_proc_starttime(rb_proc.pid)
+                        open(WORKLOAD_READY_FILE, "w", encoding="utf-8").write("ready\\n")
+                        return restored
+                    except Exception:
+                        time.sleep(0.2)
+                _stop_process_group_verified(rb_proc.pid, pgid=_read_proc_pgid(rb_proc.pid), port=rb_port, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
+                return None
+            except Exception:
+                return None
+
+        def _acquire_swap_lock(my_epoch):
+            os.makedirs(STATE_DIR, exist_ok=True)
+            lfh = open(SWAP_LOCK_FILE, "a+", encoding="utf-8")
+            while True:
+                _check_epoch_or_cancel(my_epoch)
+                try:
+                    fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    _check_epoch_or_cancel(my_epoch)
+                    return lfh
+                except BlockingIOError:
+                    time.sleep(0.1)
+                except Exception:
+                    try: lfh.close()
+                    except OSError: pass
+                    raise
+
+        def _load_env_file_if_present(env_file):
+            if not env_file: return
+            try:
+                if os.path.isfile(env_file):
+                    loaded = json.load(open(env_file, "r", encoding="utf-8"))
+                    if isinstance(loaded, dict): _himalaya_env.update(loaded)
+            finally:
+                try:
+                    if os.path.exists(env_file): os.remove(env_file)
+                except OSError: pass
+
+        def _main(argv=None):
+            global _MY_EPOCH, _CURRENT_CANDIDATE_SPEC, _CURRENT_SERVING_SPEC, _SWAP_MANAGED_MODE
+            args = list(sys.argv[1:] if argv is None else argv)
+            is_daemon = "--daemon" in args
+            if "--epoch" in args:
+                idx = args.index("--epoch")
+                if idx + 1 < len(args): _MY_EPOCH = int(args[idx + 1])
+            if "--env-file" in args:
+                idx = args.index("--env-file")
+                if idx + 1 < len(args): _load_env_file_if_present(args[idx + 1])
+            _SWAP_MANAGED_MODE = bool(is_daemon or _MY_EPOCH > 0)
+            lock_fh = None
+            new_proc = None
+            try:
+                if _SWAP_MANAGED_MODE:
+                    lock_fh = _acquire_swap_lock(_MY_EPOCH)
+                    _CURRENT_CANDIDATE_SPEC = {"recipe": RECIPE, "repo": MODEL_REPO, "quant": QUANT_PREF, "alias": MODEL_ALIAS, "port": PORT}
+                    _write_workload_state("downloading", stage="installingWatchdog", progress=0.05, candidate=_CURRENT_CANDIDATE_SPEC)
+                if PORT == 8080: _fail("forbidden_colab_port_8080")
+                _check_epoch_or_cancel()
+                _probe_remote_vram_and_tune()
+                _check_epoch_or_cancel()
+                _install_watchdog()
+                _check_epoch_or_cancel()
+                new_proc = _start_recipe()
+                open(WORKLOAD_PID_FILE, "w", encoding="utf-8").write(f"{new_proc.pid}\\n")
+                _wait_for_port_ready(new_proc, PORT, check_http_health=(RECIPE == "llm"))
+                serving_spec = _build_serving_spec(
+                    new_proc,
+                    cmd=globals().get("_LAST_LAUNCH_CMD"),
+                    cwd=globals().get("_LAST_LAUNCH_CWD"),
+                    ld_path=globals().get("_LAST_LAUNCH_LD"),
+                )
+                _CURRENT_SERVING_SPEC = serving_spec
+                if _SWAP_MANAGED_MODE:
+                    _write_workload_state("ready", stage="healthChecking", progress=1.0, serving=serving_spec, candidate=None, error=None, rolled_back=False)
+                return 0
+            except _SwapPreemptedError:
+                if new_proc is not None and new_proc.poll() is None:
+                    _stop_process_group_verified(new_proc.pid, pgid=_read_proc_pgid(new_proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
+                return 0
+            except _SwapCancelledError:
+                rolled_back = False
+                restored = None
+                if _OLD_SERVER_STOPPED:
+                    restored = _rollback_previous_server(new_proc, _PREV_SERVING_SPEC)
+                    rolled_back = restored is not None
+                elif new_proc is not None and new_proc.poll() is None:
+                    _stop_process_group_verified(new_proc.pid, pgid=_read_proc_pgid(new_proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
+                if _SWAP_MANAGED_MODE:
+                    _write_workload_state("cancelled", serving=(restored if _OLD_SERVER_STOPPED else None), candidate=None, error="cancelled", rolled_back=rolled_back)
+                return 0
+            except Exception as exc:
+                code, detail = _classify_exception_code(exc)
+                rolled_back = False
+                restored = None
+                if _OLD_SERVER_STOPPED and code != "stuck_old_server":
+                    restored = _rollback_previous_server(new_proc, _PREV_SERVING_SPEC)
+                    rolled_back = restored is not None
+                elif new_proc is not None and new_proc.poll() is None:
+                    _stop_process_group_verified(new_proc.pid, pgid=_read_proc_pgid(new_proc.pid), port=PORT, grace_s=1.0, wait_timeout_s=5.0, check_gpu_mem=False)
+                err_str = f"{code} | {detail}" if detail else code
+                if _SWAP_MANAGED_MODE:
+                    _write_workload_state("failed", serving=(restored if restored is not None else (False if _OLD_SERVER_STOPPED else None)), candidate=None, error=err_str, rolled_back=rolled_back)
+                sys.stderr.write(f"HIMALAYA_WORKLOAD_ERR:{err_str}\\n")
+                sys.stderr.flush()
+                if not _SWAP_MANAGED_MODE: sys.exit(1)
+                return 1
+            finally:
+                if lock_fh is not None:
+                    try: fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+                    except OSError: pass
+                    try: lock_fh.close()
+                    except OSError: pass
+
+        if __name__ == "__main__":
+            sys.exit(_main())
         """
         return commonScript + recipeSection + tailScript
     }

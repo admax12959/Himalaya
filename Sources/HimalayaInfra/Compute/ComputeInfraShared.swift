@@ -249,6 +249,68 @@ enum ComputeInfraHelpers {
         return text.range(of: "(?<!:)\\b\(code)\\b", options: .regularExpression) != nil
     }
 
+    /// Tightened 404 detector requiring explicit HTTP/Colab/session context so bare numbers (e.g. PID 404, byte count 404)
+    /// are never misclassified as `.sessionLost404`.
+    static func matchesContextualColab404(_ lowerText: String) -> Bool {
+        if lowerText.contains("appears to be lost")
+            || lowerText.contains("404/401")
+            || lowerText.contains("no such session")
+            || lowerText.contains("not_found")
+            || lowerText.contains("runtime disconnected")
+            || lowerText.contains("runtime has been disconnected")
+        {
+            return true
+        }
+        let hasContextualLine = lowerText.components(separatedBy: .newlines).contains { line in
+            if line.contains("identity file") || line.contains("command not found") { return false }
+            let hasContext = line.contains("http") || line.contains("status") || line.contains("colab")
+                || line.contains("/tun/m/") || line.contains("session") || line.contains("endpoint")
+                || line.contains("assignment") || line.contains("runtime") || line.contains("client error")
+            guard hasContext else { return false }
+            return matchesHTTPStatusCode(line, code: "404") || line.contains("not found")
+        }
+        return hasContextualLine
+    }
+
+    /// Non-blocking TCP reachability preflight (IPv4/IPv6/hostname) with bounded `poll` timeout.
+    static func isTCPPortReachable(host: String, port: Int, timeoutMs: Int32 = 500) -> Bool {
+        guard (1...65_535).contains(port) else { return false }
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetHost = trimmedHost.isEmpty ? "127.0.0.1" : trimmedHost
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(targetHost, "\(port)", &hints, &res) == 0, let firstAddr = res else { return false }
+        defer { freeaddrinfo(firstAddr) }
+
+        let boundedTimeout = max(50, timeoutMs)
+        var cursor: UnsafeMutablePointer<addrinfo>? = firstAddr
+        while let addrPtr = cursor {
+            let ai = addrPtr.pointee
+            let fd = Darwin.socket(ai.ai_family, ai.ai_socktype, ai.ai_protocol)
+            if fd >= 0 {
+                defer { Darwin.close(fd) }
+                let flags = fcntl(fd, F_GETFL, 0)
+                if flags >= 0 { _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK) }
+                let rc = Darwin.connect(fd, ai.ai_addr, ai.ai_addrlen)
+                if rc == 0 { return true }
+                if errno == EINPROGRESS {
+                    var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                    if Darwin.poll(&pfd, 1, boundedTimeout) > 0, (pfd.revents & Int16(POLLOUT)) != 0 {
+                        var soError: Int32 = 0
+                        var len = socklen_t(MemoryLayout<Int32>.size)
+                        if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 && soError == 0 {
+                            return true
+                        }
+                    }
+                }
+            }
+            cursor = ai.ai_next
+        }
+        return false
+    }
+
     static func stripColabBannerLines(_ raw: String, keepPipedSessionRows: Bool = false) -> String {
         raw.components(separatedBy: .newlines).filter { line in
             let t = line.trimmingCharacters(in: .whitespacesAndNewlines)

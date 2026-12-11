@@ -36,11 +36,11 @@ def _run_with_timeout(timeout_sec, fn, *args, **kwargs):
 """#
 
     private static let slotKeyringShimSnippet: String = #"""
-def _install_slot_keyring_shim(account_id, timeout_sec=None, fail_exit_tag=None):
+def _install_slot_keyring_shim(account_id, timeout_sec=None, fail_exit_tag=None, fail_exit_code=4):
     if not account_id: return None
     def _fail(msg, exc_cls, err_code):
         if fail_exit_tag:
-            sys.stderr.write(f"[{fail_exit_tag}] {msg}\n"); sys.stderr.flush(); os._exit(3)
+            sys.stderr.write(f"[{fail_exit_tag}] {err_code}: {msg}\n"); sys.stderr.flush(); os._exit(int(fail_exit_code))
         raise exc_cls(err_code)
     try: import keyring as _km
     except BaseException as exc: _fail(f"Missing keyring module for slot ({type(exc).__name__})", RuntimeError, "keyring_unavailable")
@@ -253,6 +253,10 @@ if __name__ == "__main__": main()
 def _blocked_assign(*_a, **_kw):
     sys.stderr.write("[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect\n"); sys.stderr.flush(); os._exit(3)
 
+def _noop_prune_session(*_a, **_kw):
+    return None
+_noop_prune_session._himalaya_prune_noop = True
+
 def _extract_himalaya_account_id(argv):
     filtered, account_id, idx = [], None, 0
     while idx < len(argv):
@@ -264,6 +268,22 @@ def _extract_himalaya_account_id(argv):
         filtered.append(arg); idx += 1
     return account_id, filtered
 
+def _seal_prune_session():
+    for mod_name in ("colab_cli.common", "colab_cli.state", "colab_cli.utils", "colab_cli.commands.execution"):
+        try:
+            mod = __import__(mod_name, fromlist=["*"])
+        except Exception:
+            continue
+        for attr in ("prune_session",):
+            if callable(getattr(mod, attr, None)):
+                try: setattr(mod, attr, _noop_prune_session)
+                except Exception: pass
+        for container_name in ("State", "StateStore", "state"):
+            obj = getattr(mod, container_name, None)
+            if obj is not None and callable(getattr(obj, "prune_session", None)):
+                try: setattr(obj, "prune_session", _noop_prune_session)
+                except Exception: pass
+
 def _install_guard():
     try: import colab_cli.client as _cm
     except BaseException as exc: sys.stderr.write(f"[himalaya-proxy-guard] Missing colab_cli.client ({type(exc).__name__})\n"); sys.stderr.flush(); os._exit(3)
@@ -271,17 +291,31 @@ def _install_guard():
     if cls is None or not callable(getattr(cls, "assign", None)):
         sys.stderr.write("[himalaya-proxy-guard] Missing Client.assign symbol; refusing to run fail-closed\n"); sys.stderr.flush(); os._exit(3)
     cls.assign = _blocked_assign
+    _seal_prune_session()
     try:
-        import websocket as _ws
+        import socket as _sock, websocket as _ws
         wcls = getattr(_ws, "WebSocket", None); orig = getattr(wcls, "connect", None) if wcls is not None else None
         if wcls is not None and callable(orig) and not getattr(orig, "_himalaya_origin_shim", False):
-            def _patched(self, url, **opts): opts.setdefault("suppress_origin", True); return orig(self, url, **opts)
+            def _patched(self, url, **opts):
+                opts.setdefault("suppress_origin", True)
+                # Synchronous websocket.WebSocket.connect does NOT accept ping_interval/ping_timeout;
+                # inject TCP SO_KEEPALIVE via sockopt for half-open detection across macOS & Linux.
+                ka_opt = (_sock.SOL_SOCKET, _sock.SO_KEEPALIVE, 1)
+                existing_sockopt = opts.get("sockopt")
+                if existing_sockopt is None:
+                    opts["sockopt"] = [ka_opt]
+                else:
+                    merged = list(existing_sockopt)
+                    if not any(isinstance(it, (tuple, list)) and len(it) >= 2 and it[0] == _sock.SOL_SOCKET and it[1] == _sock.SO_KEEPALIVE for it in merged):
+                        merged.append(ka_opt)
+                    opts["sockopt"] = merged
+                return orig(self, url, **opts)
             _patched._himalaya_origin_shim = True; wcls.connect = _patched
     except Exception: pass
 
 def main():
     account_id, filtered_args = _extract_himalaya_account_id(sys.argv[1:])
-    _install_slot_keyring_shim(account_id, fail_exit_tag="himalaya-proxy-guard")
+    _install_slot_keyring_shim(account_id, fail_exit_tag="himalaya-keyring-error", fail_exit_code=4)
     _install_guard()
     try: from colab_cli.cli import main as colab_main
     except BaseException as exc: sys.stderr.write(f"[himalaya-proxy-guard] Missing colab_cli.cli.main ({type(exc).__name__})\n"); sys.stderr.flush(); os._exit(3)
@@ -686,9 +720,47 @@ def _body_codes(exc):
     lo = "\n".join(ch).lower()
     return [c for c, ns in _MARKERS if any(n in lo for n in ns)] if lo else []
 
+_NET_ERR_CLASSES = {
+    "ProxyError", "ConnectionError", "ConnectTimeout", "ReadTimeout", "TimeoutError", "SSLError",
+    "NewConnectionError", "NameResolutionError", "MaxRetryError", "TransportError", "RequestException",
+    "URLError", "ConnectionRefusedError", "ConnectionResetError", "BrokenPipeError", "gaierror",
+}
+_NET_ERR_NEEDLES = (
+    "proxyerror", "unable to connect to proxy", "cannot connect to proxy", "connectionerror",
+    "connection refused", "connection reset", "connecttimeout", "connect timed out", "readtimeout",
+    "read timed out", "timed out", "timeouterror", "sslerror", "certificate verify failed",
+    "nameresolutionerror", "failed to resolve", "nodename nor servname", "temporary failure in name resolution",
+    "network is unreachable", "remotedisconnected", "maxretryerror", "newconnectionerror", "urlerror",
+    "socks", "transporterror", "eof occurred in violation of protocol",
+)
+_OAUTH_REVOKED_NEEDLES = ("invalid_grant", "invalid_client", "unauthorized_client", "token has been expired or revoked", "invalid_rapt")
+
+def _iter_exc_chain(exc):
+    seen, stack = set(), [exc]
+    while stack and len(seen) < 16:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen: continue
+        seen.add(id(cur)); yield cur
+        if getattr(cur, "__cause__", None) is not None: stack.append(cur.__cause__)
+        if getattr(cur, "__context__", None) is not None: stack.append(cur.__context__)
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException): stack.append(arg)
+
 def _is_proxy_err(exc):
     ns = {c.__name__ for c in type(exc).__mro__}
-    return "ReadTimeout" not in ns and bool(ns & {"ProxyError", "ConnectionError", "ConnectTimeout", "SSLError", "NewConnectionError", "NameResolutionError", "MaxRetryError", "TransportError", "RequestException"})
+    return "ReadTimeout" not in ns and bool(ns & {"ProxyError", "ConnectionError", "ConnectTimeout", "SSLError", "NewConnectionError", "NameResolutionError", "MaxRetryError", "TransportError", "RequestException", "URLError"})
+
+def _is_network_refresh_error(exc):
+    texts = []
+    found_net_cls = False
+    for cur in _iter_exc_chain(exc):
+        ns = {c.__name__ for c in type(cur).__mro__}
+        if cur is not exc and bool(ns & _NET_ERR_CLASSES): found_net_cls = True
+        try: texts.append(str(cur).lower())
+        except Exception: pass
+    joined = " ".join(texts)
+    if any(k in joined for k in _OAUTH_REVOKED_NEEDLES): return False
+    return found_net_cls or any(k in joined for k in _NET_ERR_NEEDLES)
 
 def _sync_creds(aid, creds, box, t):
     if not aid or creds is None: return
@@ -708,15 +780,18 @@ def _persist_session(store, SS, Shape, sn, ep, tok, url, exp, v, acc, sh):
 
 def _err_pl(rid, cmd, exc):
     sc, bc, et, ec = _extract_http_status(exc), _body_codes(exc), type(exc).__name__, None
+    net_refresh = (et == "RefreshError") and (sc is None) and _is_network_refresh_error(exc)
     if et == "TooManyAssignmentsError":
         sc = 412
         if "TooManyAssignments" not in bc: bc.append("TooManyAssignments")
+    elif net_refresh:
+        ec = "proxy_offline"
     elif et == "RefreshError" or sc == 401 or "UNAUTHENTICATED" in bc: ec, sc = "oauth_authorization_required", sc or 401
     elif et == "LookupError" or str(exc) == "slot_not_found": ec = "slot_not_found"
     elif isinstance(exc, TimeoutError) and str(exc) == "": ec = "keyring_timeout"
     elif str(exc) in ("invalid_endpoint", "missing_endpoint"): ec = str(exc)
     is_rt = (("ReadTimeout" in {c.__name__ for c in type(exc).__mro__}) or isinstance(exc, TimeoutError)) and ec != "keyring_timeout"
-    pl = {"id": rid, "ok": False, "cmd": cmd, "error_type": et, "status_code": sc, "retry_after_seconds": _retry_after(exc), "body_codes": bc, "is_read_timeout": is_rt, "is_proxy_error": (not is_rt) and (sc is None) and _is_proxy_err(exc)}
+    pl = {"id": rid, "ok": False, "cmd": cmd, "error_type": et, "status_code": sc, "retry_after_seconds": _retry_after(exc), "body_codes": bc, "is_read_timeout": is_rt, "is_proxy_error": net_refresh or ((not is_rt) and (sc is None) and _is_proxy_err(exc))}
     if ec is not None: pl["error_code"] = ec
     return pl
 
@@ -744,8 +819,18 @@ def main():
     except TimeoutError: _emit({"event": "ready", "ok": False, "error_code": "keyring_timeout", "error_type": "TimeoutError"}); return 1
     except Exception as exc:
         et, hs = type(exc).__name__, _extract_http_status(exc)
-        ec = "slot_not_found" if (isinstance(exc, LookupError) or "slot_not_found" in str(exc)) else ("oauth_authorization_required" if (et == "RefreshError" or hs == 401) else ("keyring_unavailable" if "keyring_unavailable" in str(exc) else None))
-        pl = {"event": "ready", "ok": False, "error_type": et, "status_code": hs}
+        net_refresh = (et == "RefreshError") and (hs is None) and _is_network_refresh_error(exc)
+        if net_refresh:
+            ec, is_pe = "proxy_offline", True
+        elif isinstance(exc, LookupError) or "slot_not_found" in str(exc):
+            ec, is_pe = "slot_not_found", False
+        elif et == "RefreshError" or hs == 401:
+            ec, is_pe = "oauth_authorization_required", False
+        elif "keyring_unavailable" in str(exc):
+            ec, is_pe = "keyring_unavailable", False
+        else:
+            ec, is_pe = None, (hs is None and _is_proxy_err(exc))
+        pl = {"event": "ready", "ok": False, "error_type": et, "status_code": hs, "is_proxy_error": is_pe}
         if ec: pl["error_code"] = ec
         _emit(pl); return 1
 
@@ -836,6 +921,14 @@ def main():
                         c = getattr(client.get_consumption_user_info(), "assignments_count", None)
                         if isinstance(c, int): ccu_cnt = c
                     except Exception: pass
+                strict_nbh = bool(req.get("strict_nbh_only", False))
+                pending_prefix = str(req.get("pending_session_prefix") or "").strip()
+                local_name_by_ep = {}
+                try:
+                    for sn_k, so_v in (store.list() or {}).items():
+                        sep_v = getattr(so_v, "endpoint", None)
+                        if sep_v and sep_v not in local_name_by_ep: local_name_by_ep[sep_v] = sn_k
+                except Exception: pass
                 pls, new_m, matched_list = [], [], False
                 for a in assigns:
                     it = _ser_assign(a, Shape)
@@ -843,8 +936,13 @@ def main():
                     pls.append(it); ep = it["endpoint"]; rpi = getattr(a, "runtime_proxy_info", None)
                     if nbh_ep is not None:
                         if ep == nbh_ep: new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi or nbh_rpi)); matched_list = True
-                    elif not nbh_none and ep not in keps and (eacc is None or it["accelerator"] == eacc):
-                        new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi))
+                    elif not nbh_none and not strict_nbh and ep not in keps:
+                        if pending_prefix:
+                            sname = local_name_by_ep.get(ep) or ""
+                            if sname == pending_prefix or sname.startswith(pending_prefix):
+                                new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi))
+                        elif eacc is None or it["accelerator"] == eacc:
+                            new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi))
                 if nbh_ep is not None and not matched_list: new_m.append((nbh_ep, eacc or "NONE", evar, Shape.HIGH_RAM.name if ehm else Shape.STANDARD.name, nbh_rpi))
                 claimed = None
                 if csn and new_m:
