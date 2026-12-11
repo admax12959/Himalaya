@@ -2,6 +2,25 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.16.0] - 2026-12-10
+
+### 新增 / Added
+- **Colab 100× 高可用防误释放底座（Phase 0 · 唯一释放令牌与跨账号重启租约恢复）**：
+  - 引入类型级唯一释放凭证 `UserReleaseToken`（绑定目标 `endpoint` 与显式用户动作源），封死一切非用户授权的隐式 `unassign`；新增 `.workloadFailed` 保卡恢复态，挂载超时、模型拉取失败、OOM 或误按 `Esc` 均 100% 保留已计费 GPU 并支持原地重试或跳过云盘部署。
+  - 默认执行「零自杀」策略（`maxRunMinutes = 0` 不限时、`idleShutdownMinutes = 0` 不闲置关机），余额地板采用增量基线避免重复扣减且仅告警不杀卡；应用退出与 Sparkle 升级在 `applicationShouldTerminate` 首行同步置位 `markAppTerminating()`，全阶段（含分配竞态落地）零远端 `unassign` / 零关闭 Cloudflare，并通过原子落盘 `ActiveRunLease` 支持跨账号冷启动精准重连，同时硬阻断活跃租约账号误删。
+- **断网、休眠唤醒与代理切换全自动隧道自愈（Phase 1）**：
+  - 接入防抖 `NWPathMonitor`、系统唤醒（`didWakeNotification`）与代理变更事件总线：5 次快速重连耗尽进入 `.channelUnavailable` 后自动转入 `30s → 60s` 后台持续巡检自愈，网络恢复即刻清零退避、重置常驻 Python worker 池并秒级重建通道。
+  - `isLocalTunnelAlive` 升级为 `ControlMaster` `ssh -O check` 端到端探活（1.5s 超时自动回收）；`verifyEndpointAbsentTwice` 实施两次间隔权威 `list_assignments` 确认（超时或空响应严格 `.inconclusive` 保卡）；`proxy_guard.py` 注入跨平台 TCP `SO_KEEPALIVE`、全量封印 `colab_cli` 的 `State.prune_session`（含 `driveMountBridge` 与只读会话快照隔离），并以独立退出码 `4` 区分钥匙串故障与 `Client.assign` 拦截。
+- **远端 `swapd.py` 事务化原地热切换守护进程（Phase 2）**：
+  - 将模型部署与热切换升级为远端脱离 SSH 会话的 `swapd.py` 单飞守护进程（`fcntl.flock` + 单调 `swap.epoch` + `swap.cancel` + 原子 `workload.json` 状态机）：基于 `(pid, pgid, /proc/<pid>/stat starttime)` 防 PID 复用清理进程组并核验端口与显存释放，新模型启动崩溃或 OOM 时自动按 `prev_spec.json` 回滚旧模型并恢复就绪。
+  - 新增 `ColabModelSwapMachine` `.reconciling` 远端真相收敛态（8s 取消超时与传输闪断均自动对齐远端真实运行模型/量化并同步重绑 Coding Agent）；多段断点续传切换至独立 `.part.<idx>` 分片与磁盘清理联动；Coding Agent 配置写入升级为 Himalaya 独立命名槽位 + 备份 TOCTOU 校验。
+- **原生 SOCKS5h Hugging Face 元数据引擎与显存估算统一（Phase 3）**：
+  - `SharedProxyHTTPTransport` 升级为纯 `NWConnection` 原生 SOCKS5h + TLS SNI + 同源重定向与 4 MiB 安全上限，彻底消除代理环境下 `URLSession` 元数据拉取静默失败；`HuggingFaceCatalogClient` 接入 `?blobs=true` 单次精确字节获取（超限自动回退 `/tree`）、按代理路由隔离缓存键、移除负缓存与无权重 `304` 锁死、支持 Token `401/403` 匿名回退与密钥变更即时清缓存。
+  - 全面支持 GGUF 别名与多模态旁路过滤、AWQ/GPTQ `I32` 打包权重、DeepSeek MLA、滑动窗口注意力（SWA）及多模态嵌套 `text_config` KV 估算；解耦 `kvCacheGB == nil` 杜绝有效权重误报「元数据缺失」，前后端统一采用硬件实测 `usableVRAMGiB` 预算公式，新增非 GGUF 仓库 `.incompatibleFormat` 启动前硬阻断、拉取中 Loading 态与 `CanonicalHFRepoID` 大小写无关规范化。
+
+### 修复与优化 / Fixed & Improved
+- **Carbon 对抗性审计边界清零与双架构全量验证**：修复 `swapd.py` 停服后取消且回滚失败残留死进程 PID、同模型跨量化热切换（同 alias）对账误判、多段 `.part.<idx>` 孤儿分片磁盘回收、`driveMountBridge` / `colab sessions` 状态防误删、`ComputeModelSwapTarget` URL 规范化及 `executeStopAndVerify` 无令牌 Fail-Closed 校验等 6 项深水区边界；全量 687 项形式化/属性/契约/E2E 测试与 `arm64 + x86_64` 双架构 DisplayLink 反汇编安全门禁 100% 通过。
+
 ## [v0.15.3] - 2026-12-10
 
 ### 修复与优化 / Fixed & Improved
