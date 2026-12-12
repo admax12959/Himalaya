@@ -436,7 +436,6 @@ private struct ComputeSentenceAccountTokenPill: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -444,36 +443,31 @@ private struct ComputeSentenceAccountTokenPill: View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
 
         if isEditable {
-            let active = isHovered || viewModel.isAccountPopoverPresented
-            let bg = accent.opacity(isFlashing ? 0.24 : (active ? (isDark ? 0.20 : 0.16) : (isDark ? 0.14 : 0.10)))
-            Button {
-                HimalayaHaptics.tap()
-                viewModel.isAccountPopoverPresented.toggle()
-            } label: {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: fontSize, weight: .semibold))
-                        .monospacedDigit()
-                        .foregroundStyle(accent)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    HimalayaIcon("chevron.down", size: 9)
-                        .foregroundStyle(accent.opacity(active ? 0.90 : 0.42))
-                        .accessibilityHidden(true)
+            ComputeTokenPopoverTrigger(token: .account, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { hovered, isPopoverActive, open in
+                let active = hovered || isPopoverActive
+                let bg = accent.opacity(isFlashing ? 0.24 : (active ? (isDark ? 0.20 : 0.16) : (isDark ? 0.14 : 0.10)))
+                Button(action: open) {
+                    HStack(spacing: 4) {
+                        Text(title)
+                            .font(.system(size: fontSize, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(accent)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        HimalayaIcon("chevron.down", size: 9)
+                            .foregroundStyle(accent.opacity(active ? 0.90 : 0.42))
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 30)
+                    .background(bg, in: shape)
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, 6)
-                .frame(height: 30)
-                .background(bg, in: shape)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HimalayaPressButtonStyle())
-            .himalayaKeyboardFocusRing(shape: shape)
-            .help(helpText)
-            .accessibilityLabel("\(title), \(helpText)")
-            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: active)
-            .onHover { isHovered = $0 }
-            .popover(isPresented: $viewModel.isAccountPopoverPresented, arrowEdge: .bottom) {
-                ComputeAccountPopoverView(viewModel: viewModel, l10n: l10n)
+                .buttonStyle(HimalayaPressButtonStyle())
+                .himalayaKeyboardFocusRing(shape: shape)
+                .help(helpText)
+                .accessibilityLabel("\(title), \(helpText)")
+                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: active)
             }
         } else {
             Text(title)

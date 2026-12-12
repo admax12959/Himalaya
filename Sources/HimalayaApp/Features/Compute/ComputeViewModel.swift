@@ -93,6 +93,7 @@ private final class ComputeGlobalTaskBag {
         case hitstopTimer, secretRemoveTimer, oauth, configSheetAction, proxyRefresh, manualUsageRefresh
         case persistDebounce, activeBootstrap, orphanBulkTimer, orphanSettledTimer
         case codingAgent, codingAgentAutoSync, codexCopyHitstop, codingAgentOwnershipHitstop, networkPathDebounce, wakeGraceDebounce
+        case connectivityTopologyChange, defaultAccountInlineSwitch, defaultAccountSwitchHitstop
         case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
         case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
     }
@@ -102,6 +103,7 @@ private final class ComputeGlobalTaskBag {
         case orphanStop(String)
         case secretRemove(ComputeSecretKind)
         case accountUsageRefresh(String)
+        case accountLeaseKeeper(String)
     }
 
     private var single: [Slot: Task<Void, Never>] = [:]
@@ -112,9 +114,16 @@ private final class ComputeGlobalTaskBag {
     func set(_ slot: Slot, task: Task<Void, Never>) { single[slot]?.cancel(); single[slot] = task }
     func clearIfMatching(_ slot: Slot, task: Task<Void, Never>) { if single[slot] == task { single[slot] = nil } }
     func cancel(_ slot: Slot) { single.removeValue(forKey: slot)?.cancel() }
+    func hasKeyed(_ key: KeyedSlot) -> Bool { keyed[key] != nil }
     func setKeyed(_ key: KeyedSlot, task: Task<Void, Never>) { keyed[key]?.cancel(); keyed[key] = task }
     func cancelKeyed(_ key: KeyedSlot) { keyed.removeValue(forKey: key)?.cancel() }
     func removeKeyedWithoutCancel(_ key: KeyedSlot) { keyed.removeValue(forKey: key) }
+    func activeAccountLeaseKeeperKeys() -> [String] {
+        keyed.keys.compactMap { if case .accountLeaseKeeper(let id) = $0 { return id }; return nil }
+    }
+    func cancelAllAccountLeaseKeepers() {
+        for key in Array(keyed.keys) { if case .accountLeaseKeeper = key { keyed.removeValue(forKey: key)?.cancel() } }
+    }
 
     func after(_ slot: Slot, ms: Int, action: @escaping @MainActor () -> Void) {
         let clamped = max(1, ms)
@@ -235,24 +244,64 @@ public final class ComputeViewModel {
     @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "com.himalaya.compute.history")
 
     public private(set) var preflightCheckMachine = ComputePreflightCheckMachine()
-    public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine()
-    public private(set) var stageUXMachine = ComputeStageUXMachine()
+    public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine() {
+        didSet { if orphanBannerMachine != oldValue { refreshCachedProjectionSnapshots() } }
+    }
+
+    // UX P0-4 + Upgrade #1: Fine-grained UX observation split (4 orthogonal deduplicated @Observable properties).
+    // `_stageUXMachine` is evaluated on a local copy in `sendUXEvent`, emitting ZERO `withMutation` notifications on no-ops!
+    @ObservationIgnored private var _stageUXMachine = ComputeStageUXMachine()
+    public private(set) var isCompactLayout: Bool = false
+    public private(set) var activePopoverToken: ComputePopoverToken?
+    public private(set) var isBalanceHoverVisible: Bool = false
+    public private(set) var activeHitstopPhase: ComputeHitstopPhase = .none
+
+    /// Backward-compatible read-only view of the underlying `ComputeStageUXMachine` (observes only the 4 deduplicated properties).
+    public var stageUXMachine: ComputeStageUXMachine {
+        _ = isCompactLayout
+        _ = activePopoverToken
+        _ = isBalanceHoverVisible
+        _ = activeHitstopPhase
+        return _stageUXMachine
+    }
 
     // MARK: Multi-Slot Authoritative Container State
-    public private(set) var slots: [ComputeSlotModel]
-    public private(set) var selectedSlotID: ComputeSlotID
-    @ObservationIgnored public private(set) var coordinator: ComputeMultiSlotCoordinator
-    public private(set) var codingAgentOwnerSlotID: ComputeSlotID?
-    public private(set) var codingAgentOwnershipConfirmedSlotID: ComputeSlotID?
-    public var isAccountPopoverPresented: Bool = false {
-        didSet {
-            if isAccountPopoverPresented && stageUXMachine.popoverPhase.isVisible {
-                sendUXEvent(.closePopover)
-            }
-        }
+    public private(set) var slots: [ComputeSlotModel] {
+        didSet { refreshCachedProjectionSnapshots() }
     }
-    public private(set) var usageSnapshotByAccount: [String: ComputeUsageSnapshot] = [:]
+    public private(set) var selectedSlotID: ComputeSlotID {
+        didSet { if selectedSlotID != oldValue { refreshCachedProjectionSnapshots() } }
+    }
+    @ObservationIgnored public private(set) var coordinator: ComputeMultiSlotCoordinator
+    public private(set) var codingAgentOwnerSlotID: ComputeSlotID? {
+        didSet { if codingAgentOwnerSlotID != oldValue { refreshCachedProjectionSnapshots() } }
+    }
+    public private(set) var codingAgentOwnershipConfirmedSlotID: ComputeSlotID?
+    public private(set) var codingAgentOwnershipErrorSlotID: ComputeSlotID?
+    public private(set) var codingAgentOwnershipErrorMessage: String?
+    public private(set) var switchingDefaultAccountID: String?
+    public private(set) var defaultAccountSwitchConfirmedID: String?
+    public private(set) var usageSnapshotByAccount: [String: ComputeUsageSnapshot] = [:] {
+        didSet { if usageSnapshotByAccount != oldValue { refreshCachedProjectionSnapshots() } }
+    }
     public private(set) var serverSessionsByAccount: [String: [ColabServerSession]] = [:]
+
+    /// Event-driven cached immutable `Sendable` slot-tab snapshots (0Hz on 1Hz telemetry / 120Hz UX drag).
+    public private(set) var cachedSlotTabs: [ComputeSlotTabSnapshot] = []
+    /// Event-driven cached immutable `Sendable` telemetry-free menu-bar summary (0Hz on 1Hz telemetry).
+    public private(set) var cachedMenuBarSummary: ComputeMenuBarSummary = ComputeMenuBarSummary(
+        totalSlotCount: 0,
+        activeRunningSlotCount: 0,
+        billingSlotCount: 0,
+        stoppingSlotCount: 0,
+        sniperActiveSlotCount: 0,
+        parkedSlotCount: 0,
+        errorSlotCount: 0,
+        externalOrphanCount: 0,
+        totalActiveRateCUPerHour: 0.0,
+        sidebarBadgeTone: nil,
+        slotTabs: []
+    )
 
     /// The currently focused slot shown on the main stage card. Guaranteed non-nil.
     public var selectedSlot: ComputeSlotModel {
@@ -424,7 +473,9 @@ public final class ComputeViewModel {
     public private(set) var favoriteModelKeys: [String] = [] { didSet { favoriteModelKeySet = Set(favoriteModelKeys) } }
     public private(set) var codingAgentStatuses: [CodingAgentKind: CodingAgentBindingState] = [:]
     public private(set) var codingAgentActionPhase: CodingAgentActionPhase = .idle
-    public private(set) var accounts: [ComputeAccountSummary] = []
+    public private(set) var accounts: [ComputeAccountSummary] = [] {
+        didSet { if accounts != oldValue { refreshCachedProjectionSnapshots() } }
+    }
     public private(set) var externalSessionsByEndpoint: [String: ColabServerSession] = [:]
     @ObservationIgnored public private(set) var detachedManagedEndpoints: Set<String> = []
     public private(set) var recentRuns: [ComputeRunHistoryEntry] = []
@@ -467,6 +518,28 @@ public final class ComputeViewModel {
     @ObservationIgnored private var savedCustomModelsByKey: [String: ComputeCustomModelEntry] = [:]
     @ObservationIgnored private var cachedSniperBestHoursSummaryByAccelerator: [ColabAccelerator: [SniperHourWinRateSummary]] = [:]
     @ObservationIgnored private var cachedArtifactBaseDisplayPath: String?
+    private struct VRAMEstimateCacheKey: Equatable {
+        let config: ComputeDraftConfig
+        let model: ComputeModelSpec?
+        let measuredVRAMGB: Double?
+    }
+    private struct LaunchGateCacheKey: Equatable {
+        let config: ComputeDraftConfig
+        let model: ComputeModelSpec?
+        let guards: ComputeGuardsConfig
+        let activeAccount: ComputeAccountSummary?
+        let isNetworkOnline: Bool
+        let requiresPySocksForProxy: Bool
+        let hasPySocks: Bool
+        let isCLIToolchainAvailable: Bool
+        let isKeyringUnlocked: Bool
+        let sshKeyStatus: ComputeSSHKeyStatus
+        let hasHFToken: Bool
+        let isToolchainMutationInProgress: Bool
+    }
+    @ObservationIgnored private var cachedVRAMEstimate: (key: VRAMEstimateCacheKey, value: ComputeVRAMEstimate)?
+    @ObservationIgnored private var cachedLaunchGateVerdict: (key: LaunchGateCacheKey, value: ComputeLaunchGateVerdict)?
+    private static let accountBadgeAlphabet: [String] = (0..<26).map { String(UnicodeScalar(65 + $0)!) }
     @ObservationIgnored private var completedInitialSessionScanAccounts: Set<String> = []
     @ObservationIgnored private var failedSessionScanAccounts: Set<String> = []
     @ObservationIgnored private var codingAgentGeneration: UInt64 = 0
@@ -478,9 +551,15 @@ public final class ComputeViewModel {
     @ObservationIgnored private var modelBrowserSessionCache: [ComputeModelBrowserRequestKey: [ComputeHFModelSearchItem]] = [:]
     @ObservationIgnored private var modelBrowserCacheOrder: [ComputeModelBrowserRequestKey] = []
     @ObservationIgnored private var usageRefreshGenerationByAccount: [String: UInt64] = [:]
+    @ObservationIgnored private var accountLeaseKeeperGenerationByAccount: [String: UInt64] = [:]
     @ObservationIgnored private var inFlightUsageRefreshAccounts: Set<String> = []
+    @ObservationIgnored private var connectivityTopologyGeneration: UInt64 = 0
+    @ObservationIgnored private var lastKnownProxyFingerprint: String = ""
     @ObservationIgnored private var envRefreshGeneration: UInt64 = 0
     @ObservationIgnored private var proxyRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var defaultAccountInlineSwitchGeneration: UInt64 = 0
+    @ObservationIgnored private var isBatchingProjectionRefresh: Bool = false
+    @ObservationIgnored private var needsDeferredProjectionRefresh: Bool = false
     @ObservationIgnored private var hasBootstrappedOnce = false
     @ObservationIgnored private var hasLoadedPersistedState = false
     @ObservationIgnored private var hasPendingPersist = false
@@ -496,6 +575,7 @@ public final class ComputeViewModel {
     @ObservationIgnored internal var jitterUnitProvider: @Sendable () -> Double = { Double.random(in: 0.0...1.0) }
     @ObservationIgnored internal var calendar: Calendar = .current
     @ObservationIgnored internal var kernelHeartbeatInterval: Duration = .seconds(480)
+    @ObservationIgnored internal var accountLeaseKeeperIntervalOverride: Duration?
     @ObservationIgnored internal var meterTickInterval: Duration = .seconds(1)
     @ObservationIgnored internal var artifactSyncIntervalOverride: Duration?
     @ObservationIgnored internal var toolchainTickInterval: Duration = .seconds(1)
@@ -552,6 +632,9 @@ public final class ComputeViewModel {
         self.coordinator = initialCoordinator
         self.slots = [primarySlot]
         self.selectedSlotID = primarySlot.id
+        self.lastKnownProxyFingerprint = Self.proxyConfigFingerprint(for: proxyHub.config)
+        self.attachProjectionObserver(to: primarySlot)
+        self.refreshCachedProjectionSnapshots()
 
         let token = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor [weak self] in self?.handleSystemDidWake() }
@@ -595,14 +678,77 @@ public final class ComputeViewModel {
         return extra
     }
 
-    private func defaultAccountIDForNewSlot() -> String? {
-        let nonExpired = accounts.filter { !$0.isExpired }
-        if let leastLoaded = nonExpired.min(by: {
-            coordinator.activeBillingSlotCount(forAccount: $0.id) < coordinator.activeBillingSlotCount(forAccount: $1.id)
-        }) {
-            return leastLoaded.id
+    private func attachProjectionObserver(to slot: ComputeSlotModel) {
+        slot.onProjectionStateChanged = { [weak self] in
+            self?.refreshCachedProjectionSnapshots()
         }
-        return activeAccount?.id
+    }
+
+    /// Computes the pure, deterministic load and funding profile for one Google account.
+    public func accountLoadProfile(for accountID: String) -> ComputeAccountLoadProfile? {
+        guard let acct = accounts.first(where: { $0.id == accountID }) else { return nil }
+        let liveBalance = usageSnapshotByAccount[acct.id]?.balanceCU ?? acct.lastKnownBalanceCU
+        let activeBilling = coordinator.activeBillingSlotCount(forAccount: acct.id)
+        let pendingOrSniping = coordinator.pendingOrSnipingSlotCount(forAccount: acct.id)
+        let externalCount = externalSessionsByEndpoint.values.reduce(0) { acc, session in
+            acc + (session.accountID == acct.id ? 1 : 0)
+        }
+        return ComputeAccountLoadProfile(
+            accountID: acct.id,
+            isExpired: acct.isExpired,
+            balanceCU: liveBalance,
+            balanceFloorCU: guardsConfig.balanceFloorCU,
+            activeBillingSlots: activeBilling,
+            pendingOrSnipingSlots: pendingOrSniping,
+            externalActiveSessions: externalCount
+        )
+    }
+
+    /// Pure load and funding profiles across all logged-in Google accounts (used for smart default selection, 412 CTA, and standby hints).
+    public func accountLoadProfiles() -> [ComputeAccountLoadProfile] {
+        accounts.compactMap { accountLoadProfile(for: $0.id) }
+    }
+
+    /// Detects when an idle slot's selected account already carries active/pending/external load and exposes the best idle alternate account.
+    public func standbyBusyAccountHint(for slotID: ComputeSlotID) -> ComputeStandbyBusyAccountHint? {
+        guard let slot = slot(for: slotID),
+              !slot.pipelineMachine.isBusy,
+              !slot.sniperMachine.state.isActive,
+              slot.activeRunLease == nil,
+              let acctID = effectiveAccountID(for: slot),
+              let account = accounts.first(where: { $0.id == acctID }),
+              !account.isExpired,
+              let profile = accountLoadProfile(for: acctID),
+              profile.totalSessionLoad > 0
+        else { return nil }
+
+        let rankedAlternates = rankAlternateAccountsForLaunch(
+            accountLoadProfiles(),
+            excludingAccountID: acctID,
+            includeExpired: false
+        )
+        let bestIdleAlternateProfile = rankedAlternates.first {
+            $0.isTrulyIdle && $0.fundingTier != .insufficientBalance
+        }
+        let suggestedSummary = bestIdleAlternateProfile.flatMap { alt in
+            accounts.first(where: { $0.id == alt.accountID })
+        }
+        return ComputeStandbyBusyAccountHint(
+            accountID: account.id,
+            accountEmail: account.email,
+            activeSessionCount: profile.totalSessionLoad,
+            suggestedAlternateAccount: suggestedSummary,
+            suggestedAlternateBalanceCU: bestIdleAlternateProfile?.balanceCU
+        )
+    }
+
+    private func defaultAccountIDForNewSlot() -> String? {
+        let ranked = rankAlternateAccountsForLaunch(
+            accountLoadProfiles(),
+            excludingAccountID: nil,
+            includeExpired: false
+        )
+        return ranked.first?.accountID ?? activeAccount?.id
     }
 
     private func syncCoordinatorOwnershipToPublished() {
@@ -648,7 +794,7 @@ public final class ComputeViewModel {
             && rawEndpoint.map { detachedManagedEndpoints.contains($0) } == true
         let endpoint = isDetachedLease ? nil : rawEndpoint
         let targetPhase: ComputeSlotLifecyclePhase = isDetachedLease
-            ? (slot._sniperMachine.state.isActive ? .sniperActive : .idle)
+            ? (slot.sniperMachine.state.isActive ? .sniperActive : .idle)
             : slot.coordinatorPhase
         let acctID = effectiveAccountID(for: slot)
         let gpu = slot.activeAllocationAccelerator ?? slot.effectiveExecutionConfig.accelerator
@@ -749,6 +895,7 @@ public final class ComputeViewModel {
         _ = coordinator.updateSlotActivityMode(slot.desiredActivityMode, for: slot.id)
         syncCoordinatorOwnershipToPublished()
         syncCoordinatorDisplayAliases()
+        refreshCachedProjectionSnapshots()
         return ownershipChange
     }
 
@@ -819,10 +966,10 @@ public final class ComputeViewModel {
                 boundAccountID: record.accountID,
                 portAutoAdjustedFrom: adjustedFrom
             )
+            attachProjectionObserver(to: newSlot)
             slots.append(newSlot)
             if select {
                 selectedSlotID = newSlot.id
-                isAccountPopoverPresented = false
                 sendUXEvent(.closePopover)
             }
             prefetchMissingCustomModelMetadata(for: record.recipe)
@@ -894,9 +1041,8 @@ public final class ComputeViewModel {
     /// Consistent short badge ("A", "B", ...) when 2+ Google accounts are signed in.
     public func accountBadge(for accountID: String?) -> String? {
         guard accounts.count >= 2, let accountID else { return nil }
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return nil }
-        return index < alphabet.count ? String(alphabet[index]) : "\(index + 1)"
+        return index < Self.accountBadgeAlphabet.count ? Self.accountBadgeAlphabet[index] : "\(index + 1)"
     }
 
     /// Authoritative target slot for the Stop Confirmation sheet (supports stopping non-selected slots via context menu).
@@ -934,9 +1080,18 @@ public final class ComputeViewModel {
         guard !trimmed.isEmpty else { return [] }
         let tabsByID = Dictionary(uniqueKeysWithValues: slotTabs.map { ($0.id, $0) })
         return slots.compactMap { slot in
-            guard !slot.pipelineMachine.isBusy, slot._sniperMachine.state.isActive else { return nil }
+            guard !slot.pipelineMachine.isBusy, slot.sniperMachine.state.isActive else { return nil }
             let usesAccount = (slot.boundAccountID == trimmed) || (slot.boundAccountID == nil && effectiveAccountID(for: slot) == trimmed)
             guard usesAccount else { return nil }
+            return tabsByID[slot.id]
+        }
+    }
+
+    /// Unbound (`boundAccountID == nil`) non-busy slots with an active sniper that would be cancelled by switching the global default account.
+    public func unboundArmedSniperSlotsAffectingDefaultSwitch() -> [ComputeSlotTabSnapshot] {
+        let tabsByID = Dictionary(uniqueKeysWithValues: slotTabs.map { ($0.id, $0) })
+        return slots.compactMap { slot in
+            guard !slot.pipelineMachine.isBusy, slot.boundAccountID == nil, slot.sniperMachine.state.isActive else { return nil }
             return tabsByID[slot.id]
         }
     }
@@ -964,12 +1119,42 @@ public final class ComputeViewModel {
         case .success:
             if selectedSlotID != slotID {
                 selectedSlotID = slotID
-                isAccountPopoverPresented = false
                 sendUXEvent(.closePopover)
                 schedulePersistState()
             }
             return .success(())
         }
+    }
+
+    /// Selects the next slot in tab order (wrapping around). Safe no-op when only 1 slot exists.
+    public func selectNextSlot() {
+        guard slots.count > 1, let idx = slots.firstIndex(where: { $0.id == selectedSlotID }) else { return }
+        let nextIdx = (idx + 1) % slots.count
+        _ = selectSlot(slots[nextIdx].id)
+    }
+
+    /// Selects the previous slot in tab order (wrapping around). Safe no-op when only 1 slot exists.
+    public func selectPreviousSlot() {
+        guard slots.count > 1, let idx = slots.firstIndex(where: { $0.id == selectedSlotID }) else { return }
+        let prevIdx = (idx - 1 + slots.count) % slots.count
+        _ = selectSlot(slots[prevIdx].id)
+    }
+
+    /// Selects the slot at 0-based `index` if in range. Safe no-op for out-of-range indices.
+    public func selectSlot(atIndex index: Int) {
+        guard slots.indices.contains(index) else { return }
+        _ = selectSlot(slots[index].id)
+    }
+
+    /// Fail-closed safe close for `⌘W`: closes `selectedSlotID` ONLY if idle and closeable.
+    /// NEVER closes or stops a running, starting, parked, stopping, sniper-active, or last remaining slot.
+    @discardableResult
+    public func closeSelectedSlotIfIdle() -> Bool {
+        guard canCloseSlot(selectedSlotID) else { return false }
+        if case .success = closeSlot(selectedSlotID) {
+            return true
+        }
+        return false
     }
 
     /// Fail-closed idle-only slot closure via `ComputeMultiSlotCoordinator`.
@@ -983,18 +1168,21 @@ public final class ComputeViewModel {
         guard target.pipelineMachine.state == .idle || target.pipelineMachine.state.isTerminalForClose else {
             return .failure(.cannotCloseNonIdleSlot(slotID, phase: target.coordinatorPhase))
         }
-        if target._sniperMachine.state.isActive || target.activeRunLease?.isValid == true {
+        if target.sniperMachine.state.isActive || target.activeRunLease?.isValid == true {
             return .failure(.cannotCloseNonIdleSlot(slotID, phase: target.coordinatorPhase))
         }
         switch coordinator.closeIdleSlot(slotID, preserveAtLeastOne: true) {
         case .failure(let err):
             return .failure(err)
         case .success:
+            target.onProjectionStateChanged = nil
             target.cancelAllLocalTasksForTermination()
             slots.removeAll { $0.id == slotID }
             selectedSlotID = coordinator.selectedSlotID ?? slots[0].id
             clearPendingRestoredCodingAgentOwnerIfMatching(slotID)
             reconcileSystemActivityAssertion()
+            reconcileAccountLeaseKeepers()
+            refreshCachedProjectionSnapshots()
             schedulePersistState()
             return .success(())
         }
@@ -1007,7 +1195,7 @@ public final class ComputeViewModel {
         guard let target = slot(for: slotID) else {
             return .failure(.slotNotFound(slotID))
         }
-        guard !target.pipelineMachine.isBusy, !target._sniperMachine.state.isActive, target.activeRunLease == nil else {
+        guard !target.pipelineMachine.isBusy, !target.sniperMachine.state.isActive, target.activeRunLease == nil else {
             return .failure(.slotNotIdle(slotID, phase: target.coordinatorPhase))
         }
         _ = syncSlotIntoCoordinator(target)
@@ -1047,7 +1235,7 @@ public final class ComputeViewModel {
     public func canCloseSlot(_ slotID: ComputeSlotID) -> Bool {
         guard let target = slot(for: slotID) else { return false }
         guard target.pipelineMachine.state == .idle || target.pipelineMachine.state.isTerminalForClose,
-              !target._sniperMachine.state.isActive,
+              !target.sniperMachine.state.isActive,
               target.activeRunLease == nil
         else { return false }
         return coordinator.canCloseSlot(slotID, preserveAtLeastOne: true)
@@ -1063,8 +1251,11 @@ public final class ComputeViewModel {
     }
 
     public func accountSummary(for slotID: ComputeSlotID) -> ComputeAccountSummary? {
-        guard let acctID = effectiveAccountID(for: slotID) else { return activeAccount }
-        return accounts.first(where: { $0.id == acctID }) ?? activeAccount
+        guard let slot = slot(for: slotID) else { return nil }
+        if let explicitAccountID = slot.accountID {
+            return accounts.first(where: { $0.id == explicitAccountID })
+        }
+        return activeAccount
     }
 
     public func usageSnapshot(for accountID: String) -> ComputeUsageSnapshot? {
@@ -1074,10 +1265,16 @@ public final class ComputeViewModel {
     public func hasActiveLeaseOrBillingSlot(forAccount accountID: String) -> Bool {
         let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
-        if coordinator.hasActiveBillingSlot(forAccount: trimmed) { return true }
+        if coordinator.hasActiveBillingSlot(forAccount: trimmed) || coordinator.hasPendingAllocation(forAccount: trimmed) {
+            return true
+        }
         return slots.contains { slot in
             if let lease = slot.activeRunLease, lease.isValid, lease.accountID == trimmed { return true }
-            if slot.pipelineMachine.isBilling, effectiveAccountID(for: slot) == trimmed { return true }
+            if effectiveAccountID(for: slot) == trimmed {
+                if slot.pipelineMachine.isBilling || slot.pipelineMachine.isBusy || slot.pipelineMachine.isParkedForShuttle {
+                    return true
+                }
+            }
             return false
         }
     }
@@ -1091,7 +1288,7 @@ public final class ComputeViewModel {
     }
 
     public var hasAnyBusySlot: Bool {
-        slots.contains { $0.pipelineMachine.isBusy || $0._sniperMachine.state.isActive }
+        slots.contains { $0.pipelineMachine.isBusy || $0.sniperMachine.state.isActive }
     }
 
     public var codingAgentOwnerSlot: ComputeSlotModel? {
@@ -1129,21 +1326,68 @@ public final class ComputeViewModel {
         )
     }
 
-    /// DisplayLink-safe immutable `Sendable` slot tab snapshots for Phase 4 SwiftUI `ForEach`.
+    /// Isolated 1Hz leaf accessor strictly for per-slot live billing cost text views (NEVER read by container/menu-bar snapshots).
+    public func liveBilledCostCU(for slotID: ComputeSlotID) -> Double {
+        slot(for: slotID)?.telemetry.liveBilledCostCU ?? 0.0
+    }
+
+    /// DisplayLink-safe cached immutable `Sendable` slot tab snapshots for Phase 4 SwiftUI `ForEach`.
     public var slotTabs: [ComputeSlotTabSnapshot] {
+        cachedSlotTabs
+    }
+
+    /// DisplayLink-safe cached immutable `Sendable` telemetry-free multi-slot summary for StatusBarPopoverView and sidebar badges (0Hz on 1Hz telemetry).
+    public var menuBarSummary: ComputeMenuBarSummary {
+        cachedMenuBarSummary
+    }
+
+    private func withDeferredProjectionRefresh(_ body: () -> Void) {
+        let wasBatching = isBatchingProjectionRefresh
+        isBatchingProjectionRefresh = true
+        defer {
+            isBatchingProjectionRefresh = wasBatching
+            if !wasBatching && needsDeferredProjectionRefresh {
+                needsDeferredProjectionRefresh = false
+                refreshCachedProjectionSnapshots()
+            }
+        }
+        body()
+    }
+
+    private func refreshCachedProjectionSnapshots() {
+        if isBatchingProjectionRefresh {
+            needsDeferredProjectionRefresh = true
+            return
+        }
+        let nextTabs = buildSlotTabsSnapshot()
+        if cachedSlotTabs != nextTabs {
+            cachedSlotTabs = nextTabs
+        }
+        let nextSummary = buildMenuBarSummarySnapshot(tabs: nextTabs)
+        if cachedMenuBarSummary != nextSummary {
+            cachedMenuBarSummary = nextSummary
+        }
+    }
+
+    private func buildSlotTabsSnapshot() -> [ComputeSlotTabSnapshot] {
         let multiAccount = accounts.count >= 2
-        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
         var badgeByAccountID: [String: String] = [:]
-        for (index, acct) in accounts.enumerated() {
-            if index < alphabet.count {
-                badgeByAccountID[acct.id] = String(alphabet[index])
-            } else {
-                badgeByAccountID[acct.id] = "\(index + 1)"
+        var accountByID: [String: ComputeAccountSummary] = [:]
+        if !accounts.isEmpty {
+            badgeByAccountID.reserveCapacity(accounts.count)
+            accountByID.reserveCapacity(accounts.count)
+            for (index, acct) in accounts.enumerated() {
+                accountByID[acct.id] = acct
+                if multiAccount {
+                    badgeByAccountID[acct.id] = index < Self.accountBadgeAlphabet.count
+                        ? Self.accountBadgeAlphabet[index]
+                        : "\(index + 1)"
+                }
             }
         }
         return slots.map { slot in
             let acctID = effectiveAccountID(for: slot)
-            let acct = acctID.flatMap { id in accounts.first(where: { $0.id == id }) }
+            let acct = acctID.flatMap { accountByID[$0] }
             let liveBalance = acctID.flatMap { usageSnapshotByAccount[$0]?.balanceCU } ?? acct?.lastKnownBalanceCU
             return ComputeSlotTabSnapshot(
                 id: slot.id,
@@ -1175,24 +1419,22 @@ public final class ComputeViewModel {
         }
     }
 
-    /// DisplayLink-safe immutable `Sendable` multi-slot summary for StatusBarPopoverView and sidebar badges.
-    public var menuBarSummary: ComputeMenuBarSummary {
-        let tabs = slotTabs
+    private func buildMenuBarSummarySnapshot(tabs: [ComputeSlotTabSnapshot]) -> ComputeMenuBarSummary {
         var runningCount = 0
         var billingCount = 0
+        var stoppingCount = 0
         var sniperCount = 0
         var parkedCount = 0
         var errorCount = 0
         var totalRate = 0.0
-        var totalCost = 0.0
         for slot in slots {
             if slot.pipelineMachine.isRunning { runningCount += 1 }
             if slot.pipelineMachine.isBilling {
                 billingCount += 1
                 totalRate += currentRateCUPerHour(for: slot)
-                totalCost += slot.telemetry.liveBilledCostCU
             }
-            if slot._sniperMachine.state.isActive { sniperCount += 1 }
+            if slot.coordinatorPhase == .stopping { stoppingCount += 1 }
+            if slot.sniperMachine.state.isActive { sniperCount += 1 }
             if slot.pipelineMachine.isParkedForShuttle { parkedCount += 1 }
             if slot.statusTone == .red { errorCount += 1 }
         }
@@ -1200,12 +1442,12 @@ public final class ComputeViewModel {
             totalSlotCount: slots.count,
             activeRunningSlotCount: runningCount,
             billingSlotCount: billingCount,
+            stoppingSlotCount: stoppingCount,
             sniperActiveSlotCount: sniperCount,
             parkedSlotCount: parkedCount,
             errorSlotCount: errorCount,
             externalOrphanCount: orphanBannerMachine.endpoints.count,
             totalActiveRateCUPerHour: totalRate,
-            totalLiveBilledCostCU: totalCost,
             sidebarBadgeTone: sidebarBadgeTone,
             slotTabs: tabs
         )
@@ -1266,7 +1508,41 @@ public final class ComputeViewModel {
     public func modelSpec(for target: ComputeModelSwapTarget) -> ComputeModelSpec? { resolveModelSpec(recipe: target.recipe, modelID: target.modelID, customRepoID: target.customModelRepoID, fallbackDisplayName: target.displayName) }
     public var currentModelSpec: ComputeModelSpec? { modelSpec(for: selectedSlot.draftConfig) }
     public var activeExecutionModelSpec: ComputeModelSpec? { modelSpec(for: selectedSlot.effectiveExecutionConfig) }
-    public var currentVRAMEstimate: ComputeVRAMEstimate { ComputeVRAMEstimator.estimate(config: selectedSlot.effectiveExecutionConfig, model: activeExecutionModelSpec, actualMeasuredVRAMGB: selectedSlot.activeMeasuredVRAMGB) }
+    public var currentVRAMEstimate: ComputeVRAMEstimate {
+        vramEstimate(for: selectedSlot.effectiveExecutionConfig, model: activeExecutionModelSpec, actualMeasuredVRAMGB: selectedSlot.activeMeasuredVRAMGB)
+    }
+
+    private func vramEstimate(for config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double?) -> ComputeVRAMEstimate {
+        let key = VRAMEstimateCacheKey(config: config, model: model, measuredVRAMGB: actualMeasuredVRAMGB)
+        if let cached = cachedVRAMEstimate, cached.key == key {
+            return cached.value
+        }
+        let computed = ComputeVRAMEstimator.estimate(config: config, model: model, actualMeasuredVRAMGB: actualMeasuredVRAMGB)
+        cachedVRAMEstimate = (key: key, value: computed)
+        return computed
+    }
+
+    /// Single-pass stage readiness projection (computes model spec, VRAM estimate, launch gate verdict, and standby busy-account hint once).
+    public func stageReadiness(for slotID: ComputeSlotID? = nil) -> ComputeSlotStageReadiness {
+        let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
+        let execConfig = slot.effectiveExecutionConfig
+        let execModel = modelSpec(for: execConfig)
+        let estimate = vramEstimate(for: execConfig, model: execModel, actualMeasuredVRAMGB: slot.activeMeasuredVRAMGB)
+        let draftModel = (execConfig == slot.draftConfig) ? execModel : modelSpec(for: slot.draftConfig)
+        let verdict = launchGateVerdict(for: slot.draftConfig, in: slot, precomputedModel: draftModel)
+        let busyHint = standbyBusyAccountHint(for: slot.id)
+        return ComputeSlotStageReadiness(
+            slotID: slot.id,
+            modelSpec: execModel,
+            vramEstimate: estimate,
+            launchGateVerdict: verdict,
+            standbyBusyAccountHint: busyHint
+        )
+    }
+
+    public var selectedSlotStageReadiness: ComputeSlotStageReadiness {
+        stageReadiness(for: selectedSlotID)
+    }
     public var canHotSwapModelInCurrentState: Bool { selectedSlot.canHotSwapModelInCurrentState }
     public var isModelHotSwapInFlight: Bool { selectedSlot.isModelHotSwapInFlight }
     public var effectiveHotSwapVRAMCapacityGB: Double { selectedSlot.effectiveHotSwapVRAMCapacityGB }
@@ -1324,7 +1600,7 @@ public final class ComputeViewModel {
         return launchGateVerdict(for: slot.draftConfig, in: slot)
     }
 
-    private func launchGateVerdict(for config: ComputeDraftConfig, in slot: ComputeSlotModel) -> ComputeLaunchGateVerdict {
+    private func launchGateVerdict(for config: ComputeDraftConfig, in slot: ComputeSlotModel, precomputedModel: ComputeModelSpec? = nil) -> ComputeLaunchGateVerdict {
         var evaluated = config
         if let err = portDraftValidationError(for: slot.id) {
             evaluated.localPort = (err == .reservedByColab8080) ? ComputeDraftConfig.forbiddenColabRuntimePort : 0
@@ -1340,20 +1616,49 @@ public final class ComputeViewModel {
                 evaluated.localPort = 0
             }
         }
-        return ComputeLaunchGateEvaluator.evaluate(ComputeGateInput(
+        let resolvedModel = precomputedModel ?? modelSpec(for: config)
+        let resolvedAccount = accountSummary(for: slot.id)
+        let online = isNetworkOnlineForCompute
+        let reqPySocks = requiresPySocksForProxy
+        let hasPySocks = toolchainReport?.hasPySocks ?? false
+        let cliReady = toolchainReport?.isColabCLIReady ?? false
+        let keyringUnlocked = toolchainReport?.isKeyringAvailable ?? false
+        let sshStatus = toolchainReport?.sshKeyStatus ?? .missing
+        let hfToken = hasHFToken
+        let toolchainBusy = isToolchainMutationInProgress
+        let cacheKey = LaunchGateCacheKey(
             config: evaluated,
-            model: modelSpec(for: config),
+            model: resolvedModel,
             guards: guardsConfig,
-            activeAccount: accountSummary(for: slot.id),
-            isNetworkOnline: isNetworkOnlineForCompute,
-            requiresPySocksForProxy: requiresPySocksForProxy,
-            hasPySocks: toolchainReport?.hasPySocks ?? false,
-            isCLIToolchainAvailable: toolchainReport?.isColabCLIReady ?? false,
-            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? false,
-            sshKeyStatus: toolchainReport?.sshKeyStatus ?? .missing,
-            hasHFToken: hasHFToken,
-            isToolchainMutationInProgress: isToolchainMutationInProgress
+            activeAccount: resolvedAccount,
+            isNetworkOnline: online,
+            requiresPySocksForProxy: reqPySocks,
+            hasPySocks: hasPySocks,
+            isCLIToolchainAvailable: cliReady,
+            isKeyringUnlocked: keyringUnlocked,
+            sshKeyStatus: sshStatus,
+            hasHFToken: hfToken,
+            isToolchainMutationInProgress: toolchainBusy
+        )
+        if let cached = cachedLaunchGateVerdict, cached.key == cacheKey {
+            return cached.value
+        }
+        let computed = ComputeLaunchGateEvaluator.evaluate(ComputeGateInput(
+            config: evaluated,
+            model: resolvedModel,
+            guards: guardsConfig,
+            activeAccount: resolvedAccount,
+            isNetworkOnline: online,
+            requiresPySocksForProxy: reqPySocks,
+            hasPySocks: hasPySocks,
+            isCLIToolchainAvailable: cliReady,
+            isKeyringUnlocked: keyringUnlocked,
+            sshKeyStatus: sshStatus,
+            hasHFToken: hfToken,
+            isToolchainMutationInProgress: toolchainBusy
         ))
+        cachedLaunchGateVerdict = (key: cacheKey, value: computed)
+        return computed
     }
 
     public var hasConfigProblems: Bool {
@@ -1524,15 +1829,18 @@ public final class ComputeViewModel {
                 }
             }
             await self.loadPersistedStateIfEnabled(); guard !Task.isCancelled else { return }
-            await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false); guard !Task.isCancelled else { return }
-            await self.refreshEnvironmentSnapshot(); guard !Task.isCancelled else { return }
+            async let initialAgentStatuses: Void = self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+            async let envSnapshot: Void = self.refreshEnvironmentSnapshot()
+            _ = await (initialAgentStatuses, envSnapshot)
+            guard !Task.isCancelled else { return }
             if !self.hasAnyActiveRunLease && self.slots.allSatisfy({ $0.pipelineMachine.state == .idle }) {
                 await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
             }
             guard !Task.isCancelled else { return }
             self.hasBootstrappedOnce = true
+            self.reconcileAccountLeaseKeepers()
             let now = self.clockProvider()
-            for slot in self.slots where slot._sniperMachine.state.isActive {
+            for slot in self.slots where slot.sniperMachine.state.isActive {
                 self.reconcileSniperClock(for: slot.id, now: now)
             }
         }
@@ -1574,7 +1882,7 @@ public final class ComputeViewModel {
 
     public func handleSystemDidWake() {
         let now = clockProvider()
-        for slot in slots where slot._sniperMachine.state.isActive {
+        for slot in slots where slot.sniperMachine.state.isActive {
             reconcileSniperClock(for: slot.id, now: now)
         }
         guard !isTerminating else { return }
@@ -1584,15 +1892,49 @@ public final class ComputeViewModel {
         }
     }
 
+    private static func proxyConfigFingerprint(for cfg: ProxyConfig) -> String {
+        "\(cfg.routingMode.rawValue)|\(cfg.portMode.rawValue)|\(cfg.host)|\(cfg.mixedPort)|\(cfg.socksPort)|\(cfg.httpPort)|\(cfg.httpsPort)|\(cfg.noProxy)"
+    }
+
     private func handleConnectivityTopologyChange(source: String, isNetworkAvailable: Bool, forceTunnelRebuildIfReady: Bool) {
         guard !isTerminating else { return }
+        let currentProxyFingerprint = Self.proxyConfigFingerprint(for: proxyHub.config)
+        let proxyFingerprintChanged = (currentProxyFingerprint != lastKnownProxyFingerprint)
+        lastKnownProxyFingerprint = currentProxyFingerprint
+
         let anySlotNeedsPoolReset = slots.contains { !$0.pipelineMachine.isParkedForShuttle && !$0.pipelineMachine.isHandedOff }
-        if isNetworkAvailable && anySlotNeedsPoolReset {
-            Task { [backend] in await backend.resetAssignWorkerPool() }
+        let hasActiveAllocationOrWindDown = slots.contains { slot in
+            switch slot.pipelineMachine.state {
+            case .allocating, .windingDown, .canceling:
+                return true
+            default:
+                return false
+            }
         }
-        for slot in slots {
-            handleConnectivityTopologyChange(for: slot, source: source, isNetworkAvailable: isNetworkAvailable, forceTunnelRebuildIfReady: forceTunnelRebuildIfReady)
-        }
+        // P1-2: When proxy fingerprint did NOT change and any slot is mid-allocation/wind-down,
+        // skip blindly resetting the worker pool so active RPCs are never aborted.
+        let shouldResetPool = isNetworkAvailable
+            && anySlotNeedsPoolReset
+            && (proxyFingerprintChanged || !hasActiveAllocationOrWindDown)
+
+        connectivityTopologyGeneration &+= 1
+        let gen = connectivityTopologyGeneration
+        tasks.set(.connectivityTopologyChange, task: Task { @MainActor [weak self] in
+            guard let self, !self.isTerminating else { return }
+            if shouldResetPool {
+                // P1-2: Serialize pool reset (`await`) strictly BEFORE dispatching slot recovery.
+                await self.backend.resetAssignWorkerPool()
+            }
+            guard !Task.isCancelled, !self.isTerminating, self.connectivityTopologyGeneration == gen else { return }
+            for slot in self.slots {
+                self.handleConnectivityTopologyChange(
+                    for: slot,
+                    source: source,
+                    isNetworkAvailable: isNetworkAvailable,
+                    forceTunnelRebuildIfReady: forceTunnelRebuildIfReady
+                )
+            }
+        })
     }
 
     private func handleConnectivityTopologyChange(for slot: ComputeSlotModel, source: String, isNetworkAvailable: Bool, forceTunnelRebuildIfReady: Bool) {
@@ -1879,21 +2221,26 @@ public final class ComputeViewModel {
                 restoredSlots = [fallback]
             }
 
-            coordinator = restoredCoordinator
-            slots = restoredSlots
-            selectedSlotID = restoredCoordinator.selectedSlotID ?? restoredSlots[0].id
-            if let candidateOwnerID = loaded.codingAgentOwnerSlotID,
-               let ownerSlot = restoredSlots.first(where: { $0.id == candidateOwnerID }),
-               let lease = ownerSlot.activeRunLease,
-               lease.isValid,
-               lease.recipe == .llm,
-               (lease.shuttleState == nil || lease.shuttleState == .active) {
-                pendingRestoredCodingAgentOwnerSlotID = candidateOwnerID
-            } else {
-                pendingRestoredCodingAgentOwnerSlotID = nil
+            for slot in restoredSlots {
+                attachProjectionObserver(to: slot)
             }
-            syncCoordinatorOwnershipToPublished()
-            isRestoringPersistedState = false
+            withDeferredProjectionRefresh {
+                coordinator = restoredCoordinator
+                slots = restoredSlots
+                selectedSlotID = restoredCoordinator.selectedSlotID ?? restoredSlots[0].id
+                if let candidateOwnerID = loaded.codingAgentOwnerSlotID,
+                   let ownerSlot = restoredSlots.first(where: { $0.id == candidateOwnerID }),
+                   let lease = ownerSlot.activeRunLease,
+                   lease.isValid,
+                   lease.recipe == .llm,
+                   (lease.shuttleState == nil || lease.shuttleState == .active) {
+                    pendingRestoredCodingAgentOwnerSlotID = candidateOwnerID
+                } else {
+                    pendingRestoredCodingAgentOwnerSlotID = nil
+                }
+                syncCoordinatorOwnershipToPublished()
+                isRestoringPersistedState = false
+            }
 
             if !report.remappedPortsBySlotID.isEmpty {
                 logCompute(.info, "Synced remapped local port(s) on startup restore: \(report.remappedPortsBySlotID)")
@@ -2061,6 +2408,12 @@ public final class ComputeViewModel {
     public func refreshEnvironmentSnapshot() async {
         envRefreshGeneration &+= 1; let gen = envRefreshGeneration
         do {
+            // Parallel cold-start DAG (Stability Upgrade #3):
+            // Secret metadata, toolchain probe, and account load + tracked lease recovery run concurrently
+            // so slow uv/keyring probes NEVER head-of-line block already-authorized lease recovery.
+            async let secretsTask: [ComputeSecretMetadata]? = try? await backend.loadSecretMetadata()
+            async let toolchainTask: ComputeToolchainReport? = inspectToolchainAndSyncCustomPath(forceRefresh: false)
+
             var loaded = try await backend.listAccounts()
             guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             if loaded.isEmpty, let adopted = try? await backend.adoptActiveKeyringAccount() {
@@ -2069,57 +2422,72 @@ public final class ComputeViewModel {
             }
             guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             accounts = loaded
-            if let metaList = try? await backend.loadSecretMetadata() {
-                guard !Task.isCancelled, envRefreshGeneration == gen else { return }
-                secretMetadata = Dictionary(uniqueKeysWithValues: metaList.map { ($0.kind, $0) })
-            }
-            let report = await inspectToolchainAndSyncCustomPath(forceRefresh: false)
-            guard !Task.isCancelled, envRefreshGeneration == gen else { return }
-            toolchainReport = report; tasks.cancelAllChecks(); lastConfigCheckedAt = nil
-            if let report { toolchainMachine.refresh(report: report, now: clockProvider()) }
-            applyCheckEffects(preflightCheckMachine.transition(.reset))
-            if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
 
-            // Recover ALL persisted multi-slot leases concurrently (never drops any grabbed VM or head-of-line blocks sibling slots!).
+            // P1-8: Register EVERY startup lease recovery into `slot.tasks.set(.leaseRecovery, ...)` so
+            // NWPathMonitor / wake notifications can NEVER duplicate recovery on the same slot.
             let leaseRecoveryTargets: [(slot: ComputeSlotModel, lease: ActiveRunLease)] = slots.compactMap { slot in
                 guard slot.pipelineMachine.state == .idle, let lease = slot.activeRunLease, lease.isValid else { return nil }
                 return (slot, lease)
             }
-            if leaseRecoveryTargets.count == 1 {
-                let target = leaseRecoveryTargets[0]
-                guard !Task.isCancelled, !isTerminating else { return }
-                await attemptLeaseRecovery(for: target.slot.id, lease: target.lease)
-            } else if leaseRecoveryTargets.count > 1 {
-                let recoveryTasks = leaseRecoveryTargets.map { target in
-                    Task { @MainActor [weak self] in
-                        await self?.attemptLeaseRecovery(for: target.slot.id, lease: target.lease)
-                    }
-                }
-                await withTaskCancellationHandler {
-                    for task in recoveryTasks { await task.value }
-                } onCancel: {
-                    for task in recoveryTasks { task.cancel() }
-                }
-                guard !Task.isCancelled, !isTerminating else { return }
+            let leaseTasks: [Task<Void, Never>] = leaseRecoveryTargets.map { target in
+                startTrackedLeaseRecoveryTask(for: target.slot, lease: target.lease)
             }
 
-            if !accounts.isEmpty {
-                await refreshAllAccountsUsageAndSessions()
-            } else {
-                completedInitialSessionScanAccounts.removeAll()
-                failedSessionScanAccounts.removeAll()
-                serverSessionsByAccount.removeAll()
-                externalSessionsByEndpoint.removeAll()
-                applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut))
+            async let accountSyncTask: Void = { @MainActor in
+                await withTaskCancellationHandler {
+                    for task in leaseTasks { await task.value }
+                } onCancel: {
+                    for task in leaseTasks { task.cancel() }
+                }
+                guard !Task.isCancelled, !self.isTerminating, self.envRefreshGeneration == gen else { return }
+                if !self.accounts.isEmpty {
+                    await self.refreshAllAccountsUsageAndSessions()
+                } else {
+                    self.completedInitialSessionScanAccounts.removeAll()
+                    self.failedSessionScanAccounts.removeAll()
+                    self.serverSessionsByAccount.removeAll()
+                    self.externalSessionsByEndpoint.removeAll()
+                    self.applyOrphanEffects(self.orphanBannerMachine.transition(.accountSignedOut))
+                }
+            }()
+
+            if let metaList = await secretsTask, !Task.isCancelled, envRefreshGeneration == gen {
+                secretMetadata = Dictionary(uniqueKeysWithValues: metaList.map { ($0.kind, $0) })
+            }
+            let report = await toolchainTask
+            if !Task.isCancelled, envRefreshGeneration == gen {
+                toolchainReport = report; tasks.cancelAllChecks(); lastConfigCheckedAt = nil
+                if let report { toolchainMachine.refresh(report: report, now: clockProvider()) }
+                applyCheckEffects(preflightCheckMachine.transition(.reset))
+                if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
+            }
+
+            await accountSyncTask
+            if !Task.isCancelled, !isTerminating, envRefreshGeneration == gen {
+                reconcileAccountLeaseKeepers()
             }
         } catch { logCompute(.warning, "Failed to refresh compute environment: \(error)") }
     }
 
-    private func scheduleLeaseRecovery(for slot: ComputeSlotModel, lease: ActiveRunLease) {
-        slot.tasks.set(.leaseRecovery, task: Task { [weak self, weak slot] in
+    @discardableResult
+    private func startTrackedLeaseRecoveryTask(for slot: ComputeSlotModel, lease: ActiveRunLease) -> Task<Void, Never> {
+        slot.leaseRecoveryGeneration &+= 1
+        let gen = slot.leaseRecoveryGeneration
+        let task = Task { @MainActor [weak self, weak slot] in
+            defer {
+                if let slot, slot.leaseRecoveryGeneration == gen {
+                    slot.tasks.clearWithoutCancel(.leaseRecovery)
+                }
+            }
             guard let self, let slot, self.isSlotLive(slot) else { return }
             await self.attemptLeaseRecovery(for: slot.id, lease: lease)
-        })
+        }
+        slot.tasks.set(.leaseRecovery, task: task)
+        return task
+    }
+
+    private func scheduleLeaseRecovery(for slot: ComputeSlotModel, lease: ActiveRunLease) {
+        _ = startTrackedLeaseRecoveryTask(for: slot, lease: lease)
     }
 
     /// Cold-start cross-account recovery using the persisted `ActiveRunLease` for the selected slot.
@@ -2247,6 +2615,93 @@ public final class ComputeViewModel {
         }
     }
 
+    // MARK: - Per-Account Lease Keeper (P0-2 + Stability Upgrade #2: Periodic `account_sync` & Proxy Token TTL Refresh)
+
+    private static let defaultLeaseKeeperIntervalSeconds: TimeInterval = 15 * 60
+    private static let minLeaseKeeperIntervalSeconds: TimeInterval = 60
+    private static let proxyTokenLifetimeSeconds: TimeInterval = 60 * 60
+    private static let proxyTokenRefreshLeadSeconds: TimeInterval = 10 * 60
+
+    private func slotRequiresAccountLeaseKeeper(_ slot: ComputeSlotModel) -> Bool {
+        switch slot.pipelineMachine.state {
+        case .ready, .workloadFailed, .channelUnavailable, .recoveringTunnel, .reattaching:
+            return true
+        case .parkedForShuttle(_, let keepaliveActive, _):
+            return keepaliveActive
+        default:
+            return false
+        }
+    }
+
+    private func accountIDsRequiringLeaseKeeper() -> Set<String> {
+        guard !isTerminating else { return [] }
+        var needed = Set<String>()
+        for slot in slots where slotRequiresAccountLeaseKeeper(slot) {
+            if let acctID = effectiveAccountID(for: slot), !acctID.isEmpty {
+                needed.insert(acctID)
+            }
+        }
+        return needed
+    }
+
+    internal func activeAccountLeaseKeeperAccountIDsForTesting() -> Set<String> {
+        Set(tasks.activeAccountLeaseKeeperKeys())
+    }
+
+    internal func hasFailedSessionScanForTesting(accountID: String) -> Bool {
+        failedSessionScanAccounts.contains(accountID)
+    }
+
+    private func nextAccountLeaseKeeperDelay(for accountID: String) -> Duration {
+        if let override = accountLeaseKeeperIntervalOverride {
+            return override
+        }
+        let now = clockProvider()
+        let baseCadence = Self.defaultLeaseKeeperIntervalSeconds
+        if let syncedAt = usageSnapshotByAccount[accountID]?.fetchedAt ?? accounts.first(where: { $0.id == accountID })?.lastSyncedAt {
+            let tokenRefreshDeadline = syncedAt.addingTimeInterval(Self.proxyTokenLifetimeSeconds - Self.proxyTokenRefreshLeadSeconds)
+            let secondsUntilDeadline = tokenRefreshDeadline.timeIntervalSince(now)
+            let bounded = min(baseCadence, max(Self.minLeaseKeeperIntervalSeconds, secondsUntilDeadline))
+            return .seconds(Int64(bounded.rounded()))
+        }
+        return .seconds(Int64(baseCadence))
+    }
+
+    private func reconcileAccountLeaseKeepers() {
+        guard !isTerminating else {
+            tasks.cancelAllAccountLeaseKeepers()
+            accountLeaseKeeperGenerationByAccount.removeAll()
+            return
+        }
+        let needed = accountIDsRequiringLeaseKeeper()
+        for existingAccountID in tasks.activeAccountLeaseKeeperKeys() where !needed.contains(existingAccountID) {
+            accountLeaseKeeperGenerationByAccount[existingAccountID] = (accountLeaseKeeperGenerationByAccount[existingAccountID] ?? 0) &+ 1
+            tasks.cancelKeyed(.accountLeaseKeeper(existingAccountID))
+        }
+        for accountID in needed where !tasks.hasKeyed(.accountLeaseKeeper(accountID)) {
+            let gen = (accountLeaseKeeperGenerationByAccount[accountID] ?? 0) &+ 1
+            accountLeaseKeeperGenerationByAccount[accountID] = gen
+            tasks.setKeyed(.accountLeaseKeeper(accountID), task: Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.accountLeaseKeeperGenerationByAccount[accountID] == gen {
+                        self.tasks.removeKeyedWithoutCancel(.accountLeaseKeeper(accountID))
+                    }
+                }
+                while !Task.isCancelled {
+                    guard let self, !self.isTerminating, self.accountLeaseKeeperGenerationByAccount[accountID] == gen else { return }
+                    let delay = self.nextAccountLeaseKeeperDelay(for: accountID)
+                    try? await Task.sleep(for: delay)
+                    guard !Task.isCancelled, !self.isTerminating,
+                          self.accountLeaseKeeperGenerationByAccount[accountID] == gen,
+                          self.accountIDsRequiringLeaseKeeper().contains(accountID),
+                          self.accounts.contains(where: { $0.id == accountID })
+                    else { return }
+                    await self.refreshUsageAndSessions(for: accountID)
+                }
+            })
+        }
+    }
+
     public func refreshUsageAndSessions(for accountID: String) async {
         let nextGen = (usageRefreshGenerationByAccount[accountID] ?? 0) &+ 1
         usageRefreshGenerationByAccount[accountID] = nextGen
@@ -2261,9 +2716,14 @@ public final class ComputeViewModel {
         var detectedOAuthRequired = false
 
         do {
-            let usage = try await backend.fetchUsage(accountID: accountID)
+            // Upgrade #1 + P0-2: Single-RTT warm `.control` worker `account_sync` refreshes CU usage, live sessions,
+            // and 1h proxy tokens atomically without double-RTT overhead.
+            let synced = try await backend.syncAccountUsageAndSessions(accountID: accountID)
             guard !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen,
                   accounts.contains(where: { $0.id == accountID }) else { return }
+
+            let usage = synced.usage
+            let sessions = synced.sessions
             usageSnapshotByAccount[accountID] = usage
             for slot in slots where effectiveAccountID(for: slot) == accountID {
                 slot.usageSnapshotBilledBaselineCU = slot.shouldKeepBillingMaintenanceAlive ? slot.telemetry.liveBilledCostCU : 0.0
@@ -2273,19 +2733,7 @@ public final class ComputeViewModel {
                 accounts[idx].lastKnownBalanceCU = usage.balanceCU
                 accounts[idx].lastSyncedAt = usage.fetchedAt
             }
-        } catch let err as ComputeBackendError where err == .oauthAuthorizationRequired {
-            detectedOAuthRequired = true
-        } catch {
-            logCompute(.warning, "Usage refresh failed for account \(accountID): \(error)")
-        }
 
-        guard !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen,
-              accounts.contains(where: { $0.id == accountID }) else { return }
-
-        do {
-            let sessions = try await backend.listServerSessions(accountID: accountID)
-            guard !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen,
-                  accounts.contains(where: { $0.id == accountID }) else { return }
             completedInitialSessionScanAccounts.insert(accountID)
             failedSessionScanAccounts.remove(accountID)
             serverSessionsByAccount[accountID] = sessions
@@ -2298,19 +2746,23 @@ public final class ComputeViewModel {
                 managedSessionCacheByEndpoint[session.endpoint] = session
             }
 
-            // Auto-recover unmanaged Himalaya-owned sessions into an eligible idle slot bound to this account (or primary if idle).
+            // P0-3 + Stability Upgrade #5: Gate every auto-recovery candidate via `coordinator.canAutoRecoverSession`
+            // so an idle sibling slot can NEVER hijack another slot's newly allocated GPU during 80GB VRAM probe.
             let candidateRecoverables = sessions.filter { session in
-                isRecoverableManaged(session)
-                    && coordinator.ownerSlotID(forEndpoint: session.endpoint) == nil
+                let sessionAcct = session.accountID.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? accountID
+                return isRecoverableManaged(session)
+                    && coordinator.canAutoRecoverSession(sessionName: session.sessionName, endpoint: session.endpoint, accountID: sessionAcct)
+                    && coordinator.canAutoRecoverSession(sessionName: session.sessionName, endpoint: session.endpoint, accountID: accountID)
                     && !detachedManagedEndpoints.contains(session.endpoint)
             }
             var newlyRecovered: [(slot: ComputeSlotModel, session: ColabServerSession)] = []
             for managed in candidateRecoverables {
                 if let targetSlot = slots.first(where: {
                     $0.pipelineMachine.state == .idle
-                        && !$0._sniperMachine.state.isActive
+                        && !$0.sniperMachine.state.isActive
                         && $0.activeRunLease == nil
                         && coordinator.slot(for: $0.id)?.endpoint == nil
+                        && coordinator.pendingAllocation(for: $0.id) == nil
                         && (effectiveAccountID(for: $0) == accountID || ($0.boundAccountID == nil && activeAccount?.id == accountID))
                 }) {
                     let attachResult = coordinator.attachEndpoint(
@@ -2341,12 +2793,12 @@ public final class ComputeViewModel {
             guard !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen else { return }
             failedSessionScanAccounts.insert(accountID)
             rebuildExternalSessionsAndOrphanBanner()
-            logCompute(.warning, "External session scan requires OAuth re-authorization for account \(accountID)")
+            logCompute(.warning, "Account sync requires OAuth re-authorization for account \(accountID)")
         } catch {
             guard !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen else { return }
             failedSessionScanAccounts.insert(accountID)
             rebuildExternalSessionsAndOrphanBanner()
-            logCompute(.warning, "External session scan failed (fail-closed) for account \(accountID): \(error)")
+            logCompute(.warning, "Account sync failed (fail-closed) for account \(accountID): \(error)")
         }
 
         if detectedOAuthRequired, !Task.isCancelled, usageRefreshGenerationByAccount[accountID] == nextGen {
@@ -2471,8 +2923,8 @@ public final class ComputeViewModel {
 
     public var selectedRecipe: ComputeRecipe { get { selectedSlot.draftConfig.recipe } set { if newValue != selectedSlot.draftConfig.recipe { selectRecipe(newValue) } } }
     public var isBalancePopoverPresented: Bool {
-        get { stageUXMachine.balanceHoverPhase.isVisible }
-        set { if !newValue && stageUXMachine.balanceHoverPhase.isVisible { sendUXEvent(.dismissBalanceHover) } }
+        get { isBalanceHoverVisible }
+        set { if !newValue && isBalanceHoverVisible { sendUXEvent(.dismissBalanceHover) } }
     }
     public var immediateAutoRetryToggle: Bool { get { immediateAutoRetryEnabled } set { setImmediateAutoRetryEnabled(newValue) } }
     public var draftRequire80GB: Bool { get { selectedSlot.draftConfig.require80GB } set { setRequire80GB(newValue) } }
@@ -2485,6 +2937,14 @@ public final class ComputeViewModel {
     public func selectRecipe(_ recipe: ComputeRecipe, for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard !slot.pipelineMachine.isBusy else { return }
+        // UX P1-6: Switching recipe while on a terminal card (.failed/.sessionLost/.receipt/.handedOff)
+        // resets the slot cleanly to standby so the user never gets stuck on a stale error card.
+        switch slot.pipelineMachine.state {
+        case .failed, .sessionLost, .receipt, .handedOff:
+            resetSlotFromTerminalState(slot.id)
+        default:
+            break
+        }
         invalidateSniperOnDraftChange(for: slot)
         HimalayaHaptics.snap()
         var nextDraft = ComputeDraftConfig.defaultConfig(for: recipe, guards: guardsConfig)
@@ -2813,7 +3273,7 @@ public final class ComputeViewModel {
             sendUXEvent(.openPopover(.model))
             return
         }
-        if stageUXMachine.popoverPhase.isVisible {
+        if activePopoverToken != nil {
             sendUXEvent(.closePopover)
         }
         let targetRecipe = isHotSwap ? slot.effectiveExecutionConfig.recipe : slot.draftConfig.recipe
@@ -3039,6 +3499,27 @@ public final class ComputeViewModel {
 
     // MARK: - Primary Launch, Cancel, Stop & Reattach Lifecycle (Strictly Slot-Scoped)
 
+    /// UX P0-1: Atomic unknown-VRAM confirmation that captures target slot + pending action BEFORE
+    /// dismissing `.unknownVRAMConfirmation`, preventing `activeSheet.didSet` from resetting sniper actions to `.startRun`.
+    public func confirmUnknownVRAMAndProceed() {
+        let targetID = pendingUnknownVRAMSlotID ?? selectedSlotID
+        let targetSlot = slot(for: targetID)
+        let action = targetSlot?.pendingUnknownVRAMAction ?? .startRun
+        targetSlot?.pendingUnknownVRAMAction = .startRun
+        pendingUnknownVRAMSlotID = nil
+        if activeSheet == .unknownVRAMConfirmation {
+            activeSheet = nil
+        }
+        switch action {
+        case .startRun:
+            requestStartRun(for: targetID, confirmUnknownVRAM: true)
+        case .startWindowedSniper:
+            startWindowedSniper(for: targetID, confirmUnknownVRAM: true)
+        case .startImmediateSniper:
+            startImmediateSniper(for: targetID, confirmUnknownVRAM: true)
+        }
+    }
+
     public func requestStartRun(confirmUnknownVRAM: Bool = false) {
         let targetID = confirmUnknownVRAM ? (pendingUnknownVRAMSlotID ?? selectedSlotID) : selectedSlotID
         requestStartRun(for: targetID, confirmUnknownVRAM: confirmUnknownVRAM)
@@ -3061,7 +3542,7 @@ public final class ComputeViewModel {
         }
         guard !isTerminating, !slot.pipelineMachine.isBusy else { return }
         commitPortDraft(for: slot.id)
-        if !slot.isSniperLaunchInFlight && slot._sniperMachine.state != .idle { cancelSniper(for: slot.id) }
+        if !slot.isSniperLaunchInFlight && slot.sniperMachine.state != .idle { cancelSniper(for: slot.id) }
         let execConfig = slot.effectiveExecutionConfig
         guard execConfig.isExtraLlamaArgsValid else {
             logCompute(.warning, "[\(slot.displayAlias)] Blocked launch: invalid extra llama-server args")
@@ -3187,7 +3668,7 @@ public final class ComputeViewModel {
             HimalayaHaptics.tap()
             slot.tasks.cancel(.pipeline); slot.tasks.cancel(.sshTunnel); slot.tasks.cancel(.cloudflareExposure)
             slot.tasks.cancel(.driveCountdown); slot.tasks.cancel(.backgroundTunnelReconnect)
-            if slot._driveConsentMachine.isInFlight {
+            if slot.driveConsentMachine.isInFlight {
                 applyDriveConsentEffects(transitionDriveConsent(.cancel, for: slot), for: slot)
             }
             if case .success(let outcome) = coordinator.beginStop(slotID: slot.id) {
@@ -3195,7 +3676,7 @@ public final class ComputeViewModel {
                 syncCoordinatorOwnershipToPublished()
             }
             applyPipelineEffects(slot.pipelineMachine.transition(.requestCancel), for: slot)
-        } else if slot._sniperMachine.state.isActive {
+        } else if slot.sniperMachine.state.isActive {
             cancelSniper(for: slotID)
         }
     }
@@ -3253,8 +3734,8 @@ public final class ComputeViewModel {
         }
         HimalayaHaptics.tap()
         slot.pendingReleaseToken = token
-        let resolvedSave = saveToDrive ?? (slot.effectiveExecutionConfig.effectiveSaveBeforeShutdown && slot._driveConsentMachine.state == .mounted)
-        if slot._driveConsentMachine.isInFlight {
+        let resolvedSave = saveToDrive ?? (slot.effectiveExecutionConfig.effectiveSaveBeforeShutdown && slot.driveConsentMachine.state == .mounted)
+        if slot.driveConsentMachine.isInFlight {
             applyDriveConsentEffects(transitionDriveConsent(.cancel, for: slot), for: slot)
         }
         slot.tasks.cancel(.pipeline); slot.tasks.cancel(.backgroundTunnelReconnect)
@@ -3584,7 +4065,7 @@ public final class ComputeViewModel {
 
     public func setImmediateAutoRetryEnabled(_ enabled: Bool) {
         immediateAutoRetryEnabled = enabled
-        if !enabled && selectedSlot._sniperMachine.state.isActive { cancelSniper(for: selectedSlotID) }
+        if !enabled && selectedSlot.sniperMachine.state.isActive { cancelSniper(for: selectedSlotID) }
     }
 
     public func updateSniperScheduleConfig(_ updated: SniperScheduleConfig) {
@@ -3592,7 +4073,7 @@ public final class ComputeViewModel {
         sanitized.maxWindowAttempts = SniperScheduleConfig.clampWindowAttempts(updated.maxWindowAttempts)
         let oldConfig = sniperScheduleConfig
         sniperScheduleConfig = sanitized
-        for slot in slots where slot._sniperMachine.state.isActive {
+        for slot in slots where slot.sniperMachine.state.isActive {
             if sanitized.cadence != oldConfig.cadence {
                 applySniperEffects(transitionSniper(.updateCadence(sanitized.cadence, now: clockProvider(), jitterUnit: jitterUnitProvider()), for: slot), for: slot)
             }
@@ -3655,6 +4136,8 @@ public final class ComputeViewModel {
 
     public func startImmediateSniper(for slotID: ComputeSlotID, confirmUnknownVRAM: Bool = false) {
         guard let slot = slot(for: slotID), !slot.pipelineMachine.isBusy else { return }
+        // UX P0-2: Refuse immediate auto-sniper when failure is a likely single-account HTTP 412 concurrency cap.
+        if slot.concurrencyLimit412Context?.isLikelyConcurrencyLimit == true { return }
         if case .failed(let reason) = slot.pipelineMachine.state, !reason.supportsAutoRetry { return }
         guard validateSniperLaunchGate(for: slot, confirmUnknownVRAM: confirmUnknownVRAM, pendingAction: .startImmediateSniper) else { return }
         immediateAutoRetryEnabled = true
@@ -3669,8 +4152,8 @@ public final class ComputeViewModel {
 
     public func triggerSniperNow(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
-        guard slot._sniperMachine.state.isWaiting, !slot.pipelineMachine.isBusy else { return }
-        logCompute(.info, "[\(slot.displayAlias)] Manual sniper probe requested (attempt=\(slot._sniperMachine.state.currentAttempt)/\(slot._sniperMachine.state.maxAttempts), remaining=\(slot._sniperMachine.state.remainingSeconds)s)")
+        guard slot.sniperMachine.state.isWaiting, !slot.pipelineMachine.isBusy else { return }
+        logCompute(.info, "[\(slot.displayAlias)] Manual sniper probe requested (attempt=\(slot.sniperMachine.state.currentAttempt)/\(slot.sniperMachine.state.maxAttempts), remaining=\(slot.sniperMachine.state.remainingSeconds)s)")
         applySniperEffects(transitionSniper(.triggerNow(now: clockProvider(), pipelineBusy: slot.pipelineMachine.isBusy, calendar: calendar), for: slot), for: slot)
     }
 
@@ -3679,10 +4162,10 @@ public final class ComputeViewModel {
         slot.tasks.cancel(.sniperTick)
         slot.telemetry.sniperRemainingSeconds = 0
         if slot.sniperWaitTotalSeconds != 0 { slot.sniperWaitTotalSeconds = 0 }
-        guard slot._sniperMachine.state != .idle else { return }
-        let wasArmed = slot._sniperMachine.state.isArmed
+        guard slot.sniperMachine.state != .idle else { return }
+        let wasArmed = slot.sniperMachine.state.isArmed
         applySniperEffects(transitionSniper(.cancel, for: slot), for: slot)
-        if case .stopped = slot._sniperMachine.state {
+        if case .stopped = slot.sniperMachine.state {
             applySniperEffects(transitionSniper(.dismissToIdle, for: slot), for: slot)
         }
         _ = syncSlotIntoCoordinator(slot)
@@ -3692,7 +4175,7 @@ public final class ComputeViewModel {
 
     public func dismissStoppedSniperToIdle(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
-        guard case .stopped = slot._sniperMachine.state else { return }
+        guard case .stopped = slot.sniperMachine.state else { return }
         applySniperEffects(transitionSniper(.dismissToIdle, for: slot), for: slot)
     }
 
@@ -3701,7 +4184,7 @@ public final class ComputeViewModel {
     }
 
     public func reconcileSniperClock(for slotID: ComputeSlotID, now: Date? = nil) {
-        guard let slot = slot(for: slotID), slot._sniperMachine.state.isActive else { return }
+        guard let slot = slot(for: slotID), slot.sniperMachine.state.isActive else { return }
         applySniperEffects(transitionSniper(.reconcileClock(generation: nil, now: now ?? clockProvider(), pipelineBusy: slot.pipelineMachine.isBusy, calendar: calendar), for: slot), for: slot)
     }
 
@@ -3846,7 +4329,7 @@ public final class ComputeViewModel {
         slot.tasks.cancel(.backgroundTunnelReconnect)
         recordTimelineMilestone(for: slot, stage: "user_force_reconnect", detail: "endpoint=\(endpoint)")
         let hasBusySibling = slots.contains { other in
-            other.id != slot.id && (other.pipelineMachine.isBusy || other._sniperMachine.state.isActive)
+            other.id != slot.id && (other.pipelineMachine.isBusy || other.sniperMachine.state.isActive)
         }
         if !hasBusySibling {
             Task { [backend] in await backend.resetAssignWorkerPool() }
@@ -3980,7 +4463,7 @@ public final class ComputeViewModel {
     public func requestTakeoverExternalSession(endpoint: String) {
         guard coordinator.ownerSlotID(forEndpoint: endpoint) == nil else { return }
         let selectedIsCleanIdle = (selectedSlot.pipelineMachine.state == .idle
-            && !selectedSlot._sniperMachine.state.isActive
+            && !selectedSlot.sniperMachine.state.isActive
             && selectedSlot.activeRunLease == nil
             && coordinator.slot(for: selectedSlotID)?.endpoint == nil)
         if !selectedIsCleanIdle {
@@ -4014,7 +4497,7 @@ public final class ComputeViewModel {
         let targetSlot: ComputeSlotModel
         let selectedCanReuse = !forceNewSlot
             && selectedSlot.pipelineMachine.state == .idle
-            && !selectedSlot._sniperMachine.state.isActive
+            && !selectedSlot.sniperMachine.state.isActive
             && selectedSlot.activeRunLease == nil
             && coordinator.slot(for: selectedSlotID)?.endpoint == nil
 
@@ -4057,6 +4540,8 @@ public final class ComputeViewModel {
             applyOrphanEffects(orphanBannerMachine.transition(.attachCancelledOrFailed(endpoint: endpoint, generation: gen > 0 ? gen : nil)))
             return
         }
+        // P2-5(c): Once re-taken over, the endpoint is actively managed again and must not stay detached.
+        detachedManagedEndpoints.remove(endpoint)
         applyPipelineEffects(targetSlot.pipelineMachine.transition(.startReattach(endpoint: endpoint, origin: .externalTakeover)), for: targetSlot)
     }
 
@@ -4169,11 +4654,58 @@ public final class ComputeViewModel {
         Task { [backend] in await backend.cancelAccountAuthorization() }
     }
 
+    /// UX P1-5: Switches the default Google account inline (no modal friction) with truth-backed hitstop,
+    /// falling back to the confirmation sheet ONLY when unbound armed sniper slots would be cancelled.
+    public func switchDefaultAccountInline(to accountID: String) {
+        guard let account = accounts.first(where: { $0.id == accountID }) else { return }
+        guard !account.isActive, switchingDefaultAccountID != account.id else { return }
+        if !unboundArmedSniperSlotsAffectingDefaultSwitch().isEmpty {
+            presentSheet(.switchAccount(account))
+            return
+        }
+        defaultAccountInlineSwitchGeneration &+= 1
+        let gen = defaultAccountInlineSwitchGeneration
+        switchingDefaultAccountID = account.id
+        defaultAccountSwitchConfirmedID = nil
+        configCenterInlineError = nil
+        let backendRef = backend
+        tasks.set(.defaultAccountInlineSwitch, task: Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.defaultAccountInlineSwitchGeneration == gen {
+                    self.switchingDefaultAccountID = nil
+                }
+            }
+            do {
+                try await backendRef.switchActiveAccount(accountID: account.id)
+                let refreshed = try? await backendRef.listAccounts()
+                guard !Task.isCancelled, self.defaultAccountInlineSwitchGeneration == gen else { return }
+                if let refreshed { self.accounts = refreshed }
+                self.completedInitialSessionScanAccounts.remove(account.id)
+                self.failedSessionScanAccounts.remove(account.id)
+                self.invalidateCheckItem(.account)
+                HimalayaHaptics.success()
+                self.defaultAccountSwitchConfirmedID = account.id
+                self.tasks.after(.defaultAccountSwitchHitstop, ms: 1200) { [weak self] in
+                    if self?.defaultAccountSwitchConfirmedID == account.id {
+                        self?.defaultAccountSwitchConfirmedID = nil
+                    }
+                }
+                await self.refreshUsageAndSessions(for: account.id)
+                self.triggerConfigCheckRefreshIfIdle()
+            } catch {
+                guard !Task.isCancelled, self.defaultAccountInlineSwitchGeneration == gen else { return }
+                self.configCenterInlineError = self.makeInlineError(for: error)
+                self.logCompute(.warning, "Inline switch default account failed: \(error)")
+            }
+        })
+    }
+
     public func confirmSwitchAccount(_ account: ComputeAccountSummary) {
         // Multi-slot unlock: warm workers use isolated per-account `--account-id` slots, so switching the
         // global default account NEVER interrupts running slots or explicitly-bound slots' armed snipers.
         for slot in slots where !slot.pipelineMachine.isBusy && slot.boundAccountID == nil {
-            if slot._sniperMachine.state.isActive || slot.id == selectedSlotID {
+            if slot.sniperMachine.state.isActive || slot.id == selectedSlotID {
                 invalidateSniperOnDraftChange(for: slot, resetUnknownVRAMConfirmation: false)
             }
         }
@@ -4199,7 +4731,7 @@ public final class ComputeViewModel {
         for slot in slots where !slot.pipelineMachine.isBusy
             && (slot.boundAccountID == account.id || (slot.boundAccountID == nil && (effectiveAccountID(for: slot) == account.id || slot.id == selectedSlotID)))
         {
-            if slot._sniperMachine.state.isActive {
+            if slot.sniperMachine.state.isActive {
                 invalidateSniperOnDraftChange(for: slot, resetUnknownVRAMConfirmation: false)
             }
         }
@@ -4238,6 +4770,9 @@ public final class ComputeViewModel {
                     }
                 }
             }
+            // P1-7: Persist cleared `boundAccountID` / `activeRunAccountID` bindings immediately.
+            self.schedulePersistState()
+            self.reconcileAccountLeaseKeepers()
             self.invalidateCheckItem(.account)
             if !self.accounts.isEmpty {
                 await self.refreshAllAccountsUsageAndSessions()
@@ -4427,6 +4962,14 @@ public final class ComputeViewModel {
     /// Explicitly claims global Coding Agent ownership for a running `.llm` slot via `ComputeMultiSlotCoordinator`.
     @discardableResult
     public func claimCodingAgentOwnership(for slotID: ComputeSlotID) -> Result<ComputeCodingAgentOwnershipChange, ComputeMultiSlotError> {
+        claimCodingAgentOwnershipInternal(for: slotID, confirmOwnershipHitstopOnSuccess: false)
+    }
+
+    @discardableResult
+    private func claimCodingAgentOwnershipInternal(
+        for slotID: ComputeSlotID,
+        confirmOwnershipHitstopOnSuccess: Bool
+    ) -> Result<ComputeCodingAgentOwnershipChange, ComputeMultiSlotError> {
         guard let targetSlot = slot(for: slotID) else {
             return .failure(.slotNotFound(slotID))
         }
@@ -4438,9 +4981,17 @@ public final class ComputeViewModel {
         case .success(let change):
             syncCoordinatorOwnershipToPublished()
             pendingRestoredCodingAgentOwnerSlotID = nil
-            if change.shouldRewriteGlobalCodingAgentConfig || targetSlot.lastPublishedCodingAgentDescriptor == nil {
+            codingAgentOwnershipErrorSlotID = nil
+            codingAgentOwnershipErrorMessage = nil
+            if confirmOwnershipHitstopOnSuccess || change.shouldRewriteGlobalCodingAgentConfig || targetSlot.lastPublishedCodingAgentDescriptor == nil {
                 targetSlot.lastPublishedCodingAgentDescriptor = nil
-                syncCodingAgentsForOwnerSlot(targetSlot, runID: targetSlot.pipelineMachine.activeRunID, resetStopCount: false, forceImportSelectedIfEnabled: true)
+                syncCodingAgentsForOwnerSlot(
+                    targetSlot,
+                    runID: targetSlot.pipelineMachine.activeRunID,
+                    resetStopCount: false,
+                    forceImportSelectedIfEnabled: agentPreferences.autoImportOnReady,
+                    confirmOwnershipHitstopOnSuccess: confirmOwnershipHitstopOnSuccess
+                )
             }
             schedulePersistState()
             return .success(change)
@@ -4448,19 +4999,12 @@ public final class ComputeViewModel {
     }
 
     /// Explicitly transfers global Coding Agent ownership to another running `.llm` slot.
+    /// UX P1-8: Truth-backed hitstop — checkmark confirmation fires ONLY AFTER `importBindings` succeeds on disk!
     @discardableResult
     public func transferCodingAgentOwnership(to slotID: ComputeSlotID) -> Result<ComputeCodingAgentOwnershipChange, ComputeMultiSlotError> {
-        let result = claimCodingAgentOwnership(for: slotID)
-        if case .success = result {
-            HimalayaHaptics.success()
-            codingAgentOwnershipConfirmedSlotID = slotID
-            tasks.after(.codingAgentOwnershipHitstop, ms: 1200) { [weak self] in
-                if self?.codingAgentOwnershipConfirmedSlotID == slotID {
-                    self?.codingAgentOwnershipConfirmedSlotID = nil
-                }
-            }
-        }
-        return result
+        tasks.cancel(.codingAgentOwnershipHitstop)
+        if codingAgentOwnershipConfirmedSlotID != nil { codingAgentOwnershipConfirmedSlotID = nil }
+        return claimCodingAgentOwnershipInternal(for: slotID, confirmOwnershipHitstopOnSuccess: true)
     }
 
     /// Releases global Coding Agent ownership ONLY if `slotID` currently holds it.
@@ -4499,10 +5043,14 @@ public final class ComputeViewModel {
     public func refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: Bool) async {
         codingAgentGeneration &+= 1
         let gen = codingAgentGeneration
+        let autoSyncGenBefore = codingAgentAutoSyncGeneration
         let activeEndpoint = codingAgentOwnerSlot?.pipelineMachine.activeEndpoint
             ?? slots.first(where: { $0.pipelineMachine.isRunning && $0.effectiveExecutionConfig.recipe == .llm })?.pipelineMachine.activeEndpoint
         let statuses = await codingAgentManager.currentStatuses(activeEndpointID: activeEndpoint)
         guard codingAgentGeneration == gen else { return }
+        if !allowAutoCleanup && codingAgentAutoSyncGeneration != autoSyncGenBefore {
+            return
+        }
         applyDetectedCodingAgentStatuses(statuses)
         if allowAutoCleanup && activeEndpoint == nil && !hasAnyActiveRunLease && agentPreferences.autoCleanupOnStop && statuses.values.contains(where: { $0.phase == .staleNeedsCleanup }) {
             let cleaned = await codingAgentManager.cleanupBindings(agents: nil)
@@ -4591,7 +5139,8 @@ public final class ComputeViewModel {
         _ slot: ComputeSlotModel,
         runID: UInt64,
         resetStopCount: Bool,
-        forceImportSelectedIfEnabled: Bool = false
+        forceImportSelectedIfEnabled: Bool = false,
+        confirmOwnershipHitstopOnSuccess: Bool = false
     ) {
         if resetStopCount { slot.lastStopCleanedAgentCount = 0 }
         guard !isTerminating, isSlotLive(slot), coordinator.codingAgentOwnerSlotID == slot.id,
@@ -4620,12 +5169,18 @@ public final class ComputeViewModel {
             slot.inFlightCodingAgentDescriptor = liveDescriptor
             self.applyDetectedCodingAgentStatuses(current)
 
-            var targets = Set(current.values.filter { $0.phase == .imported }.map(\.agent))
+            var targets = Set(current.values.filter { $0.phase == .imported || $0.phase == .staleNeedsCleanup }.map(\.agent))
             if forceImportSelectedIfEnabled || (self.agentPreferences.autoImportOnReady && (!slot.isActiveRunExternalTakeover || slot.isActiveRunHimalayaManagedShuttle)) {
                 targets.formUnion(self.agentPreferences.enabledAgents.filter { current[$0]?.isInstalled == true })
             }
             guard !targets.isEmpty else {
                 slot.lastPublishedCodingAgentDescriptor = liveDescriptor
+                if confirmOwnershipHitstopOnSuccess {
+                    // UX P1-8: Do NOT flash checkmark hitstop when auto-import is disabled / no agent bindings were written!
+                    self.codingAgentOwnershipConfirmedSlotID = nil
+                    self.codingAgentOwnershipErrorSlotID = slot.id
+                    self.codingAgentOwnershipErrorMessage = self.l10nProvider().computeAgentsNoneImportedSummary
+                }
                 return
             }
             let updated = await self.codingAgentManager.importBindings(agents: targets, descriptor: liveDescriptor)
@@ -4634,8 +5189,38 @@ public final class ComputeViewModel {
                   slot.pipelineMachine.activeRunID == runID else { return }
             slot.lastPublishedCodingAgentDescriptor = liveDescriptor
             self.applyDetectedCodingAgentStatuses(updated)
+            if confirmOwnershipHitstopOnSuccess {
+                let anyImported = targets.contains { updated[$0]?.phase == .imported }
+                let failedDetails = targets.compactMap { agent -> String? in
+                    guard let st = updated[agent], st.phase == .failed else { return nil }
+                    return st.detailMessage ?? agent.displayName
+                }
+                if anyImported && failedDetails.isEmpty {
+                    self.codingAgentOwnershipErrorSlotID = nil
+                    self.codingAgentOwnershipErrorMessage = nil
+                    HimalayaHaptics.success()
+                    self.codingAgentOwnershipConfirmedSlotID = slot.id
+                    self.tasks.after(.codingAgentOwnershipHitstop, ms: 1200) { [weak self] in
+                        if self?.codingAgentOwnershipConfirmedSlotID == slot.id {
+                            self?.codingAgentOwnershipConfirmedSlotID = nil
+                        }
+                    }
+                } else {
+                    self.codingAgentOwnershipConfirmedSlotID = nil
+                    self.codingAgentOwnershipErrorSlotID = slot.id
+                    self.codingAgentOwnershipErrorMessage = failedDetails.isEmpty
+                        ? self.l10nProvider().computeAgentsNoneImportedSummary
+                        : failedDetails.joined(separator: ", ")
+                }
+            }
             if let latest = self.activeCodingAgentDescriptor(for: slot), latest != liveDescriptor {
-                self.syncCodingAgentsForOwnerSlot(slot, runID: runID, resetStopCount: false, forceImportSelectedIfEnabled: forceImportSelectedIfEnabled)
+                self.syncCodingAgentsForOwnerSlot(
+                    slot,
+                    runID: runID,
+                    resetStopCount: false,
+                    forceImportSelectedIfEnabled: forceImportSelectedIfEnabled,
+                    confirmOwnershipHitstopOnSuccess: confirmOwnershipHitstopOnSuccess
+                )
             }
         })
     }
@@ -4694,12 +5279,12 @@ public final class ComputeViewModel {
     public func handleCommandReturn() -> Bool {
         let slot = selectedSlot
         guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), activeRoute == .stage, activeSheet == nil, !slot.pipelineMachine.isBusy else { return false }
-        if slot._sniperMachine.state.isWaiting {
+        if slot.sniperMachine.state.isWaiting {
             HimalayaHaptics.tap()
             triggerSniperNow(for: slot.id)
             return true
         }
-        if slot._sniperMachine.state.isActive { return false }
+        if slot.sniperMachine.state.isActive { return false }
         requestStartRun(for: slot.id); return true
     }
 
@@ -4710,16 +5295,15 @@ public final class ComputeViewModel {
             if case .oauth = activeSheet { cancelOAuthFlow() } else { dismissActiveSheet() }
             return true
         }
-        if isAccountPopoverPresented { isAccountPopoverPresented = false; return true }
-        if stageUXMachine.popoverPhase.isVisible { sendUXEvent(.closePopover); return true }
+        if activePopoverToken != nil { sendUXEvent(.closePopover); return true }
         if activeRoute == .configCenter { returnToStageFromConfigCenter(); return true }
         let slot = selectedSlot
         if slot.canCancelWithoutStopConfirmation { cancelSlot(slot.id); return true }
-        if slot._sniperMachine.state.isActive {
+        if slot.sniperMachine.state.isActive {
             if case .failed = slot.pipelineMachine.state { resetSlotFromTerminalState(slot.id) } else { cancelSniper(for: slot.id) }
             return true
         }
-        if slot.pipelineMachine.state == .idle, case .stopped = slot._sniperMachine.state { dismissStoppedSniperToIdle(for: slot.id); return true }
+        if slot.pipelineMachine.state == .idle, case .stopped = slot.sniperMachine.state { dismissStoppedSniperToIdle(for: slot.id); return true }
         return false
     }
 
@@ -4731,13 +5315,24 @@ public final class ComputeViewModel {
 
     public func updateContentWidth(_ width: CGFloat) { sendUXEvent(.widthZoneChanged(ComputeWidthZone.classify(Double(width)))) }
     public func sendUXEvent(_ event: ComputeStageUXMachine.Event) {
-        switch event {
-        case .openPopover, .closePopover, .disappear:
-            if isAccountPopoverPresented { isAccountPopoverPresented = false }
-        default:
-            break
+        var next = _stageUXMachine
+        let effects = next.transition(event)
+        _stageUXMachine = next
+        if isCompactLayout != next.isCompactLayout {
+            isCompactLayout = next.isCompactLayout
         }
-        applyUXEffects(stageUXMachine.transition(event))
+        let nextToken = next.popoverPhase.activeToken
+        if activePopoverToken != nextToken {
+            activePopoverToken = nextToken
+        }
+        let nextBalanceHover = next.balanceHoverPhase.isVisible
+        if isBalanceHoverVisible != nextBalanceHover {
+            isBalanceHoverVisible = nextBalanceHover
+        }
+        if activeHitstopPhase != next.hitstopPhase {
+            activeHitstopPhase = next.hitstopPhase
+        }
+        applyUXEffects(effects)
     }
 
     // MARK: - Host App Termination (Red Line 5 + Phase 0/3: ALL Slots Local-Only, Zero Remote Unassign / CF Close / Lease Wipe)
@@ -4799,24 +5394,23 @@ public final class ComputeViewModel {
         markAppTerminating()
         cancelAllLocalTasks()
         await flushPendingPersistence()
-        var endpointsToClose = pendingTerminationLocalCloseEndpoints
         pendingTerminationLocalCloseEndpoints.removeAll()
         pendingTerminationHadAsyncWork = false
         for slot in slots {
-            if let ep = slot.activeTunnelHandle?.endpoint, !ep.isEmpty { endpointsToClose.insert(ep) }
-            if let ep = slot.pipelineMachine.activeEndpoint, !ep.isEmpty { endpointsToClose.insert(ep) }
             _ = slot.tunnelMachine.transition(.detachLocalOnly)
             slot.tasks.cancel(.cloudflareExposure)
             slot.tasks.cancel(.backgroundTunnelReconnect)
             slot.activePublicExposure = nil
         }
-        // Phase 0/3: detach locally ONLY — close local SSH forwards for ALL slots, NEVER call remote
-        // `closeCloudflareExposure` or `stopAndVerifySession`, and NEVER clear `activeRunLeases`.
-        for ep in endpointsToClose.sorted() {
-            await backend.closeLocalTunnel(endpoint: ep)
-        }
-        if agentPreferences.autoCleanupOnStop { _ = await performAutomaticCodingAgentCleanup() }
-        await backend.shutdownLocalSubprocessesOnly()
+        // P0-5 + Stability Upgrade #3: Detach locally ONLY in parallel without a redundant serial closeLocalTunnel loop.
+        // Wave A's `backend.shutdownLocalSubprocessesOnly()` tears down all active & in-flight tunnels, syncs, drives,
+        // workers, and OAuth rollback concurrently in a single bounded TaskGroup (<600ms for 4+ slots).
+        let shouldCleanAgents = agentPreferences.autoCleanupOnStop
+        async let subprocessShutdown: Void = backend.shutdownLocalSubprocessesOnly()
+        async let agentCleanup: Void = { @MainActor in
+            if shouldCleanAgents { _ = await self.performAutomaticCodingAgentCleanup() }
+        }()
+        _ = await (subprocessShutdown, agentCleanup)
         if hasPendingPersist || persistenceQueue.hasPendingWork { await flushPendingPersistence() }
         logCompute(.info, "Closed local compute processes for \(slots.count) slot(s) and flushed persistence on app termination (remote VMs, Cloudflare & activeRunLeases preserved)")
     }
@@ -4841,6 +5435,8 @@ public final class ComputeViewModel {
         activityController.updateActivity(mode: .none, reason: "app_terminate")
         if usageRefreshPhase != .idle { usageRefreshPhase = .idle }
         inFlightUsageRefreshAccounts.removeAll()
+        accountLeaseKeeperGenerationByAccount.removeAll()
+        connectivityTopologyGeneration &+= 1
         if codingAgentActionPhase != .idle { codingAgentActionPhase = .idle }
     }
 
@@ -4902,7 +5498,23 @@ public final class ComputeViewModel {
                 syncCoordinatorOwnershipToPublished()
                 if let accountID = effectiveAccountID(for: slot) {
                     let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: ep)
-                    Task { [backend] in _ = try? await backend.stopAndVerifySession(accountID: accountID, endpoint: ep, sessionName: nil, saveToDrive: false, releaseToken: token) }
+                    let rejectedSessionName = slot.activeSessionName
+                    Task { @MainActor [weak self, backend] in
+                        do {
+                            let res = try await backend.stopAndVerifySession(
+                                accountID: accountID,
+                                endpoint: ep,
+                                sessionName: rejectedSessionName,
+                                saveToDrive: false,
+                                releaseToken: token
+                            )
+                            if !res.verifiedStopped {
+                                self?.surfaceUnverifiedRejectedEndpoint(ep, accountID: accountID, detail: self?.l10nProvider().computeStopUnverifiedSummary)
+                            }
+                        } catch {
+                            self?.surfaceUnverifiedRejectedEndpoint(ep, accountID: accountID, detail: self?.localizedBackendError(error))
+                        }
+                    }
                 }
             case .startDriveMount(_, let ep):
                 guard !isTerminating else { continue }
@@ -5066,9 +5678,30 @@ public final class ComputeViewModel {
             break
         }
         reconcileSystemActivityAssertion()
+        reconcileAccountLeaseKeepers()
         reconcileSniperWithPipelineState(for: slot)
         reconcileModelSwapWithPipelineState(for: slot)
         if slot.id == selectedSlotID { reconcileActivePopoverWithState() }
+    }
+
+    private func surfaceUnverifiedRejectedEndpoint(_ endpoint: String, accountID: String, detail: String?) {
+        guard !isTerminating else { return }
+        logCompute(.error, "Rejected 40GB A100 endpoint \(endpoint) (account \(accountID)) could not be verified stopped (\(detail ?? "unverified")); surfacing to orphan banner")
+        detachedManagedEndpoints.insert(endpoint)
+        if externalSessionsByEndpoint[endpoint] == nil {
+            externalSessionsByEndpoint[endpoint] = managedSessionCacheByEndpoint[endpoint] ?? ColabServerSession(
+                endpoint: endpoint,
+                sessionName: nil,
+                accelerator: .a100,
+                hardwareLabel: "A100",
+                isHighMem: false,
+                origin: .managedByHimalaya,
+                estimatedCUPerHour: ColabAccelerator.a100.estimatedCUPerHour,
+                ageMinutes: 0,
+                accountID: accountID
+            )
+        }
+        applyOrphanEffects(orphanBannerMachine.transition(.surfaceDetachedSession(endpoint: endpoint)))
     }
 
     // MARK: - In-Place Model Hot-Swap (Per-Slot Isolated)
@@ -5114,7 +5747,7 @@ public final class ComputeViewModel {
         guard !isTerminating, slot.canHotSwapModelInCurrentState, !slot.modelSwapMachine.isBusy, slot.pipelineMachine.activeRunID > 0,
               evaluateModelSwap(target, confirmedUnknownVRAM: confirmedUnknownVRAM, allowReloadCurrent: allowReloadCurrent, knownGated: knownGated, for: slot.id).isAllowed else { return false }
         if slot.id == selectedSlotID {
-            if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
+            if activePopoverToken == .hotSwapModel { sendUXEvent(.closePopover) }
             if activeSheet == .modelBrowser(isHotSwap: true) { activeSheet = nil }
         }
         slot.telemetry.modelSwapProgress = nil; slot.modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
@@ -5146,7 +5779,7 @@ public final class ComputeViewModel {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard slot.canHotSwapModelInCurrentState, slot.modelSwapMachine.canRestorePreviousModel, slot.pipelineMachine.activeRunID > 0 else { return }
         if slot.id == selectedSlotID {
-            if stageUXMachine.popoverPhase.activeToken == .hotSwapModel { sendUXEvent(.closePopover) }
+            if activePopoverToken == .hotSwapModel { sendUXEvent(.closePopover) }
             if activeSheet == .modelBrowser(isHotSwap: true) { activeSheet = nil }
         }
         slot.telemetry.modelSwapProgress = nil; slot.modelSwapLastErrorDetails = nil; HimalayaHaptics.tap()
@@ -5177,7 +5810,7 @@ public final class ComputeViewModel {
         if !slot.pipelineMachine.isRunning, activeSheet == .modelBrowser(isHotSwap: true) {
             activeSheet = nil
         }
-        guard let token = stageUXMachine.popoverPhase.activeToken else { return }
+        guard let token = activePopoverToken else { return }
         let pipelineIsReadyOrRecovering: Bool = switch slot.pipelineMachine.state {
         case .ready, .recoveringTunnel: true
         default: false
@@ -5188,8 +5821,10 @@ public final class ComputeViewModel {
         case .hotSwapModel:
             if !slot.pipelineMachine.isRunning { sendUXEvent(.closePopover) }
         case .sniperSchedule:
-            let sniperState = slot._sniperMachine.state
+            let sniperState = slot.sniperMachine.state
             if slot.pipelineMachine.state != .idle || sniperState.isWaiting || sniperState.isProbing { sendUXEvent(.closePopover) }
+        case .account:
+            if slot.pipelineMachine.isBusy || slot.sniperMachine.state.isActive { sendUXEvent(.closePopover) }
         default: break
         }
     }
@@ -5873,7 +6508,11 @@ public final class ComputeViewModel {
                 case .armed: logCompute(.info, "[\(slot.displayAlias)] Sniper window ended on attempt \(prevAttempt); rolled over to next daily window")
                 case .idle, .probing: break
                 }
-            } else if immediateAutoRetryEnabled && slot._sniperMachine.state == .idle && reason.supportsAutoRetry {
+            } else if immediateAutoRetryEnabled
+                && slot.sniperMachine.state == .idle
+                && reason.supportsAutoRetry
+                && slot.concurrencyLimit412Context?.isLikelyConcurrencyLimit != true
+            {
                 applySniperEffects(transitionSniper(.startImmediate(cadence: sniperScheduleConfig.cadence, candidates: compatibleSniperLadder(for: slot.id), maxAttempts: ComputeSniperMachine.defaultImmediateMaxAttempts, keepMacAwake: sniperScheduleConfig.keepMacAwakeInWindow, now: clockProvider(), jitterUnit: jitterUnitProvider(), pipelineBusy: slot.pipelineMachine.isBusy), for: slot), for: slot)
                 logCompute(.info, "[\(slot.displayAlias)] GPU capacity unavailable; immediate sniper armed (cadence=\(sniperScheduleConfig.cadence.rawValue))")
             }
@@ -5940,19 +6579,29 @@ public final class ComputeViewModel {
         let sessionName = makeUniqueSessionName(for: slot, recipe: execConfig.recipe, runID: runID)
         let opEpoch = slot.slotOperationEpoch
         slot.pendingAllocationSessionName = sessionName
-        slot.pendingAllocationNotebookHash = nil
+        slot.pendingAllocationNotebookHash = UUID().uuidString.lowercased()
         slot.preAllocationKnownEndpoints = Set(externalSessionsByEndpoint.keys)
             .union(managedSessionCacheByEndpoint.keys)
             .union(orphanBannerMachine.endpoints)
             .union(coordinator.managedEndpoints)
         slot.preAllocationHadBaselineSessionScan = completedInitialSessionScanAccounts.contains(accountID)
         slot.pendingAllocationAccelerator = execConfig.accelerator
+        // P0-3 + Stability Upgrade #5: Register PendingAllocationReservation BEFORE starting `allocateSession`
+        // so concurrent account refreshes can NEVER auto-recover this slot's newly allocated GPU onto an idle sibling.
+        _ = syncSlotIntoCoordinator(slot)
+        _ = coordinator.reservePendingAllocation(slotID: slot.id, accountID: accountID, sessionName: sessionName)
+        refreshCachedProjectionSnapshots()
         let request = ComputeAllocationRequest(
             accountID: accountID, sessionName: sessionName, accelerator: execConfig.accelerator,
             requestHighMem: execConfig.requestHighMem, require80GB: execConfig.effectiveRequire80GB
         )
-        slot.tasks.set(.pipeline, task: Task { [weak self, weak slot] in
+        let allocateTask = Task { [weak self, weak slot] in
             guard let self, let slot else { return }
+            defer {
+                if slot.slotOperationEpoch == opEpoch, slot.pendingAllocationSessionName == sessionName {
+                    slot.activeAllocationTask = nil
+                }
+            }
             do {
                 let result = try await self.backend.allocateSession(request: request)
                 if slot.pendingAllocationSessionName == sessionName {
@@ -5960,6 +6609,7 @@ public final class ComputeViewModel {
                     slot.pendingAllocationAccelerator = nil
                 }
                 guard !self.isTerminating else {
+                    self.coordinator.clearPendingAllocation(slotID: slot.id)
                     // Phase 0/3: App is terminating while allocation landed — persist lease for restart recovery, NEVER unassign!
                     let lease = ActiveRunLease(
                         slotID: slot.id,
@@ -5970,21 +6620,28 @@ public final class ComputeViewModel {
                     self.persistActiveRunLease(lease, for: slot)
                     return
                 }
-                guard self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch else { return }
+                guard self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch else {
+                    if self.coordinator.slot(for: slot.id)?.phase != .stopping {
+                        self.coordinator.clearPendingAllocation(slotID: slot.id)
+                    }
+                    return
+                }
                 if slot.pipelineMachine.activeRunID != runID {
+                    self.coordinator.clearPendingAllocation(slotID: slot.id)
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false, deferDriveMountAfterBootstrap: false)), for: slot)
                     return
                 }
                 if execConfig.effectiveRequire80GB && result.measuredVRAMGB > 0 && result.measuredVRAMGB < 70.0 {
+                    self.coordinator.clearPendingAllocation(slotID: slot.id)
+                    slot.activeSessionName = result.sessionName
                     if attempt >= ColabPipelineMachine.maxAllocationAttempts {
                         slot.activeRunAccountID = accountID
-                        slot.activeSessionName = result.sessionName
                         slot.pendingReleaseToken = UserReleaseToken(source: .explicitGuardShutdown, endpoint: result.endpoint)
                     }
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationInsufficientVRAM(runID: runID, rejectedEndpoint: result.endpoint)), for: slot)
                     return
                 }
-                // Enforce strict 1-to-1 endpoint ownership via coordinator before attaching.
+                // Enforce strict 1-to-1 endpoint ownership via coordinator before attaching (auto-clears pending reservation).
                 guard case .success = self.coordinator.attachEndpoint(
                     result.endpoint,
                     to: slot.id,
@@ -5992,6 +6649,7 @@ public final class ComputeViewModel {
                     accountID: accountID,
                     accelerator: result.accelerator
                 ) else {
+                    self.coordinator.clearPendingAllocation(slotID: slot.id)
                     slot.lastErrorDetails = self.localizedBackendError(ComputeBackendError.backendFailure(code: "endpoint_already_owned"))
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationFailed(runID: runID, reason: .allocationCapacity503)), for: slot)
                     return
@@ -6026,7 +6684,15 @@ public final class ComputeViewModel {
                     slot.pendingAllocationAccelerator = nil
                 }
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
-                      slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
+                      slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else {
+                    // Preserve pending reservation across `.stopping` (`canceling(.inFlightAllocation)`) until
+                    // `executeAbortAllocationAndReconcile` finishes and calls `coordinator.completeStop`.
+                    if self.coordinator.slot(for: slot.id)?.phase != .stopping {
+                        self.coordinator.clearPendingAllocation(slotID: slot.id)
+                    }
+                    return
+                }
+                self.coordinator.clearPendingAllocation(slotID: slot.id)
                 let backendError = error as? ComputeBackendError
                 slot.lastAllocationError = backendError
                 slot.lastErrorDetails = self.localizedBackendError(error)
@@ -6050,16 +6716,25 @@ public final class ComputeViewModel {
                 self.recordTimelineMilestone(for: slot, stage: "allocation_failed", detail: slot.lastErrorDetails)
                 self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationFailed(runID: runID, reason: reason)), for: slot)
             }
-        })
+        }
+        slot.activeAllocationTask = allocateTask
+        slot.tasks.set(.pipeline, task: allocateTask)
     }
 
     private func make412DiagnosticContext(accountID: String, reportedActiveAssignments: Int?) -> ComputeSlot412DiagnosticContext {
         let localActive = coordinator.activeBillingSlotCount(forAccount: accountID)
+        let externalOnAccount = externalSessionsByEndpoint.values.reduce(0) { acc, session in
+            acc + (session.accountID == accountID ? 1 : 0)
+        }
         let observed = reportedActiveAssignments ?? usageSnapshotByAccount[accountID]?.activeAssignments
-        let isLikelyCap = ((observed ?? 0) > 0) || (localActive > 0)
-        let alternates = accounts
-            .filter { $0.id != accountID && !$0.isExpired }
-            .sorted { coordinator.activeBillingSlotCount(forAccount: $0.id) < coordinator.activeBillingSlotCount(forAccount: $1.id) }
+        let isLikelyCap = ((observed ?? 0) > 0) || (localActive > 0) || (externalOnAccount > 0)
+        let rankedAlternates = rankAlternateAccountsForLaunch(
+            accountLoadProfiles(),
+            excludingAccountID: accountID,
+            includeExpired: false
+        )
+        let accountByID = Dictionary(uniqueKeysWithValues: accounts.map { ($0.id, $0) })
+        let alternates = rankedAlternates.compactMap { accountByID[$0.accountID] }
         return ComputeSlot412DiagnosticContext(
             accountID: accountID,
             observedActiveAssignments: observed,
@@ -6077,12 +6752,38 @@ public final class ComputeViewModel {
             return
         }
         let opEpoch = slot.slotOperationEpoch
+        let rejectedSessionName = slot.activeSessionName
         let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: rejectedEndpoint)
         slot.tasks.set(.pipeline, task: Task { [weak self, weak slot] in
             guard let self, let slot, !self.isTerminating else { return }
-            _ = try? await self.backend.stopAndVerifySession(accountID: accountID, endpoint: rejectedEndpoint, sessionName: nil, saveToDrive: false, releaseToken: token)
+            // P2-2: Verify rejected 40GB A100 is actually stopped before spinning up a second GPU.
+            let stopVerified: Bool
+            var stopFailureDetail: String?
+            do {
+                let result = try await self.backend.stopAndVerifySession(
+                    accountID: accountID,
+                    endpoint: rejectedEndpoint,
+                    sessionName: rejectedSessionName,
+                    saveToDrive: false,
+                    releaseToken: token
+                )
+                stopVerified = result.verifiedStopped
+                if !stopVerified {
+                    stopFailureDetail = self.l10nProvider().computeStopUnverifiedSummary
+                }
+            } catch {
+                stopVerified = false
+                stopFailureDetail = self.localizedBackendError(error)
+            }
             guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
                   slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
+            guard stopVerified else {
+                self.surfaceUnverifiedRejectedEndpoint(rejectedEndpoint, accountID: accountID, detail: stopFailureDetail)
+                slot.lastErrorDetails = stopFailureDetail ?? self.l10nProvider().computeStopUnverifiedSummary
+                self.recordTimelineMilestone(for: slot, stage: "release_40gb_unverified", detail: rejectedEndpoint)
+                self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationFailed(runID: runID, reason: .stopUnverified(endpoint: rejectedEndpoint))), for: slot)
+                return
+            }
             self.executeAllocateSession(for: slot, runID: runID, attempt: nextAttempt)
         })
     }
@@ -6607,11 +7308,28 @@ public final class ComputeViewModel {
         guard let accountID = effectiveAccountID(for: slot) else {
             failCancel(localizedBackendError(ComputeBackendError.activeAccountNotAdopted), event: .cancelUnverified(runID: runID)); return
         }
-        let pendingName = slot.pendingAllocationSessionName, pendingHash = slot.pendingAllocationNotebookHash, knownBefore = slot.preAllocationKnownEndpoints
+        let pendingName = slot.pendingAllocationSessionName ?? coordinator.pendingAllocation(for: slot.id)?.sessionName
+        let pendingHash = slot.pendingAllocationNotebookHash
+        let knownBefore = slot.preAllocationKnownEndpoints
         let hadBaselineScan = slot.preAllocationHadBaselineSessionScan
+        let inFlightAllocateTask = slot.activeAllocationTask
+        slot.activeAllocationTask = nil
         slot.pendingAllocationSessionName = nil; slot.pendingAllocationNotebookHash = nil; slot.pendingAllocationAccelerator = nil; slot.preAllocationHadBaselineSessionScan = false
         slot.tasks.set(.pipeline, task: Task { [weak self, weak slot] in
             guard let self, let slot, !self.isTerminating else { return }
+            // P2-3: Await the cancelled in-flight `allocateSession` task FIRST so Infra's `reconcileAndUnassignOnCancel`
+            // (which holds the real `notebookHash` for `assign(persist:false)`) completes before we scan sessions!
+            if let inFlightAllocateTask {
+                inFlightAllocateTask.cancel()
+                await withTaskCancellationHandler {
+                    await inFlightAllocateTask.value
+                } onCancel: {
+                    inFlightAllocateTask.cancel()
+                }
+            }
+            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                  slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
+
             let liveSessions: [ColabServerSession]
             do { liveSessions = try await self.backend.listServerSessions(accountID: accountID) } catch {
                 guard !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
@@ -6636,6 +7354,8 @@ public final class ComputeViewModel {
             }
             let orphans = liveSessions.filter(isOwnedAllocationMatch)
             let nonOwnedSessions = liveSessions.filter { !isOwnedAllocationMatch($0) && !siblingManagedEndpoints.contains($0.endpoint) }
+            // Preserve Carbon P0-4 / P1-1A/B contract: never misattribute or blind-kill unrelated browser VMs when a
+            // baseline scan exists, while failing closed if no baseline scan was ever obtained.
             let unexplainedWithoutBaseline: [ColabServerSession] = hadBaselineScan
                 ? []
                 : nonOwnedSessions.filter { !knownBefore.contains($0.endpoint) }
@@ -6660,11 +7380,12 @@ public final class ComputeViewModel {
                 failCancel(self.l10nProvider().computeStopUnverifiedSummary, event: .cancelUnverified(runID: runID))
                 return
             }
-            await self.refreshUsageAndSessions(for: accountID)
-            guard !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
+            // Clear pending reservation cleanly on completion, then refresh account state so remaining sessions are synced.
             self.clearActiveAllocationTelemetry(for: slot)
             _ = self.coordinator.completeStop(slotID: slot.id)
             self.syncCoordinatorOwnershipToPublished()
+            await self.refreshUsageAndSessions(for: accountID)
+            guard !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
             slot.footerNotice = .cancelledNoCharge
             self.applyPipelineEffects(slot.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil)), for: slot)
         })
@@ -7078,9 +7799,11 @@ public final class ComputeViewModel {
 
             case .terminateLocalSSHForward:
                 slot.tasks.cancel(.sshTunnel)
+                // P1-4: Capture activeTunnelHandle endpoint BEFORE clearing `slot.activeTunnelHandle = nil`!
+                let handleEndpoint = slot.activeTunnelHandle?.endpoint
                 if !slot.tunnelMachine.isSSHConnected { slot.activeTunnelHandle = nil }
                 guard !deferLocalTunnelClose && !hasPendingSSHSpawn else { continue }
-                if let ep = explicitCloseEndpoint ?? slot.activeTunnelHandle?.endpoint ?? slot.pipelineMachine.activeEndpoint {
+                if let ep = explicitCloseEndpoint ?? handleEndpoint ?? slot.pipelineMachine.activeEndpoint {
                     Task { [backend] in await backend.closeLocalTunnel(endpoint: ep) }
                 }
 
@@ -7417,7 +8140,7 @@ public final class ComputeViewModel {
         let gen = slot.meterTimerGeneration, tickInterval = meterTickInterval
         let opEpoch = slot.slotOperationEpoch
         slot.tasks.set(.meterTimer, task: Task { [weak self, weak slot] in
-            defer { if let slot, slot.meterTimerGeneration == gen { slot.tasks.cancel(.meterTimer) } }
+            defer { if let slot, slot.meterTimerGeneration == gen { slot.tasks.clearWithoutCancel(.meterTimer) } }
             var patrolTicks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: tickInterval)
@@ -7431,43 +8154,71 @@ public final class ComputeViewModel {
                 _ = self.evaluateRunningCostGuards(for: slot.id, now: now)
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
                       slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == gen, slot.shouldKeepBillingMaintenanceAlive else { return }
+                // P1-1: Decouple tunnel liveness patrol asynchronously from the 1Hz billing/guard loop so
+                // 1Hz metering and cost guards are NEVER blocked awaiting tunnel/owner checks.
                 patrolTicks += 1
-                if patrolTicks % 2 == 0, slot.pipelineMachine.state.allowsAutoTunnelReconnect, slot.tunnelMachine.isSSHConnected,
+                if patrolTicks % 2 == 0,
+                   !slot.tasks.has(.tunnelLivenessPatrol),
+                   slot.pipelineMachine.state.allowsAutoTunnelReconnect,
+                   slot.tunnelMachine.isSSHConnected,
                    case .ready(let runID, let endpoint, _) = slot.pipelineMachine.state {
-                    let expectedSSHGen = slot.tunnelMachine.activeGeneration
-                    let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
-                    let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
-                    guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
-                          slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == gen, slot.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
-                    if !alive, slot.tunnelMachine.isSSHConnected, slot.tunnelMachine.activeGeneration == expectedSSHGen,
-                       case .ready(let curRun, let curEP, _) = slot.pipelineMachine.state, curRun == runID, curEP == endpoint {
-                        if let accountID = self.effectiveAccountID(for: slot), let sessionName = slot.activeSessionName, !sessionName.isEmpty {
-                            let localDev = self.localDeviceIdentity
-                            let expectedEpoch = slot.localOwnedLeaseEpoch
-                            if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
-                                accountID: accountID,
-                                sessionName: sessionName,
-                                mode: .inspectOnly,
-                                device: localDev,
-                                expectedEpoch: nil,
-                                handoffGraceSeconds: nil
-                            ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
-                                guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.meterTimerGeneration == gen else { return }
-                                self.logCompute(.info, "[\(slot.displayAlias)] SSH liveness patrol detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff without reconnecting")
-                                await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
-                                return
-                            }
-                            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
-                                  slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == gen,
-                                  slot.pipelineMachine.state.allowsAutoTunnelReconnect,
-                                  slot.tunnelMachine.isSSHConnected, slot.tunnelMachine.activeGeneration == expectedSSHGen,
-                                  case .ready(let latestRun, let latestEP, _) = slot.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
-                        }
-                        self.logCompute(.warning, "[\(slot.displayAlias)] \(invalidated ? "ControlMaster tunnel invalidation signal received; rebuilding SSH tunnel" : "Local SSH tunnel liveness check failed; entering automatic SSH reconnect")")
-                        self.recordTimelineMilestone(for: slot, stage: invalidated ? "ssh_mux_invalidated" : "ssh_patrol_drop", detail: "endpoint=\(endpoint)")
-                        self.applyTunnelEffects(slot.tunnelMachine.transition(.connectionDropped(generation: expectedSSHGen)), for: slot, pipelineRunID: runID)
-                    }
+                    self.scheduleDecoupledTunnelLivenessPatrol(for: slot, runID: runID, endpoint: endpoint, opEpoch: opEpoch, meterGen: gen)
                 }
+            }
+        })
+    }
+
+    private func scheduleDecoupledTunnelLivenessPatrol(
+        for slot: ComputeSlotModel,
+        runID: UInt64,
+        endpoint: String,
+        opEpoch: UInt64,
+        meterGen: UInt64
+    ) {
+        let expectedSSHGen = slot.tunnelMachine.activeGeneration
+        slot.tunnelLivenessPatrolGeneration &+= 1
+        let patrolGen = slot.tunnelLivenessPatrolGeneration
+        slot.tasks.set(.tunnelLivenessPatrol, task: Task { @MainActor [weak self, weak slot] in
+            defer {
+                if let slot, slot.tunnelLivenessPatrolGeneration == patrolGen {
+                    slot.tasks.clearWithoutCancel(.tunnelLivenessPatrol)
+                }
+            }
+            guard let self, let slot, !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot) else { return }
+            let invalidated = await self.backend.consumeTunnelInvalidationSignal(endpoint: endpoint)
+            let alive = invalidated ? false : await self.backend.isLocalTunnelAlive(endpoint: endpoint)
+            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                  slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == meterGen,
+                  slot.tunnelLivenessPatrolGeneration == patrolGen,
+                  slot.pipelineMachine.state.allowsAutoTunnelReconnect else { return }
+            if !alive, slot.tunnelMachine.isSSHConnected, slot.tunnelMachine.activeGeneration == expectedSSHGen,
+               case .ready(let curRun, let curEP, _) = slot.pipelineMachine.state, curRun == runID, curEP == endpoint {
+                if let accountID = self.effectiveAccountID(for: slot), let sessionName = slot.activeSessionName, !sessionName.isEmpty {
+                    let localDev = self.localDeviceIdentity
+                    let expectedEpoch = slot.localOwnedLeaseEpoch
+                    if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
+                        accountID: accountID,
+                        sessionName: sessionName,
+                        mode: .inspectOnly,
+                        device: localDev,
+                        expectedEpoch: nil,
+                        handoffGraceSeconds: nil
+                    ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                        guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.meterTimerGeneration == meterGen else { return }
+                        self.logCompute(.info, "[\(slot.displayAlias)] SSH liveness patrol detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff without reconnecting")
+                        await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                        return
+                    }
+                    guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                          slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == meterGen,
+                          slot.tunnelLivenessPatrolGeneration == patrolGen,
+                          slot.pipelineMachine.state.allowsAutoTunnelReconnect,
+                          slot.tunnelMachine.isSSHConnected, slot.tunnelMachine.activeGeneration == expectedSSHGen,
+                          case .ready(let latestRun, let latestEP, _) = slot.pipelineMachine.state, latestRun == runID, latestEP == endpoint else { return }
+                }
+                self.logCompute(.warning, "[\(slot.displayAlias)] \(invalidated ? "ControlMaster tunnel invalidation signal received; rebuilding SSH tunnel" : "Local SSH tunnel liveness check failed; entering automatic SSH reconnect")")
+                self.recordTimelineMilestone(for: slot, stage: invalidated ? "ssh_mux_invalidated" : "ssh_patrol_drop", detail: "endpoint=\(endpoint)")
+                self.applyTunnelEffects(slot.tunnelMachine.transition(.connectionDropped(generation: expectedSSHGen)), for: slot, pipelineRunID: runID)
             }
         })
     }
@@ -7649,9 +8400,15 @@ public final class ComputeViewModel {
         }
     }
 
+    internal func applyTunnelEffectsForTesting(_ effects: [ColabTunnelMachine.Effect], for slot: ComputeSlotModel) {
+        applyTunnelEffects(effects, for: slot)
+    }
+
     private func stopMeterTimer(for slot: ComputeSlotModel) {
         slot.meterTimerGeneration &+= 1
+        slot.tunnelLivenessPatrolGeneration &+= 1
         slot.tasks.cancel(.meterTimer)
+        slot.tasks.cancel(.tunnelLivenessPatrol)
         stopSessionMaintenanceLoops(for: slot)
     }
 
@@ -8116,10 +8873,10 @@ extension ComputeViewModel {
 
     private func toolchainBlockReason(for operation: ColabToolchainOperationKind) -> ComputeToolchainMutationBlockReason? {
         for slot in slots {
-            let drive = slot._driveConsentMachine.state
+            let drive = slot.driveConsentMachine.state
             if let reason = ComputeToolchainMutationGate.blockReason(
                 pipelineState: slot.pipelineMachine.state,
-                isSniperActive: slot._sniperMachine.state.isActive,
+                isSniperActive: slot.sniperMachine.state.isActive,
                 isModelSwapBusy: slot.modelSwapMachine.isBusy,
                 isOAuthActive: oauthPhase != .idle,
                 isDriveConsentActive: drive != .idle && !drive.isTerminal,

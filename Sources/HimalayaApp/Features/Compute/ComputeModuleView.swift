@@ -213,7 +213,7 @@ public struct ComputeModuleView: View {
     private func handleWorkspaceKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
         let isEditingText = NSApp?.keyWindow?.firstResponder is NSTextView
         if keyPress.key == .escape {
-            let canIntercept = viewModel.isAccountPopoverPresented || viewModel.stageUXMachine.popoverPhase.isVisible || viewModel.pipelineMachine.isStarting
+            let canIntercept = viewModel.activePopoverToken != nil || viewModel.pipelineMachine.isStarting
             if isEditingText && !canIntercept { return .ignored }
             if viewModel.handleEscape() { HimalayaHaptics.tap(); return .handled }
             return .ignored

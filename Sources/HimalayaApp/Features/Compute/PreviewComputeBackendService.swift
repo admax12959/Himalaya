@@ -170,6 +170,19 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         try await pace(); return sessions.filter { $0.accountID == accountID }
     }
 
+    public func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        try await pace()
+        let balance = accounts.first(where: { $0.id == accountID })?.lastKnownBalanceCU ?? 92.4
+        let acctSessions = sessions.filter { $0.accountID == accountID }
+        let usage = ComputeUsageSnapshot(
+            balanceCU: balance,
+            usageRateCUPerHour: acctSessions.reduce(0.0) { $0 + $1.estimatedCUPerHour },
+            activeAssignments: acctSessions.count,
+            fetchedAt: Date()
+        )
+        return (usage: usage, sessions: acctSessions)
+    }
+
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         try await pace()
         let nextSeq = (allocationCountByAccelerator[request.accelerator] ?? 0) + 1

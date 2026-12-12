@@ -94,6 +94,8 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
     public let has412ConcurrencyHint: Bool
 
     public var canCloseDirectly: Bool { canClose }
+    public var isStarting: Bool { phase == .starting }
+    public var isStopping: Bool { phase == .stopping }
 
     public init(
         id: ComputeSlotID,
@@ -150,17 +152,63 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
     }
 }
 
-/// Immutable `Sendable` multi-slot summary snapshot for StatusBarPopoverView and sidebar badges (DisplayLink-safe).
+/// Immutable `Sendable` standby hint surfaced when an idle slot selects an account that already has live/external load.
+public struct ComputeStandbyBusyAccountHint: Sendable, Equatable, Hashable {
+    public let accountID: String
+    public let accountEmail: String
+    public let activeSessionCount: Int
+    public let suggestedAlternateAccount: ComputeAccountSummary?
+    public let suggestedAlternateBalanceCU: Double?
+
+    public init(
+        accountID: String,
+        accountEmail: String,
+        activeSessionCount: Int,
+        suggestedAlternateAccount: ComputeAccountSummary?,
+        suggestedAlternateBalanceCU: Double?
+    ) {
+        self.accountID = accountID
+        self.accountEmail = accountEmail
+        self.activeSessionCount = max(0, activeSessionCount)
+        self.suggestedAlternateAccount = suggestedAlternateAccount
+        self.suggestedAlternateBalanceCU = suggestedAlternateBalanceCU
+    }
+}
+
+/// Single-pass precomputed readiness projection for a slot's stage card (avoids repeated VRAM/gate estimation per body pass).
+public struct ComputeSlotStageReadiness: Sendable, Equatable {
+    public let slotID: ComputeSlotID
+    public let modelSpec: ComputeModelSpec?
+    public let vramEstimate: ComputeVRAMEstimate
+    public let launchGateVerdict: ComputeLaunchGateVerdict
+    public let standbyBusyAccountHint: ComputeStandbyBusyAccountHint?
+
+    public init(
+        slotID: ComputeSlotID,
+        modelSpec: ComputeModelSpec?,
+        vramEstimate: ComputeVRAMEstimate,
+        launchGateVerdict: ComputeLaunchGateVerdict,
+        standbyBusyAccountHint: ComputeStandbyBusyAccountHint?
+    ) {
+        self.slotID = slotID
+        self.modelSpec = modelSpec
+        self.vramEstimate = vramEstimate
+        self.launchGateVerdict = launchGateVerdict
+        self.standbyBusyAccountHint = standbyBusyAccountHint
+    }
+}
+
+/// Immutable `Sendable` telemetry-free multi-slot summary snapshot for StatusBarPopoverView and sidebar badges (DisplayLink-safe, 0Hz on 1Hz telemetry).
 public struct ComputeMenuBarSummary: Sendable, Equatable, Hashable {
     public let totalSlotCount: Int
     public let activeRunningSlotCount: Int
     public let billingSlotCount: Int
+    public let stoppingSlotCount: Int
     public let sniperActiveSlotCount: Int
     public let parkedSlotCount: Int
     public let errorSlotCount: Int
     public let externalOrphanCount: Int
     public let totalActiveRateCUPerHour: Double
-    public let totalLiveBilledCostCU: Double
     public let sidebarBadgeTone: StatusDotTone?
     public let slotTabs: [ComputeSlotTabSnapshot]
 
@@ -168,24 +216,24 @@ public struct ComputeMenuBarSummary: Sendable, Equatable, Hashable {
         totalSlotCount: Int,
         activeRunningSlotCount: Int,
         billingSlotCount: Int,
+        stoppingSlotCount: Int = 0,
         sniperActiveSlotCount: Int,
         parkedSlotCount: Int,
         errorSlotCount: Int,
         externalOrphanCount: Int,
         totalActiveRateCUPerHour: Double,
-        totalLiveBilledCostCU: Double,
         sidebarBadgeTone: StatusDotTone?,
         slotTabs: [ComputeSlotTabSnapshot]
     ) {
         self.totalSlotCount = totalSlotCount
         self.activeRunningSlotCount = activeRunningSlotCount
         self.billingSlotCount = billingSlotCount
+        self.stoppingSlotCount = stoppingSlotCount
         self.sniperActiveSlotCount = sniperActiveSlotCount
         self.parkedSlotCount = parkedSlotCount
         self.errorSlotCount = errorSlotCount
         self.externalOrphanCount = externalOrphanCount
         self.totalActiveRateCUPerHour = totalActiveRateCUPerHour
-        self.totalLiveBilledCostCU = totalLiveBilledCostCU
         self.sidebarBadgeTone = sidebarBadgeTone
         self.slotTabs = slotTabs
     }
@@ -198,6 +246,7 @@ internal final class ComputeSlotTaskBag {
     enum Slot: Hashable {
         case pipeline
         case meterTimer
+        case tunnelLivenessPatrol
         case kernelHeartbeat
         case artifactSyncLoop
         case manualArtifactSync
@@ -236,6 +285,9 @@ internal final class ComputeSlotTaskBag {
     func clearIfMatching(_ slot: Slot, task: Task<Void, Never>) {
         if single[slot] == task { single[slot] = nil }
     }
+    func clearWithoutCancel(_ slot: Slot) {
+        single.removeValue(forKey: slot)
+    }
     func cancel(_ slot: Slot) {
         single.removeValue(forKey: slot)?.cancel()
     }
@@ -263,15 +315,26 @@ internal final class ComputeSlotTaskBag {
 public final class ComputeSlotModel: Identifiable {
     // MARK: Identity & Account Binding
     public let id: ComputeSlotID
-    public internal(set) var displayAlias: String
+    @ObservationIgnored internal var onProjectionStateChanged: (() -> Void)?
+    public internal(set) var displayAlias: String {
+        didSet { if displayAlias != oldValue { onProjectionStateChanged?() } }
+    }
     /// Per-slot Google account binding (`nil` follows the default active account until bound or started).
-    public internal(set) var boundAccountID: String?
+    public internal(set) var boundAccountID: String? {
+        didSet { if boundAccountID != oldValue { onProjectionStateChanged?() } }
+    }
     /// Authoritative account ID owning the active/recovered run on this slot.
-    public internal(set) var activeRunAccountID: String?
+    public internal(set) var activeRunAccountID: String? {
+        didSet { if activeRunAccountID != oldValue { onProjectionStateChanged?() } }
+    }
 
     // MARK: 5 Independent Per-Slot Authoritative FSMs
-    public internal(set) var pipelineMachine = ColabPipelineMachine()
-    public internal(set) var tunnelMachine = ColabTunnelMachine()
+    public internal(set) var pipelineMachine = ColabPipelineMachine() {
+        didSet { if pipelineMachine != oldValue { onProjectionStateChanged?() } }
+    }
+    public internal(set) var tunnelMachine = ColabTunnelMachine() {
+        didSet { if tunnelMachine != oldValue { onProjectionStateChanged?() } }
+    }
     @ObservationIgnored internal var _driveConsentMachine = ColabDriveConsentMachine()
     internal var driveConsentPhaseRevision: UInt64 = 0
     public var driveConsentMachine: ColabDriveConsentMachine {
@@ -280,7 +343,9 @@ public final class ComputeSlotModel: Identifiable {
     }
     public internal(set) var modelSwapMachine = ColabModelSwapMachine()
     @ObservationIgnored internal var _sniperMachine = ComputeSniperMachine()
-    internal var sniperPhaseRevision: UInt64 = 0
+    internal var sniperPhaseRevision: UInt64 = 0 {
+        didSet { if sniperPhaseRevision != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var sniperWaitTotalSeconds: Int = 0
     public var sniperMachine: ComputeSniperMachine {
         _ = sniperPhaseRevision
@@ -292,14 +357,22 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored internal let tasks = ComputeSlotTaskBag()
 
     // MARK: Per-Slot Configuration & Lease State
-    public internal(set) var draftConfig: ComputeDraftConfig
+    public internal(set) var draftConfig: ComputeDraftConfig {
+        didSet { if draftConfig != oldValue { onProjectionStateChanged?() } }
+    }
     public var portInputDraft: String
-    public internal(set) var portAutoAdjustedFrom: Int?
-    public internal(set) var activeExecutionConfig: ComputeDraftConfig?
+    public internal(set) var portAutoAdjustedFrom: Int? {
+        didSet { if portAutoAdjustedFrom != oldValue { onProjectionStateChanged?() } }
+    }
+    public internal(set) var activeExecutionConfig: ComputeDraftConfig? {
+        didSet { if activeExecutionConfig != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var activeRunMaxRunMinutesOverride: Int?
     @ObservationIgnored internal var activeRunInitialMaxRunMinutes: Int?
     public internal(set) var wasAcquiredBySniper: Bool = false
-    public internal(set) var activeRunLease: ActiveRunLease?
+    public internal(set) var activeRunLease: ActiveRunLease? {
+        didSet { if activeRunLease != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var isAwaitingMetadataBeforeLaunch: Bool = false
     public internal(set) var footerNotice: ComputeFooterNotice = .none
     public internal(set) var renewalPhase: ComputeRenewalPhase = .idle
@@ -311,7 +384,9 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored public internal(set) var pendingAllocationSessionName: String?
     @ObservationIgnored public internal(set) var pendingAllocationNotebookHash: String?
     public internal(set) var activeMeasuredVRAMGB: Double?
-    public internal(set) var activeAllocationAccelerator: ColabAccelerator?
+    public internal(set) var activeAllocationAccelerator: ColabAccelerator? {
+        didSet { if activeAllocationAccelerator != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var activeRuntimeRegion: ColabRuntimeRegion?
     public internal(set) var activeMeasuredTokPerSec: Double?
     public internal(set) var activeActualContextWindow: Int?
@@ -319,9 +394,13 @@ public final class ComputeSlotModel: Identifiable {
     public internal(set) var activeRemoteAuth: RemoteAuthSnapshot?
     public internal(set) var activeRemoteDisplayName: String?
     public internal(set) var localOwnedLeaseEpoch: Int?
-    public internal(set) var measuredBurnRateSnapshot: MeasuredBurnRateSnapshot?
+    public internal(set) var measuredBurnRateSnapshot: MeasuredBurnRateSnapshot? {
+        didSet { if measuredBurnRateSnapshot != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var isShuttleActionInFlight: Bool = false
-    public internal(set) var activeTunnelHandle: ComputeTunnelHandle?
+    public internal(set) var activeTunnelHandle: ComputeTunnelHandle? {
+        didSet { if activeTunnelHandle != oldValue { onProjectionStateChanged?() } }
+    }
     public internal(set) var activePublicExposure: ComputePublicExposureHandle?
     public internal(set) var activeDriveChallenge: ComputeDriveMountChallenge?
     public internal(set) var runStartedAt: Date?
@@ -334,7 +413,9 @@ public final class ComputeSlotModel: Identifiable {
     public internal(set) var modelSwapLastErrorDetails: String?
     @ObservationIgnored public internal(set) var diagnosticTimeline: [ComputeDiagnosticTimelineEntry] = []
     public internal(set) var lastAllocationError: ComputeBackendError?
-    public internal(set) var concurrencyLimit412Context: ComputeSlot412DiagnosticContext?
+    public internal(set) var concurrencyLimit412Context: ComputeSlot412DiagnosticContext? {
+        didSet { if concurrencyLimit412Context != oldValue { onProjectionStateChanged?() } }
+    }
     @ObservationIgnored public internal(set) var activeTakeoverOriginSession: ColabServerSession?
     public internal(set) var kernelHeartbeatPhase: ComputeKernelHeartbeatPhase = .idle
     public internal(set) var artifactSyncPhase: ComputeArtifactSyncPhase = .idle
@@ -357,6 +438,8 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored internal var pendingAllocationAccelerator: ColabAccelerator?
     @ObservationIgnored internal var slotOperationEpoch: UInt64 = 0
     @ObservationIgnored internal var meterTimerGeneration: UInt64 = 0
+    @ObservationIgnored internal var tunnelLivenessPatrolGeneration: UInt64 = 0
+    @ObservationIgnored internal var leaseRecoveryGeneration: UInt64 = 0
     @ObservationIgnored internal var kernelHeartbeatGeneration: UInt64 = 0
     @ObservationIgnored internal var kernelHeartbeatRunID: UInt64 = 0
     @ObservationIgnored internal var isArtifactSyncInFlight: Bool = false
@@ -379,6 +462,7 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored internal var pendingUnknownVRAMAction: ComputePendingUnknownVRAMAction = .startRun
     @ObservationIgnored internal var lastPublishedCodingAgentDescriptor: CodingAgentEndpointDescriptor?
     @ObservationIgnored internal var inFlightCodingAgentDescriptor: CodingAgentEndpointDescriptor?
+    @ObservationIgnored internal var activeAllocationTask: Task<Void, Never>?
 
     public init(
         id: ComputeSlotID,
@@ -456,7 +540,7 @@ public final class ComputeSlotModel: Identifiable {
                 case .active, .none: return .starting
                 }
             }
-            return _sniperMachine.state.isActive ? .sniperActive : .idle
+            return sniperMachine.state.isActive ? .sniperActive : .idle
         }
     }
 
@@ -467,8 +551,8 @@ public final class ComputeSlotModel: Identifiable {
         case .parkedForShuttle(_, let keepaliveActive, _): keepaliveActive ? .neutral : nil
         case .handedOff: nil
         case .sessionLost: .red
-        case .failed: _sniperMachine.state.isActive ? .amber : .red
-        case .idle, .receipt: _sniperMachine.state.isActive ? .amber : nil
+        case .failed: sniperMachine.state.isActive ? .amber : .red
+        case .idle, .receipt: sniperMachine.state.isActive ? .amber : nil
         }
     }
 
@@ -521,7 +605,7 @@ public final class ComputeSlotModel: Identifiable {
     public var activeArtifactSyncRemoteDirectory: String? {
         ComputeArtifactSyncConfig.defaultRemoteDirectory(
             for: effectiveExecutionConfig.recipe,
-            driveMounted: _driveConsentMachine.state == .mounted
+            driveMounted: driveConsentMachine.state == .mounted
         )
     }
 
@@ -530,7 +614,7 @@ public final class ComputeSlotModel: Identifiable {
     }
 
     public func currentPersistedArmedSniperState() -> ArmedSniperPersistedState? {
-        guard case .armed(_, let schedule, let cadence, let candidates, let maxAttempts, let keepMacAwake, let windowStartAt, let windowEndAt, _) = _sniperMachine.state else {
+        guard case .armed(_, let schedule, let cadence, let candidates, let maxAttempts, let keepMacAwake, let windowStartAt, let windowEndAt, _) = sniperMachine.state else {
             return nil
         }
         return ArmedSniperPersistedState(
@@ -568,6 +652,8 @@ public final class ComputeSlotModel: Identifiable {
     internal func cancelAllLocalTasksForTermination() {
         slotOperationEpoch &+= 1
         meterTimerGeneration &+= 1
+        tunnelLivenessPatrolGeneration &+= 1
+        leaseRecoveryGeneration &+= 1
         kernelHeartbeatGeneration &+= 1
         kernelHeartbeatRunID = 0
         shuttleOperationGeneration &+= 1
@@ -577,6 +663,8 @@ public final class ComputeSlotModel: Identifiable {
         isArtifactSyncInFlight = false
         isAwaitingMetadataBeforeLaunch = false
         sniperRequestedActivityMode = .none
+        activeAllocationTask?.cancel()
+        activeAllocationTask = nil
         tasks.cancelAll()
         if renewalPhase != .idle { renewalPhase = .idle }
         if modelSwapMachine.state != .idle { _ = modelSwapMachine.transition(.abortForPipelineExit) }

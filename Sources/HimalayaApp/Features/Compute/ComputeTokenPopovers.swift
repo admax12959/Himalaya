@@ -22,7 +22,7 @@ struct ComputeTokenPopoverRouter: View {
         case .connectionHealth: ComputeConnectionHealthPopoverView(viewModel: viewModel, l10n: l10n)
         case .codingAgents: ComputeCodingAgentsPopoverView(viewModel: viewModel, l10n: l10n)
         case .sniperSchedule: ComputeSniperSchedulePopover(viewModel: viewModel, l10n: l10n)
-        case .account: EmptyView()
+        case .account: ComputeAccountPopoverView(viewModel: viewModel, l10n: l10n)
         }
     }
 }
@@ -850,7 +850,7 @@ struct ComputeAccountPopoverView: View {
         let onSelect: @MainActor @Sendable (String) -> Void = { [viewModel] accountID in
             HimalayaHaptics.snap()
             _ = viewModel.setSelectedSlotAccount(accountID)
-            viewModel.isAccountPopoverPresented = false
+            viewModel.sendUXEvent(.closePopover)
         }
 
         ComputePopoverContainer(width: 308, padding: 10, spacing: 6) {
@@ -902,7 +902,7 @@ struct ComputeAccountPopoverView: View {
             }
             HimalayaRowDivider()
             HimalayaSecondaryButton(l10n.computeBalanceManageLink, fullWidth: true) {
-                viewModel.isAccountPopoverPresented = false
+                viewModel.sendUXEvent(.closePopover)
                 viewModel.openConfigCenter(pane: .account)
             }
         }

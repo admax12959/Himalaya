@@ -2,6 +2,104 @@ import Foundation
 import HimalayaCore
 import os
 
+/// Deterministic, cancellation-safe concurrency barrier for multi-slot & async tests (zero wall-clock sleep flakes).
+public actor AsyncTestBarrier {
+    private let expectedCount: Int
+    private var arrivedCount: Int = 0
+    private var isReleased: Bool = false
+    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
+    private var arrivalObservers: [UUID: (target: Int, continuation: CheckedContinuation<Void, Never>)] = [:]
+
+    /// Creates a barrier that automatically releases all waiters once `expectedCount` callers arrive
+    /// (or when `open()` is called explicitly). Use `expectedCount: Int.max` for a manual gate.
+    public init(expectedCount: Int = Int.max) {
+        self.expectedCount = max(1, expectedCount)
+    }
+
+    public func currentArrivedCount() -> Int { arrivedCount }
+
+    /// Marks an arrival and suspends until the barrier releases (or the calling task is cancelled).
+    public func arriveAndWait() async {
+        arrivedCount += 1
+        notifyArrivalObservers()
+        if arrivedCount >= expectedCount {
+            isReleased = true
+            releaseAllWaiters()
+            return
+        }
+        if isReleased { return }
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if isReleased || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    waiters[waiterID] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterID) }
+        }
+    }
+
+    /// Suspends until at least `count` callers have arrived at this barrier (or task cancelled).
+    public func waitUntilArrived(atLeast count: Int = 1) async {
+        let target = max(1, count)
+        if arrivedCount >= target || isReleased { return }
+        let observerID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if arrivedCount >= target || isReleased || Task.isCancelled {
+                    continuation.resume()
+                } else {
+                    arrivalObservers[observerID] = (target: target, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelArrivalObserver(id: observerID) }
+        }
+    }
+
+    /// Releases all current and future waiters immediately.
+    public func open() {
+        isReleased = true
+        releaseAllWaiters()
+        for (_, obs) in arrivalObservers {
+            obs.continuation.resume()
+        }
+        arrivalObservers.removeAll()
+    }
+
+    private func notifyArrivalObservers() {
+        let readyIDs = arrivalObservers.compactMap { $0.value.target <= arrivedCount ? $0.key : nil }
+        for id in readyIDs {
+            if let obs = arrivalObservers.removeValue(forKey: id) {
+                obs.continuation.resume()
+            }
+        }
+    }
+
+    private func releaseAllWaiters() {
+        let pending = waiters
+        waiters.removeAll()
+        for (_, cont) in pending {
+            cont.resume()
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let cont = waiters.removeValue(forKey: id) {
+            cont.resume()
+        }
+    }
+
+    private func cancelArrivalObserver(id: UUID) {
+        if let obs = arrivalObservers.removeValue(forKey: id) {
+            obs.continuation.resume()
+        }
+    }
+}
+
 /// Test-only in-memory `ComputeBackendService` with spy recorders and fault-injection queues.
 /// Used exclusively by unit/property tests (`ComputeViewModelTests`, `CodingAgentBindingTests`).
 public actor MockComputeBackendService: ComputeBackendService {
@@ -66,6 +164,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var lastCloudflareExposureMinutes: Int?
     private var stoppedEndpoints: [String] = []
     private var closedTunnels: [String] = []
+    private var activeMockTunnelEndpoints: Set<String> = []
     private var unlockedEndpoints: [String] = []
     private var cancelledDriveMounts: [String] = []
     private var shutdownLocalSubprocessesCount = 0
@@ -195,6 +294,23 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var inFlightRecoverCalls = 0
     private var maxConcurrentRecoverCalls = 0
 
+    // Wave B1 deterministic barriers & spies.
+    private var syncAccountUsageAndSessionsCount = 0
+    private var syncAccountUsageAndSessionsAccounts: [String] = []
+    private var isLocalTunnelAliveCallCount = 0
+    private var isLocalTunnelAliveBarrier: AsyncTestBarrier?
+    private var recoverBarrier: AsyncTestBarrier?
+    private var recoverBarrierByEndpoint: [String: AsyncTestBarrier] = [:]
+    private var allocateBarrier: AsyncTestBarrier?
+    private var allocateBarrierByAccount: [String: AsyncTestBarrier] = [:]
+    private var listSessionsBarrierByAccount: [String: AsyncTestBarrier] = [:]
+    private var toolchainInspectBarrier: AsyncTestBarrier?
+    private var resetAssignWorkerPoolBarrier: AsyncTestBarrier?
+    private var topologyEventLog: [String] = []
+    private var allocateCancelHandler: (@Sendable (ComputeAllocationRequest) async -> Void)?
+    private var stopVerificationQueueByEndpoint: [String: [Bool]] = [:]
+    private var stopErrorByEndpoint: [String: ComputeBackendError] = [:]
+
     public init(
         accounts: [ComputeAccountSummary]? = nil,
         sessions: [ColabServerSession] = [],
@@ -259,6 +375,22 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func setListSessionsDelayMs(_ delayMs: Int?, forAccount accountID: String) { listSessionsDelayMsByAccount[accountID] = delayMs.map { max(0, $0) } }
     public func setRecoverDelayMs(_ delayMs: Int?, forEndpoint endpoint: String) { recoverDelayMsByEndpoint[endpoint] = delayMs.map { max(0, $0) } }
     public func recordedMaxConcurrentRecoverCalls() -> Int { maxConcurrentRecoverCalls }
+    public func recordedSyncAccountUsageAndSessionsCount() -> Int { syncAccountUsageAndSessionsCount }
+    public func recordedSyncAccountUsageAndSessionsAccounts() -> [String] { syncAccountUsageAndSessionsAccounts }
+    public func recordedIsLocalTunnelAliveCallCount() -> Int { isLocalTunnelAliveCallCount }
+    public func setIsLocalTunnelAliveBarrier(_ barrier: AsyncTestBarrier?) { isLocalTunnelAliveBarrier = barrier }
+    public func setRecoverBarrier(_ barrier: AsyncTestBarrier?) { recoverBarrier = barrier }
+    public func setRecoverBarrier(_ barrier: AsyncTestBarrier?, forEndpoint endpoint: String) { recoverBarrierByEndpoint[endpoint] = barrier }
+    public func setAllocateBarrier(_ barrier: AsyncTestBarrier?) { allocateBarrier = barrier }
+    public func setAllocateBarrier(_ barrier: AsyncTestBarrier?, forAccount accountID: String) { allocateBarrierByAccount[accountID] = barrier }
+    public func setListSessionsBarrier(_ barrier: AsyncTestBarrier?, forAccount accountID: String) { listSessionsBarrierByAccount[accountID] = barrier }
+    public func setToolchainInspectBarrier(_ barrier: AsyncTestBarrier?) { toolchainInspectBarrier = barrier }
+    public func setResetAssignWorkerPoolBarrier(_ barrier: AsyncTestBarrier?) { resetAssignWorkerPoolBarrier = barrier }
+    public func recordedTopologyEventLog() -> [String] { topologyEventLog }
+    public func resetRecordedTopologyEventLog() { topologyEventLog.removeAll() }
+    public func setAllocateCancelHandler(_ handler: (@Sendable (ComputeAllocationRequest) async -> Void)?) { allocateCancelHandler = handler }
+    public func setStopVerificationQueue(_ queue: [Bool], forEndpoint endpoint: String) { stopVerificationQueueByEndpoint[endpoint] = queue }
+    public func setStopError(_ error: ComputeBackendError?, forEndpoint endpoint: String) { stopErrorByEndpoint[endpoint] = error }
     public func checkActiveLeaseChecker(forAccount accountID: String) async -> Bool {
         guard let checker = activeLeaseChecker else { return false }
         return await checker(accountID)
@@ -486,6 +618,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
+        if let barrier = listSessionsBarrierByAccount[accountID] {
+            await barrier.arriveAndWait()
+        }
         if let acctDelay = listSessionsDelayMsByAccount[accountID] {
             if acctDelay > 0 { try await Task.sleep(for: .milliseconds(acctDelay)) }
         } else {
@@ -502,6 +637,14 @@ public actor MockComputeBackendService: ComputeBackendService {
         return sessions.filter { $0.accountID == accountID }
     }
 
+    public func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        syncAccountUsageAndSessionsCount += 1
+        syncAccountUsageAndSessionsAccounts.append(accountID)
+        let usage = try await fetchUsage(accountID: accountID)
+        let sessions = try await listServerSessions(accountID: accountID)
+        return (usage: usage, sessions: sessions)
+    }
+
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         lifecycleOrder.append("allocate")
         allocateRequests.append(request)
@@ -515,12 +658,26 @@ public actor MockComputeBackendService: ComputeBackendService {
                 estimatedCUPerHour: request.accelerator.estimatedCUPerHour, ageMinutes: 0, accountID: request.accountID
             ))
         }
-        if let acctDelay = allocateDelayMsByAccount[request.accountID] {
-            if acctDelay > 0 { try await Task.sleep(for: .milliseconds(acctDelay)) }
-        } else if let delay = allocateDelayMs {
-            if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
-        } else {
-            try await pace()
+        do {
+            if let acctBarrier = allocateBarrierByAccount[request.accountID] {
+                await acctBarrier.arriveAndWait()
+                try Task.checkCancellation()
+            } else if let barrier = allocateBarrier {
+                await barrier.arriveAndWait()
+                try Task.checkCancellation()
+            }
+            if let acctDelay = allocateDelayMsByAccount[request.accountID] {
+                if acctDelay > 0 { try await Task.sleep(for: .milliseconds(acctDelay)) }
+            } else if let delay = allocateDelayMs {
+                if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
+            } else {
+                try await pace()
+            }
+        } catch is CancellationError {
+            if let handler = allocateCancelHandler {
+                await handler(request)
+            }
+            throw ComputeBackendError.cancelled
         }
         if var acctQueue = allocateErrorQueueByAccount[request.accountID], !acctQueue.isEmpty {
             let nextErr = acctQueue.removeFirst()
@@ -574,6 +731,7 @@ public actor MockComputeBackendService: ComputeBackendService {
             expectedEpoch: expectedEpoch,
             handoffGraceSeconds: handoffGraceSeconds
         ))
+        topologyEventLog.append("shuttle:\(mode.rawValue):\(sessionName)")
         try await pace()
         if let handler = shuttleClaimHandler {
             return try await handler(accountID, sessionName, mode, device, expectedEpoch, handoffGraceSeconds)
@@ -598,6 +756,15 @@ public actor MockComputeBackendService: ComputeBackendService {
         }
         try await pace()
         stoppedEndpoints.append(endpoint)
+        if let err = stopErrorByEndpoint[endpoint] {
+            throw err
+        }
+        if var q = stopVerificationQueueByEndpoint[endpoint], !q.isEmpty {
+            let ok = q.removeFirst()
+            stopVerificationQueueByEndpoint[endpoint] = q
+            if ok { sessions.removeAll { $0.endpoint == endpoint } }
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: ok)
+        }
         if stopVerificationShouldSucceed {
             sessions.removeAll { $0.endpoint == endpoint }
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
@@ -624,10 +791,18 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? {
+        topologyEventLog.append("recover:\(lease.endpoint)")
         recoverManagedSessionCallCount += 1
         inFlightRecoverCalls += 1
         if inFlightRecoverCalls > maxConcurrentRecoverCalls { maxConcurrentRecoverCalls = inFlightRecoverCalls }
         defer { inFlightRecoverCalls -= 1 }
+        if let epBarrier = recoverBarrierByEndpoint[lease.endpoint] {
+            await epBarrier.arriveAndWait()
+            try Task.checkCancellation()
+        } else if let barrier = recoverBarrier {
+            await barrier.arriveAndWait()
+            try Task.checkCancellation()
+        }
         if let delayMs = recoverDelayMsByEndpoint[lease.endpoint] {
             if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
         } else {
@@ -641,7 +816,12 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
 
     public func resetAssignWorkerPool() async {
+        topologyEventLog.append("resetPool:start")
+        if let barrier = resetAssignWorkerPoolBarrier {
+            await barrier.arriveAndWait()
+        }
         resetAssignWorkerPoolCallCount += 1
+        topologyEventLog.append("resetPool:done")
     }
 
     public func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? {
@@ -807,6 +987,7 @@ public actor MockComputeBackendService: ComputeBackendService {
             throw ComputeBackendError.sshTunnelFailed(exitCode: 255, detail: "simulated_tunnel_open_failed")
         }
         simulatedTunnelAlive = true
+        activeMockTunnelEndpoints.insert(endpoint)
         return ComputeTunnelHandle(
             endpoint: endpoint, localPort: localPort, remotePort: remotePort,
             localURL: URL(string: "http://127.0.0.1:\(localPort)")!,
@@ -826,8 +1007,17 @@ public actor MockComputeBackendService: ComputeBackendService {
         return reapResultByEndpoint[endpoint] ?? RemoteSSHReapResult(outcome: .reaped, reapedPIDs: [4242], listenerAlive: true)
     }
 
-    public func closeLocalTunnel(endpoint: String) async { closedTunnels.append(endpoint) }
-    public func isLocalTunnelAlive(endpoint: String) async -> Bool { simulatedTunnelAlive }
+    public func closeLocalTunnel(endpoint: String) async {
+        activeMockTunnelEndpoints.remove(endpoint)
+        closedTunnels.append(endpoint)
+    }
+    public func isLocalTunnelAlive(endpoint: String) async -> Bool {
+        isLocalTunnelAliveCallCount += 1
+        if let barrier = isLocalTunnelAliveBarrier {
+            await barrier.arriveAndWait()
+        }
+        return simulatedTunnelAlive
+    }
 
     public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
         cloudflareOpenAttempts += 1
@@ -854,6 +1044,11 @@ public actor MockComputeBackendService: ComputeBackendService {
 
     public func shutdownLocalSubprocessesOnly() async {
         if shutdownLocalSubprocessesDelayMs > 0 { try? await Task.sleep(for: .milliseconds(shutdownLocalSubprocessesDelayMs)) }
+        let remaining = activeMockTunnelEndpoints.sorted()
+        activeMockTunnelEndpoints.removeAll()
+        for ep in remaining {
+            closedTunnels.append(ep)
+        }
         shutdownLocalSubprocessesCount += 1
     }
 
@@ -950,6 +1145,10 @@ public actor MockComputeBackendService: ComputeBackendService {
         if forceRefresh { inspectForceRefreshCount += 1 }
         inspectRequiresPySocksHistory.append(requiresPySocks)
         toolchainEventLog.append("inspect")
+        if let barrier = toolchainInspectBarrier {
+            await barrier.arriveAndWait()
+            try Task.checkCancellation()
+        }
         if let d = toolchainInspectDelayMs { if d > 0 { try await Task.sleep(for: .milliseconds(d)) } } else { try await pace() }
         if !toolchainReportQueue.isEmpty { return toolchainReportQueue.removeFirst() }
         if let override = toolchainReportOverride { return override }
@@ -1023,6 +1222,7 @@ public actor MockCodingAgentBindingManager: CodingAgentBindingManaging {
     private var cleanupCallCount = 0
     private var failingAgents: Set<CodingAgentKind> = []
     private var userModifiedOnCleanup: Set<CodingAgentKind> = []
+    private var importBindingsBarrier: AsyncTestBarrier?
 
     public init(
         installedAgents: [CodingAgentKind: String] = [
@@ -1040,6 +1240,7 @@ public actor MockCodingAgentBindingManager: CodingAgentBindingManaging {
     public func activeBindingSnapshot() -> [CodingAgentKind: CodingAgentEndpointDescriptor] { bindings }
     public func setFailingAgents(_ set: Set<CodingAgentKind>) { failingAgents = set }
     public func setUserModifiedOnCleanup(_ set: Set<CodingAgentKind>) { userModifiedOnCleanup = set }
+    public func setImportBindingsBarrier(_ barrier: AsyncTestBarrier?) { importBindingsBarrier = barrier }
 
     public func detectInstalledAgents() async -> [CodingAgentKind: String] { installedAgents }
 
@@ -1065,6 +1266,9 @@ public actor MockCodingAgentBindingManager: CodingAgentBindingManaging {
     }
 
     public func importBindings(agents: Set<CodingAgentKind>, descriptor: CodingAgentEndpointDescriptor) async -> [CodingAgentKind: CodingAgentBindingState] {
+        if let barrier = importBindingsBarrier {
+            await barrier.arriveAndWait()
+        }
         importedCallCount += 1
         var overrides: [CodingAgentKind: CodingAgentBindingPhase] = [:]
         for agent in CodingAgentKind.allCases where agents.contains(agent) {

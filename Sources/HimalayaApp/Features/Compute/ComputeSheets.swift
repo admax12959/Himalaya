@@ -202,7 +202,7 @@ struct ComputeUnknownVRAMConfirmationSheet: View {
             leadingFooter: { EmptyView() },
             primaryFooter: {
                 HimalayaPrimaryButton(l10n.computeUnknownVRAMContinue, systemImage: "play.fill") {
-                    viewModel.activeSheet = nil; viewModel.requestStartRun(confirmUnknownVRAM: true)
+                    viewModel.confirmUnknownVRAMAndProceed()
                 }.keyboardShortcut(.defaultAction)
             }
         ) {
