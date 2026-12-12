@@ -707,7 +707,7 @@ struct ColabSSHReapAndGuardsTests {
 
             var reachedReady = false
             for _ in 0..<500 {
-                if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected { reachedReady = true; break }
+                if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, vm.tunnelMachine.isCloudflareActive { reachedReady = true; break }
                 try await Task.sleep(for: .milliseconds(10))
             }
             #expect(reachedReady, "\(label) failed to reach .ready")
@@ -765,7 +765,7 @@ struct ColabSSHReapAndGuardsTests {
 
         var reachedReady = false
         for _ in 0..<500 {
-            if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected { reachedReady = true; break }
+            if case .ready = vm.pipelineMachine.state, vm.tunnelMachine.isSSHConnected, vm.tunnelMachine.isCloudflareActive { reachedReady = true; break }
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(reachedReady)

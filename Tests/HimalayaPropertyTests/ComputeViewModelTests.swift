@@ -5794,14 +5794,16 @@ struct ComputeViewModelTests {
         let (vm, _) = makeFixture(backend: backend)
         await vm.bootstrapIfNeeded()
 
-        // Start Slot 1 on Account A
+        // Start Slot 1 on Account A (wait for both SSH and async Cloudflare Quick Tunnel to settle before snapshotting cfURL1)
         let slot1 = vm.selectedSlot
         vm.setMountDrive(false, for: slot1.id)
         vm.setCloudflareEnabled(true, for: slot1.id)
         vm.requestStartRun(for: slot1.id)
-        #expect(try await waitUntil { slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected })
+        #expect(try await waitUntil {
+            slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected && slot1.activePublicExposure != nil
+        })
         let ep1 = try #require(slot1.activeEndpoint)
-        let cfURL1 = slot1.activePublicExposure?.publicURL
+        let cfURL1 = try #require(slot1.activePublicExposure?.publicURL)
 
         // Create Slot 2 and bind it to Account A (proving setSlotAccount is NOT blocked by running sibling Slot 1)
         let slot2 = try vm.createSlot(recipe: .llm, accountID: "acct-b", select: true).get()
@@ -5839,7 +5841,7 @@ struct ComputeViewModelTests {
         #expect(slot2.activeRunAccountID == "acct-b")
         #expect(slot2.concurrencyLimit412Context == nil)
         #expect(slot2.localPort == 8001)
-        #expect(slot1.pipelineMachine.isRunning && slot1.activeEndpoint == ep1)
+        #expect(slot1.pipelineMachine.isRunning && slot1.activeEndpoint == ep1 && slot1.activePublicExposure?.publicURL == cfURL1)
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
