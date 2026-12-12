@@ -624,7 +624,7 @@ if __name__ == "__main__": main()
         """
     }
 
-    public static func remotePopSensitiveEnvPrelude(keys: [String] = ["HF_TOKEN", "CF_TUNNEL_TOKEN"], injectedEnv: [String: String] = [:]) -> String {
+    public static func remotePopSensitiveEnvPrelude(keys: [String] = ["HF_TOKEN"], injectedEnv: [String: String] = [:]) -> String {
         func clean(_ k: String) -> String { k.replacingOccurrences(of: "\\", with: "").replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "\n", with: "").replacingOccurrences(of: "\r", with: "") }
         var inj: [String: String] = [:]
         for (k, v) in injectedEnv { let sk = clean(k); if !sk.isEmpty && !v.isEmpty { inj[sk] = v } }
@@ -972,7 +972,6 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
             cf_alive = False
             cf_cfg = {}
         cf_url = cf_cfg.get("public_url") if isinstance(cf_cfg.get("public_url"), str) and cf_cfg.get("public_url").strip() else None
-        cf_is_named = bool(cf_cfg.get("is_named", False))
         raw_cf_exp = cf_cfg.get("expires_at_epoch")
         cf_exp = float(raw_cf_exp) if isinstance(raw_cf_exp, (int, float)) and not isinstance(raw_cf_exp, bool) and math.isfinite(raw_cf_exp) and raw_cf_exp > 0 else None
         if cf_alive and cf_url is None and CF_LOG_FILE and os.path.isfile(CF_LOG_FILE):
@@ -994,14 +993,12 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
                             last_cf_url = cf_m
                 if last_cf_url:
                     cf_url = last_cf_url
-                    cf_is_named = False
                     cf_exp = None
                     if mode != "inspect_only" and not fenced_out and CF_STATE_FILE:
                         try:
                             _atomic_write_json_0600(CF_STATE_FILE, {
                                 "pid": int(cf_pid),
                                 "public_url": cf_url,
-                                "is_named": False,
                                 "updated_at": round(server_now, 3),
                                 "expires_at_epoch": None,
                             })
@@ -1015,7 +1012,6 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
             "active": cf_active,
             "pid": cf_pid if cf_alive else None,
             "public_url": cf_url if cf_active else None,
-            "is_named": cf_is_named if cf_active else False,
             "expires_at_epoch": cf_exp if cf_active else None,
         }
 

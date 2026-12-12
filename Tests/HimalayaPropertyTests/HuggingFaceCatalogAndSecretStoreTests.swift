@@ -490,12 +490,12 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_keepSiblingToken12345")
         #expect(try store.maskedPreview(for: .huggingFaceToken) == "hf_****2345")
 
-        // 2. Corrupt secrets.json on disk -> setToken for CF_TUNNEL_TOKEN MUST fail closed and NOT overwrite file!
+        // 2. Corrupt secrets.json on disk -> setToken MUST fail closed and NOT overwrite file!
         let corruptedRaw = "{ broken_json_preserving_evidence: hf_keepSiblingToken12345"
         try AtomicFileStore.writeAtomically(Data(corruptedRaw.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
 
         await #expect(throws: ComputeSecretStoreError.self) {
-            try await store.setToken("cf_newTokenShouldNotOverwrite", for: .cloudflareTunnelToken)
+            try await store.setToken("hf_newTokenShouldNotOverwrite", for: .huggingFaceToken)
         }
         let diskAfterCorruptAttempt = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
         #expect(diskAfterCorruptAttempt == corruptedRaw, "Fail-closed store must never wipe corrupted secrets.json")
@@ -514,10 +514,51 @@ struct HuggingFaceCatalogAndSecretStoreTests {
             _ = try store.load()
         }
         await #expect(throws: ComputeSecretStoreError.self) {
-            try await store.setToken("cf_attempt_on_v2", for: .cloudflareTunnelToken)
+            try await store.setToken("hf_attempt_on_v2", for: .huggingFaceToken)
         }
         let diskAfterV2Attempt = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
         #expect(diskAfterV2Attempt == futureV2JSON, "Future schemaVersion payload must remain untouched")
+
+        // 4. Backward-compatibility migration: legacy schemaVersion=1 secrets.json containing removed `"cloudflareTunnelToken"`
+        //    MUST decode losslessly (NEVER throw corruptSecretsFile), preserve huggingFaceToken, and strip the legacy field on next write!
+        let legacyWithBothJSON = """
+        {
+          "schemaVersion": 1,
+          "huggingFaceToken": "hf_legacy_preserved_7777",
+          "cloudflareTunnelToken": "eyJ_legacy_cf_token_should_be_ignored",
+          "updatedAt": "2026-12-01T00:00:00Z"
+        }
+        """
+        try AtomicFileStore.writeAtomically(Data(legacyWithBothJSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+
+        let migratedBoth = try store.load()
+        #expect(migratedBoth.huggingFaceToken == "hf_legacy_preserved_7777")
+        #expect(!migratedBoth.isEmpty)
+        #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_legacy_preserved_7777")
+
+        try await store.setToken("hf_migrated_clean_8888", for: .huggingFaceToken)
+        let diskAfterMigrationWrite = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
+        #expect(diskAfterMigrationWrite.contains("hf_migrated_clean_8888"))
+        #expect(!diskAfterMigrationWrite.contains("cloudflareTunnelToken"), "Legacy cloudflareTunnelToken field must be stripped on next write")
+        #expect(!diskAfterMigrationWrite.contains("eyJ_legacy_cf_token_should_be_ignored"))
+
+        // 5. Legacy secrets.json containing ONLY `"cloudflareTunnelToken"` (no huggingFaceToken) decodes cleanly as isEmpty == true
+        let legacyCFOnlyJSON = """
+        {
+          "schemaVersion": 1,
+          "cloudflareTunnelToken": "eyJ_legacy_only_cf_token_0000",
+          "updatedAt": "2026-12-01T00:00:00Z"
+        }
+        """
+        try AtomicFileStore.writeAtomically(Data(legacyCFOnlyJSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+
+        let migratedCFOnly = try store.load()
+        #expect(migratedCFOnly.huggingFaceToken == nil)
+        #expect(migratedCFOnly.isEmpty == true)
+        #expect(try await store.tokenAsync(for: .huggingFaceToken) == nil)
+        // Clearing/writing nil removes the obsolete legacy-only file cleanly
+        try await store.setToken(nil, for: .huggingFaceToken)
+        #expect(!FileManager.default.fileExists(atPath: paths.computeSecretsFileURL.path))
     }
 
     // MARK: - 6. ColabHistoryRedactor Single-Pass Streaming, `\/` Escapes, Dotfiles Symlink & Failure Alert
@@ -756,11 +797,10 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let supportPaths = AppSupportPaths(rootURL: dir.appendingPathComponent("app-support", isDirectory: true))
         let store = ComputeSecretStore(paths: supportPaths)
         try await store.setToken(secretWithSlashB64, for: .huggingFaceToken)
-        try await store.setToken(cfToken, for: .cloudflareTunnelToken)
 
         let crashedByMetadata = historyDir.appendingPathComponent("crashed-meta.jsonl")
         try AtomicFileStore.writeAtomically(
-            Data("{\"script\":\"\(b64)\",\"cf\":\"\(cfToken)\"}\n".utf8),
+            Data("{\"script\":\"\(b64)\",\"raw\":\"\(secretWithSlashB64)\"}\n".utf8),
             to: crashedByMetadata,
             permissions: 0o644
         )
@@ -779,7 +819,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         var metaCleaned = false
         while Date() < metaDeadline {
             let content = String(decoding: try AtomicFileStore.readData(at: crashedByMetadata), as: UTF8.self)
-            if !content.contains(b64) && !content.contains(cfToken) && content.contains("[REDACTED]") {
+            if !content.contains(b64) && !content.contains(secretWithSlashB64) && content.contains("[REDACTED]") {
                 metaCleaned = true
                 break
             }
@@ -802,7 +842,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         // Second fresh service instance cold-starting via concurrent inspectToolchain + loadSecretMetadata
         let crashedByToolchain = historyDir.appendingPathComponent("crashed-toolchain.jsonl")
         try AtomicFileStore.writeAtomically(
-            Data("{\"hf\":\"\(secretWithSlashB64)\",\"cf_b64\":\"\(cfB64)\"}\n".utf8),
+            Data("{\"hf\":\"\(secretWithSlashB64)\",\"hf_b64\":\"\(b64)\"}\n".utf8),
             to: crashedByToolchain,
             permissions: 0o644
         )
@@ -822,7 +862,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         var tcCleaned = false
         while Date() < tcDeadline {
             let content = String(decoding: try AtomicFileStore.readData(at: crashedByToolchain), as: UTF8.self)
-            if !content.contains(secretWithSlashB64) && !content.contains(cfB64) && content.contains("[REDACTED]") {
+            if !content.contains(secretWithSlashB64) && !content.contains(b64) && content.contains("[REDACTED]") {
                 tcCleaned = true
                 break
             }

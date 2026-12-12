@@ -1678,9 +1678,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         var injectedEnv: [String: String] = [:]
         if let hf = try? secretStore.token(for: .huggingFaceToken), !hf.isEmpty { injectedEnv["HF_TOKEN"] = hf }
-        if config.enableCloudflareTunnel, let cf = try? secretStore.token(for: .cloudflareTunnelToken), !cf.isEmpty { injectedEnv["CF_TUNNEL_TOKEN"] = cf }
         let secretValues = Array(injectedEnv.values)
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"], injectedEnv: injectedEnv)
+        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN"], injectedEnv: injectedEnv)
         // `<= 0` means "no max-run limit" (ComputeGuardsConfig.unlimitedMaxRunMinutes); finite values keep the 15 min floor.
         let maxRunMinutes = maxRunMinutesOverride.map { $0 <= 0 ? ComputeGuardsConfig.unlimitedMaxRunMinutes : max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
             ?? min(Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL), ComputeGuardsConfig.maxRunMinutesLimit)
@@ -2723,8 +2722,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     // MARK: - Optional Remote Cloudflare Exposure
 
     public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
-        let historyFileURL: URL
-        do { historyFileURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: homeDirectoryURL, sessionName: sessionName) }
+        do { try ColabHistoryRedactor.validateSessionName(sessionName) }
         catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
@@ -2732,14 +2730,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
-        let cfToken = (try? secretStore.token(for: .cloudflareTunnelToken)).flatMap { $0.isEmpty ? nil : $0 }
-        let hasToken = cfToken != nil
-        let injectedSecrets = cfToken.map { [$0] } ?? []
-        let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["CF_TUNNEL_TOKEN"], injectedEnv: cfToken.map { ["CF_TUNNEL_TOKEN": $0] } ?? [:])
         let normalizedMinutes = ComputeGuardsConfig.clampCloudflareMinutes(exposureMinutes)
         let isSessionLifetime = normalizedMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes
         let lifetimeLabel = isSessionLifetime ? "session" : "\(normalizedMinutes)m"
-        let banner = "Starting Cloudflare tunnel: mode=\(hasToken ? "named" : "quick") remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
+        let banner = "Starting Cloudflare Quick Tunnel: remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
         Self.logger.info("\(banner, privacy: .public)")
         logCenter?.info(category: logCategory, source: "ComputeTunnel", banner)
 
@@ -2750,7 +2744,6 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         """
 
         let remoteScript = """
-        \(prelude)
         import json, os, re, shutil, signal, subprocess, sys, time
         PID_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_PID_FILE", "/tmp/himalaya-cloudflared.pid")
         LOG_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_LOG_FILE", "/tmp/himalaya-cloudflared.log")
@@ -2760,14 +2753,13 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             try:
                 if os.path.exists(CF_STATE_FILE): os.remove(CF_STATE_FILE)
             except OSError: pass
-        def _write_cf_state(pid, url, named, expires_epoch):
+        def _write_cf_state(pid, url, expires_epoch):
             parent = os.path.dirname(CF_STATE_FILE) or "."
             os.makedirs(parent, exist_ok=True)
             tmp = f"{CF_STATE_FILE}.tmp.{os.getpid()}"
             payload = {
                 "pid": int(pid),
                 "public_url": url,
-                "is_named": bool(named),
                 "updated_at": round(time.time(), 3),
                 "expires_at_epoch": expires_epoch,
             }
@@ -2817,7 +2809,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK): return BIN_FALLBACK
             subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "25", "--retry", "2", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
             os.chmod(BIN_FALLBACK, 0o755); return BIN_FALLBACK
-        def _emit_cloudflared_failure(reason, tok=None, prior_tail=""):
+        def _emit_cloudflared_failure(reason, prior_tail=""):
             sys.stderr.write(f"HIMALAYA_CF_ERROR: {reason}\\n")
             parts = []
             if prior_tail and prior_tail.strip(): parts.append("[attempt 1]\\n" + prior_tail.strip())
@@ -2827,37 +2819,23 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     if tail.strip(): parts.append(("[attempt 2]\\n" if parts else "") + tail.strip())
             except OSError: pass
             combined = "\\n".join(parts)[-8192:]
-            if tok: combined = combined.replace(tok, "[REDACTED]")
             if combined.strip(): sys.stderr.write(combined + ("" if combined.endswith("\\n") else "\\n"))
             sys.stderr.flush()
-        def _extract_public_url(txt, named):
-            if not named:
-                m = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", txt)
-                return m.group(0) if m else None
-            hm = re.search(r'\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\\\?"', txt) or re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', txt)
-            if hm:
-                h = hm.group(1).strip().rstrip(".,;:)]}'\\"")
-                lh = h.lower()
-                if h and not any(lh == d or lh.endswith("." + d) for d in ("cloudflare.com", "argotunnel.com", "github.com")):
-                    return "https://" + h
+        def _extract_public_url(txt):
+            for m in re.finditer(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", txt):
+                url = m.group(0)
+                if url.lower() != "https://api.trycloudflare.com":
+                    return url
             return None
         _stop_old_pid(PID_FILE)
         _remove_cf_state()
-        token = _himalaya_env.get("CF_TUNNEL_TOKEN")
-        is_named = bool(token)
         print("HIMALAYA_CF_PROGRESS:ensure_bin", flush=True)
         try: cf_bin = _ensure_cf()
-        except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}", token); sys.exit(1)
-        cf_env = dict(os.environ)
-        cf_env.pop("CF_TUNNEL_TOKEN", None)
-        if is_named:
-            cf_env["TUNNEL_TOKEN"] = token
-            attempts = [([cf_bin, "tunnel", "--no-autoupdate", "run"], 25.0)]
-        else:
-            attempts = [
-                ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], 15.0),
-                ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], 20.0),
-            ]
+        except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}"); sys.exit(1)
+        attempts = [
+            ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], 15.0),
+            ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], 20.0),
+        ]
         proc, found_url, last_reason, prior_tail = None, None, "timed out waiting for cloudflared public URL", ""
         for idx, (cmd, wait_s) in enumerate(attempts):
             if idx > 0:
@@ -2866,12 +2844,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             print(f"HIMALAYA_CF_PROGRESS:attempt_{idx + 1}", flush=True)
             try:
                 with open(LOG_FILE, "w", encoding="utf-8") as lfh:
-                    proc = subprocess.Popen(cmd, env=cf_env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
             except Exception as exc:
                 last_reason = f"failed to launch cloudflared: {exc}"
-                _emit_cloudflared_failure(last_reason, token, prior_tail); sys.exit(1)
+                _emit_cloudflared_failure(last_reason, prior_tail); sys.exit(1)
             open(PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
-            dl, reg_since, exited_early = time.monotonic() + wait_s, None, False
+            dl, exited_early = time.monotonic() + wait_s, False
             while time.monotonic() < dl:
                 if proc.poll() is not None:
                     last_reason = f"cloudflared exited with code {proc.returncode}"
@@ -2879,15 +2857,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     break
                 try:
                     txt = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()
-                    found_url = _extract_public_url(txt, is_named)
+                    found_url = _extract_public_url(txt)
                     if found_url: break
-                    if is_named and "Registered tunnel connection" in txt:
-                        if reg_since is None: reg_since = time.monotonic()
-                        elif time.monotonic() - reg_since >= 5.0: last_reason = "named_tunnel_hostname_not_logged"; break
                 except OSError: pass
                 time.sleep(0.2)
             if found_url: break
-            if not exited_early and not (is_named and reg_since is not None): last_reason = "timed out waiting for cloudflared public URL"
+            if not exited_early: last_reason = "timed out waiting for cloudflared public URL"
             try: cur_tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-4096:]
             except OSError: cur_tail = ""
             low_tail = cur_tail.lower()
@@ -2895,24 +2870,22 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 break
             if idx + 1 < len(attempts): prior_tail = cur_tail
         if not found_url:
-            _emit_cloudflared_failure(last_reason, token, prior_tail)
+            _emit_cloudflared_failure(last_reason, prior_tail)
             _stop_old_pid(PID_FILE, 1.0); _remove_cf_state(); sys.exit(1)
         \(expiryTimerSection)
         _cf_exp = None if \(isSessionLifetime ? "True" : "False") else round(time.time() + \(normalizedMinutes * 60), 3)
-        _write_cf_state(proc.pid, found_url, is_named, _cf_exp)
+        _write_cf_state(proc.pid, found_url, _cf_exp)
         print("HIMALAYA_CF_URL:" + found_url)
         """
 
         let coord = slotCoordinator
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
-        let execOutcome = try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: injectedSecrets) {
-            let stateFileURL = try await coord.ensureAccountExistsAndStateFileURL(accountID: accountID)
-            return try await Self.runStreamingCommand(
-                executable: cliPythonURL,
-                arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
-                environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
-            )
-        }
+        let stateFileURL = try await coord.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        let execOutcome = try await Self.runStreamingCommand(
+            executable: cliPythonURL,
+            arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
+            environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
+        )
         if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if execOutcome.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
         if let guardErr = Self.classifyProxyGuardExit(exitCode: execOutcome.exit.exitCode, combinedLower: "\(execOutcome.stdout)\n\(execOutcome.stderr)".lowercased()) {
@@ -2922,8 +2895,8 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let errTrim = execOutcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let outTrim = execOutcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawDiag = (!errTrim.isEmpty && !outTrim.isEmpty) ? "\(errTrim)\n\(outTrim)" : (!errTrim.isEmpty ? errTrim : outTrim)
-        let sanitized = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, extraSecrets: injectedSecrets, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters)
-        let logDet = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, extraSecrets: injectedSecrets, maxCharacters: 1_024).map { ": \($0)" } ?? ""
+        let sanitized = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters)
+        let logDet = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: 1_024).map { ": \($0)" } ?? ""
 
         if execOutcome.exit.timedOut {
             if Self.isLocalProxyRefusal(stderr: rawDiag, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
@@ -2937,8 +2910,8 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel failed (session=\(sessionName), exit=\(execOutcome.exit.exitCode))\(logDet)")
             throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized)
         }
-        logCenter?.info(category: logCategory, source: "ComputeTunnel", "Opened Cloudflare tunnel: \(url.absoluteString) (mode=\(hasToken ? "named" : "quick"), lifetime=\(lifetimeLabel))")
-        return ComputePublicExposureHandle(publicURL: url, expiresAt: isSessionLifetime ? nil : Date().addingTimeInterval(Double(normalizedMinutes) * 60.0), hasQuickAccessKey: !hasToken)
+        logCenter?.info(category: logCategory, source: "ComputeTunnel", "Opened Cloudflare Quick Tunnel: \(url.absoluteString) (lifetime=\(lifetimeLabel))")
+        return ComputePublicExposureHandle(publicURL: url, expiresAt: isSessionLifetime ? nil : Date().addingTimeInterval(Double(normalizedMinutes) * 60.0))
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async {

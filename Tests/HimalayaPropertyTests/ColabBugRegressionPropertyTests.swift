@@ -1353,10 +1353,10 @@ struct ColabBugRegressionPropertyTests {
     func bugProp11SecretAndCustomLookupRaceCE12() async throws {
         var rng = RegressionSplitMix64(seed: 0xCE12_0000_0000_000B)
 
-        // Part A: 6 randomized secret remove-vs-save races across both secret kinds
+        // Part A: 6 randomized secret remove-vs-save races
         for trial in 0..<6 {
-            let kind: ComputeSecretKind = (trial % 2 == 0) ? .huggingFace : .cloudflareTunnel
-            let backend = MockComputeBackendService(hasHFToken: true, hasCFToken: true, simulatedDelayMs: 2)
+            let kind: ComputeSecretKind = .huggingFace
+            let backend = MockComputeBackendService(hasHFToken: true, simulatedDelayMs: 2)
             let slowRemoveMs = rng.nextInt(in: 220...280)
             await backend.setRemoveSecretDelayMs(slowRemoveMs)
             let (vm, rootDir, _) = makeVM(backend: backend)
@@ -1369,17 +1369,16 @@ struct ColabBugRegressionPropertyTests {
                 await backend.recordedRemoveSecretCallCount() >= 1
             }
             #expect(removeEntered, "CE #12 trial=\(trial) slow removeSecret must enter backend actor")
-            let freshToken = (kind == .huggingFace) ? "hf_\(rng.alphaNum(length: 20))" : "eyJ\(rng.alphaNum(length: 24)).eyJ\(rng.alphaNum(length: 16)).\(rng.alphaNum(length: 12))"
+            let freshToken = "hf_\(rng.alphaNum(length: 20))"
             vm.saveSecret(kind: kind, value: freshToken)
 
             let saved = await waitUntil(timeoutMs: 2_000, pollMs: 10) {
-                vm.configSheetActionPhase == .idle && (kind == .huggingFace ? vm.hasHFToken : vm.hasCFToken)
+                vm.configSheetActionPhase == .idle && vm.hasHFToken
             }
             #expect(saved, "CE #12 trial=\(trial) saveSecret must settle")
             // Wait past the slow remove's delay to verify it NEVER overwrote the newer save
             try await Task.sleep(for: .milliseconds(slowRemoveMs + 40))
-            let stillPresent = (kind == .huggingFace) ? vm.hasHFToken : vm.hasCFToken
-            #expect(stillPresent, "CE #12 violated: trial=\(trial) stale removeSecret overwrote newer saveSecret for \(kind)")
+            #expect(vm.hasHFToken, "CE #12 violated: trial=\(trial) stale removeSecret overwrote newer saveSecret for \(kind)")
             await vm.shutdownLocalSubprocessesOnAppTerminate()
         }
 
@@ -1873,7 +1872,7 @@ struct ColabBugRegressionPropertyTests {
                 enableCloudflareTunnel: rng.nextBool(),
                 idleShutdownMinutes: rng.nextInt(in: 15...120)
             )
-            let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN", "CF_TUNNEL_TOKEN"])
+            let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["HF_TOKEN"])
             let script = ColabCLIRunner.buildRemoteWorkloadScript(
                 prelude: prelude,
                 config: config,
@@ -1886,9 +1885,11 @@ struct ColabBugRegressionPropertyTests {
             #expect(!script.utf8.contains(0), "trial=\(trial) script contains forbidden NUL byte")
             #expect(script.contains("bytes([0])"), "trial=\(trial) watchdog must split environ using bytes([0])")
 
-            // 2. ZERO secret values in CLI argv / script literal
+            // 2. ZERO secret values or legacy CF_TUNNEL_TOKEN / TUNNEL_TOKEN references in script literal
             #expect(!script.contains(syntheticSecret))
             #expect(!script.contains("--token"))
+            #expect(!script.contains("CF_TUNNEL_TOKEN"))
+            #expect(!script.contains("TUNNEL_TOKEN"))
 
             // 3. Structured error markers present
             #expect(script.contains("HIMALAYA_WORKLOAD_ERR:"), "trial=\(trial) missing structured error marker")

@@ -70,10 +70,9 @@ struct ComputeViewModelTests {
 
         #expect(vm.activeAccount?.email == "researcher@example.com")
         #expect(vm.hasHFToken)
-        #expect(!vm.hasCFToken)
         #expect(!vm.launchGateVerdict.isBlocked)
         #expect(vm.preflightCheckMachine.status(for: .account) == .unchecked)
-        #expect(vm.preflightCheckMachine.status(for: .cfToken) == .optionalUnset)
+        #expect(ComputeCheckItemID.allCases.count == 6)
     }
 
     @Test("Full new run lifecycle with Drive mount -> Ready -> shutdownLocalSubprocessesOnAppTerminate NEVER stops remote VM")
@@ -206,7 +205,7 @@ struct ComputeViewModelTests {
         }
 
         #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
-        #expect(vm.preflightCheckMachine.status(for: .cfToken) == .optionalUnset)
+        #expect(ComputeCheckItemID.allCases.allSatisfy { vm.preflightCheckMachine.status(for: $0) == .passed })
     }
 
     @Test("Recent run loading triggers 220ms flash hitstop while external takeover history is non-loadable")
@@ -626,8 +625,7 @@ struct ComputeViewModelTests {
         // Inject an already-expired temporary public exposure and simulate local SSH tunnel process exit
         let expiredExposure = ComputePublicExposureHandle(
             publicURL: URL(string: "https://expired-demo.trycloudflare.com")!,
-            expiresAt: Date().addingTimeInterval(-1),
-            hasQuickAccessKey: true
+            expiresAt: Date().addingTimeInterval(-1)
         )
         vm.setActivePublicExposureForTesting(expiredExposure)
         await backend.setSimulatedTunnelAlive(false)
@@ -1794,9 +1792,9 @@ struct ComputeViewModelTests {
         }
         #expect(vm.preflightCheckMachine.readinessSummary == .allReady)
 
-        // 4. Saving a Cloudflare secret invalidates and auto-refreshes check state
-        vm.presentSheet(.secretEditor(.cloudflareTunnel))
-        vm.saveSecret(kind: .cloudflareTunnel, value: "cf_valid_token_test_12345")
+        // 4. Saving a Hugging Face secret invalidates and auto-refreshes check state
+        vm.presentSheet(.secretEditor(.huggingFace))
+        vm.saveSecret(kind: .huggingFace, value: "hf_valid_token_test_12345")
         for _ in 0..<100 {
             if vm.activeSheet == nil && vm.preflightCheckMachine.probeGeneration > resetRecheckGen && !vm.preflightCheckMachine.isChecking {
                 break
@@ -1804,7 +1802,7 @@ struct ComputeViewModelTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(vm.preflightCheckMachine.probeGeneration > resetRecheckGen)
-        #expect(vm.preflightCheckMachine.status(for: .cfToken) == .passed)
+        #expect(vm.preflightCheckMachine.status(for: .hfToken) == .passed)
         let checkedAtSecond = try #require(vm.lastConfigCheckedAt)
         #expect(checkedAtSecond >= checkedAtFirst)
 

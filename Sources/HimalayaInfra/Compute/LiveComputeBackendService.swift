@@ -345,7 +345,6 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
                 switch item {
                 case .account: return await self.checkAccount(accountID: accountID)
                 case .hfToken: return await self.checkHFToken()
-                case .cfToken: return await self.checkCFToken()
                 case .sshKey: return await self.checkSSHKey()
                 case .proxy: return await self.checkProxy(requiresPySocks: requiresPySocks)
                 case .cliToolchain: return await self.checkCLIToolchain(requiresPySocks: requiresPySocks)
@@ -421,13 +420,6 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         guard let token = try? await secretStore.tokenAsync(for: .huggingFaceToken),
               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .failed(.missing) }
         return await hfCatalogClient.verifyToken(token, proxyConfig: proxyConfigProvider())
-    }
-
-    private func checkCFToken() async -> ComputeCheckStatus {
-        guard let raw = try? await secretStore.tokenAsync(for: .cloudflareTunnelToken) else { return .optionalUnset }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .optionalUnset }
-        return (trimmed.count >= 16 && trimmed.unicodeScalars.allSatisfy { $0.value >= 0x21 && $0.value <= 0x7E }) ? .passed : .failed(.invalid)
     }
 
     private func checkSSHKey() async -> ComputeCheckStatus {
@@ -557,7 +549,9 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     private static func secretKey(for kind: ComputeSecretKind) -> ComputeSecretKey {
-        kind == .huggingFace ? .huggingFaceToken : .cloudflareTunnelToken
+        switch kind {
+        case .huggingFace: return .huggingFaceToken
+        }
     }
 
     private func logInfo(_ m: String) { Self.logger.info("\(m, privacy: .public)"); logCenter?.info(category: logCategory, source: "Compute", m) }

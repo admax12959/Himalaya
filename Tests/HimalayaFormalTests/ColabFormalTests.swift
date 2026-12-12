@@ -3167,16 +3167,16 @@ struct ColabFormalTests {
 
     // MARK: - 6. ComputePreflightCheckMachine & ComputeStageUXMachine BFS
 
-    @Test("BFS 6: ComputePreflightCheckMachine proves parallel fan-out, fail-closed unchecked start, optionalUnset anti-false-green, invalidate cancellation liveness, and 10s timeout progression")
+    @Test("BFS 6: ComputePreflightCheckMachine proves parallel fan-out across all 6 checks, fail-closed unchecked start, anti-vacuous allReady, invalidate cancellation liveness, and 10s timeout progression")
     func verifyComputePreflightCheckMachine() {
-        var machine = ComputePreflightCheckMachine(hasCloudflareToken: false)
-        // Initial fail-closed state: 6 unchecked + 1 optionalUnset -> NEVER .allReady
-        #expect(machine.status(for: .cfToken) == .optionalUnset)
+        var machine = ComputePreflightCheckMachine()
+        // Initial fail-closed state: all 6 checks unchecked -> NEVER .allReady
+        #expect(ComputeCheckItemID.allCases.count == 6)
         #expect(machine.readinessSummary == .incompleteUnchecked(uncheckedCount: 6))
         #expect(!machine.readinessSummary.isAllReady)
 
-        // Start parallel fan-out check all -> emits all 6 applicable items immediately under one generation!
-        let startEffects = machine.transition(.startCheckAll(hasCloudflareToken: false))
+        // Start parallel fan-out check all -> emits all 6 items immediately under one generation!
+        let startEffects = machine.transition(.startCheckAll)
         let gen = machine.probeGeneration
         #expect(gen == 1)
         let expectedItems: [ComputeCheckItemID] = [.account, .hfToken, .sshKey, .proxy, .cliToolchain, .keyring]
@@ -3204,8 +3204,8 @@ struct ColabFormalTests {
         #expect(machine.readinessSummary == .hasProblems(problemItems: [.keyring]))
         #expect(!machine.readinessSummary.isAllReady)
 
-        // Re-run and pass all 6 required items (cfToken remains optionalUnset) -> NOW .allReady
-        let secondStart = machine.transition(.startCheckAll(hasCloudflareToken: false))
+        // Re-run and pass all 6 items -> NOW .allReady
+        let secondStart = machine.transition(.startCheckAll)
         let gen2 = machine.probeGeneration
         #expect(gen2 == 2)
         #expect(secondStart.count == 6)
@@ -3213,28 +3213,27 @@ struct ColabFormalTests {
             _ = machine.transition(.itemCompleted(generation: gen2, item: item, status: .passed))
         }
         #expect(machine.readinessSummary == .allReady)
-        #expect(machine.status(for: .cfToken) == .optionalUnset)
 
-        // Invalidating a single required item immediately drops .allReady back to .incompleteUnchecked(1)
-        _ = machine.transition(.invalidate(item: .sshKey, hasCloudflareToken: false))
+        // Invalidating a single item immediately drops .allReady back to .incompleteUnchecked(1)
+        _ = machine.transition(.invalidate(item: .sshKey))
         #expect(machine.readinessSummary == .incompleteUnchecked(uncheckedCount: 1))
         #expect(!machine.readinessSummary.isAllReady)
 
         // Invalidating the LAST in-flight item MUST emit `.cancelAllCheckTasks` and bump `probeGeneration`
-        _ = machine.transition(.startCheckAll(hasCloudflareToken: false))
+        _ = machine.transition(.startCheckAll)
         let gen3 = machine.probeGeneration
         for item in [ComputeCheckItemID.account, .hfToken, .sshKey, .proxy, .cliToolchain] {
             _ = machine.transition(.itemCompleted(generation: gen3, item: item, status: .passed))
         }
         #expect(machine.inFlightItems == [.keyring])
-        let lastInvalidateEffects = machine.transition(.invalidate(item: .keyring, hasCloudflareToken: false))
+        let lastInvalidateEffects = machine.transition(.invalidate(item: .keyring))
         #expect(lastInvalidateEffects == [.cancelAllCheckTasks])
         #expect(!machine.isChecking)
         #expect(machine.probeGeneration > gen3)
         #expect(machine.readinessSummary == .incompleteUnchecked(uncheckedCount: 1))
 
         // TRUE Exhaustive BFS over ComputePreflightCheckMachine:
-        // Uses 2 featured required items (.account, .keyring) + optional (.cfToken) + atomic batch for the other 4 required items,
+        // Uses 2 featured items (.account, .keyring) + atomic batch for the other 4 items,
         // proving parallel fan-out, out-of-order completion, timeout, stale-gen isolation, cancelCheckAll,
         // last-item invalidate cancellation liveness, anti-vacuous allReady, deadlock freedom & reverse-BFS liveness!
         let batchItems: [ComputeCheckItemID] = [.hfToken, .sshKey, .proxy, .cliToolchain]
@@ -3251,7 +3250,6 @@ struct ColabFormalTests {
             case .checking: 1
             case .passed: 2
             case .failed: 3
-            case .optionalUnset: 4
             }
         }
 
@@ -3266,24 +3264,22 @@ struct ColabFormalTests {
         }
 
         enum PreflightBFSEvent: CaseIterable {
-            case startNoCF, startWithCF
+            case start
             case passAccount, failAccount, timeoutAccount
             case passKeyring, timeoutKeyring
             case passBatch, failBatch
-            case passCF, failCF, timeoutCF
             case stalePassAccount, invalidCheckingResultAccount
-            case invalidateAccount, invalidateKeyring, invalidateCFNoToken, invalidateCFWithToken
-            case cancelCheckAll, resetNoCF, resetWithCF
+            case invalidateAccount, invalidateKeyring
+            case cancelCheckAll, reset
         }
 
-        let initPF = ComputePreflightCheckMachine(hasCloudflareToken: false)
+        let initPF = ComputePreflightCheckMachine()
         var pfStateToID: [PreflightKey: Int] = [packPreflight(initPF): 0]
         var pfQueue = [initPF]
         var pfReverseAdj: [[Int]] = [[]]
         var pfViolations = 0
         var pfDeadlocks = 0
-        var pfAllReadyNoCFWitnesses = 0
-        var pfAllReadyWithCFWitnesses = 0
+        var pfAllReadyWitnesses = 0
         var pfLastInvalidateCancelWitnesses = 0
         var pfStaleDropWitnesses = 0
         var pfSanitizedFailClosedWitnesses = 0
@@ -3302,17 +3298,11 @@ struct ColabFormalTests {
             for item in cur.inFlightItems where cur.status(for: item) != .checking {
                 pfViolations += 1
             }
-            // Structural invariant 2: required items NEVER become .optionalUnset
-            for item in ComputeCheckItemID.allCases where !item.isOptional && cur.status(for: item) == .optionalUnset {
-                pfViolations += 1
-            }
-            // Structural invariant 3 (Anti-vacuous green): .allReady iff !isChecking && all required passed && cfToken != failed/unchecked/checking
+            // Structural invariant 2 (Anti-vacuous green): .allReady iff !isChecking && all 6 items passed
             if cur.readinessSummary == .allReady {
-                let allReqPassed = ComputeCheckItemID.allCases.filter { !$0.isOptional }.allSatisfy { cur.status(for: $0) == .passed }
-                let cfOK = cur.status(for: .cfToken) == .passed || cur.status(for: .cfToken) == .optionalUnset
-                if cur.isChecking || !allReqPassed || !cfOK { pfViolations += 1 }
-                if cur.status(for: .cfToken) == .optionalUnset { pfAllReadyNoCFWitnesses += 1 }
-                else if cur.status(for: .cfToken) == .passed { pfAllReadyWithCFWitnesses += 1 }
+                let allPassed = ComputeCheckItemID.allCases.allSatisfy { cur.status(for: $0) == .passed }
+                if cur.isChecking || !allPassed { pfViolations += 1 }
+                pfAllReadyWitnesses += 1
             }
 
             for ev in PreflightBFSEvent.allCases {
@@ -3323,8 +3313,7 @@ struct ColabFormalTests {
                 var effs: [ComputePreflightCheckMachine.Effect] = []
 
                 switch ev {
-                case .startNoCF: effs = next.transition(.startCheckAll(hasCloudflareToken: false))
-                case .startWithCF: effs = next.transition(.startCheckAll(hasCloudflareToken: true))
+                case .start: effs = next.transition(.startCheckAll)
                 case .passAccount: effs = next.transition(.itemCompleted(generation: curGen, item: .account, status: .passed))
                 case .failAccount: effs = next.transition(.itemCompleted(generation: curGen, item: .account, status: .failed(.expired)))
                 case .timeoutAccount:
@@ -3342,9 +3331,6 @@ struct ColabFormalTests {
                     for item in batchItems where next.inFlightItems.contains(item) {
                         _ = next.transition(.itemCompleted(generation: curGen, item: item, status: .failed(.unavailable)))
                     }
-                case .passCF: effs = next.transition(.itemCompleted(generation: curGen, item: .cfToken, status: .passed))
-                case .failCF: effs = next.transition(.itemCompleted(generation: curGen, item: .cfToken, status: .failed(.invalid)))
-                case .timeoutCF: effs = next.transition(.itemTimedOut(generation: curGen, item: .cfToken))
                 case .stalePassAccount:
                     effs = next.transition(.itemCompleted(generation: staleGen, item: .account, status: .passed))
                     if cur.inFlightItems.contains(.account) {
@@ -3358,33 +3344,24 @@ struct ColabFormalTests {
                         if next.status(for: .account) != .failed(.unavailable) { pfViolations += 1 }
                     }
                 case .invalidateAccount:
-                    effs = next.transition(.invalidate(item: .account, hasCloudflareToken: false))
+                    effs = next.transition(.invalidate(item: .account))
                     if cur.inFlightItems == [.account] {
                         pfLastInvalidateCancelWitnesses += 1
                         if effs != [.cancelAllCheckTasks] || next.isChecking || next.probeGeneration == curGen { pfViolations += 1 }
                     }
                 case .invalidateKeyring:
-                    effs = next.transition(.invalidate(item: .keyring, hasCloudflareToken: false))
+                    effs = next.transition(.invalidate(item: .keyring))
                     if cur.inFlightItems == [.keyring] {
                         pfLastInvalidateCancelWitnesses += 1
                         if effs != [.cancelAllCheckTasks] || next.isChecking || next.probeGeneration == curGen { pfViolations += 1 }
                     }
-                case .invalidateCFNoToken:
-                    effs = next.transition(.invalidate(item: .cfToken, hasCloudflareToken: false))
-                    if cur.inFlightItems == [.cfToken] {
-                        pfLastInvalidateCancelWitnesses += 1
-                        if effs != [.cancelAllCheckTasks] || next.isChecking || next.probeGeneration == curGen { pfViolations += 1 }
-                    }
-                case .invalidateCFWithToken:
-                    effs = next.transition(.invalidate(item: .cfToken, hasCloudflareToken: true))
                 case .cancelCheckAll:
                     effs = next.transition(.cancelCheckAll)
                     if cur.isChecking {
                         pfCancelWitnesses += 1
                         if effs != [.cancelAllCheckTasks] || next.isChecking || next.probeGeneration == curGen { pfViolations += 1 }
                     }
-                case .resetNoCF: effs = next.transition(.reset(hasCloudflareToken: false))
-                case .resetWithCF: effs = next.transition(.reset(hasCloudflareToken: true))
+                case .reset: effs = next.transition(.reset)
                 }
 
                 let nextKey = packPreflight(next)
@@ -3408,7 +3385,7 @@ struct ColabFormalTests {
         // Reverse-BFS liveness: every reachable preflight state can return to clean settled !isChecking idle state
         var pfCanReachSettled = [Bool](repeating: false, count: pfQueue.count)
         var pfRevQ: [Int] = []
-        for idx in pfQueue.indices where !pfQueue[idx].isChecking && pfQueue[idx].statuses == ComputePreflightCheckMachine.initialStatuses(hasCloudflareToken: false) {
+        for idx in pfQueue.indices where !pfQueue[idx].isChecking && pfQueue[idx].statuses == ComputePreflightCheckMachine.initialStatuses() {
             pfCanReachSettled[idx] = true
             pfRevQ.append(idx)
         }
@@ -3427,8 +3404,7 @@ struct ColabFormalTests {
         #expect(pfRevQ.count == pfQueue.count, "Every reachable ComputePreflightCheckMachine state must reach clean settled idle")
         #expect(pfQueue.count >= 50, "Expected rich exhaustive Preflight BFS state space (got \(pfQueue.count))")
         #expect(pfEdges >= 1_000)
-        #expect(pfAllReadyNoCFWitnesses > 0)
-        #expect(pfAllReadyWithCFWitnesses > 0)
+        #expect(pfAllReadyWitnesses > 0)
         #expect(pfLastInvalidateCancelWitnesses > 0)
         #expect(pfStaleDropWitnesses > 0)
         #expect(pfSanitizedFailClosedWitnesses > 0)
@@ -5878,10 +5854,22 @@ struct ColabFormalTests {
         #expect(parsed.vmBootAtEpoch == 1765430000.0)
         #expect(parsed.billingStartedAtEpoch == 1765430012.0)
 
-        // Codable round-trip of full RemoteShuttleTruthSnapshot
+        // Codable round-trip of full RemoteShuttleTruthSnapshot (also verify legacy cloudflare JSON with `is_named` / `isNamed` decodes losslessly)
         let encodedShuttle = try JSONEncoder().encode(parsed)
         let decodedShuttle = try JSONDecoder().decode(RemoteShuttleTruthSnapshot.self, from: encodedShuttle)
         #expect(decodedShuttle == parsed)
+
+        let legacyNamedCFJSON = Data(#"{"active":true,"pid":23456,"public_url":"https://legacy-named.trycloudflare.com","is_named":true,"expires_at_epoch":1765445000.0}"#.utf8)
+        let decodedLegacyNamedCF = try JSONDecoder().decode(RemoteCloudflareSnapshot.self, from: legacyNamedCFJSON)
+        #expect(decodedLegacyNamedCF.active == true)
+        #expect(decodedLegacyNamedCF.pid == 23456)
+        #expect(decodedLegacyNamedCF.publicURL == "https://legacy-named.trycloudflare.com")
+        #expect(decodedLegacyNamedCF.expiresAtEpoch == 1765445000.0)
+        let legacyCamelCFJSON = Data(#"{"active":true,"pid":23456,"publicURL":"https://legacy-camel.trycloudflare.com","isNamed":true,"expiresAtEpoch":null}"#.utf8)
+        let decodedLegacyCamelCF = try JSONDecoder().decode(RemoteCloudflareSnapshot.self, from: legacyCamelCFJSON)
+        #expect(decodedLegacyCamelCF.active == true)
+        #expect(decodedLegacyCamelCF.publicURL == "https://legacy-camel.trycloudflare.com")
+        #expect(decodedLegacyCamelCF.expiresAtEpoch == nil)
 
         // Empty / minimal JSON backward compatibility for RemoteShuttleTruthSnapshot
         let minimalShuttle = try JSONDecoder().decode(RemoteShuttleTruthSnapshot.self, from: Data("{}".utf8))

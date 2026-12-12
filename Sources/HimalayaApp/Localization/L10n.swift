@@ -5843,11 +5843,10 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeConfigKeysHelpButton: String { t(en: "About keys & tokens", zhHans: "关于密钥与令牌", zhHant: "關於金鑰與權杖", ja: "鍵とトークンについて", de: "Über Schlüssel & Tokens") }
     public var computeConfigPaneAccount: String { t(en: "Account", zhHans: "账号", zhHant: "帳號", ja: "アカウント", de: "Konto") }
-    public var computeConfigPaneKeys: String { t(en: "Keys & Public Link", zhHans: "密钥与外网", zhHant: "金鑰與外網", ja: "鍵と公開リンク", de: "Schlüssel & Public Link") }
+    public var computeConfigPaneKeys: String { t(en: "Keys & Tokens", zhHans: "密钥与令牌", zhHant: "金鑰與權杖", ja: "鍵とトークン", de: "Schlüssel & Tokens") }
     public var computeConfigPaneNetwork: String { t(en: "Network & Runtime", zhHans: "网络与环境", zhHant: "網路與環境", ja: "ネットワークと環境", de: "Netzwerk & Umgebung") }
     public var computeConfigPaneGuards: String { t(en: "Cost Guards", zhHans: "费用护栏", zhHant: "費用護欄", ja: "課金ガード", de: "Kostenschutz") }
     public var computeCheckUnchecked: String { t(en: "Not checked", zhHans: "未检查", zhHant: "未檢查", ja: "未確認", de: "Ungeprüft") }
-    public var computeCheckOptionalUnset: String { t(en: "– Optional", zhHans: "– 可选", zhHant: "– 可選", ja: "– 任意", de: "– Optional") }
     public var computeCheckPassed: String { t(en: "Ready", zhHans: "正常", zhHant: "正常", ja: "正常", de: "Bereit") }
     public var computeCheckTimedOut: String { t(en: "Timed out (10s)", zhHans: "检查超时（10 秒）", zhHant: "檢查逾時（10 秒）", ja: "タイムアウト（10 秒）", de: "Zeitüberschreitung (10s)") }
     public func computeCheckFailureLabel(_ kind: ComputeCheckFailureKind) -> String {
@@ -5879,7 +5878,6 @@ public struct L10n: Sendable, Equatable {
         switch item {
         case .account: return t(en: "Google Account", zhHans: "Google 账号", zhHant: "Google 帳號", ja: "Google アカウント", de: "Google-Konto")
         case .hfToken: return t(en: "Hugging Face Token", zhHans: "Hugging Face 令牌", zhHant: "Hugging Face 權杖", ja: "Hugging Face トークン", de: "Hugging-Face-Token")
-        case .cfToken: return t(en: "Cloudflare Credentials", zhHans: "Cloudflare 凭证", zhHant: "Cloudflare 憑證", ja: "Cloudflare 認証情報", de: "Cloudflare-Zugangsdaten")
         case .sshKey: return t(en: "Local SSH Key", zhHans: "本机 SSH 密钥", zhHant: "本機 SSH 金鑰", ja: "ローカル SSH 鍵", de: "Lokaler SSH-Schlüssel")
         case .proxy: return t(en: "Proxy Route", zhHans: "网络代理", zhHant: "網路代理", ja: "プロキシ経路", de: "Proxy-Route")
         case .cliToolchain: return t(en: "Colab CLI Toolchain", zhHans: "Colab 命令行工具", zhHant: "Colab 命令列工具", ja: "Colab CLI ツール", de: "Colab-CLI-Toolchain")
@@ -5952,8 +5950,6 @@ public struct L10n: Sendable, Equatable {
     public var computeTokenSheetPlaceholder: String { t(en: "Paste token here", zhHans: "在此粘贴令牌", zhHant: "在此貼上權杖", ja: "トークンを貼り付け", de: "Token hier einfügen") }
     public var computeHFTokenGuide: String { t(en: "Go to Hugging Face → Settings → Access Tokens, create a Read token, then paste it below.", zhHans: "获取步骤：前往 Hugging Face → Settings → Access Tokens 创建 Read 权限令牌，复制后粘贴到下方。", zhHant: "取得步驟：前往 Hugging Face → Settings → Access Tokens 建立 Read 權限權杖，複製後貼到下方。", ja: "取得手順：Hugging Face → Settings → Access Tokens で Read トークンを作成し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Hugging Face → Settings → Access Tokens, erstellen Sie ein Read-Token und fügen Sie es unten ein.") }
     public var computeHFTokenOpenPage: String { t(en: "Open Hugging Face Tokens", zhHans: "打开 Hugging Face 获取令牌", zhHant: "開啟 Hugging Face 取得權杖", ja: "Hugging Face トークンページを開く", de: "Hugging Face Tokens öffnen") }
-    public var computeCFTokenGuide: String { t(en: "Go to Cloudflare Zero Trust → Networks → Tunnels, create or open a tunnel, and copy its Tunnel Token below.", zhHans: "获取步骤：前往 Cloudflare Zero Trust → Networks → Tunnels 创建或打开隧道，获取 Tunnel Token 后粘贴到下方。", zhHant: "取得步驟：前往 Cloudflare Zero Trust → Networks → Tunnels 建立或開啟通道，取得 Tunnel Token 後貼到下方。", ja: "取得手順：Cloudflare Zero Trust → Networks → Tunnels で Tunnel Token を取得し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Cloudflare Zero Trust → Networks → Tunnels, kopieren Sie das Tunnel-Token und fügen Sie es unten ein.") }
-    public var computeCFTokenOpenPage: String { t(en: "Open Cloudflare Zero Trust", zhHans: "打开 Cloudflare 控制台获取凭证", zhHant: "開啟 Cloudflare 控制台取得憑證", ja: "Cloudflare Zero Trust を開く", de: "Cloudflare Zero Trust öffnen") }
     public var computeSSHKeyGuide: String { t(en: "Generate or regenerate only manages Himalaya's dedicated ~/.ssh/himalaya_colab_ed25519 key and never modifies your default id_ed25519 or id_rsa keys (e.g., GitLab/GitHub).", zhHans: "生成或重新生成仅作用于 Himalaya 专用密钥 ~/.ssh/himalaya_colab_ed25519，绝不修改或覆盖默认的 id_ed25519 / id_rsa（如 GitLab、GitHub 密钥）。", zhHant: "產生或重新產生僅作用於 Himalaya 專用金鑰 ~/.ssh/himalaya_colab_ed25519，絕不修改預設的 id_ed25519 / id_rsa（如 GitLab、GitHub 金鑰）。", ja: "生成・再生成は Himalaya 専用の ~/.ssh/himalaya_colab_ed25519 のみを対象とし、既定の id_ed25519 / id_rsa（GitLab / GitHub 用など）は一切変更しません。", de: "Erzeugen oder Neu-Erzeugen betrifft ausschließlich den dedizierten Schlüssel ~/.ssh/himalaya_colab_ed25519 und verändert niemals Ihre Standard-Schlüssel id_ed25519 oder id_rsa.") }
 
     // Menu Bar Pulse

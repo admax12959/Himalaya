@@ -32,17 +32,17 @@ public enum ComputePreflightReadinessSummary: Sendable, Equatable, Hashable {
     public var isAllReady: Bool { self == .allReady }
 }
 
-/// Fail-closed parallel fan-out diagnostic check machine for the 7 Configuration Center items.
+/// Fail-closed parallel fan-out diagnostic check machine for the 6 Configuration Center items.
 public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
     public static let perItemTimeoutSeconds: Int = 10
 
     public enum Event: Sendable, Equatable, Hashable {
-        case startCheckAll(hasCloudflareToken: Bool)
+        case startCheckAll
         case itemCompleted(generation: UInt64, item: ComputeCheckItemID, status: ComputeCheckStatus)
         case itemTimedOut(generation: UInt64, item: ComputeCheckItemID)
-        case invalidate(item: ComputeCheckItemID, hasCloudflareToken: Bool)
+        case invalidate(item: ComputeCheckItemID)
         case cancelCheckAll
-        case reset(hasCloudflareToken: Bool)
+        case reset
     }
 
     public enum Effect: Sendable, Equatable, Hashable {
@@ -58,34 +58,32 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
     public var pendingQueue: [ComputeCheckItemID] { [] }
     public var isChecking: Bool { !inFlightItems.isEmpty }
 
-    public init(hasCloudflareToken: Bool = false) {
-        self.statuses = Self.initialStatuses(hasCloudflareToken: hasCloudflareToken)
+    public init() {
+        self.statuses = Self.initialStatuses()
         self.probeGeneration = 0
         self.inFlightItems = []
     }
 
-    public static func initialStatuses(hasCloudflareToken: Bool) -> [ComputeCheckItemID: ComputeCheckStatus] {
-        Dictionary(uniqueKeysWithValues: ComputeCheckItemID.allCases.map {
-            ($0, $0 == .cfToken && !hasCloudflareToken ? .optionalUnset : .unchecked)
-        })
+    public static func initialStatuses() -> [ComputeCheckItemID: ComputeCheckStatus] {
+        Dictionary(uniqueKeysWithValues: ComputeCheckItemID.allCases.map { ($0, .unchecked) })
     }
 
     public func status(for item: ComputeCheckItemID) -> ComputeCheckStatus {
-        statuses[item] ?? (item.isOptional ? .optionalUnset : .unchecked)
+        statuses[item] ?? .unchecked
     }
 
     public var readinessSummary: ComputePreflightReadinessSummary {
-        let applicable = ComputeCheckItemID.allCases.filter { status(for: $0) != .optionalUnset }
+        let allItems = ComputeCheckItemID.allCases
         if isChecking {
-            let done = applicable.filter { let s = status(for: $0); return s != .unchecked && s != .checking }.count
-            return .checking(completedCount: done, totalCount: applicable.count)
+            let done = allItems.filter { let s = status(for: $0); return s != .unchecked && s != .checking }.count
+            return .checking(completedCount: done, totalCount: allItems.count)
         }
-        let problems = applicable.filter { status(for: $0).isFailed }
+        let problems = allItems.filter { status(for: $0).isFailed }
         if !problems.isEmpty { return .hasProblems(problemItems: problems) }
-        let unchecked = applicable.filter { status(for: $0).isUnchecked }.count
+        let unchecked = allItems.filter { status(for: $0).isUnchecked }.count
         if unchecked > 0 { return .incompleteUnchecked(uncheckedCount: unchecked) }
-        if !applicable.isEmpty && applicable.allSatisfy({ status(for: $0).isPassed }) { return .allReady }
-        return .incompleteUnchecked(uncheckedCount: applicable.count)
+        if !allItems.isEmpty && allItems.allSatisfy({ status(for: $0).isPassed }) { return .allReady }
+        return .incompleteUnchecked(uncheckedCount: allItems.count)
     }
 
     private mutating func bumpGeneration() -> UInt64 {
@@ -96,14 +94,12 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
 
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
-        case .startCheckAll(let hasCF):
+        case .startCheckAll:
             guard !isChecking else { return [] }
             let gen = bumpGeneration()
-            statuses = Self.initialStatuses(hasCloudflareToken: hasCF)
-            let items = ComputeCheckItemID.allCases.filter { status(for: $0) != .optionalUnset }
-            guard !items.isEmpty else { inFlightItems = []; return [] }
+            let items = ComputeCheckItemID.allCases
+            statuses = Dictionary(uniqueKeysWithValues: items.map { ($0, .checking) })
             inFlightItems = Set(items)
-            for item in items { statuses[item] = .checking }
             return items.map { .runCheckItem(generation: gen, item: $0, timeoutSeconds: Self.perItemTimeoutSeconds) }
 
         case .itemCompleted(let gen, let item, let reported):
@@ -111,8 +107,7 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
             statuses[item] = switch reported {
             case .passed: .passed
             case .failed(let kind): .failed(kind)
-            case .optionalUnset where item.isOptional: .optionalUnset
-            case .unchecked, .checking, .optionalUnset: .failed(.unavailable)
+            case .unchecked, .checking: .failed(.unavailable)
             }
             inFlightItems.remove(item)
             return []
@@ -123,8 +118,8 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
             inFlightItems.remove(item)
             return []
 
-        case .invalidate(let item, let hasCF):
-            statuses[item] = (item == .cfToken && !hasCF) ? .optionalUnset : .unchecked
+        case .invalidate(let item):
+            statuses[item] = .unchecked
             if inFlightItems.remove(item) != nil, inFlightItems.isEmpty {
                 _ = bumpGeneration()
                 return [.cancelAllCheckTasks]
@@ -138,10 +133,10 @@ public struct ComputePreflightCheckMachine: Sendable, Equatable, Hashable {
             inFlightItems = []
             return [.cancelAllCheckTasks]
 
-        case .reset(let hasCF):
+        case .reset:
             let wasChecking = isChecking
             _ = bumpGeneration()
-            statuses = Self.initialStatuses(hasCloudflareToken: hasCF)
+            statuses = Self.initialStatuses()
             inFlightItems = []
             return wasChecking ? [.cancelAllCheckTasks] : []
         }

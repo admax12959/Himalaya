@@ -236,7 +236,6 @@ private actor SharedSimulatedColabCloud {
             active: true,
             pid: 4242,
             publicURL: effectiveCFURL.absoluteString,
-            isNamed: false,
             expiresAtEpoch: nil
         )
         let swapd = RemoteSwapdSnapshot(pid: swapdAlive ? 7777 : nil, isAlive: swapdAlive)
@@ -542,7 +541,7 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
     func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
         openCloudflareExposureCallCount += 1
         let url = cloud.livePublicURL
-        return ComputePublicExposureHandle(publicURL: url, expiresAt: nil, hasQuickAccessKey: true)
+        return ComputePublicExposureHandle(publicURL: url, expiresAt: nil)
     }
 
     func closeCloudflareExposure(accountID: String, sessionName: String) async {
@@ -575,7 +574,7 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
         )
     }
     func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {
-        item == .cfToken ? .optionalUnset : .passed
+        .passed
     }
 }
 

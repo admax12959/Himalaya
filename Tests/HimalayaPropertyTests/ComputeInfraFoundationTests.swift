@@ -354,14 +354,12 @@ struct ComputeInfraFoundationTests {
 
         #expect(try store.hasToken(for: .huggingFaceToken) == false)
         try await store.setToken("hf_testSecretValue1234", for: .huggingFaceToken)
-        try await store.setToken("cf_tunnelSecret9876", for: .cloudflareTunnelToken)
 
         var st = stat()
         #expect(lstat(paths.computeSecretsFileURL.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o600)
 
         #expect(try store.token(for: .huggingFaceToken) == "hf_testSecretValue1234")
-        #expect(try store.token(for: .cloudflareTunnelToken) == "cf_tunnelSecret9876")
         let preview = try store.maskedPreview(for: .huggingFaceToken)
         #expect(preview == "hf_****1234")
 

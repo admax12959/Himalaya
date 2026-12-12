@@ -1399,6 +1399,8 @@ struct ColabPipelineE2ETests {
         let cfScript = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
         #expect(!cfScript.contains("timer_code"))
         #expect(!cfScript.contains("EXPOSURE_SECONDS"))
+        #expect(!cfScript.contains("CF_TUNNEL_TOKEN"))
+        #expect(!cfScript.contains("TUNNEL_TOKEN"))
 
         // 3. Local SSH timeout (non-proxy) -> .tunnelStartupTimedOut with >240 chars detail
         let port2 = try reserveFreeLoopbackPort()
@@ -1425,7 +1427,6 @@ struct ColabPipelineE2ETests {
 
         // 4. Cloudflare failure -> .cloudflareTunnelFailed with sanitized log tail & zero token leakage
         let e2eCFToken = "eyJhIjoiRTJFQ0ZUb2tlblNlY3JldDk5OTk5In0="
-        _ = try await service.saveSecret(kind: .cloudflareTunnel, value: e2eCFToken)
         try Data("fail".utf8).write(to: cfModeFile)
         do {
             _ = try await service.openCloudflareExposure(

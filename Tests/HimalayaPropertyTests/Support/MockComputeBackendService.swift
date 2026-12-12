@@ -187,7 +187,6 @@ public actor MockComputeBackendService: ComputeBackendService {
         isToolchainAvailable: Bool = true,
         hasPySocks: Bool = true,
         hasHFToken: Bool = true,
-        hasCFToken: Bool = false,
         simulatedDelayMs: Int = 20,
         deviceIdentity: ColabDeviceIdentity = ColabDeviceIdentity(deviceID: "dev-mock00000001", deviceName: "Mock Mac")
     ) {
@@ -206,8 +205,7 @@ public actor MockComputeBackendService: ComputeBackendService {
         self.hasPySocks = hasPySocks
         self.simulatedDelayMs = max(0, simulatedDelayMs)
         self.secrets = [
-            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9a2f" : nil),
-            .cloudflareTunnel: ComputeSecretMetadata(kind: .cloudflareTunnel, isPresent: hasCFToken, maskedPreview: hasCFToken ? "eyJ••••k81z" : nil)
+            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9a2f" : nil)
         ]
     }
 
@@ -770,7 +768,7 @@ public actor MockComputeBackendService: ComputeBackendService {
         }
         let url = cloudflarePublicURLQueue.isEmpty ? URL(string: "https://preview-tunnel.trycloudflare.com")! : cloudflarePublicURLQueue.removeFirst()
         let expiresAt: Date? = exposureMinutes <= 0 ? nil : Date().addingTimeInterval(TimeInterval(exposureMinutes * 60))
-        return ComputePublicExposureHandle(publicURL: url, expiresAt: expiresAt, hasQuickAccessKey: true)
+        return ComputePublicExposureHandle(publicURL: url, expiresAt: expiresAt)
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async { closedCloudflareCount += 1 }
@@ -925,7 +923,6 @@ public actor MockComputeBackendService: ComputeBackendService {
             guard let acct = accounts.first(where: { $0.id == accountID }) ?? accounts.first(where: \.isActive) else { return .failed(.missing) }
             return acct.isExpired ? .failed(.expired) : .passed
         case .hfToken: return (secrets[.huggingFace]?.isPresent == true) ? .passed : .failed(.missing)
-        case .cfToken: return (secrets[.cloudflareTunnel]?.isPresent == true) ? .passed : .optionalUnset
         case .sshKey:
             switch sshKeyStatus {
             case .ed25519Ready, .ecdsaReady: return .passed

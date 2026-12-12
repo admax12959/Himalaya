@@ -975,11 +975,10 @@ public enum ComputeConfigPane: String, Sendable, Equatable, Hashable, Codable, C
 }
 
 public enum ComputeCheckItemID: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case account, hfToken, cfToken, sshKey, proxy, cliToolchain, keyring
+    case account, hfToken, sshKey, proxy, cliToolchain, keyring
     public var id: String { rawValue }
-    public var isOptional: Bool { self == .cfToken }
     public var pane: ComputeConfigPane {
-        switch self { case .account: .account; case .hfToken, .cfToken, .sshKey: .keysAndPublic; case .proxy, .cliToolchain, .keyring: .networkAndEnv }
+        switch self { case .account: .account; case .hfToken, .sshKey: .keysAndPublic; case .proxy, .cliToolchain, .keyring: .networkAndEnv }
     }
 }
 
@@ -988,7 +987,7 @@ public enum ComputeCheckFailureKind: String, Sendable, Equatable, Hashable, Coda
 }
 
 public enum ComputeCheckStatus: Sendable, Equatable, Hashable, Codable {
-    case unchecked, checking, passed, failed(ComputeCheckFailureKind), optionalUnset
+    case unchecked, checking, passed, failed(ComputeCheckFailureKind)
     public var isPassed: Bool { self == .passed }
     public var isChecking: Bool { self == .checking }
     public var isUnchecked: Bool { self == .unchecked }
@@ -1581,15 +1580,15 @@ public struct ComputeTunnelHandle: Sendable, Equatable, Hashable, Codable {
 }
 
 public struct ComputePublicExposureHandle: Sendable, Equatable, Hashable, Codable {
-    public let publicURL: URL, expiresAt: Date?, hasQuickAccessKey: Bool
+    public let publicURL: URL, expiresAt: Date?
     public var isSessionLifetime: Bool { expiresAt == nil }
-    public init(publicURL: URL, expiresAt: Date? = nil, hasQuickAccessKey: Bool) {
-        self.publicURL = publicURL; self.expiresAt = expiresAt; self.hasQuickAccessKey = hasQuickAccessKey
+    public init(publicURL: URL, expiresAt: Date? = nil) {
+        self.publicURL = publicURL; self.expiresAt = expiresAt
     }
 }
 
 public enum ComputeSecretKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case huggingFace, cloudflareTunnel
+    case huggingFace
     public var id: String { rawValue }
 }
 

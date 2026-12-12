@@ -92,9 +92,12 @@ struct ComputeSecretEditorSheet: View {
     @State private var tokenValue = ""
 
     var body: some View {
-        let isDark = colorScheme == .dark, isHF = (kind == .huggingFace)
-        let title = l10n.computeCheckItemName(isHF ? .hfToken : .cfToken)
-        let openURL = URL(string: isHF ? "https://huggingface.co/settings/tokens" : "https://one.dash.cloudflare.com/")
+        let isDark = colorScheme == .dark
+        let (checkItem, openURL, guide, openLabel): (ComputeCheckItemID, URL?, String, String) = switch kind {
+        case .huggingFace:
+            (.hfToken, URL(string: "https://huggingface.co/settings/tokens"), l10n.computeHFTokenGuide, l10n.computeHFTokenOpenPage)
+        }
+        let title = l10n.computeCheckItemName(checkItem)
         let trimmed = tokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
 
@@ -109,10 +112,10 @@ struct ComputeSecretEditorSheet: View {
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(isHF ? l10n.computeHFTokenGuide : l10n.computeCFTokenGuide).font(.system(size: 13))
+                Text(guide).font(.system(size: 13))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
                 if let openURL {
-                    HimalayaSecondaryButton(isHF ? l10n.computeHFTokenOpenPage : l10n.computeCFTokenOpenPage, systemImage: "arrow.up.right.square") {
+                    HimalayaSecondaryButton(openLabel, systemImage: "arrow.up.right.square") {
                         NSWorkspace.shared.open(openURL)
                     }
                 }

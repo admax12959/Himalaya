@@ -324,8 +324,9 @@ struct ColabShuttleAndLlamaE2ETests {
             to: procMountsFile,
             permissions: 0o600
         )
+        // Legacy remote cloudflare.json containing `"is_named"` must decode cleanly without throwing
         try AtomicFileStore.writeAtomically(
-            Data(#"{"pid":\#(livePID),"public_url":"https://shuttle-demo.trycloudflare.com","is_named":false,"updated_at":1700000200.0,"expires_at_epoch":null}"#.utf8),
+            Data(#"{"pid":\#(livePID),"public_url":"https://shuttle-demo.trycloudflare.com","is_named":true,"updated_at":1700000200.0,"expires_at_epoch":null}"#.utf8),
             to: cfStateFile,
             permissions: 0o600
         )
@@ -595,7 +596,7 @@ struct ColabShuttleAndLlamaE2ETests {
         let cfObj = try #require(try JSONSerialization.jsonObject(with: cfData) as? [String: Any])
         #expect(cfObj["public_url"] as? String == "https://shuttle-live-test.trycloudflare.com")
         #expect((cfObj["pid"] as? NSNumber)?.intValue ?? 0 > 1)
-        #expect(cfObj["is_named"] as? Bool == false)
+        #expect(cfObj["is_named"] == nil)
         #expect(cfObj["updated_at"] != nil)
 
         await service.closeCloudflareExposure(accountID: acct.id, sessionName: "sess-shuttle")
@@ -1504,7 +1505,6 @@ struct ColabShuttleAndLlamaE2ETests {
         #expect(inspectSnap.cloudflare?.active == true)
         #expect(inspectSnap.cloudflare?.pid == Int(fakeCF.processIdentifier))
         #expect(inspectSnap.cloudflare?.publicURL == "https://v016-g4-live-96gb.trycloudflare.com")
-        #expect(inspectSnap.cloudflare?.isNamed == false)
         #expect(inspectSnap.cloudflare?.expiresAtEpoch == nil)
         #expect(inspectSnap.watchdog?.unlimited == true)
         #expect(inspectSnap.watchdog?.deadlineEpoch == nil)
@@ -1566,7 +1566,7 @@ struct ColabShuttleAndLlamaE2ETests {
         let upgradedCF = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: cfStateFile)) as? [String: Any])
         #expect(upgradedCF["public_url"] as? String == "https://v016-g4-live-96gb.trycloudflare.com")
         #expect((upgradedCF["pid"] as? NSNumber)?.intValue == Int(fakeCF.processIdentifier))
-        #expect(upgradedCF["is_named"] as? Bool == false)
+        #expect(upgradedCF["is_named"] == nil)
         #expect(upgradedCF["expires_at_epoch"] is NSNull)
 
         // 3. P1-1 Legacy v0.16.0 watchdog compatibility on detached_offline(handoff_grace_seconds=7200) with idle_timeout_s=600:

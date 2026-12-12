@@ -4563,9 +4563,8 @@ ModelSwapSafetyInvariant ==
 (***************************************************************************)
 (* 11. ComputePreflightCheckMachine (Parallel Fan-Out & Anti-Vacuous Gate) *)
 (***************************************************************************)
-PreflightItems == {"account", "hfToken", "cfToken", "sshKey", "proxy", "cliToolchain", "keyring"}
-PreflightRequiredItems == PreflightItems \ {"cfToken"}
-PreflightStatuses == {"unchecked", "checking", "passed", "failed", "optionalUnset"}
+PreflightItems == {"account", "hfToken", "sshKey", "proxy", "cliToolchain", "keyring"}
+PreflightStatuses == {"unchecked", "checking", "passed", "failed"}
 PreflightEffects == {"none", "runCheckAll", "cancelAllCheckTasks"}
 
 VARIABLES
@@ -4577,23 +4576,20 @@ VARIABLES
 PreflightVars == <<preflightStatuses, preflightGen, preflightInFlight, preflightLastEffect>>
 
 PreflightInit ==
-    /\ preflightStatuses = [i \in PreflightItems |-> IF i = "cfToken" THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightStatuses = [i \in PreflightItems |-> "unchecked"]
     /\ preflightGen = 0
     /\ preflightInFlight = {}
     /\ preflightLastEffect = "none"
 
 PreflightIsAllReady ==
     /\ preflightInFlight = {}
-    /\ \A i \in PreflightRequiredItems : preflightStatuses[i] = "passed"
-    /\ preflightStatuses["cfToken"] \in {"passed", "optionalUnset"}
+    /\ \A i \in PreflightItems : preflightStatuses[i] = "passed"
 
-PreflightStartCheckAll(hasCF) ==
-    /\ hasCF \in BOOLEAN
+PreflightStartCheckAll ==
     /\ preflightInFlight = {}
     /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
-    /\ LET targets == IF hasCF THEN PreflightItems ELSE PreflightRequiredItems IN
-        /\ preflightInFlight' = targets
-        /\ preflightStatuses' = [i \in PreflightItems |-> IF i \in targets THEN "checking" ELSE "optionalUnset"]
+    /\ preflightInFlight' = PreflightItems
+    /\ preflightStatuses' = [i \in PreflightItems |-> "checking"]
     /\ preflightLastEffect' = "runCheckAll"
 
 PreflightItemCompleted(gen, item, result) ==
@@ -4613,10 +4609,9 @@ PreflightItemTimedOut(gen, item) ==
     /\ preflightLastEffect' = "none"
     /\ UNCHANGED preflightGen
 
-PreflightInvalidate(item, hasCF) ==
+PreflightInvalidate(item) ==
     /\ item \in PreflightItems
-    /\ hasCF \in BOOLEAN
-    /\ preflightStatuses' = [preflightStatuses EXCEPT ![item] = IF item = "cfToken" /\ ~hasCF THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightStatuses' = [preflightStatuses EXCEPT ![item] = "unchecked"]
     /\ preflightInFlight' = preflightInFlight \ {item}
     /\ IF item \in preflightInFlight /\ (preflightInFlight \ {item}) = {}
        THEN /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
@@ -4631,20 +4626,19 @@ PreflightCancelCheckAll ==
     /\ preflightInFlight' = {}
     /\ preflightLastEffect' = "cancelAllCheckTasks"
 
-PreflightReset(hasCF) ==
-    /\ hasCF \in BOOLEAN
+PreflightReset ==
     /\ preflightGen' = IF preflightGen = 2 THEN 1 ELSE preflightGen + 1
-    /\ preflightStatuses' = [i \in PreflightItems |-> IF i = "cfToken" /\ ~hasCF THEN "optionalUnset" ELSE "unchecked"]
+    /\ preflightStatuses' = [i \in PreflightItems |-> "unchecked"]
     /\ preflightInFlight' = {}
     /\ preflightLastEffect' = IF preflightInFlight /= {} THEN "cancelAllCheckTasks" ELSE "none"
 
 PreflightNext ==
-    \/ \E hasCF \in BOOLEAN : PreflightStartCheckAll(hasCF)
+    \/ PreflightStartCheckAll
     \/ \E g \in {1, 2}, i \in PreflightItems, r \in {"passed", "failed"} : PreflightItemCompleted(g, i, r)
     \/ \E g \in {1, 2}, i \in PreflightItems : PreflightItemTimedOut(g, i)
-    \/ \E i \in PreflightItems, hasCF \in BOOLEAN : PreflightInvalidate(i, hasCF)
+    \/ \E i \in PreflightItems : PreflightInvalidate(i)
     \/ PreflightCancelCheckAll
-    \/ \E hasCF \in BOOLEAN : PreflightReset(hasCF)
+    \/ PreflightReset
 
 PreflightSpec == PreflightInit /\ [][PreflightNext]_PreflightVars
 
@@ -4652,8 +4646,7 @@ PreflightSafetyInvariant ==
     /\ \A i \in PreflightItems : preflightStatuses[i] \in PreflightStatuses
     /\ preflightInFlight \subseteq PreflightItems
     /\ \A i \in preflightInFlight : preflightStatuses[i] = "checking"
-    /\ \A i \in PreflightRequiredItems : preflightStatuses[i] /= "optionalUnset"
-    /\ (PreflightIsAllReady => (\A i \in PreflightRequiredItems : preflightStatuses[i] = "passed"))
+    /\ (PreflightIsAllReady => (\A i \in PreflightItems : preflightStatuses[i] = "passed"))
 
 PreflightLiveness ==
     (preflightInFlight /= {}) ~> (preflightInFlight = {})

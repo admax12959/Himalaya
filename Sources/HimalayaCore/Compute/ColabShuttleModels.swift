@@ -235,35 +235,75 @@ public struct RemoteDriveSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 }
 
-/// Authoritative remote Cloudflare tunnel state inspected on the Colab VM.
+/// Authoritative remote Cloudflare Quick Tunnel state inspected on the Colab VM.
+/// Decodes legacy remote payloads containing `"is_named"` / `"isNamed"` losslessly by ignoring those fields.
 public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
     public let active: Bool
     public let pid: Int?
     public let publicURL: String?
-    public let isNamed: Bool
     public let expiresAtEpoch: TimeInterval?
 
     public init(
         active: Bool,
         pid: Int? = nil,
         publicURL: String? = nil,
-        isNamed: Bool = false,
         expiresAtEpoch: TimeInterval? = nil
     ) {
         self.active = active
         self.pid = pid.flatMap { $0 > 0 ? $0 : nil }
         self.publicURL = shuttleTrimmed(publicURL)
-        self.isNamed = isNamed
         self.expiresAtEpoch = expiresAtEpoch.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case active, pid, publicURL, expiresAtEpoch
+    }
+
+    private enum LegacyCodingKeys: String, CodingKey {
+        case isActive = "is_active"
+        case isActiveCamel = "isActive"
+        case publicURLSnake = "public_url"
+        case url
+        case expiresAtEpochSnake = "expires_at_epoch"
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+        let active: Bool
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .active) {
+            active = v
+        } else if let v = try legacy.decodeIfPresent(Bool.self, forKey: .isActive) {
+            active = v
+        } else if let v = try legacy.decodeIfPresent(Bool.self, forKey: .isActiveCamel) {
+            active = v
+        } else {
+            active = try c.decode(Bool.self, forKey: .active)
+        }
+        let pid = try c.decodeIfPresent(Int.self, forKey: .pid)
+        let publicURL = try c.decodeIfPresent(String.self, forKey: .publicURL)
+            ?? (try legacy.decodeIfPresent(String.self, forKey: .publicURLSnake))
+            ?? (try legacy.decodeIfPresent(String.self, forKey: .url))
+        let expiresAtEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .expiresAtEpoch)
+            ?? (try legacy.decodeIfPresent(TimeInterval.self, forKey: .expiresAtEpochSnake))
+        self.init(active: active, pid: pid, publicURL: publicURL, expiresAtEpoch: expiresAtEpoch)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(active, forKey: .active)
+        try c.encodeIfPresent(pid, forKey: .pid)
+        try c.encodeIfPresent(publicURL, forKey: .publicURL)
+        try c.encodeIfPresent(expiresAtEpoch, forKey: .expiresAtEpoch)
     }
 
     public static func parse(fromJSONObject obj: [String: Any]) -> RemoteCloudflareSnapshot? {
         guard let active = shuttleOptionalBool(obj, "active", "is_active", "isActive") else { return nil }
+        // Intentionally ignore legacy `"is_named"` / `"isNamed"` keys from older remote state files.
         return RemoteCloudflareSnapshot(
             active: active,
             pid: shuttleOptionalInt(obj, "pid"),
             publicURL: shuttleString(obj, "public_url", "publicURL", "url"),
-            isNamed: shuttleOptionalBool(obj, "is_named", "isNamed") ?? false,
             expiresAtEpoch: shuttleDouble(obj, "expires_at_epoch", "expiresAtEpoch")
         )
     }

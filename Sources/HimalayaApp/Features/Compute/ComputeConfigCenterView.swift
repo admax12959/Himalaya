@@ -166,7 +166,7 @@ struct ComputeConfigCenterView: View {
                 configCheckToolbarCluster(isDark: isDark) {
                     HimalayaHelpPopoverTrigger(accessibilityLabel: l10n.computeConfigKeysHelpButton, helpText: l10n.computeConfigKeysHelpButton, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(l10n.computeHFTokenGuide); Text(l10n.computeCFTokenGuide); Text(l10n.computeSSHKeyGuide)
+                            Text(l10n.computeHFTokenGuide); Text(l10n.computeSSHKeyGuide)
                             Text(l10n.computeConfigKeysHelp).foregroundStyle(HimalayaColor.textTertiary(isDark))
                         }
                         .font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
@@ -176,8 +176,6 @@ struct ComputeConfigCenterView: View {
             }
             ConcentricCard {
                 secretTokenRow(kind: .huggingFace, checkItem: .hfToken, guide: l10n.computeHFTokenGuide, openHelp: l10n.computeHFTokenOpenPage, pageURL: "https://huggingface.co/settings/tokens", isDark: isDark)
-                HimalayaRowDivider()
-                secretTokenRow(kind: .cloudflareTunnel, checkItem: .cfToken, guide: l10n.computeCFTokenGuide, openHelp: l10n.computeCFTokenOpenPage, pageURL: "https://one.dash.cloudflare.com/", isDark: isDark)
                 HimalayaRowDivider()
                 adaptiveRow(l10n.computeCheckItemName(.sshKey), helpText: l10n.computeSSHKeyGuide, isDark: isDark) {
                     ComputeCheckStatusIndicator(status: viewModel.preflightCheckMachine.status(for: .sshKey), l10n: l10n, isDark: isDark)
@@ -626,8 +624,6 @@ private struct ComputeCheckStatusIndicator: View {
             case .passed:
                 LeadingIndicatorSlot(idleContent: .none, isLoading: false, isConfirmed: true, checkmarkSize: 11, checkmarkColor: HimalayaColor.statusGreen(isDark))
                 Text(l10n.computeCheckPassed).font(.system(size: 12, weight: .medium)).foregroundStyle(HimalayaColor.statusGreen(isDark))
-            case .optionalUnset:
-                Text(l10n.computeCheckOptionalUnset).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
             case .failed(let kind):
                 let color = (kind == .timeout) ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusRed(isDark)
                 HimalayaIcon("xmark.circle.fill", size: 12).foregroundStyle(color).accessibilityHidden(true)

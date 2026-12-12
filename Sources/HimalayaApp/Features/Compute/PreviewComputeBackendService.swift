@@ -40,7 +40,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
             ComputeAccountSummary(id: "preview-acct-1", email: "colab-user@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 92.4, lastSyncedAt: Date())
         ],
         initialExternalSessions: [ColabServerSession] = [],
-        hasHFToken: Bool = true, hasCFToken: Bool = false,
+        hasHFToken: Bool = true,
         sshKeyStatus: ComputeSSHKeyStatus = .ed25519Ready,
         hasPySocks: Bool = true, isToolchainAvailable: Bool = true, isKeyringAvailable: Bool = true,
         simulatedDelayMs: Int = 20
@@ -50,8 +50,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         self.isToolchainAvailable = isToolchainAvailable; self.isKeyringAvailable = isKeyringAvailable
         self.simulatedDelayMs = simulatedDelayMs
         self.secrets = [
-            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9k2m" : nil),
-            .cloudflareTunnel: ComputeSecretMetadata(kind: .cloudflareTunnel, isPresent: hasCFToken, maskedPreview: hasCFToken ? "cf_••••4a8f" : nil)
+            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9k2m" : nil)
         ]
     }
 
@@ -234,7 +233,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         try await pace(); return ComputeTunnelHandle(endpoint: endpoint, localPort: localPort, remotePort: remotePort, localURL: URL(string: "http://127.0.0.1:\(localPort)")!, publicURL: nil, publicExpiresAt: nil, tunnelPID: 0)
     }
     public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
-        try await pace(); return ComputePublicExposureHandle(publicURL: URL(string: "https://preview-tunnel.trycloudflare.com")!, expiresAt: exposureMinutes <= 0 ? nil : Date().addingTimeInterval(TimeInterval(exposureMinutes * 60)), hasQuickAccessKey: true)
+        try await pace(); return ComputePublicExposureHandle(publicURL: URL(string: "https://preview-tunnel.trycloudflare.com")!, expiresAt: exposureMinutes <= 0 ? nil : Date().addingTimeInterval(TimeInterval(exposureMinutes * 60)))
     }
 
     public func loadSecretMetadata() async throws -> [ComputeSecretMetadata] { try await pace(); return ComputeSecretKind.allCases.compactMap { secrets[$0] } }
@@ -311,7 +310,6 @@ public actor PreviewComputeBackendService: ComputeBackendService {
             guard let acct = accounts.first(where: { $0.id == accountID }) ?? accounts.first(where: \.isActive) else { return .failed(.missing) }
             return acct.isExpired ? .failed(.expired) : .passed
         case .hfToken: return (secrets[.huggingFace]?.isPresent == true) ? .passed : .failed(.missing)
-        case .cfToken: return (secrets[.cloudflareTunnel]?.isPresent == true) ? .passed : .optionalUnset
         case .sshKey: return (sshKeyStatus == .ed25519Ready || sshKeyStatus == .ecdsaReady) ? .passed : .failed(sshKeyStatus == .rsaOnly ? .rsaOnlyKey : .missing)
         case .proxy: return (requiresPySocks && !hasPySocks) ? .failed(.missingPySocks) : .passed
         case .cliToolchain: return isToolchainAvailable ? .passed : .failed(.unavailable)

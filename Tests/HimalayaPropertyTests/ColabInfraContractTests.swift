@@ -1140,9 +1140,12 @@ struct ColabInfraContractTests {
         #expect(!capturedArgv.contains("--env"))
         #expect(!capturedArgv.contains("HF_TOKEN="))
         #expect(!capturedArgv.contains("CF_TUNNEL_TOKEN="))
+        #expect(!capturedArgv.contains("TUNNEL_TOKEN"))
         #expect(!capturedArgv.contains(secretToken))
         #expect(!capturedArgv.contains(secretB64))
         #expect(capturedLauncher.contains(#"os.environ.pop("HF_TOKEN", None)"#))
+        #expect(!capturedLauncher.contains("CF_TUNNEL_TOKEN"))
+        #expect(!capturedLauncher.contains("TUNNEL_TOKEN"))
         #expect(capturedLauncher.contains("_himalaya_b64"))
         #expect(capturedLauncher.contains("base64.b64decode"))
         #expect(capturedLauncher.contains("del _himalaya_b64"))
@@ -1462,10 +1465,10 @@ struct ColabInfraContractTests {
         #expect(failedMeta.kvCacheGB == nil)
     }
 
-    // MARK: - 8. `LiveComputeBackendService.runCheckItem` All 7 Self-Checks + Optional `cfToken`
+    // MARK: - 8. `LiveComputeBackendService.runCheckItem` All 6 Self-Checks
 
-    @Test("08. LiveComputeBackendService.runCheckItem covers all 7 diagnostic checks and returns .optionalUnset for unset cfToken")
-    func runCheckItemCoversAllSevenItems() async throws {
+    @Test("08. LiveComputeBackendService.runCheckItem covers all 6 diagnostic checks")
+    func runCheckItemCoversAllSixItems() async throws {
         let dir = try makeTempDir("checks-7")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -1589,21 +1592,21 @@ struct ColabInfraContractTests {
         let report = try await service.inspectToolchain(requiresPySocks: false)
         #expect(report.colabVersion == "0.8.2")
 
-        // Verify all 7 items
+        // Verify all 6 diagnostic items
+        #expect(ComputeCheckItemID.allCases.count == 6)
         #expect(await service.runCheckItem(.account, accountID: "acct-A", requiresPySocks: false) == .passed)
         #expect(await service.runCheckItem(.hfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
-        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .optionalUnset)
         #expect(await service.runCheckItem(.sshKey, accountID: "acct-A", requiresPySocks: false) == .passed)
         #expect(await service.runCheckItem(.proxy, accountID: "acct-A", requiresPySocks: false) == .passed)
         #expect(await service.runCheckItem(.cliToolchain, accountID: "acct-A", requiresPySocks: false) == .passed)
         #expect(await service.runCheckItem(.keyring, accountID: "acct-A", requiresPySocks: false) == .passed)
 
-        // Setting valid CF token flips .optionalUnset -> .passed; removing returns .optionalUnset
-        let savedCF = try await service.saveSecret(kind: .cloudflareTunnel, value: "eyJhIjoiMTIzNDU2Nzg5MDEyMzQ1Njc4OTAifQ==")
-        #expect(savedCF.isPresent == true)
-        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
-        try await service.removeSecret(kind: .cloudflareTunnel)
-        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .optionalUnset)
+        // Removing HF token flips .hfToken -> .failed(.missing); saving restores .passed
+        try await service.removeSecret(kind: .huggingFace)
+        #expect(await service.runCheckItem(.hfToken, accountID: "acct-A", requiresPySocks: false) == .failed(.missing))
+        let savedHF = try await service.saveSecret(kind: .huggingFace, value: "hf_valid_token_123456")
+        #expect(savedHF.isPresent == true)
+        #expect(await service.runCheckItem(.hfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
 
         // Legacy token.json flips keyring check to .failed(.invalid)
         let legacyURL = fakeHome.appendingPathComponent(".config/colab-cli/token.json")
@@ -1763,10 +1766,10 @@ struct ColabInfraContractTests {
         }
     }
 
-    // MARK: - 10. `openCloudflareExposure` Banner Immunity, Detached Log, Expiry Timer & Token Redaction
+    // MARK: - 10. `openCloudflareExposure` Quick Tunnel Banner Immunity, Detached Log, Expiry Timer & Zero Named Tunnel Emission
 
-    @Test("10. openCloudflareExposure ignores cloudflare.com ToS banner URL, detaches log + expiry timer, compiles timer AST cleanly, and redacts CF_TUNNEL_TOKEN")
-    func cloudflareExposureBannerImmunityAndRedaction() async throws {
+    @Test("10. openCloudflareExposure uses Quick Tunnel only, ignores ToS/api banners, detaches log + expiry timer, compiles timer AST cleanly, and never emits CF_TUNNEL_TOKEN/TUNNEL_TOKEN")
+    func cloudflareExposureBannerImmunityAndQuickTunnelOnly() async throws {
         let dir = try makeTempDir("cf-exposure")
         defer { try? FileManager.default.removeItem(at: dir) }
 
@@ -1800,10 +1803,9 @@ struct ColabInfraContractTests {
             if "exec" in args:
                 if "--" in args:
                     sys.exit(2)
-                assert "--env" not in args, f"CF_TUNNEL_TOKEN must never be passed via --env argv: {args}"
+                assert "--env" not in args, f"Secrets must never be passed via --env argv: {args}"
                 with open("\(cfArgvLog.path)", "a", encoding="utf-8") as afh:
                     afh.write(json.dumps(args) + "\\n")
-                sess = args[args.index("-s") + 1]
                 script = sys.stdin.read()
                 assert "\\x00" not in script
                 tree = ast.parse(script)
@@ -1811,27 +1813,11 @@ struct ColabInfraContractTests {
                 with open("\(capturedCFScript.path)", "w", encoding="utf-8") as fh:
                     fh.write(script)
 
-                # Execute prelude statements up to PID_FILE assignment to verify Base64 injection & del
-                prelude_stmts = []
-                for stmt in tree.body:
-                    if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "PID_FILE" for t in stmt.targets):
-                        break
-                    prelude_stmts.append(stmt)
-                prelude_ns = {}
-                exec(compile(ast.Module(body=prelude_stmts, type_ignores=[]), "<cf-prelude>", "exec"), prelude_ns, prelude_ns)
-                assert "_himalaya_b64" not in prelude_ns
-                cf_tok = prelude_ns.get("_himalaya_env", {}).get("CF_TUNNEL_TOKEN")
-
-                hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
-                os.makedirs(hist_dir, exist_ok=True)
-                with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"script": script, "raw": cf_tok}) + "\\n")
-
                 # Execute the script's real `_extract_public_url` function against realistic cloudflared banners
                 # containing the official ToS link `(https://www.cloudflare.com/website-terms/),` on line 1!
                 fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_extract_public_url")
                 mod = ast.Module(body=[fn_node], type_ignores=[])
-                ns = {"re": __import__("re"), "urllib": __import__("urllib.parse")}
+                ns = {"re": __import__("re")}
                 exec(compile(mod, "<extract>", "exec"), ns, ns)
                 extract = ns["_extract_public_url"]
 
@@ -1841,30 +1827,17 @@ struct ColabInfraContractTests {
                     "However, be aware that these account-less Tunnels have no uptime guarantee, "
                     "are subject to the Cloudflare Online Services Terms of Use "
                     "(https://www.cloudflare.com/website-terms/), and may be taken down at any time.\\n"
+                    "2026-12-07T08:00:00Z INF Requesting new quick Tunnel on https://api.trycloudflare.com...\\n"
                     "2026-12-07T08:00:01Z INF |  https://lucky-peak-42.trycloudflare.com  |\\n"
                 )
-                quick_url = extract(quick_banner, False)
+                quick_url = extract(quick_banner)
                 assert quick_url == "https://lucky-peak-42.trycloudflare.com", f"bad quick_url: {quick_url}"
 
-                # Banner alone without trycloudflare URL MUST return None (never match website-terms!)
+                # Banner alone, api.trycloudflare.com, or arbitrary custom hostnames MUST return None
                 tos_only = "Terms of Use (https://www.cloudflare.com/website-terms/), please review.\\n"
-                assert extract(tos_only, False) is None
-                assert extract(tos_only, True) is None
-                non_ingress_urls = "Connected via https://github.com/cloudflare/cloudflared and https://argotunnel.com/docs\\n"
-                assert extract(non_ingress_urls, True) is None, "Named tunnel must never treat arbitrary HTTPS log URLs as public inference endpoint"
-
-                named_log = (
-                    "INF Terms (https://www.cloudflare.com/website-terms/), starting named tunnel\\n"
-                    'INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"llm.example.org\\",\\"service\\":\\"http://127.0.0.1:8000\\"}]}"\\n'
-                ).replace('\\\\"', '"')
-                named_url = extract(named_log, True)
-                assert named_url == "https://llm.example.org", f"bad named_url: {named_url}"
-
-                # Also verify literal backslash-escaped quotes in cloudflared JSON logs
-                escaped_named_log = r'INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"escaped.example.org\\",\\"service\\":\\"http://127.0.0.1:8000\\"}]}"' + "\\n"
-                assert chr(92) + '"hostname' + chr(92) + '"' in escaped_named_log
-                escaped_url = extract(escaped_named_log, True)
-                assert escaped_url == "https://escaped.example.org", f"bad escaped_url: {escaped_url}"
+                assert extract(tos_only) is None
+                assert extract("POST https://api.trycloudflare.com/tunnel\\n") is None
+                assert extract('INF config="{\\"hostname\\":\\"llm.example.org\\"}" https://github.com/cloudflare/cloudflared\\n') is None
 
                 # Verify timer_code AST constant compiles with zero NUL bytes
                 timer_node = next(
@@ -1876,8 +1849,7 @@ struct ColabInfraContractTests {
                 assert "\\x00" not in timer_src
                 compile(timer_src, "<cf-timer>", "exec")
 
-                out_url = named_url if cf_tok else quick_url
-                print("HIMALAYA_CF_URL:" + out_url)
+                print("HIMALAYA_CF_URL:" + quick_url)
                 sys.exit(0)
             sys.exit(2)
             """,
@@ -1925,7 +1897,7 @@ struct ColabInfraContractTests {
             logCenter: nil
         )
 
-        // 1. Quick Tunnel mode (no CF_TUNNEL_TOKEN) -> returns trycloudflare URL (not website-terms!)
+        // Quick Tunnel mode -> returns trycloudflare URL (ignoring ToS and api.trycloudflare.com) and NEVER emits Named Tunnel branches
         let quickHandle = try await runner.openCloudflareExposure(
             accountID: "acct-A",
             sessionName: "cf-sess",
@@ -1933,7 +1905,6 @@ struct ColabInfraContractTests {
             exposureMinutes: 30
         )
         #expect(quickHandle.publicURL.absoluteString == "https://lucky-peak-42.trycloudflare.com")
-        #expect(quickHandle.hasQuickAccessKey == true)
         #expect(quickHandle.expiresAt != nil)
         #expect(quickHandle.isSessionLifetime == false)
         let scriptText = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
@@ -1941,35 +1912,19 @@ struct ColabInfraContractTests {
         #expect(scriptText.contains("start_new_session=True"))
         #expect(scriptText.contains("cloudflared-linux-amd64"))
         #expect(scriptText.contains("EXPOSURE_SECONDS = 1800"))
-        #expect(scriptText.contains(#"cf_env["TUNNEL_TOKEN"] = token"#))
+        #expect(scriptText.contains(#""--url", "http://127.0.0.1:8000""#))
+        #expect(scriptText.contains(#""--protocol", "http2""#))
+        #expect(scriptText.contains("429 too many requests"))
+        #expect(!scriptText.contains("CF_TUNNEL_TOKEN"))
+        #expect(!scriptText.contains("TUNNEL_TOKEN"))
+        #expect(!scriptText.contains("is_named"))
         #expect(!scriptText.contains(#""--token""#))
-
-        // 2. Named Tunnel mode (with CF_TUNNEL_TOKEN) -> extracts custom hostname AND redacts token from history/*.jsonl
-        let cfSecret = "eyJ_CF_Named_Secret_Token_99999"
-        try await secretStore.setToken(cfSecret, for: .cloudflareTunnelToken)
-        let namedHandle = try await runner.openCloudflareExposure(
-            accountID: "acct-A",
-            sessionName: "cf-sess",
-            remotePort: 8000,
-            exposureMinutes: 15
-        )
-        #expect(namedHandle.publicURL.absoluteString == "https://llm.example.org")
-        #expect(namedHandle.hasQuickAccessKey == false)
-        #expect(namedHandle.expiresAt != nil)
-        #expect(namedHandle.isSessionLifetime == false)
-
-        let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "cf-sess")
-        let histText = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
-        let cfSecretB64 = Data(cfSecret.utf8).base64EncodedString()
-        #expect(histText.contains("[REDACTED]"))
-        #expect(!histText.contains(cfSecret))
-        #expect(!histText.contains(cfSecretB64))
+        #expect(!scriptText.contains(#""--no-autoupdate", "run""#))
 
         let cfArgv = String(decoding: try AtomicFileStore.readData(at: cfArgvLog), as: UTF8.self)
         #expect(!cfArgv.contains("--env"))
-        #expect(!cfArgv.contains("CF_TUNNEL_TOKEN="))
-        #expect(!cfArgv.contains(cfSecret))
-        #expect(!cfArgv.contains(cfSecretB64))
+        #expect(!cfArgv.contains("CF_TUNNEL_TOKEN"))
+        #expect(!cfArgv.contains("TUNNEL_TOKEN"))
     }
 
     @Test("13. SSL_CERT_FILE auto-heal injects certifi bundle without overriding user value, and parsers are immune to [colab] upgrade banners")
@@ -4893,7 +4848,7 @@ struct ColabInfraContractTests {
                     try:
                         ns = {"os": os, "sys": sys, "LOG_FILE": fake_log_path}
                         exec(compile(ast.Module(body=[fn_node], type_ignores=[]), "<cf-err>", "exec"), ns, ns)
-                        ns["_emit_cloudflared_failure"]("cloudflared exited with code 1", "eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9")
+                        ns["_emit_cloudflared_failure"]("cloudflared exited with code 1")
                     finally:
                         try:
                             os.remove(fake_log_path)
@@ -5163,7 +5118,6 @@ struct ColabInfraContractTests {
 
         // 5. Cloudflare failure throws .cloudflareTunnelFailed(detail:) with sanitized log tail & ZERO token leakage
         let cfSecret = "eyJhIjoiU3VwZXJTZWNyZXRDRlRva2VuOTk5OSJ9"
-        try await secretStore.setToken(cfSecret, for: .cloudflareTunnelToken)
         try Data("fail_cloudflared".utf8).write(to: cfModeFile)
         do {
             _ = try await runner.openCloudflareExposure(

@@ -844,33 +844,33 @@ struct ColabCorePropertyTests {
 
     // MARK: - 9. ComputePreflightCheckMachine, ComputeStageUXMachine & ColabDriveConsentMachine Regressions
 
-    @Test("ComputePreflightCheckMachine fans out all 7 checks in parallel and cancels tasks cleanly on last-item invalidate")
+    @Test("ComputePreflightCheckMachine fans out all 6 checks in parallel and cancels tasks cleanly on last-item invalidate")
     func verifyPreflightParallelFanOutAndInvalidateLiveness() {
-        var machine = ComputePreflightCheckMachine(hasCloudflareToken: true)
-        let effs = machine.transition(.startCheckAll(hasCloudflareToken: true))
+        var machine = ComputePreflightCheckMachine()
+        let effs = machine.transition(.startCheckAll)
         let gen = machine.probeGeneration
-        #expect(effs.count == 7)
+        #expect(effs.count == 6)
         #expect(machine.inFlightItems == Set(ComputeCheckItemID.allCases))
 
         // Mid-flight invalidate drops late completion for that item without blocking siblings
-        let midEffs = machine.transition(.invalidate(item: .proxy, hasCloudflareToken: true))
+        let midEffs = machine.transition(.invalidate(item: .proxy))
         #expect(midEffs.isEmpty)
         #expect(machine.status(for: .proxy) == .unchecked)
         #expect(!machine.inFlightItems.contains(.proxy))
         #expect(machine.transition(.itemCompleted(generation: gen, item: .proxy, status: .passed)).isEmpty)
         #expect(machine.status(for: .proxy) == .unchecked)
 
-        // Complete 5 siblings, leaving only .cfToken in flight
-        for item in [ComputeCheckItemID.account, .hfToken, .sshKey, .cliToolchain, .keyring] {
+        // Complete 4 siblings, leaving only .keyring in flight
+        for item in [ComputeCheckItemID.account, .hfToken, .sshKey, .cliToolchain] {
             _ = machine.transition(.itemCompleted(generation: gen, item: item, status: .passed))
         }
-        #expect(machine.inFlightItems == [.cfToken])
-        // Invalidating the last in-flight item (removing CF token) emits `.cancelAllCheckTasks` and bumps generation
-        let lastEffs = machine.transition(.invalidate(item: .cfToken, hasCloudflareToken: false))
+        #expect(machine.inFlightItems == [.keyring])
+        // Invalidating the last in-flight item emits `.cancelAllCheckTasks` and bumps generation
+        let lastEffs = machine.transition(.invalidate(item: .keyring))
         #expect(lastEffs == [.cancelAllCheckTasks])
         #expect(!machine.isChecking)
         #expect(machine.probeGeneration > gen)
-        #expect(machine.status(for: .cfToken) == .optionalUnset)
+        #expect(machine.status(for: .keyring) == .unchecked)
     }
 
     @Test("ComputeStageUXMachine enforces symmetric Popover/BalanceHover mutex and ColabDriveConsentMachine sanitizes invalid init and cross-generation ticks")
@@ -1699,16 +1699,20 @@ struct ColabCorePropertyTests {
         #expect(minimalNew.enableCloudflareTunnel)
         #expect(minimalNew.cloudflareExposureMinutes == 0)
 
-        // ComputePublicExposureHandle supports nil expiresAt (session-lifetime) and concrete expiresAt (timed)
+        // ComputePublicExposureHandle supports nil expiresAt (session-lifetime), timed expiresAt, and legacy JSON decoding
         let url = try #require(URL(string: "https://demo-gpu.trycloudflare.com"))
-        let sessionHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: nil, hasQuickAccessKey: true)
+        let sessionHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: nil)
         #expect(sessionHandle.isSessionLifetime)
         let encoded = try JSONEncoder().encode(sessionHandle)
         let decoded = try decoder.decode(ComputePublicExposureHandle.self, from: encoded)
         #expect(decoded == sessionHandle && decoded.expiresAt == nil && decoded.isSessionLifetime)
 
+        let legacyHandleJSON = Data(#"{"publicURL":"https://demo-gpu.trycloudflare.com","expiresAt":null,"hasQuickAccessKey":false}"#.utf8)
+        let decodedLegacyHandle = try decoder.decode(ComputePublicExposureHandle.self, from: legacyHandleJSON)
+        #expect(decodedLegacyHandle == sessionHandle)
+
         let expiry = Date(timeIntervalSince1970: 1_800_000_000)
-        let timedHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: expiry, hasQuickAccessKey: false)
+        let timedHandle = ComputePublicExposureHandle(publicURL: url, expiresAt: expiry)
         #expect(!timedHandle.isSessionLifetime && timedHandle.expiresAt == expiry)
     }
 

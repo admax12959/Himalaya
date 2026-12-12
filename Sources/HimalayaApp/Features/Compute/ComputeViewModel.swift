@@ -542,7 +542,6 @@ public final class ComputeViewModel {
     public var extraLlamaArgsValidationError: ColabLlamaArgsValidationError? { draftConfig.extraLlamaArgsValidationError }
     public var isExtraLlamaArgsValid: Bool { draftConfig.isExtraLlamaArgsValid }
     public var hasHFToken: Bool { secretMetadata[.huggingFace]?.isPresent == true }
-    public var hasCFToken: Bool { secretMetadata[.cloudflareTunnel]?.isPresent == true }
 
     private var effectiveRunAccountID: String? { activeRunAccountID ?? activeRunLease?.accountID ?? activeAccount?.id }
 
@@ -1187,7 +1186,7 @@ public final class ComputeViewModel {
             guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             toolchainReport = report; tasks.cancelAllChecks(); lastConfigCheckedAt = nil
             if let report { toolchainMachine.refresh(report: report, now: clockProvider()) }
-            applyCheckEffects(preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken)))
+            applyCheckEffects(preflightCheckMachine.transition(.reset))
             if activeRoute == .configCenter { triggerConfigCheckRefreshIfIdle() }
             if pipelineMachine.state == .idle, let lease = activeRunLease, lease.isValid {
                 await attemptLeaseRecovery(lease: lease)
@@ -2646,13 +2645,13 @@ public final class ComputeViewModel {
     }
 
     public func startCheckAllConfigItems() {
-        let ev: ComputePreflightCheckMachine.Event = preflightCheckMachine.isChecking ? .cancelCheckAll : .startCheckAll(hasCloudflareToken: hasCFToken)
+        let ev: ComputePreflightCheckMachine.Event = preflightCheckMachine.isChecking ? .cancelCheckAll : .startCheckAll
         applyCheckEffects(preflightCheckMachine.transition(ev))
     }
 
     private func triggerConfigCheckRefreshIfIdle() {
         guard !preflightCheckMachine.isChecking else { return }
-        applyCheckEffects(preflightCheckMachine.transition(.startCheckAll(hasCloudflareToken: hasCFToken)))
+        applyCheckEffects(preflightCheckMachine.transition(.startCheckAll))
     }
 
     private func runConfigSheetAction<T: Sendable>(
@@ -2763,6 +2762,12 @@ public final class ComputeViewModel {
         }
     }
 
+    private static func checkItem(for kind: ComputeSecretKind) -> ComputeCheckItemID {
+        switch kind {
+        case .huggingFace: return .hfToken
+        }
+    }
+
     public func saveSecret(kind: ComputeSecretKind, value: String) {
         // CE #12: bump per-kind generation & cancel any pending remove for this kind so stale remove never overwrites save.
         tasks.cancelKeyed(.secretRemove(kind))
@@ -2771,7 +2776,7 @@ public final class ComputeViewModel {
         let backendRef = backend
         runConfigSheetAction(logLabel: "Save secret", operation: { try await backendRef.saveSecret(kind: kind, value: value) }) { [weak self] meta in
             guard let self, self.secretMutationGeneration[kind] == secretGen else { return }
-            self.secretMetadata[kind] = meta; self.invalidateCheckItem(kind == .huggingFace ? .hfToken : .cfToken)
+            self.secretMetadata[kind] = meta; self.invalidateCheckItem(Self.checkItem(for: kind))
             if kind == .huggingFace { self.invalidateModelBrowserCache() }
         }
     }
@@ -2794,7 +2799,7 @@ public final class ComputeViewModel {
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
                 self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
                 if kind == .huggingFace { self.invalidateModelBrowserCache() }
-                self.invalidateCheckItem(kind == .huggingFace ? .hfToken : .cfToken); self.triggerConfigCheckRefreshIfIdle()
+                self.invalidateCheckItem(Self.checkItem(for: kind)); self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
                 self.configCenterInlineError = self.makeInlineError(for: error); self.logCompute(.warning, "Remove secret failed: \(error)")
@@ -3206,7 +3211,7 @@ public final class ComputeViewModel {
 
     private func invalidateCheckItem(_ item: ComputeCheckItemID) {
         tasks.cancelKeyed(.check(item))
-        applyCheckEffects(preflightCheckMachine.transition(.invalidate(item: item, hasCloudflareToken: hasCFToken)))
+        applyCheckEffects(preflightCheckMachine.transition(.invalidate(item: item)))
     }
 
     private func cancelAllLocalTasks() {
@@ -4466,8 +4471,7 @@ public final class ComputeViewModel {
             let expiresAt: Date? = cf.expiresAtEpoch.map { now.addingTimeInterval($0 - serverNow) }
             activePublicExposure = ComputePublicExposureHandle(
                 publicURL: url,
-                expiresAt: expiresAt,
-                hasQuickAccessKey: !cf.isNamed
+                expiresAt: expiresAt
             )
             var cfg = effectiveExecutionConfig
             cfg.enableCloudflareTunnel = true
