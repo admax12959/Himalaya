@@ -576,14 +576,14 @@ private struct ComputeSlotTabPillView: View {
 
         HStack(spacing: 4) {
             Button(action: onSelect) {
-                HStack(spacing: 6) {
+                HStack(spacing: isCompact ? 4 : 6) {
                     statusDotView
                     Text(tab.displayAlias)
-                        .font(.system(size: 12, weight: tab.isSelected ? .semibold : .medium))
+                        .font(.system(size: isCompact ? 11.5 : 12, weight: tab.isSelected ? .semibold : .medium))
                         .foregroundStyle(tab.isSelected ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
                         .lineLimit(1)
                     Text(shortMeta)
-                        .font(.system(size: 11.5, design: .monospaced))
+                        .font(.system(size: isCompact ? 10.5 : 11.5, design: .monospaced))
                         .monospacedDigit()
                         .foregroundStyle(tab.has412ConcurrencyHint ? HimalayaColor.statusRed(isDark) : HimalayaColor.textTertiary(isDark))
                         .lineLimit(1)
@@ -591,7 +591,7 @@ private struct ComputeSlotTabPillView: View {
                         Text(badge)
                             .font(.system(size: 9.5, weight: .bold))
                             .foregroundStyle(accent)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, isCompact ? 4 : 5)
                             .padding(.vertical, 1.5)
                             .background(accent.opacity(isDark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .help(accountTooltip)
@@ -606,8 +606,8 @@ private struct ComputeSlotTabPillView: View {
                             .help(l10n.computeSlotAgentOwnerHelp)
                     }
                 }
-                .padding(.leading, 10)
-                .padding(.trailing, showCloseAffordance ? 2 : 10)
+                .padding(.leading, isCompact ? 7 : 10)
+                .padding(.trailing, showCloseAffordance ? 2 : (isCompact ? 7 : 10))
                 .frame(height: 32)
                 .contentShape(Rectangle())
             }

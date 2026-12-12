@@ -214,7 +214,7 @@ struct ComputeConfigCenterView: View {
         return adaptiveRow(l10n.computeCheckItemName(checkItem), helpText: guide, isDark: isDark) {
             ComputeCheckStatusIndicator(status: viewModel.preflightCheckMachine.status(for: checkItem), l10n: l10n, isDark: isDark)
             if let preview = meta?.maskedPreview {
-                Text(preview).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Text(preview).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
             }
             HimalayaIconButton(systemImage: "arrow.up.right.square", helpText: openHelp) {
                 if let url = URL(string: pageURL) { NSWorkspace.shared.open(url) }
@@ -657,6 +657,8 @@ private struct ComputeCheckStatusIndicator: View {
                 Text(l10n.computeCheckFailureLabel(kind)).font(.system(size: 12, weight: .medium)).foregroundStyle(color)
             }
         }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 }
 
@@ -696,8 +698,8 @@ private struct ComputeAccountRow: View {
     var body: some View {
         VStack(spacing: 0) {
             if showLeadingDivider { HimalayaRowDivider() }
-            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 8) {
                     if let accountBadge {
                         Text(accountBadge)
                             .font(.system(size: 10, weight: .bold))
@@ -706,13 +708,11 @@ private struct ComputeAccountRow: View {
                             .background(accent.opacity(isDark ? 0.18 : 0.12), in: Circle())
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 8) {
-                            Text(account.email).font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).truncationMode(.middle)
-                            if let balance = liveBalanceCU {
-                                Text("\(String(format: "%.1f", balance)) CU").font(.system(size: 12)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            }
-                        }
+                        Text(account.email)
+                            .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
                         if activeSlotCount > 0 {
                             Text(l10n.computeAccountActiveSlotsRate(count: activeSlotCount, rateCU: activeRateCU))
                                 .font(.system(size: 11))
@@ -721,24 +721,32 @@ private struct ComputeAccountRow: View {
                                 .lineLimit(1)
                         }
                     }
-                    if isCompact { Spacer(minLength: 4) }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 10) {
+                        if let balance = liveBalanceCU {
+                            Text("\(String(format: "%.1f", balance)) CU")
+                                .font(.system(size: 12, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        if let checkStatus {
+                            ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark)
+                        }
+                    }
                 }
-            } trailing: {
-                if isCompact {
-                    SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 6) { accountActions }
-                } else {
-                    HStack(spacing: 8) { accountActions }
-                }
+                SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 6) { accountActions }
+                    .padding(.leading, accountBadge != nil ? 28 : 0)
             }
             .padding(.horizontal, 4)
-            .padding(.vertical, isCompact ? 8 : (activeSlotCount > 0 ? 6 : 0))
-            .frame(minHeight: HimalayaControlHeight.rowMin, alignment: isCompact ? .leading : .center)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
         }
     }
 
     @ViewBuilder
     private var accountActions: some View {
-        if let checkStatus { ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark) }
         HimalayaSecondaryButton(l10n.computeAccountNewSlotAction, systemImage: "plus", isDisabled: account.isExpired, action: onCreateSlot)
         if !account.isActive {
             HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
