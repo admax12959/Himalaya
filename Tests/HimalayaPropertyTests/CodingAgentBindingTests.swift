@@ -878,7 +878,10 @@ struct CodingAgentBindingTests {
 
         // 1. Pre-cancelled Task calling importBindings MUST NOT write any agent config or ledger entry!
         let cancelledImportTask = Task {
-            await sb.manager.importBindings(
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+            return await sb.manager.importBindings(
                 agents: Set(CodingAgentKind.allCases),
                 descriptor: makeDescriptor(endpointID: "m-s-cancelled", port: 8999, alias: "himalaya-cancelled")
             )

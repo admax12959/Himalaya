@@ -4073,6 +4073,9 @@ struct UpdaterContractTests {
         try fm.removeItem(at: storePaths.updateChannelPreferenceURL)
         try await store.save(.stable, now: t0)
         let cancelledTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
             try await store.save(.nightly, now: t0)
         }
         cancelledTask.cancel()
