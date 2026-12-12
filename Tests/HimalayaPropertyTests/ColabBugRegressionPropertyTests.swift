@@ -130,7 +130,8 @@ private actor WatchdogFaultInjectingBackend: ComputeBackendService {
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge { try await base.requestDriveMount(accountID: accountID, sessionName: sessionName) }
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult { try await base.confirmDriveMountAndVerify(accountID: accountID, sessionName: sessionName) }
     func cancelPendingDriveMount(accountID: String, sessionName: String) async { await base.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
-    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+    @discardableResult
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? {
         try await base.bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: preserveWatchdogDeadline, onProgress: onProgress)
     }
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {

@@ -524,6 +524,7 @@ public final class ComputeViewModel {
         let config: ComputeDraftConfig
         let model: ComputeModelSpec?
         let measuredVRAMGB: Double?
+        let actualContextWindow: Int?
     }
     private struct LaunchGateCacheKey: Equatable {
         let config: ComputeDraftConfig
@@ -910,6 +911,13 @@ public final class ComputeViewModel {
     private func didMutateDraftConfig(on slot: ComputeSlotModel, oldValue: ComputeDraftConfig) {
         if slot.draftConfig.isExtraLlamaArgsValid {
             slot.lastValidExtraLlamaArgs = slot.draftConfig.extraLlamaArgs
+        }
+        if slot.pipelineMachine.isWorkloadFailed, var exec = slot.activeExecutionConfig {
+            exec.contextLength = slot.draftConfig.contextLength
+            if slot.draftConfig.isExtraLlamaArgsValid {
+                exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+            }
+            slot.activeExecutionConfig = exec
         }
         if !isRestoringPersistedState {
             if slot.coordinatorPhase == .idle {
@@ -1521,15 +1529,36 @@ public final class ComputeViewModel {
     public var currentModelSpec: ComputeModelSpec? { modelSpec(for: selectedSlot.draftConfig) }
     public var activeExecutionModelSpec: ComputeModelSpec? { modelSpec(for: selectedSlot.effectiveExecutionConfig) }
     public var currentVRAMEstimate: ComputeVRAMEstimate {
-        vramEstimate(for: selectedSlot.effectiveExecutionConfig, model: activeExecutionModelSpec, actualMeasuredVRAMGB: selectedSlot.activeMeasuredVRAMGB)
+        let activeCtx = selectedSlot.pipelineMachine.isRunning ? selectedSlot.activeActualContextWindow : nil
+        return vramEstimate(
+            for: selectedSlot.effectiveExecutionConfig,
+            model: activeExecutionModelSpec,
+            actualMeasuredVRAMGB: selectedSlot.activeMeasuredVRAMGB,
+            actualContextWindow: activeCtx
+        )
     }
 
-    private func vramEstimate(for config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double?) -> ComputeVRAMEstimate {
-        let key = VRAMEstimateCacheKey(config: config, model: model, measuredVRAMGB: actualMeasuredVRAMGB)
+    private func vramEstimate(
+        for config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        actualMeasuredVRAMGB: Double?,
+        actualContextWindow: Int? = nil
+    ) -> ComputeVRAMEstimate {
+        let key = VRAMEstimateCacheKey(
+            config: config,
+            model: model,
+            measuredVRAMGB: actualMeasuredVRAMGB,
+            actualContextWindow: actualContextWindow
+        )
         if let cached = cachedVRAMEstimate, cached.key == key {
             return cached.value
         }
-        let computed = ComputeVRAMEstimator.estimate(config: config, model: model, actualMeasuredVRAMGB: actualMeasuredVRAMGB)
+        let computed = ComputeVRAMEstimator.estimate(
+            config: config,
+            model: model,
+            actualMeasuredVRAMGB: actualMeasuredVRAMGB,
+            actualContextWindow: actualContextWindow
+        )
         cachedVRAMEstimate = (key: key, value: computed)
         return computed
     }
@@ -1539,7 +1568,8 @@ public final class ComputeViewModel {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         let execConfig = slot.effectiveExecutionConfig
         let execModel = modelSpec(for: execConfig)
-        let estimate = vramEstimate(for: execConfig, model: execModel, actualMeasuredVRAMGB: slot.activeMeasuredVRAMGB)
+        let activeCtx = slot.pipelineMachine.isRunning ? slot.activeActualContextWindow : nil
+        let estimate = vramEstimate(for: execConfig, model: execModel, actualMeasuredVRAMGB: slot.activeMeasuredVRAMGB, actualContextWindow: activeCtx)
         let draftModel = (execConfig == slot.draftConfig) ? execModel : modelSpec(for: slot.draftConfig)
         let verdict = launchGateVerdict(for: slot.draftConfig, in: slot, precomputedModel: draftModel)
         let busyHint = standbyBusyAccountHint(for: slot.id)
@@ -1795,14 +1825,20 @@ public final class ComputeViewModel {
                 localPort: slot.activeTunnelHandle?.localPort ?? exec.localPort,
                 config: exec,
                 modelSpec: execSpec,
-                measuredVRAMGB: slot.activeMeasuredVRAMGB
+                measuredVRAMGB: slot.activeMeasuredVRAMGB,
+                actualContextWindow: slot.activeActualContextWindow
             )
         }
         if slot.tunnelMachine.isCloudflareActive, let pub = slot.activePublicExposure {
             var root = pub.publicURL.absoluteString.trimmingCharacters(in: .whitespacesAndNewlines)
             while root.hasSuffix("/") { root.removeLast() }
             guard !root.isEmpty else { return nil }
-            let ctx = CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: slot.activeMeasuredVRAMGB, accelerator: exec.accelerator)
+            let ctx = CodingAgentEndpointDescriptor.resolvedContextWindow(
+                actualContextWindow: slot.activeActualContextWindow,
+                config: exec,
+                modelSpec: execSpec,
+                measuredVRAMGB: slot.activeMeasuredVRAMGB
+            )
             let name = execSpec?.displayName ?? exec.customModelRepoID?.split(separator: "/").last.map(String.init) ?? exec.modelID
             return CodingAgentEndpointDescriptor(
                 endpointID: ep, baseURLRoot: root, openAIBaseURL: "\(root)/v1",
@@ -2102,6 +2138,7 @@ public final class ComputeViewModel {
                     await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
                     return
                 }
+                self.reconcileRemoteCloudflareTruth(truth, for: slot, runID: runID)
                 onStillOwned()
             } catch let err as ComputeBackendError where err == .sessionLost404 {
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
@@ -2229,7 +2266,9 @@ public final class ComputeViewModel {
                         acquiredAt: lease.acquiredAt,
                         shuttleState: lease.shuttleState,
                         lastKnownLeaseEpoch: lease.lastKnownLeaseEpoch,
-                        handedOffToDeviceName: lease.handedOffToDeviceName
+                        handedOffToDeviceName: lease.handedOffToDeviceName,
+                        contextLength: lease.contextLength,
+                        extraLlamaArgs: lease.extraLlamaArgs
                     )
                     slotModel.activeRunAccountID = lease.accountID
                     slotModel.activeSessionName = lease.sessionName
@@ -2342,7 +2381,9 @@ public final class ComputeViewModel {
                 acquiredAt: lease.acquiredAt,
                 shuttleState: lease.shuttleState,
                 lastKnownLeaseEpoch: lease.lastKnownLeaseEpoch,
-                handedOffToDeviceName: lease.handedOffToDeviceName
+                handedOffToDeviceName: lease.handedOffToDeviceName,
+                contextLength: lease.contextLength,
+                extraLlamaArgs: lease.extraLlamaArgs
             )
         }
         slot.activeRunLease = normalizedLease
@@ -2543,11 +2584,25 @@ public final class ComputeViewModel {
                     slot.activeRuntimeRegion = recovered.runtimeRegion
                     slot.billingStartedAt = lease.acquiredAt
                     slot.runStartedAt = lease.acquiredAt
-                    var exec = slot.activeExecutionConfig ?? ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig)
+                    var exec = slot.activeExecutionConfig
+                        ?? (slot.draftConfig.recipe == lease.recipe ? slot.draftConfig : ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig))
                     exec.recipe = lease.recipe
                     exec.accelerator = recovered.accelerator ?? lease.accelerator
                     exec.localPort = lease.localPort
                     exec.enableCloudflareTunnel = lease.enableCloudflare
+                    if let leasedCtx = lease.contextLength {
+                        exec.contextLength = leasedCtx
+                        exec.extraLlamaArgs = lease.extraLlamaArgs ?? ""
+                    } else {
+                        if slot.draftConfig.recipe == lease.recipe {
+                            exec.contextLength = slot.draftConfig.contextLength
+                        }
+                        if let leasedArgs = lease.extraLlamaArgs, !leasedArgs.isEmpty {
+                            exec.extraLlamaArgs = leasedArgs
+                        } else if slot.draftConfig.recipe == lease.recipe, !slot.draftConfig.extraLlamaArgs.isEmpty {
+                            exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+                        }
+                    }
                     if !exec.accelerator.supports80GBStrictFilter { exec.require80GB = false }
                     slot.activeExecutionConfig = exec
                     slot.pendingReattachForceClaim = false
@@ -2581,11 +2636,26 @@ public final class ComputeViewModel {
                     slot.activeAllocationAccelerator = lease.accelerator
                     slot.billingStartedAt = lease.acquiredAt
                     slot.runStartedAt = lease.acquiredAt
-                    var exec = slot.activeExecutionConfig ?? ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig)
+                    var exec = slot.activeExecutionConfig
+                        ?? (slot.draftConfig.recipe == lease.recipe ? slot.draftConfig : ComputeDraftConfig.defaultConfig(for: lease.recipe, guards: guardsConfig))
                     exec.recipe = lease.recipe
                     exec.accelerator = lease.accelerator
                     exec.localPort = lease.localPort
                     exec.enableCloudflareTunnel = lease.enableCloudflare
+                    if let leasedCtx = lease.contextLength {
+                        exec.contextLength = leasedCtx
+                        exec.extraLlamaArgs = lease.extraLlamaArgs ?? ""
+                    } else {
+                        if slot.draftConfig.recipe == lease.recipe {
+                            exec.contextLength = slot.draftConfig.contextLength
+                        }
+                        if let leasedArgs = lease.extraLlamaArgs, !leasedArgs.isEmpty {
+                            exec.extraLlamaArgs = leasedArgs
+                        } else if slot.draftConfig.recipe == lease.recipe, !slot.draftConfig.extraLlamaArgs.isEmpty {
+                            exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+                        }
+                    }
+                    if !exec.accelerator.supports80GBStrictFilter { exec.require80GB = false }
                     slot.activeExecutionConfig = exec
                     slot.pendingReattachForceClaim = false
                     _ = coordinator.attachEndpoint(
@@ -2960,6 +3030,9 @@ public final class ComputeViewModel {
     public var draftRequire80GB: Bool { get { selectedSlot.draftConfig.require80GB } set { setRequire80GB(newValue) } }
     public var draftRequestHighMem: Bool { get { selectedSlot.draftConfig.requestHighMem } set { setRequestHighMem(newValue) } }
     public var draftQuantization: QuantizationPreset { get { selectedSlot.draftConfig.quantization } set { selectQuantization(newValue) } }
+    public var draftContextLength: ComputeContextLengthOption { get { selectedSlot.draftConfig.effectiveContextLengthPreset } set { selectContextLength(newValue) } }
+    /// Permits adjusting LLM context length and extra llama-server args when idle OR `.workloadFailed` (so OOM deploys can be dialed back and retried).
+    public var canEditInferenceParameters: Bool { !pipelineMachine.isBusy || pipelineMachine.isWorkloadFailed }
     public var draftPortInput: String { get { selectedSlot.portInputDraft } set { updatePortInputDraft(newValue) } }
     public var draftCloudflareEnabled: Bool { get { selectedSlot.draftConfig.enableCloudflareTunnel } set { setCloudflareEnabled(newValue) } }
     public var draftCloudflareExposureMinutes: Int { get { selectedSlot.draftConfig.cloudflareExposureMinutes } set { setCloudflareExposureMinutes(newValue) } }
@@ -3264,6 +3337,20 @@ public final class ComputeViewModel {
         didMutateDraftConfig(on: slot, oldValue: old)
     }
 
+    public func selectContextLength(_ option: ComputeContextLengthOption, for slotID: ComputeSlotID? = nil) {
+        let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
+        guard !slot.pipelineMachine.isBusy || slot.pipelineMachine.isWorkloadFailed else { return }
+        if !slot.pipelineMachine.isBusy {
+            invalidateSniperOnDraftChange(for: slot)
+        }
+        let old = slot.draftConfig
+        if option != old.contextLength || old.extraLlamaContextOverride != nil {
+            slot.draftConfig.extraLlamaArgs = ColabLlamaArgsSanitizer.removingContextSizeFlags(from: slot.draftConfig.extraLlamaArgs)
+        }
+        slot.draftConfig.contextLength = option
+        didMutateDraftConfig(on: slot, oldValue: old)
+    }
+
     public func updateHFModelSearchQuery(_ rawQuery: String, recipe: ComputeRecipe? = nil, debounceMs: Int = 250, limit: Int = 6) {
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetRecipe = recipe ?? selectedSlot.draftConfig.recipe
@@ -3426,13 +3513,22 @@ public final class ComputeViewModel {
         modelID: String,
         customRepoID: String?,
         quantization: QuantizationPreset,
+        contextLength: ComputeContextLengthOption? = nil,
         knownGated: Bool = false
     ) -> (spec: ComputeModelSpec?, estimate: ComputeVRAMEstimate, missingHFToken: Bool) {
         var candidate = selectedSlot.draftConfig
         candidate.recipe = recipe
         candidate.modelID = modelID
         candidate.customModelRepoID = customRepoID
-        if recipe == .llm { candidate.quantization = quantization }
+        if recipe == .llm {
+            candidate.quantization = quantization
+            if let contextLength {
+                if contextLength != candidate.contextLength || contextLength != candidate.effectiveContextLengthPreset {
+                    candidate.extraLlamaArgs = ColabLlamaArgsSanitizer.removingContextSizeFlags(from: candidate.extraLlamaArgs)
+                }
+                candidate.contextLength = contextLength
+            }
+        }
         var resolvedSpec = modelSpec(for: candidate)
         if knownGated {
             if let existing = resolvedSpec {
@@ -4044,6 +4140,14 @@ public final class ComputeViewModel {
     public func retryFailedWorkload(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard case .workloadFailed(let runID, _, let reason) = slot.pipelineMachine.state else { return }
+        if reason != .driveMountTimedOut {
+            guard slot.draftConfig.isExtraLlamaArgsValid else { return }
+            if var exec = slot.activeExecutionConfig {
+                exec.contextLength = slot.draftConfig.contextLength
+                exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+                slot.activeExecutionConfig = exec
+            }
+        }
         slot.lastErrorDetails = nil
         HimalayaHaptics.tap()
         if reason == .driveMountTimedOut {
@@ -4056,6 +4160,12 @@ public final class ComputeViewModel {
     public func skipDriveAndRetryBootstrap(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard case .workloadFailed(let runID, _, _) = slot.pipelineMachine.state else { return }
+        guard slot.draftConfig.isExtraLlamaArgsValid else { return }
+        if var exec = slot.activeExecutionConfig {
+            exec.contextLength = slot.draftConfig.contextLength
+            exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+            slot.activeExecutionConfig = exec
+        }
         slot.lastErrorDetails = nil
         HimalayaHaptics.tap()
         applyPipelineEffects(slot.pipelineMachine.transition(.retryBootstrap(runID: runID)), for: slot)
@@ -4404,8 +4514,20 @@ public final class ComputeViewModel {
     public func retryAllChannels(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard case .channelUnavailable = slot.pipelineMachine.state else { return }
+        let shouldRetryCF: Bool = switch slot.tunnelMachine.state.cloudflarePhase {
+        case .failed, .expired: true
+        case .disabled: slot.effectiveExecutionConfig.enableCloudflareTunnel
+        case .starting, .active: false
+        }
         slot.lastCloudflareErrorDetails = nil
         forceReconnectNow(for: slot.id)
+        if shouldRetryCF,
+           let endpoint = slot.pipelineMachine.activeEndpoint,
+           slot.pipelineMachine.activeRunID > 0 {
+            openOrTransitionTunnel(for: slot, endpoint: endpoint, runID: slot.pipelineMachine.activeRunID, enableSSH: false, enableCF: true) {
+                slot.tunnelMachine.transition(.requestCloudflareEnable)
+            }
+        }
     }
 
     public func simulateTunnelDropForActiveRun(manual: Bool = false) {
@@ -5617,7 +5739,7 @@ public final class ComputeViewModel {
                 executeReattachTunnel(for: slot, runID: id, endpoint: ep, origin: o)
             case .reconnectTunnel(let id, let ep, let a, let m):
                 guard !isTerminating else { continue }
-                if !slot.tunnelMachine.state.sshPhase.isInFlight || m {
+                if !slot.tunnelMachine.isAnyChannelInFlight || m {
                     executeReconnectTunnel(for: slot, runID: id, endpoint: ep, attempt: a, manual: m)
                 }
             case .lockTunnelClosed(let ep):
@@ -5940,7 +6062,26 @@ public final class ComputeViewModel {
             case .commitSwappedConfig(let runID, let target):
                 guard slot.pipelineMachine.activeRunID == runID else { continue }
                 slot.tasks.cancel(.modelSwapCancelTimeout); slot.tasks.cancel(.modelSwapReconcile)
-                slot.activeExecutionConfig = target.applying(to: slot.effectiveExecutionConfig)
+                let committedExec = target.applying(to: slot.effectiveExecutionConfig)
+                slot.activeExecutionConfig = committedExec
+                if let existingLease = slot.activeRunLease {
+                    persistActiveRunLease(ActiveRunLease(
+                        slotID: existingLease.slotID,
+                        accountID: existingLease.accountID,
+                        endpoint: existingLease.endpoint,
+                        sessionName: existingLease.sessionName,
+                        accelerator: existingLease.accelerator,
+                        localPort: existingLease.localPort,
+                        recipe: existingLease.recipe,
+                        enableCloudflare: existingLease.enableCloudflare,
+                        acquiredAt: existingLease.acquiredAt,
+                        shuttleState: existingLease.shuttleState,
+                        lastKnownLeaseEpoch: existingLease.lastKnownLeaseEpoch,
+                        handedOffToDeviceName: existingLease.handedOffToDeviceName,
+                        contextLength: committedExec.contextLength,
+                        extraLlamaArgs: committedExec.extraLlamaArgs
+                    ), for: slot)
+                }
                 if slot.draftConfig.recipe == target.recipe {
                     let old = slot.draftConfig
                     slot.draftConfig = target.applying(to: slot.draftConfig)
@@ -5948,8 +6089,8 @@ public final class ComputeViewModel {
                 } else { schedulePersistState() }
                 if let customRepo = target.customModelRepoID, !customRepo.isEmpty { ensureCustomModelMetadataLoaded(repoID: customRepo, recipe: target.recipe) }
                 slot.telemetry.modelSwapProgress = nil; slot.modelSwapLastErrorDetails = nil
-                recordTimelineMilestone(for: slot, stage: "model_swap_succeeded", detail: "model=\(target.displayName) quant=\(target.quantization.rawValue)")
-                logCompute(.info, "[\(slot.displayAlias)] Model hot-swap succeeded in place: \(target.displayName) (\(target.quantization.rawValue))")
+                recordTimelineMilestone(for: slot, stage: "model_swap_succeeded", detail: "model=\(target.displayName) quant=\(target.quantization.rawValue) ctx=\(target.contextLength.rawValue)")
+                logCompute(.info, "[\(slot.displayAlias)] Model hot-swap succeeded in place: \(target.displayName) (\(target.quantization.rawValue), ctx=\(target.contextLength.shortLabel))")
                 HimalayaHaptics.success()
             case .rebindCodingAgents(let runID):
                 syncCodingAgentsForOwnerSlot(slot, runID: runID, resetStopCount: false)
@@ -5977,16 +6118,19 @@ public final class ComputeViewModel {
             targetConfig.accelerator = resolvedGPU
             if !resolvedGPU.supports80GBStrictFilter { targetConfig.require80GB = false }
         }
+        // CF-1: Always target the remote VM's serving port (never a locally remapped multi-slot port),
+        // leaving local `slot.activeExecutionConfig.localPort` untouched so SSH and trycloudflare stay aligned.
+        targetConfig.localPort = slot.remoteServingPort
         let maxRunOverride = slot.activeRunMaxRunMinutesOverride ?? slot.activeRunInitialMaxRunMinutes
         let opEpoch = slot.slotOperationEpoch
-        recordTimelineMilestone(for: slot, stage: "model_swap_start", detail: "swap=\(swapID) target=\(target.displayName) quant=\(target.quantization.rawValue)")
+        recordTimelineMilestone(for: slot, stage: "model_swap_start", detail: "swap=\(swapID) target=\(target.displayName) quant=\(target.quantization.rawValue) ctx=\(target.contextLength.rawValue)")
         logCompute(.info, "[\(slot.displayAlias)] Starting in-place model hot-swap (swap=\(swapID)): \(target.displayName)")
         let gate = ComputeProgressThrottleGate(initialOldServerStopped: !slot.modelSwapMachine.oldModelStillServing)
         slot.tasks.cancel(.modelSwapHitstop); slot.tasks.cancel(.modelSwapCancelTimeout); slot.tasks.cancel(.modelSwapReconcile)
         slot.tasks.set(.activeModelSwap, task: Task { [weak self, weak slot] in
             guard let self, let slot else { return }
             do {
-                try await self.backend.bootstrapWorkload(
+                let readySnapshot = try await self.backend.bootstrapWorkload(
                     accountID: accountID, sessionName: sessionName, config: targetConfig,
                     maxRunMinutesOverride: maxRunOverride, preserveWatchdogDeadline: true
                 ) { progress in
@@ -6004,6 +6148,16 @@ public final class ComputeViewModel {
                 guard !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                       slot.pipelineMachine.activeRunID == runID, slot.modelSwapMachine.activeSwapID == swapID else { return }
                 slot.tasks.cancel(.modelSwapCancelTimeout)
+                if let readySnapshot {
+                    self.applyWorkloadSnapshotTelemetry(readySnapshot, for: slot)
+                } else {
+                    // Never carry stale per-model telemetry (old 64K / old tok/s / old mmproj / old display name)
+                    // across a completed hot-swap when `bootstrapWorkload` returns no snapshot.
+                    slot.activeActualContextWindow = nil
+                    slot.activeMeasuredTokPerSec = nil
+                    slot.activeMMProjFile = nil
+                    slot.activeRemoteDisplayName = nil
+                }
                 self.applyModelSwapEffects(slot.modelSwapMachine.transition(.swapSucceeded(runID: runID, swapID: swapID)), for: slot)
             } catch {
                 guard !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
@@ -6097,15 +6251,32 @@ public final class ComputeViewModel {
                                   slot.pipelineMachine.activeRunID == runID, slot.modelSwapMachine.activeSwapID == swapID else { return }
                             continue
                         }
-                        let outcome = snapshot.toModelSwapReconcileOutcome(target: target, previousConfig: previousConfig)
+                        var outcome = snapshot.toModelSwapReconcileOutcome(target: target, previousConfig: previousConfig)
                         if case .previousModelLive = outcome {
                             if let serving = snapshot.serving {
-                                self.applyRemoteServingInfoToActiveConfig(serving, for: slot)
+                                self.applyRemoteServingInfoToActiveConfig(serving, for: slot, actualContextWindow: snapshot.actualContextWindow, measuredVRAMGB: snapshot.measuredVRAMGB)
                             } else {
                                 slot.activeExecutionConfig = previousConfig
                             }
-                        } else if case .targetLive = outcome, let serving = snapshot.serving {
-                            self.applyRemoteServingInfoToActiveConfig(serving, for: slot)
+                        } else if case .targetLive(let resolvedTarget) = outcome, let serving = snapshot.serving {
+                            self.applyRemoteServingInfoToActiveConfig(serving, for: slot, actualContextWindow: snapshot.actualContextWindow, measuredVRAMGB: snapshot.measuredVRAMGB)
+                            // Passive recovery (`buildRemoteSwapTarget` when `candidate.contextWindow` is absent) can start with
+                            // a stale fallback contextLength equal to `previousConfig`; carry forward the authoritative remote
+                            // serving preset so `.commitSwappedConfig` does not clobber active/draft/lease context back down.
+                            let syncedContext = slot.effectiveExecutionConfig.effectiveContextLengthPreset
+                            if resolvedTarget.recipe == .llm,
+                               resolvedTarget.contextLength == previousConfig.effectiveContextLengthPreset,
+                               syncedContext != resolvedTarget.contextLength
+                            {
+                                outcome = .targetLive(ComputeModelSwapTarget(
+                                    recipe: resolvedTarget.recipe,
+                                    modelID: resolvedTarget.modelID,
+                                    customModelRepoID: resolvedTarget.customModelRepoID,
+                                    quantization: resolvedTarget.quantization,
+                                    contextLength: syncedContext,
+                                    displayName: resolvedTarget.displayName
+                                ))
+                            }
                         }
                         if let err = snapshot.error, !err.isEmpty {
                             slot.modelSwapLastErrorDetails = ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(err)
@@ -6232,8 +6403,13 @@ public final class ComputeViewModel {
         return (try? updated.get()) != nil
     }
 
-    private func applyRemoteServingInfoToActiveConfig(_ serving: RemoteWorkloadServingInfo, for slot: ComputeSlotModel) {
-        if let measured = serving.measuredVRAMGB, measured.isFinite, measured > 0 {
+    private func applyRemoteServingInfoToActiveConfig(
+        _ serving: RemoteWorkloadServingInfo,
+        for slot: ComputeSlotModel,
+        actualContextWindow: Int? = nil,
+        measuredVRAMGB: Double? = nil
+    ) {
+        if let measured = measuredVRAMGB ?? serving.measuredVRAMGB, measured.isFinite, measured > 0 {
             slot.activeMeasuredVRAMGB = measured
         }
         var cfg = slot.effectiveExecutionConfig
@@ -6259,26 +6435,69 @@ public final class ComputeViewModel {
             cfg.customModelRepoID = canonical.value
             ensureCustomModelMetadataLoaded(repoID: canonical.value, recipe: cfg.recipe)
         }
+        if cfg.recipe == .llm,
+           let remoteCtx = actualContextWindow ?? serving.contextWindow, remoteCtx > 0,
+           let matchedPreset = ComputeContextLengthOption.matching(tokenCount: remoteCtx)
+        {
+            if let override = cfg.extraLlamaContextOverride {
+                // Only clear a conflicting positive `-c` override (e.g. stale local `-c 65536` when remote serves 256K).
+                // Preserve matching overrides (`override == remoteCtx`) and native-max (`-c 0`).
+                if override > 0 && override != remoteCtx {
+                    cfg.extraLlamaArgs = ColabLlamaArgsSanitizer.removingContextSizeFlags(from: cfg.extraLlamaArgs)
+                    cfg.contextLength = matchedPreset
+                }
+            } else {
+                let resolvedVRAM = slot.activeMeasuredVRAMGB ?? measuredVRAMGB ?? serving.measuredVRAMGB
+                let autoCtx = CodingAgentEndpointDescriptor.recommendedContextWindow(
+                    measuredVRAMGB: resolvedVRAM,
+                    accelerator: cfg.accelerator
+                )
+                let modelMax = modelSpec(for: cfg)?.maxContextTokens
+                let effectiveAutoCtx = modelMax.map { min($0, autoCtx) } ?? autoCtx
+                if cfg.contextLength == .auto {
+                    if remoteCtx != effectiveAutoCtx {
+                        cfg.contextLength = matchedPreset
+                    }
+                } else if cfg.contextLength.tokenCount != remoteCtx {
+                    cfg.contextLength = matchedPreset
+                }
+            }
+        }
         slot.activeExecutionConfig = cfg
     }
 
     private func applyWorkloadSnapshotTelemetry(_ snapshot: RemoteWorkloadSnapshot, for slot: ComputeSlotModel) {
+        let isAuthoritativeServing = (snapshot.phase.lowercased() == "ready") || (snapshot.rolledBack && snapshot.serving != nil)
+        let previousContextWindow = slot.activeActualContextWindow
+
         if let measured = snapshot.measuredVRAMGB ?? snapshot.serving?.measuredVRAMGB, measured.isFinite, measured > 0 {
             slot.activeMeasuredVRAMGB = measured
         }
         if let tok = snapshot.measuredTokPerSec, tok.isFinite, tok > 0 {
             slot.activeMeasuredTokPerSec = tok
+        } else if isAuthoritativeServing {
+            slot.activeMeasuredTokPerSec = nil
         }
         if let ctx = snapshot.actualContextWindow ?? snapshot.serving?.contextWindow, ctx > 0 {
             slot.activeActualContextWindow = ctx
+        } else if isAuthoritativeServing {
+            slot.activeActualContextWindow = nil
         }
         if let mmproj = snapshot.mmprojFile, !mmproj.isEmpty {
             slot.activeMMProjFile = mmproj
+        } else if isAuthoritativeServing {
+            slot.activeMMProjFile = nil
         }
         if let display = snapshot.displayName, !display.isEmpty {
             slot.activeRemoteDisplayName = display
-        } else {
+        } else if isAuthoritativeServing {
             slot.activeRemoteDisplayName = nil
+        }
+
+        if slot.activeActualContextWindow != previousContextWindow,
+           case .ready(let activeRunID, _, _) = slot.pipelineMachine.state,
+           !slot.modelSwapMachine.isBusy {
+            reconcileCodingAgentsForOwnerSlotIfReady(slot, runID: activeRunID)
         }
     }
 
@@ -6316,11 +6535,34 @@ public final class ComputeViewModel {
             }
         }
 
+        let resolvedContext: ComputeContextLengthOption = {
+            guard recipe == .llm else { return fallbackBase.effectiveContextLengthPreset }
+            if let candCtx = wl.candidate?.contextWindow, candCtx > 0,
+               let matchedPreset = ComputeContextLengthOption.matching(tokenCount: candCtx)
+            {
+                if fallbackBase.effectiveContextLengthPreset == .auto && fallbackBase.extraLlamaContextOverride == nil {
+                    let resolvedVRAM = wl.measuredVRAMGB ?? wl.candidate?.measuredVRAMGB ?? wl.serving?.measuredVRAMGB
+                    let autoCtx = CodingAgentEndpointDescriptor.recommendedContextWindow(
+                        measuredVRAMGB: resolvedVRAM,
+                        accelerator: fallbackBase.accelerator
+                    )
+                    let modelMax = resolveModelSpec(recipe: recipe, modelID: resolvedModelID, customRepoID: resolvedCustomRepo)?.maxContextTokens
+                    let effectiveAutoCtx = modelMax.map { min($0, autoCtx) } ?? autoCtx
+                    if candCtx == effectiveAutoCtx {
+                        return .auto
+                    }
+                }
+                return matchedPreset
+            }
+            return fallbackBase.effectiveContextLengthPreset
+        }()
+
         return ComputeModelSwapTarget(
             recipe: recipe,
             modelID: resolvedModelID,
             customModelRepoID: resolvedCustomRepo,
             quantization: quant,
+            contextLength: resolvedContext,
             displayName: wl.displayName ?? ""
         )
     }
@@ -6350,7 +6592,9 @@ public final class ComputeViewModel {
             acquiredAt: acquiredAt,
             shuttleState: shuttleState,
             lastKnownLeaseEpoch: lastKnownLeaseEpoch,
-            handedOffToDeviceName: handedOffToDeviceName
+            handedOffToDeviceName: handedOffToDeviceName,
+            contextLength: resolvedExec.contextLength,
+            extraLlamaArgs: resolvedExec.extraLlamaArgs
         ), for: slot)
     }
 
@@ -6373,10 +6617,10 @@ public final class ComputeViewModel {
             guard let snapshot = try? await self.backend.reconcileRemoteWorkload(accountID: accountID, endpoint: endpoint, sessionName: sessionName) else { return }
             guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                   slot.pipelineMachine.activeRunID == runID, slot.pipelineMachine.activeEndpoint == endpoint else { return }
-            self.applyWorkloadSnapshotTelemetry(snapshot, for: slot)
             if let serving = snapshot.serving {
-                self.applyRemoteServingInfoToActiveConfig(serving, for: slot)
+                self.applyRemoteServingInfoToActiveConfig(serving, for: slot, actualContextWindow: snapshot.actualContextWindow, measuredVRAMGB: snapshot.measuredVRAMGB)
             }
+            self.applyWorkloadSnapshotTelemetry(snapshot, for: slot)
             if Self.remoteSwapInFlightPhases.contains(snapshot.phase.lowercased()), slot.modelSwapMachine.state == .idle,
                slot.effectiveExecutionConfig.recipe.supportsModelHotSwap {
                 let target = self.buildRemoteSwapTarget(from: snapshot, fallbackBase: slot.effectiveExecutionConfig)
@@ -6694,7 +6938,8 @@ public final class ComputeViewModel {
                         slotID: slot.id,
                         accountID: accountID, endpoint: result.endpoint, sessionName: result.sessionName,
                         accelerator: result.accelerator, localPort: execConfig.localPort, recipe: execConfig.recipe,
-                        enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: self.clockProvider()
+                        enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: self.clockProvider(),
+                        contextLength: execConfig.contextLength, extraLlamaArgs: execConfig.extraLlamaArgs
                     )
                     self.persistActiveRunLease(lease, for: slot)
                     return
@@ -6786,7 +7031,8 @@ public final class ComputeViewModel {
                     slotID: slot.id,
                     accountID: accountID, endpoint: result.endpoint, sessionName: result.sessionName,
                     accelerator: result.accelerator, localPort: execConfig.localPort, recipe: execConfig.recipe,
-                    enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: acquiredAt
+                    enableCloudflare: execConfig.enableCloudflareTunnel, acquiredAt: acquiredAt,
+                    contextLength: execConfig.contextLength, extraLlamaArgs: execConfig.extraLlamaArgs
                 ), for: slot)
                 self.logCompute(.info, "[\(slot.displayAlias)] Allocated GPU \(result.accelerator.cliFlagValue) (\(Int(result.measuredVRAMGB)) GB) attempt=\(attempt)")
                 self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationSucceeded(
@@ -6924,13 +7170,15 @@ public final class ComputeViewModel {
             applyPipelineEffects(slot.pipelineMachine.transition(.bootstrapFailed(runID: runID)), for: slot)
             return
         }
-        let configSnapshot = slot.effectiveExecutionConfig, maxRunOverride = slot.activeRunMaxRunMinutesOverride
+        var configSnapshot = slot.effectiveExecutionConfig
+        configSnapshot.localPort = slot.remoteServingPort
+        let maxRunOverride = slot.activeRunMaxRunMinutesOverride
         let opEpoch = slot.slotOperationEpoch
         let gate = ComputeProgressThrottleGate()
         slot.tasks.set(.pipeline, task: Task { [weak self, weak slot] in
             guard let self, let slot else { return }
             do {
-                try await self.backend.bootstrapWorkload(
+                let readySnapshot = try await self.backend.bootstrapWorkload(
                     accountID: accountID, sessionName: sessionName, config: configSnapshot, maxRunMinutesOverride: maxRunOverride
                 ) { progress in
                     guard gate.evaluate(progress: progress).shouldForward else { return }
@@ -6943,6 +7191,9 @@ public final class ComputeViewModel {
                 }
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
                       slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
+                if let readySnapshot {
+                    self.applyWorkloadSnapshotTelemetry(readySnapshot, for: slot)
+                }
                 let localDev = self.localDeviceIdentity
                 if let truth = try? await self.backend.claimOrInspectRemoteShuttle(
                     accountID: accountID,
@@ -6966,7 +7217,7 @@ public final class ComputeViewModel {
                             handedOffToDeviceName: nil
                         )
                     }
-                    if let wl = truth.workload {
+                    if let wl = truth.workload, (readySnapshot == nil || wl.epoch >= (readySnapshot?.epoch ?? 0)) {
                         self.applyWorkloadSnapshotTelemetry(wl, for: slot)
                     }
                 }
@@ -7041,10 +7292,10 @@ public final class ComputeViewModel {
             || (truth.workload.map { Self.remoteSwapInFlightPhases.contains($0.phase.lowercased()) } ?? false)
         if let wl = truth.workload {
             slot.isActiveRunHimalayaManagedShuttle = true
-            applyWorkloadSnapshotTelemetry(wl, for: slot)
             if let serving = wl.serving {
-                applyRemoteServingInfoToActiveConfig(serving, for: slot)
+                applyRemoteServingInfoToActiveConfig(serving, for: slot, actualContextWindow: wl.actualContextWindow, measuredVRAMGB: wl.measuredVRAMGB)
             }
+            applyWorkloadSnapshotTelemetry(wl, for: slot)
             if isSwapInFlight {
                 slot.pendingAttachRemoteSwapTarget = buildRemoteSwapTarget(from: wl, fallbackBase: slot.effectiveExecutionConfig)
                 slot.pendingAttachRemoteSwapdAlive = true
@@ -7117,17 +7368,71 @@ public final class ComputeViewModel {
 
         var hasLiveRemoteCloudflare = false
         if let cf = truth.cloudflare, cf.active, let urlStr = cf.publicURL, let url = URL(string: urlStr) {
-            let expiresAt: Date? = cf.expiresAtEpoch.map { now.addingTimeInterval($0 - serverNow) }
-            slot.activePublicExposure = ComputePublicExposureHandle(
-                publicURL: url,
-                expiresAt: expiresAt
-            )
-            var cfg = slot.effectiveExecutionConfig
-            cfg.enableCloudflareTunnel = true
-            slot.activeExecutionConfig = cfg
-            hasLiveRemoteCloudflare = true
+            let portMatches = (cf.remotePort == nil) || (cf.remotePort == slot.remoteServingPort)
+            if portMatches {
+                let expiresAt: Date? = cf.expiresAtEpoch.map { now.addingTimeInterval($0 - serverNow) }
+                slot.activePublicExposure = ComputePublicExposureHandle(
+                    publicURL: url,
+                    expiresAt: expiresAt
+                )
+                var cfg = slot.effectiveExecutionConfig
+                cfg.enableCloudflareTunnel = true
+                slot.activeExecutionConfig = cfg
+                hasLiveRemoteCloudflare = true
+            } else {
+                logCompute(.warning, "[\(slot.displayAlias)] Ignoring remote Cloudflare tunnel on mismatched port \(cf.remotePort ?? -1) (serving port=\(slot.remoteServingPort))")
+                slot.activePublicExposure = nil
+            }
         }
         return hasLiveRemoteCloudflare
+    }
+
+    /// CF-3: Reconciles remote Cloudflare truth from `.inspectOnly` probes during wake, liveness patrol, and background reconnect
+    /// so a dead or port-mismatched remote `cloudflared` transitions out of false-green `.active` via `.cloudflareFailed(generation:)`.
+    private func reconcileRemoteCloudflareTruth(_ truth: RemoteShuttleTruthSnapshot, for slot: ComputeSlotModel, runID: UInt64) {
+        guard !isTerminating, isSlotLive(slot), slot.pipelineMachine.activeRunID == runID else { return }
+        guard let cf = truth.cloudflare else { return }
+        if !cf.active {
+            if slot.tunnelMachine.isCloudflareActive {
+                let cfGen = slot.tunnelMachine.activeCloudflareGeneration
+                if cfGen != 0 {
+                    slot.lastCloudflareErrorDetails = "Remote cloudflared process is no longer active on the Colab VM."
+                    logCompute(.warning, "[\(slot.displayAlias)] Remote inspect detected inactive cloudflared; clearing false-green Cloudflare state")
+                    recordTimelineMilestone(for: slot, stage: "cloudflare_patrol_dead", detail: "gen=\(cfGen)")
+                    applyTunnelEffects(
+                        slot.tunnelMachine.transition(.cloudflareFailed(generation: cfGen)),
+                        for: slot,
+                        pipelineRunID: runID
+                    )
+                }
+            }
+            return
+        }
+        if let remotePort = cf.remotePort, remotePort != slot.remoteServingPort {
+            if slot.tunnelMachine.isCloudflareActive {
+                let cfGen = slot.tunnelMachine.activeCloudflareGeneration
+                if cfGen != 0 {
+                    slot.lastCloudflareErrorDetails = "Remote cloudflared targets port \(remotePort), expected serving port \(slot.remoteServingPort)."
+                    logCompute(.warning, "[\(slot.displayAlias)] Remote cloudflared port mismatch (cf=\(remotePort) != serving=\(slot.remoteServingPort)); marking Cloudflare failed")
+                    recordTimelineMilestone(for: slot, stage: "cloudflare_port_mismatch", detail: "cf=\(remotePort) serving=\(slot.remoteServingPort)")
+                    applyTunnelEffects(
+                        slot.tunnelMachine.transition(.cloudflareFailed(generation: cfGen)),
+                        for: slot,
+                        pipelineRunID: runID
+                    )
+                }
+            }
+            return
+        }
+        if slot.tunnelMachine.isCloudflareActive, let urlStr = cf.publicURL, let url = URL(string: urlStr) {
+            let now = clockProvider()
+            let serverNow = truth.owner?.serverNowEpoch ?? now.timeIntervalSince1970
+            let expiresAt: Date? = cf.expiresAtEpoch.map { now.addingTimeInterval($0 - serverNow) }
+            if slot.activePublicExposure?.publicURL != url {
+                slot.activePublicExposure = ComputePublicExposureHandle(publicURL: url, expiresAt: expiresAt)
+                reconcileCodingAgentsForOwnerSlotIfReady(slot, runID: runID)
+            }
+        }
     }
 
     private func executeReattachTunnel(for slot: ComputeSlotModel, runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
@@ -7346,7 +7651,9 @@ public final class ComputeViewModel {
                     acquiredAt: leaseAcquiredAt,
                     shuttleState: .active,
                     lastKnownLeaseEpoch: slot.localOwnedLeaseEpoch,
-                    handedOffToDeviceName: nil
+                    handedOffToDeviceName: nil,
+                    contextLength: resolvedExecAfterTruth.contextLength,
+                    extraLlamaArgs: resolvedExecAfterTruth.extraLlamaArgs
                 ), for: slot)
 
                 let restoredPublicExposure = hasLiveRemoteCF ? slot.activePublicExposure : nil
@@ -7991,7 +8298,21 @@ public final class ComputeViewModel {
                     do {
                         let pub = try await self.backend.openCloudflareExposure(accountID: accountID, sessionName: sessionName, remotePort: remotePort, exposureMinutes: minutes)
                         guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
-                              slot.pipelineMachine.activeRunID == runID, slot.tunnelMachine.activeCloudflareGeneration == generation else { return }
+                              slot.pipelineMachine.activeRunID == runID, slot.tunnelMachine.activeCloudflareGeneration == generation else {
+                            let isShuttlePreservingState: Bool = switch slot.pipelineMachine.state {
+                            case .parkedForShuttle, .handedOff: true
+                            default: false
+                            }
+                            if !self.isTerminating, !isShuttlePreservingState,
+                               (!self.isSlotLive(slot) || slot.tunnelMachine.activeCloudflareGeneration == 0) {
+                                // Spawn an uncancelled Task so caller cancellation never aborts orphan remote `cloudflared` teardown.
+                                let backend = self.backend
+                                Task {
+                                    await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+                                }
+                            }
+                            return
+                        }
                         slot.activePublicExposure = pub; slot.lastCloudflareErrorDetails = nil
                         self.recordTimelineMilestone(for: slot, stage: "cloudflare_active", detail: "sessionLifetime=\(pub.isSessionLifetime) port=\(remotePort)")
                         self.applyTunnelEffects(slot.tunnelMachine.transition(.cloudflareReady(generation: generation)), for: slot, pipelineRunID: runID)
@@ -8030,10 +8351,15 @@ public final class ComputeViewModel {
                             device: localDev,
                             expectedEpoch: nil,
                             handoffGraceSeconds: nil
-                        ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
-                            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.pipelineMachine.activeRunID == runID else { return }
-                            await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
-                            return
+                        ) {
+                            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                                  slot.slotOperationEpoch == opEpoch,
+                                  slot.pipelineMachine.activeRunID == runID, slot.pipelineMachine.activeEndpoint == endpoint else { return }
+                            if let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                                await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                                return
+                            }
+                            self.reconcileRemoteCloudflareTruth(truth, for: slot, runID: runID)
                         }
                         guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
                               slot.pipelineMachine.state.allowsAutoTunnelReconnect,
@@ -8374,11 +8700,17 @@ public final class ComputeViewModel {
                         device: localDev,
                         expectedEpoch: nil,
                         handoffGraceSeconds: nil
-                    ), let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
-                        guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.meterTimerGeneration == meterGen else { return }
-                        self.logCompute(.info, "[\(slot.displayAlias)] SSH liveness patrol detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff without reconnecting")
-                        await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
-                        return
+                    ) {
+                        guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                              slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == meterGen,
+                              slot.tunnelLivenessPatrolGeneration == patrolGen,
+                              slot.pipelineMachine.activeRunID == runID, slot.pipelineMachine.activeEndpoint == endpoint else { return }
+                        if let owner = truth.owner, self.isFencedOutByRemoteOwner(owner, localDevice: localDev, expectedEpoch: expectedEpoch) {
+                            self.logCompute(.info, "[\(slot.displayAlias)] SSH liveness patrol detected takeover by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName); yielding to .handedOff without reconnecting")
+                            await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: sessionName)
+                            return
+                        }
+                        self.reconcileRemoteCloudflareTruth(truth, for: slot, runID: runID)
                     }
                     guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
                           slot.slotOperationEpoch == opEpoch, slot.meterTimerGeneration == meterGen,

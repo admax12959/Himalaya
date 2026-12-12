@@ -157,8 +157,10 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var sshTunnelErrorQueue: [ComputeBackendError?] = []
     private var cloudflareExposureErrorQueue: [ComputeBackendError?] = []
     private var cloudflarePublicURLQueue: [URL] = []
+    private var bootstrapSnapshotQueue: [RemoteWorkloadSnapshot?] = []
     private var sshTunnelDelayMs: Int?
     private var cloudflareDelayMs: Int?
+    private var cloudflareIgnoreCancelDuringDelay = false
     private var tunnelOpenAttempts = 0
     private var cloudflareOpenAttempts = 0
     private var lastCloudflareExposureMinutes: Int?
@@ -527,6 +529,7 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func setCloudflarePublicURLQueue(_ urls: [URL]) { cloudflarePublicURLQueue = urls }
     public func setSSHTunnelDelayMs(_ delayMs: Int?) { sshTunnelDelayMs = delayMs.map { max(0, $0) } }
     public func setCloudflareDelayMs(_ delayMs: Int?) { cloudflareDelayMs = delayMs.map { max(0, $0) } }
+    public func setCloudflareIgnoreCancelDuringDelay(_ ignore: Bool) { cloudflareIgnoreCancelDuringDelay = ignore }
     public func setShutdownLocalSubprocessesDelayMs(_ delayMs: Int) { shutdownLocalSubprocessesDelayMs = max(0, delayMs) }
     public func setSimulatedHFMetadata(_ metadata: ComputeHFModelMetadata?, for repoID: String) {
         let key = CanonicalHFRepoID.cacheKey(repoID) ?? repoID.lowercased()
@@ -912,6 +915,7 @@ public actor MockComputeBackendService: ComputeBackendService {
         cancelledDriveMounts.append("\(accountID):\(sessionName)")
     }
 
+    @discardableResult
     public func bootstrapWorkload(
         accountID: String,
         sessionName: String,
@@ -919,13 +923,14 @@ public actor MockComputeBackendService: ComputeBackendService {
         maxRunMinutesOverride: Int?,
         preserveWatchdogDeadline: Bool,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
+    ) async throws -> RemoteWorkloadSnapshot? {
         lastBootstrapMaxRunMinutesOverride = maxRunMinutesOverride
         bootstrapCalls.append(BootstrapCallRecord(
             accountID: accountID, sessionName: sessionName, config: config,
             maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: preserveWatchdogDeadline
         ))
         lifecycleOrder.append(preserveWatchdogDeadline ? "hotSwapBootstrap" : "bootstrap")
+        let nextSnapshot: RemoteWorkloadSnapshot? = bootstrapSnapshotQueue.isEmpty ? nil : bootstrapSnapshotQueue.removeFirst()
 
         if !bootstrapPlanQueue.isEmpty {
             switch bootstrapPlanQueue.removeFirst() {
@@ -941,11 +946,11 @@ public actor MockComputeBackendService: ComputeBackendService {
                     if let d = stepDelayMs { if d > 0 { try await Task.sleep(for: .milliseconds(d)) } } else { try await pace() }
                 }
                 try Task.checkCancellation()
-                return
+                return nextSnapshot
             case .succeedAfterDelayIgnoringCancel(let steps, let finalDelayMs):
                 for step in steps { onProgress(step) }
                 if finalDelayMs > 0 { try? await Task.sleep(for: .milliseconds(finalDelayMs)) }
-                return
+                return nextSnapshot
             case .fail(let stepsBeforeFailure, let error, let stepDelayMs):
                 for step in stepsBeforeFailure {
                     try Task.checkCancellation()
@@ -970,6 +975,11 @@ public actor MockComputeBackendService: ComputeBackendService {
         onProgress(ComputeWorkloadProgress(stage: .startingServer, fractionCompleted: 0.85, oldServerStopped: preserveWatchdogDeadline))
         try await pace()
         onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: preserveWatchdogDeadline))
+        return nextSnapshot
+    }
+
+    public func setBootstrapSnapshotQueue(_ queue: [RemoteWorkloadSnapshot?]) {
+        bootstrapSnapshotQueue = queue
     }
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
@@ -1068,7 +1078,13 @@ public actor MockComputeBackendService: ComputeBackendService {
         cloudflareOpenAttempts += 1
         lastCloudflareExposureMinutes = exposureMinutes
         if let customDelay = cloudflareDelayMs {
-            if customDelay > 0 { try await Task.sleep(for: .milliseconds(customDelay)) }
+            if customDelay > 0 {
+                if cloudflareIgnoreCancelDuringDelay {
+                    try? await Task.sleep(for: .milliseconds(customDelay))
+                } else {
+                    try await Task.sleep(for: .milliseconds(customDelay))
+                }
+            }
         } else {
             try await pace()
         }

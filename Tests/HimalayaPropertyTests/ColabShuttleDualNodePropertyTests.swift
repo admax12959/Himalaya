@@ -482,9 +482,11 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
 
     func cancelPendingDriveMount(accountID: String, sessionName: String) async {}
 
-    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+    @discardableResult
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? {
         bootstrapWorkloadCallCount += 1
         onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, measuredVRAMGB: 80.0))
+        return nil
     }
 
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? {

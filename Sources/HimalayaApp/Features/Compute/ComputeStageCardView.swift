@@ -341,18 +341,43 @@ struct ComputeStageCardView: View {
                 }
             }
             ComputeRunningMeterStripView(viewModel: viewModel, telemetry: viewModel.telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark)
+            if reason != .driveMountTimedOut && viewModel.effectiveExecutionConfig.recipe == .llm {
+                ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
+                    HStack(spacing: 4) {
+                        Text(l10n.computeContextLengthLabel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
+                        HimalayaHelpPopoverTrigger(
+                            accessibilityLabel: l10n.computeContextLengthLabel,
+                            helpText: l10n.computeContextLengthLabel,
+                            arrowEdge: .bottom
+                        ) {
+                            Text(l10n.computeContextLengthHelp)
+                                .font(.system(size: 12))
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(width: 248, alignment: .leading)
+                                .padding(12)
+                        }
+                    }
+                } trailing: {
+                    ComputeContextLengthSegmentedControl(selection: $viewModel.draftContextLength, l10n: l10n, isDisabled: false)
+                }
+            }
             HimalayaErrorCardView(summary: presentation.summary, details: presentation.details, showDetailsLabel: l10n.showDetails, hideDetailsLabel: l10n.hideDetails, copyHelpText: l10n.copyError)
             HStack { ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n); Spacer(minLength: 0) }
         }
     }
 
     private func workloadFailedFooter(reason: ColabPipelineFailureReason) -> some View {
+        let retryBlockedByInvalidArgs = !viewModel.isExtraLlamaArgsValid
         let retryCluster = SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
             if reason == .driveMountTimedOut {
                 HimalayaPrimaryButton(l10n.computeWorkloadRetryDriveAction, systemImage: "arrow.clockwise") { viewModel.retryFailedWorkload() }
-                HimalayaSecondaryButton(l10n.computeWorkloadSkipDriveDeployAction, systemImage: "play.fill") { viewModel.skipDriveAndRetryBootstrap() }
+                HimalayaSecondaryButton(l10n.computeWorkloadSkipDriveDeployAction, systemImage: "play.fill", isDisabled: retryBlockedByInvalidArgs) { viewModel.skipDriveAndRetryBootstrap() }
             } else {
-                HimalayaPrimaryButton(l10n.computeWorkloadRetryDeployAction, systemImage: "arrow.clockwise") { viewModel.retryFailedWorkload() }
+                HimalayaPrimaryButton(l10n.computeWorkloadRetryDeployAction, systemImage: "arrow.clockwise", isDisabled: retryBlockedByInvalidArgs) { viewModel.retryFailedWorkload() }
             }
         }
         return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 8) {

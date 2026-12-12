@@ -3507,7 +3507,8 @@ struct ColabCorePropertyTests {
                 throw ComputeBackendError.backendFailure(code: "unused")
             }
             func cancelPendingDriveMount(accountID: String, sessionName: String) async {}
-            func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {}
+            @discardableResult
+            func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? { nil }
             func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {}
             func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult {
                 throw ComputeBackendError.backendFailure(code: "unused")

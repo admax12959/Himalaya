@@ -352,6 +352,27 @@ struct ComputeQuantizationSegmentedControl: View {
     }
 }
 
+struct ComputeContextLengthSegmentedControl: View {
+    @Binding var selection: ComputeContextLengthOption
+    let l10n: L10n; let isDisabled: Bool; var compact: Bool = false
+
+    var body: some View {
+        HimalayaSegmentedControl(
+            options: [
+                HimalayaSegmentedOption(.auto, title: l10n.computeContextLengthAuto),
+                HimalayaSegmentedOption(.k32, title: "32K"),
+                HimalayaSegmentedOption(.k64, title: "64K"),
+                HimalayaSegmentedOption(.k128, title: "128K"),
+                HimalayaSegmentedOption(.k256, title: "256K")
+            ],
+            selection: $selection,
+            segmentHorizontalPadding: compact ? 7 : 11
+        )
+        .disabled(isDisabled)
+        .accessibilityLabel(l10n.computeContextLengthLabel)
+    }
+}
+
 struct ComputeStatusPill: View {
     let text: String; let tint: Color; let isDark: Bool
 

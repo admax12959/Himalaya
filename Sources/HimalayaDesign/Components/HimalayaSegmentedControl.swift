@@ -22,10 +22,16 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
 
     public let options: [HimalayaSegmentedOption<Value>]
     @Binding public var selection: Value
+    public let segmentHorizontalPadding: CGFloat
 
-    public init(options: [HimalayaSegmentedOption<Value>], selection: Binding<Value>) {
+    public init(
+        options: [HimalayaSegmentedOption<Value>],
+        selection: Binding<Value>,
+        segmentHorizontalPadding: CGFloat = 11
+    ) {
         self.options = options
         self._selection = selection
+        self.segmentHorizontalPadding = segmentHorizontalPadding
     }
 
     public var body: some View {
@@ -42,6 +48,7 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
                     option: option,
                     isSelected: selectedValue == option.id,
                     isDark: isDark,
+                    horizontalPadding: segmentHorizontalPadding,
                     namespace: namespace,
                     onSelect: onSelect
                 )
@@ -82,6 +89,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
     let option: HimalayaSegmentedOption<Value>
     let isSelected: Bool
     let isDark: Bool
+    let horizontalPadding: CGFloat
     let namespace: Namespace.ID
     let onSelect: @MainActor @Sendable (Value) -> Void
 
@@ -93,12 +101,14 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
         option: HimalayaSegmentedOption<Value>,
         isSelected: Bool,
         isDark: Bool,
+        horizontalPadding: CGFloat,
         namespace: Namespace.ID,
         onSelect: @escaping @MainActor @Sendable (Value) -> Void
     ) {
         self.option = option
         self.isSelected = isSelected
         self.isDark = isDark
+        self.horizontalPadding = horizontalPadding
         self.namespace = namespace
         self.onSelect = onSelect
     }
@@ -117,7 +127,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
                         : HimalayaColor.textSecondary(isDark)
                 )
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 11)
+                .padding(.horizontal, horizontalPadding)
                 .frame(height: 28)
                 .background(
                     SegmentThumbBackground(

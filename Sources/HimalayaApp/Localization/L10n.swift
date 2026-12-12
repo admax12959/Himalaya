@@ -7032,6 +7032,24 @@ extension L10n {
     public var computeAdvancedLlamaSectionTitle: String {
         t(en: "Advanced Inference Arguments", zhHans: "高级推理参数", zhHant: "進階推論參數", ja: "高度な推論引数", de: "Erweiterte Inferenz-Argumente")
     }
+    public var computeContextLengthLabel: String {
+        t(en: "Context length", zhHans: "上下文长度", zhHant: "上下文長度", ja: "コンテキスト長", de: "Kontextlänge")
+    }
+    public var computeContextLengthAuto: String {
+        t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto")
+    }
+    public var computeContextLengthHelp: String {
+        t(
+            en: "Sets llama-server context window (-c). Auto selects 16K–64K based on GPU VRAM; larger windows increase KV cache VRAM usage.",
+            zhHans: "设置 llama-server 上下文窗口（-c）。自动模式按 GPU 显存选择 16K–64K；更大的上下文会增加 KV Cache 显存占用。",
+            zhHant: "設定 llama-server 上下文視窗（-c）。自動模式依 GPU 顯存選擇 16K–64K；更大的上下文會增加 KV Cache 顯存佔用。",
+            ja: "llama-server のコンテキスト長（-c）を設定します。自動は GPU VRAM に応じて 16K–64K を選びます。大きいほど KV キャッシュの VRAM 消費が増えます。",
+            de: "Legt das llama-server-Kontextfenster (-c) fest. Automatisch wählt 16K–64K je nach GPU-VRAM; größere Fenster erhöhen den KV-Cache-Bedarf."
+        )
+    }
+    public func computeContextLengthOptionLabel(_ option: ComputeContextLengthOption) -> String {
+        option == .auto ? computeContextLengthAuto : option.shortLabel
+    }
     public var computeExtraLlamaArgsLabel: String {
         t(en: "Extra llama-server args", zhHans: "额外 llama-server 参数", zhHant: "額外 llama-server 參數", ja: "追加 llama-server 引数", de: "Zusätzliche llama-server-Argumente")
     }

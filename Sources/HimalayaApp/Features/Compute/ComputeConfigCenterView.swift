@@ -312,8 +312,22 @@ struct ComputeConfigCenterView: View {
         let borderColor = (validationError != nil)
             ? HimalayaColor.statusRed(isDark)
             : HimalayaColor.borderControl(isDark)
+        let isEditingLocked = !viewModel.canEditInferenceParameters
 
         return ConcentricCard {
+            adaptiveSegmentedRow(
+                l10n.computeContextLengthLabel,
+                helpButtonLabel: l10n.computeContextLengthLabel,
+                helpBody: l10n.computeContextLengthHelp,
+                isDark: isDark
+            ) {
+                ComputeContextLengthSegmentedControl(
+                    selection: $viewModel.draftContextLength,
+                    l10n: l10n,
+                    isDisabled: isEditingLocked
+                )
+            }
+            HimalayaRowDivider()
             DisclosureGroup(isExpanded: $isAdvancedLlamaExpanded) {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
@@ -343,7 +357,7 @@ struct ComputeConfigCenterView: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: 12.5, design: .monospaced))
                         .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .disabled(viewModel.pipelineMachine.isBusy)
+                        .disabled(isEditingLocked)
                         .padding(.horizontal, 10)
                         .frame(minHeight: HimalayaControlHeight.standard)
                         .background(HimalayaColor.controlSurface(isDark), in: fieldShape)
@@ -352,7 +366,7 @@ struct ComputeConfigCenterView: View {
                         .accessibilityLabel(l10n.computeExtraLlamaArgsLabel)
 
                         if !viewModel.draftConfig.extraLlamaArgs.isEmpty {
-                            HimalayaSecondaryButton(l10n.computeRemoveAction, isDisabled: viewModel.pipelineMachine.isBusy) {
+                            HimalayaSecondaryButton(l10n.computeRemoveAction, isDisabled: isEditingLocked) {
                                 viewModel.draftConfig.extraLlamaArgs = ""
                             }
                         }

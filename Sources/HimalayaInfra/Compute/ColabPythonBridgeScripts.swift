@@ -1227,6 +1227,18 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
         cf_url = cf_cfg.get("public_url") if isinstance(cf_cfg.get("public_url"), str) and cf_cfg.get("public_url").strip() else None
         raw_cf_exp = cf_cfg.get("expires_at_epoch")
         cf_exp = float(raw_cf_exp) if isinstance(raw_cf_exp, (int, float)) and not isinstance(raw_cf_exp, bool) and math.isfinite(raw_cf_exp) and raw_cf_exp > 0 else None
+        raw_cf_port = cf_cfg.get("remote_port")
+        cf_port = int(raw_cf_port) if isinstance(raw_cf_port, int) and not isinstance(raw_cf_port, bool) and 1024 <= raw_cf_port <= 65535 and raw_cf_port != 8080 else None
+        if cf_alive and cf_port is None and cf_pid:
+            try:
+                raw_cmd = open(os.path.join(PROC_ROOT, str(cf_pid), "cmdline"), "rb").read().decode("utf-8", errors="ignore")
+                pm = re.search(r"http://127\\.0\\.0\\.1:(\\d{4,5})", raw_cmd)
+                if pm:
+                    cand_p = int(pm.group(1))
+                    if 1024 <= cand_p <= 65535 and cand_p != 8080:
+                        cf_port = cand_p
+            except OSError:
+                pass
         if cf_alive and cf_url is None and CF_LOG_FILE and os.path.isfile(CF_LOG_FILE):
             try:
                 cf_url_re = re.compile(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com")
@@ -1240,21 +1252,27 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
                         cf_fh.seek(max(0, cf_log_size - 262144))
                         cf_log_chunks.append(cf_fh.read(262144).decode("utf-8", errors="replace"))
                 last_cf_url = None
+                has_registered = False
                 for cf_chunk in cf_log_chunks:
+                    if "registered tunnel connection" in cf_chunk.lower():
+                        has_registered = True
                     for cf_m in cf_url_re.findall(cf_chunk):
                         if cf_m.lower() != "https://api.trycloudflare.com":
                             last_cf_url = cf_m
-                if last_cf_url:
+                if last_cf_url and has_registered:
                     cf_url = last_cf_url
                     cf_exp = None
                     if mode != "inspect_only" and not fenced_out and CF_STATE_FILE:
                         try:
-                            _atomic_write_json_0600(CF_STATE_FILE, {
+                            state_payload = {
                                 "pid": int(cf_pid),
                                 "public_url": cf_url,
                                 "updated_at": round(server_now, 3),
                                 "expires_at_epoch": None,
-                            })
+                            }
+                            if cf_port is not None:
+                                state_payload["remote_port"] = cf_port
+                            _atomic_write_json_0600(CF_STATE_FILE, state_payload)
                         except OSError:
                             pass
             except OSError:
@@ -1266,6 +1284,7 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
             "pid": cf_pid if cf_alive else None,
             "public_url": cf_url if cf_active else None,
             "expires_at_epoch": cf_exp if cf_active else None,
+            "remote_port": cf_port if cf_active else None,
         }
 
         # 5. swapd liveness truth
