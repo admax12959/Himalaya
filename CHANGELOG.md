@@ -2,6 +2,22 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.18.1] - 2026-12-12
+
+### 新增 / Added
+- **五档上下文长度选择器与全链路 256K 实测同步（5-Tier Context Length Selector & 256K End-to-End Truth Sync）**：
+  - 在配置中心、运行态原地热切换弹窗（Hot-Swap Popover）、Spotlight 模型探索弹窗（Model Browser Sheet）及 `.workloadFailed` 保卡恢复面板统一新增五档上下文长度分段选择器（`自动 / 32K / 64K / 128K / 256K`），实时联动 KV Cache 显存估算与防溢出快速修复建议。
+  - 原地热切换完成后立即消费 `bootstrapWorkload` 返回的最新 `RemoteWorkloadSnapshot`，清零陈旧 `tok/s` 与 `mmproj` 遥测并同步刷新实测上下文窗口，在首次触发 Pi / OpenCode 重绑时即双向精准写入最新 `contextWindow`（SSH 本地通道与 Cloudflare 公网通道全覆盖）；远端 `swapd.py` 自动去重 `-c` / `-ctk` / `-ctv`、按目标上下文动态调整 VRAM/KV 预算（如 96 GB G4 下 256K 直选 `q8_0` KV）、解析 `-c 0 -> model_ctx`、兼容顶层 `/props` `n_ctx` 回退并在租约恢复中无损保留上下文档位。
+
+### 修复与优化 / Fixed & Improved
+- **根治 macOS XNU `flock` 与 `google-colab-cli` SQLite `ReadWriteLock` 同路径互锁（P0 `.himalaya.lock` Cross-Process Lock Decoupling & P1 Concurrency Hardening）**：
+  - **`.himalaya.lock` 锁文件解耦（P0）**：将 Himalaya 跨进程状态文件锁从 `colab-state.json.lock` 独立解耦至规范化 `realpath(parent)/<state>.himalaya.lock`（Python `_HIMALAYA_FLOCK_TABLE` 同进程可重入 + Swift `O_CLOEXEC` 并发锁），彻底消除 macOS XNU 内核上 `flock(LOCK_EX)` 与 `google-colab-cli` SQLite `BEGIN IMMEDIATE`（POSIX `fcntl` `F_SETLK`）在同文件上的同进程自死锁与 30 秒互锁，同时确保 `ColabSlotCoordinator` 在创建期 TOCTOU、符号链接或损坏 JSON 下严格 Fail-Closed 保卡。
+  - **冷启动自愈、令牌冷却与裸 CLI 写隔离（P1）**：修复冷启动瞬态断网进入 `.channelUnavailable` 后后台恢复链路并严守 Carbon P0-1C 双机穿梭防双活不变量（远端 `owner_device_id` 异机归属时自动礼让至 `.handedOff`）；为临期代理 Token 刷新超时增加按账号与代理指纹隔离的失败冷却及单飞合并；为裸 CLI 回退路径（`colab new` / `colab stop` / `colab sessions`）实施临时 `--config` 写隔离与取消孤儿 GPU 回收；修复 SOCKS5 代理下远端 `ReadTimeoutError` 被误判为 `.proxyOffline` 的诊断失真。
+- **`trycloudflare` 公网隧道 CF-1..CF-4 稳定性加固（`trycloudflare` Quick Tunnel Hardening）**：
+  - **CF-1**：多机位端口重映射场景下，原地热切换严格对准远端 `remoteServingPort` 重启推理服务，保持本机重映射 `localPort` 与远端 `cloudflared` 零断流。
+  - **CF-2**：`openCloudflareExposure` 与远端桥接日志兜底严格要求观测到 `Registered tunnel connection` 握手确认后方判定建链成功；当 Attempt 1 QUIC 被阻断时自动终止未注册进程并无缝回退至 `--protocol http2` Attempt 2，同时落盘 `remote_port`。
+  - **CF-3 & CF-4**：补齐双通道故障通知、巡检死进程对账与重连 `remote_port` 失配拒绝（杜绝指向错误端口的假活公网链接），并确保在已取消的 Swift `Task` 上下文中执行 `closeCloudflareExposure` 仍能可靠清理远端孤儿 `cloudflared`（穿梭挂起保卡场景除外）。
+
 ## [v0.18.0] - 2026-12-12
 
 ### 新增 / Added
