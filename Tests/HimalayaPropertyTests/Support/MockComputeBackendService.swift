@@ -179,6 +179,22 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var releasedAdoptedExternalBindings: [String] = []
     private var tunnelOpenRecords: [TunnelOpenRecord] = []
 
+    // Multi-slot & per-account test fault-injection hooks (Phase 3).
+    private var allocationCountByAccelerator: [ColabAccelerator: Int] = [:]
+    private var allocateErrorQueueByAccount: [String: [ComputeBackendError?]] = [:]
+    private var allocateDelayMsByAccount: [String: Int] = [:]
+    private var sshTunnelErrorQueueByEndpoint: [String: [ComputeBackendError?]] = [:]
+    private var reapCalledEndpoints: [String] = []
+    private var reapResultByEndpoint: [String: RemoteSSHReapResult] = [:]
+    private var usageFetchAccounts: [String] = []
+    private var usageSnapshotOverrideByAccount: [String: ComputeUsageSnapshot] = [:]
+    private var closedCloudflareSessions: [String] = []
+    private var listSessionsErrorByAccount: [String: ComputeBackendError] = [:]
+    private var listSessionsDelayMsByAccount: [String: Int] = [:]
+    private var recoverDelayMsByEndpoint: [String: Int] = [:]
+    private var inFlightRecoverCalls = 0
+    private var maxConcurrentRecoverCalls = 0
+
     public init(
         accounts: [ComputeAccountSummary]? = nil,
         sessions: [ColabServerSession] = [],
@@ -231,6 +247,22 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func recordedBootstrapCalls() -> [BootstrapCallRecord] { bootstrapCalls }
     public func recordedTunnelOpenAttempts() -> Int { tunnelOpenAttempts }
     public func recordedTunnelOpenRecords() -> [TunnelOpenRecord] { tunnelOpenRecords }
+    public func recordedUsageFetchAccounts() -> [String] { usageFetchAccounts }
+    public func recordedReapCalledEndpoints() -> [String] { reapCalledEndpoints }
+    public func recordedClosedCloudflareSessions() -> [String] { closedCloudflareSessions }
+    public func setAllocateErrorQueue(_ queue: [ComputeBackendError?], forAccount accountID: String) { allocateErrorQueueByAccount[accountID] = queue }
+    public func setAllocateDelayMs(_ delayMs: Int?, forAccount accountID: String) { allocateDelayMsByAccount[accountID] = delayMs.map { max(0, $0) } }
+    public func setSSHTunnelErrorQueue(_ queue: [ComputeBackendError?], forEndpoint endpoint: String) { sshTunnelErrorQueueByEndpoint[endpoint] = queue }
+    public func setReapResult(_ result: RemoteSSHReapResult?, forEndpoint endpoint: String) { reapResultByEndpoint[endpoint] = result }
+    public func setUsageSnapshotOverride(_ snapshot: ComputeUsageSnapshot?, forAccount accountID: String) { usageSnapshotOverrideByAccount[accountID] = snapshot }
+    public func setListSessionsError(_ error: ComputeBackendError?, forAccount accountID: String) { listSessionsErrorByAccount[accountID] = error }
+    public func setListSessionsDelayMs(_ delayMs: Int?, forAccount accountID: String) { listSessionsDelayMsByAccount[accountID] = delayMs.map { max(0, $0) } }
+    public func setRecoverDelayMs(_ delayMs: Int?, forEndpoint endpoint: String) { recoverDelayMsByEndpoint[endpoint] = delayMs.map { max(0, $0) } }
+    public func recordedMaxConcurrentRecoverCalls() -> Int { maxConcurrentRecoverCalls }
+    public func checkActiveLeaseChecker(forAccount accountID: String) async -> Bool {
+        guard let checker = activeLeaseChecker else { return false }
+        return await checker(accountID)
+    }
     public func recordedShuttleClaimCalls() -> [ShuttleClaimCallRecord] { shuttleClaimCalls }
     public func recordedHeartbeatCheckingOwnerCallCount() -> Int { heartbeatCheckingOwnerCallCount }
     public func recordedRetainedSessionBindings() -> [RetainedBindingRecord] { retainedSessionBindings }
@@ -439,19 +471,29 @@ public actor MockComputeBackendService: ComputeBackendService {
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         usageFetchCount += 1
+        usageFetchAccounts.append(accountID)
         try await pace()
         if let err = fetchUsageErrorToThrow { throw err }
+        if let override = usageSnapshotOverrideByAccount[accountID] { return override }
         let balance = accounts.first(where: { $0.id == accountID })?.lastKnownBalanceCU ?? 92.4
+        let acctSessions = sessions.filter { $0.accountID == accountID }
         return ComputeUsageSnapshot(
             balanceCU: balance,
-            usageRateCUPerHour: sessions.reduce(0.0) { $0 + $1.estimatedCUPerHour },
-            activeAssignments: sessions.count,
+            usageRateCUPerHour: acctSessions.reduce(0.0) { $0 + $1.estimatedCUPerHour },
+            activeAssignments: acctSessions.count,
             fetchedAt: Date()
         )
     }
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
-        try await pace()
+        if let acctDelay = listSessionsDelayMsByAccount[accountID] {
+            if acctDelay > 0 { try await Task.sleep(for: .milliseconds(acctDelay)) }
+        } else {
+            try await pace()
+        }
+        if let acctErr = listSessionsErrorByAccount[accountID] {
+            throw acctErr
+        }
         if !listSessionsErrorQueue.isEmpty {
             if let err = listSessionsErrorQueue.removeFirst() { throw err }
         } else if let err = listSessionsErrorToThrow {
@@ -473,16 +515,27 @@ public actor MockComputeBackendService: ComputeBackendService {
                 estimatedCUPerHour: request.accelerator.estimatedCUPerHour, ageMinutes: 0, accountID: request.accountID
             ))
         }
-        if let delay = allocateDelayMs {
+        if let acctDelay = allocateDelayMsByAccount[request.accountID] {
+            if acctDelay > 0 { try await Task.sleep(for: .milliseconds(acctDelay)) }
+        } else if let delay = allocateDelayMs {
             if delay > 0 { try await Task.sleep(for: .milliseconds(delay)) }
         } else {
             try await pace()
         }
-        if !allocateErrorQueue.isEmpty, let nextError = allocateErrorQueue.removeFirst() { throw nextError }
+        if var acctQueue = allocateErrorQueueByAccount[request.accountID], !acctQueue.isEmpty {
+            let nextErr = acctQueue.removeFirst()
+            allocateErrorQueueByAccount[request.accountID] = acctQueue
+            if let nextErr { throw nextErr }
+        } else if !allocateErrorQueue.isEmpty, let nextError = allocateErrorQueue.removeFirst() {
+            throw nextError
+        }
+        let nextSeq = (allocationCountByAccelerator[request.accelerator] ?? 0) + 1
+        allocationCountByAccelerator[request.accelerator] = nextSeq
+        let endpoint = nextSeq == 1 ? "m-s-preview-\(request.accelerator.rawValue)" : "m-s-preview-\(request.accelerator.rawValue)-\(nextSeq)"
         let vram = simulatedAllocationVRAMGBByAccelerator[request.accelerator]
             ?? (request.require80GB ? 80.0 : (request.requiresBlockingVRAMProbe ? request.accelerator.nominalVRAMGB : request.accelerator.conservativeWorstCaseVRAMGB))
         return ComputeAllocationResult(
-            endpoint: "m-s-preview-\(request.accelerator.rawValue)", sessionName: request.sessionName,
+            endpoint: endpoint, sessionName: request.sessionName,
             accelerator: request.accelerator, measuredVRAMGB: vram, isHighMem: request.requestHighMem
         )
     }
@@ -572,7 +625,14 @@ public actor MockComputeBackendService: ComputeBackendService {
 
     public func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? {
         recoverManagedSessionCallCount += 1
-        try await pace()
+        inFlightRecoverCalls += 1
+        if inFlightRecoverCalls > maxConcurrentRecoverCalls { maxConcurrentRecoverCalls = inFlightRecoverCalls }
+        defer { inFlightRecoverCalls -= 1 }
+        if let delayMs = recoverDelayMsByEndpoint[lease.endpoint] {
+            if delayMs > 0 { try await Task.sleep(for: .milliseconds(delayMs)) }
+        } else {
+            try await pace()
+        }
         if !recoverManagedSessionErrorQueue.isEmpty {
             if let err = recoverManagedSessionErrorQueue.removeFirst() { throw err }
         }
@@ -737,7 +797,11 @@ public actor MockComputeBackendService: ComputeBackendService {
         } else {
             try await pace()
         }
-        if !sshTunnelErrorQueue.isEmpty {
+        if var epQueue = sshTunnelErrorQueueByEndpoint[endpoint], !epQueue.isEmpty {
+            let injected = epQueue.removeFirst()
+            sshTunnelErrorQueueByEndpoint[endpoint] = epQueue
+            if let injected { throw injected }
+        } else if !sshTunnelErrorQueue.isEmpty {
             if let injected = sshTunnelErrorQueue.removeFirst() { throw injected }
         } else if shouldFailTunnelOpen {
             throw ComputeBackendError.sshTunnelFailed(exitCode: 255, detail: "simulated_tunnel_open_failed")
@@ -748,6 +812,18 @@ public actor MockComputeBackendService: ComputeBackendService {
             localURL: URL(string: "http://127.0.0.1:\(localPort)")!,
             publicURL: nil, publicExpiresAt: nil, tunnelPID: 0
         )
+    }
+
+    public func reapStaleRemoteSSHSessions(
+        accountID: String,
+        sessionName: String,
+        endpoint: String,
+        device: ColabDeviceIdentity,
+        expectedEpoch: Int?
+    ) async throws -> RemoteSSHReapResult {
+        reapCalledEndpoints.append(endpoint)
+        try await pace()
+        return reapResultByEndpoint[endpoint] ?? RemoteSSHReapResult(outcome: .reaped, reapedPIDs: [4242], listenerAlive: true)
     }
 
     public func closeLocalTunnel(endpoint: String) async { closedTunnels.append(endpoint) }
@@ -771,7 +847,10 @@ public actor MockComputeBackendService: ComputeBackendService {
         return ComputePublicExposureHandle(publicURL: url, expiresAt: expiresAt)
     }
 
-    public func closeCloudflareExposure(accountID: String, sessionName: String) async { closedCloudflareCount += 1 }
+    public func closeCloudflareExposure(accountID: String, sessionName: String) async {
+        closedCloudflareCount += 1
+        closedCloudflareSessions.append("\(accountID):\(sessionName)")
+    }
 
     public func shutdownLocalSubprocessesOnly() async {
         if shutdownLocalSubprocessesDelayMs > 0 { try? await Task.sleep(for: .milliseconds(shutdownLocalSubprocessesDelayMs)) }

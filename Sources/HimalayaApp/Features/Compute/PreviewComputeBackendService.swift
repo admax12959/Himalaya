@@ -21,6 +21,7 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private let previewDeviceIdentity = ColabDeviceIdentity(deviceID: "dev-preview00001", deviceName: "Preview Mac")
     private var previewOwnerLease: RemoteOwnerLease?
     private var previewLeaseEpoch: Int = 0
+    private var allocationCountByAccelerator: [ColabAccelerator: Int] = [:]
 
     private static let sampleHFSearchResults: [ComputeHFModelSearchItem] = [
         ComputeHFModelSearchItem(repoID: "bartowski/Qwen_Qwen3-32B-GGUF", downloads: 128_400, likes: 620, isGated: false, pipelineTag: "text-generation", trendingScore: 42.5, architecture: "qwen3", contextLength: 40_960, tags: ["gguf", "reasoning"]),
@@ -161,7 +162,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         try await pace()
         let balance = accounts.first(where: { $0.id == accountID })?.lastKnownBalanceCU ?? 92.4
-        return ComputeUsageSnapshot(balanceCU: balance, usageRateCUPerHour: sessions.reduce(0.0) { $0 + $1.estimatedCUPerHour }, activeAssignments: sessions.count, fetchedAt: Date())
+        let acctSessions = sessions.filter { $0.accountID == accountID }
+        return ComputeUsageSnapshot(balanceCU: balance, usageRateCUPerHour: acctSessions.reduce(0.0) { $0 + $1.estimatedCUPerHour }, activeAssignments: acctSessions.count, fetchedAt: Date())
     }
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
@@ -170,8 +172,11 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         try await pace()
+        let nextSeq = (allocationCountByAccelerator[request.accelerator] ?? 0) + 1
+        allocationCountByAccelerator[request.accelerator] = nextSeq
+        let endpoint = nextSeq == 1 ? "m-s-preview-\(request.accelerator.rawValue)" : "m-s-preview-\(request.accelerator.rawValue)-\(nextSeq)"
         let vram = request.require80GB ? 80.0 : (request.requiresBlockingVRAMProbe ? request.accelerator.nominalVRAMGB : request.accelerator.conservativeWorstCaseVRAMGB)
-        return ComputeAllocationResult(endpoint: "m-s-preview-\(request.accelerator.rawValue)", sessionName: request.sessionName, accelerator: request.accelerator, measuredVRAMGB: vram, isHighMem: request.requestHighMem)
+        return ComputeAllocationResult(endpoint: endpoint, sessionName: request.sessionName, accelerator: request.accelerator, measuredVRAMGB: vram, isHighMem: request.requestHighMem)
     }
 
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await pace(); return "adopted-\(endpoint)" }
