@@ -248,7 +248,10 @@ struct ComputeSentenceComposerView: View {
         let showAccountToken = viewModel.accounts.count >= 2
         let slotAccount = showAccountToken ? viewModel.accountSummary(for: viewModel.selectedSlotID) : nil
         let slotAccountBadge = showAccountToken ? (viewModel.accountBadge(for: slotAccount?.id) ?? "?") : nil
-        let slotAccountBalanceCU = slotAccount.flatMap { viewModel.usageSnapshot(for: $0.id)?.balanceCU ?? $0.lastKnownBalanceCU }
+        let isSlotAccountExpired = (slotAccount?.isExpired == true)
+        let slotAccountBalanceCU = isSlotAccountExpired
+            ? nil
+            : slotAccount.flatMap { viewModel.usageSnapshot(for: $0.id)?.balanceCU ?? $0.lastKnownBalanceCU }
         let isPortInvalid = !config.isPortValid || (mode == .editable && viewModel.slotPortValidationError(for: viewModel.selectedSlotID) != nil)
         let portAutoAdjustedFrom = (mode == .editable) ? viewModel.selectedSlot.portAutoAdjustedFrom : nil
 
@@ -257,7 +260,9 @@ struct ComputeSentenceComposerView: View {
                 connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor)
                 if showAccountToken, let badge = slotAccountBadge {
                     let badgeShort = l10n.computeAccountBadgeShort(badge)
-                    let editableTitle: String = if let cu = slotAccountBalanceCU {
+                    let editableTitle: String = if isSlotAccountExpired {
+                        "\(badgeShort) · \(l10n.computeBalanceExpired)"
+                    } else if let cu = slotAccountBalanceCU {
                         "\(badgeShort) · \(String(format: "%.1f", cu)) CU"
                     } else {
                         badgeShort

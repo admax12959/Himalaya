@@ -7604,8 +7604,26 @@ extension L10n {
     public var computeBalanceAllAccountsHeader: String {
         t(en: "Signed-In Accounts", zhHans: "已登录账号余额", zhHant: "已登入帳號餘額", ja: "ログイン中のアカウント", de: "Angemeldete Konten")
     }
-    public func menuBarComputeMultiSlotSummary(running: Int, sniper: Int, parked: Int, totalRateCU: Double) -> String {
+    public func menuBarComputeMultiSlotSummary(running: Int, stopping: Int = 0, sniper: Int, parked: Int, totalRateCU: Double) -> String {
         let rate = String(format: "%.1f", totalRateCU)
+        if running > 0 && stopping > 0 && sniper > 0 {
+            return t(
+                en: "\(running) running · \(stopping) stopping · \(sniper) sniping",
+                zhHans: "\(running) 运行 · \(stopping) 停止 · \(sniper) 抢卡",
+                zhHant: "\(running) 執行 · \(stopping) 停止 · \(sniper) 搶卡",
+                ja: "\(running) 稼働 · \(stopping) 停止中 · \(sniper) 待機",
+                de: "\(running) aktiv · \(stopping) stoppt · \(sniper) sucht"
+            )
+        }
+        if running > 0 && stopping > 0 {
+            return t(
+                en: "\(running) running · \(stopping) stopping",
+                zhHans: "\(running) 运行 · \(stopping) 停止中",
+                zhHant: "\(running) 執行 · \(stopping) 停止中",
+                ja: "\(running) 稼働 · \(stopping) 停止中",
+                de: "\(running) aktiv · \(stopping) stoppt"
+            )
+        }
         if running > 0 && sniper > 0 {
             return t(
                 en: "\(running) running · \(sniper) sniping",
@@ -7622,6 +7640,33 @@ extension L10n {
                 zhHant: "\(running) 執行 · \(rate) CU/h",
                 ja: "\(running) 稼働 · \(rate) CU/時",
                 de: "\(running) aktiv · \(rate) CU/Std."
+            )
+        }
+        if stopping > 0 && sniper > 0 {
+            return t(
+                en: "\(stopping) stopping · \(sniper) sniping",
+                zhHans: "\(stopping) 停止中 · \(sniper) 抢卡",
+                zhHant: "\(stopping) 停止中 · \(sniper) 搶卡",
+                ja: "\(stopping) 停止中 · \(sniper) 待機",
+                de: "\(stopping) stoppt · \(sniper) sucht"
+            )
+        }
+        if stopping > 0 && parked > 0 {
+            return t(
+                en: "\(stopping) stopping · \(parked) parked",
+                zhHans: "\(stopping) 停止中 · \(parked) 停泊",
+                zhHant: "\(stopping) 停止中 · \(parked) 停泊",
+                ja: "\(stopping) 停止中 · \(parked) 保活",
+                de: "\(stopping) stoppt · \(parked) geparkt"
+            )
+        }
+        if stopping > 0 {
+            return t(
+                en: "\(stopping) stopping",
+                zhHans: "\(stopping) 停止中",
+                zhHant: "\(stopping) 停止中",
+                ja: "\(stopping) 件停止中",
+                de: "\(stopping) stoppt"
             )
         }
         if sniper > 0 && parked > 0 {
@@ -7642,13 +7687,16 @@ extension L10n {
                 de: "\(sniper) suchen GPU"
             )
         }
-        return t(
-            en: "\(parked) parked",
-            zhHans: "\(parked) 停泊中",
-            zhHant: "\(parked) 停泊中",
-            ja: "\(parked) 件待機保活",
-            de: "\(parked) geparkt"
-        )
+        if parked > 0 {
+            return t(
+                en: "\(parked) parked",
+                zhHans: "\(parked) 停泊中",
+                zhHant: "\(parked) 停泊中",
+                ja: "\(parked) 件待機保活",
+                de: "\(parked) geparkt"
+            )
+        }
+        return menuBarComputeIdle
     }
     public func menuBarComputeSlotSelectHelp(alias: String) -> String {
         t(
@@ -7731,6 +7779,9 @@ extension L10n {
     }
     public var menuBarComputeSlotMetaParked: String {
         t(en: "Parked", zhHans: "已停泊", zhHant: "已停泊", ja: "待機保活", de: "Geparkt")
+    }
+    public var menuBarComputeSlotMetaFailed: String {
+        t(en: "Failed", zhHans: "启动失败", zhHant: "啟動失敗", ja: "失敗", de: "Fehlgeschlagen")
     }
     public func menuBarComputeSlotsOverflow(count: Int) -> String {
         t(

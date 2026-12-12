@@ -316,20 +316,20 @@ struct StatusBarPopoverTests {
         computeVM.setMountDrive(false, for: slot1.id)
         computeVM.setCloudflareEnabled(false, for: slot1.id)
         computeVM.requestStartRun(for: slot1.id)
-        for _ in 0..<100 {
+        for _ in 0..<250 {
             if slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected { break }
-            try await Task.sleep(for: .milliseconds(15))
+            try await Task.sleep(for: .milliseconds(20))
         }
         #expect(slot1.pipelineMachine.isRunning)
         let slot1Endpoint = try #require(slot1.pipelineMachine.activeEndpoint)
         let stopBarrier = AsyncTestBarrier()
         await backend.setStopBarrier(stopBarrier, forEndpoint: slot1Endpoint)
         computeVM.stopSlot(slot1.id, token: UserReleaseToken(source: .stopConfirmationSheet, endpoint: slot1Endpoint), reason: .manualStop)
-        for _ in 0..<80 {
+        for _ in 0..<250 {
             if slot1.coordinatorPhase == .stopping { break }
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(for: .milliseconds(20))
         }
-        #expect(slot1.coordinatorPhase == .stopping)
+        let enteredStopping = (slot1.coordinatorPhase == .stopping)
 
         // Slots 2..6: Armed sniper slots (including Notebook T4 to verify GPU dedup)
         var sniperCfg = computeVM.sniperScheduleConfig
@@ -361,6 +361,17 @@ struct StatusBarPopoverTests {
             isProbeRevealed: false
         )
 
+        // Release barrier & tear down VM immediately once immutable `snap` is captured so assertion failures never leak `stopBarrier`.
+        await stopBarrier.open()
+        await computeVM.shutdownLocalSubprocessesOnAppTerminate()
+
+        #expect(enteredStopping, "Slot 1 must enter .stopping state under stopBarrier")
+
+        // 0. Header summary MUST exclude `.stopping` from running count (0 running, 1 stopping, 5 sniping)
+        let computeHeaderRow = try #require(snap.modules.first(where: { $0.moduleID == .compute }))
+        #expect(computeHeaderRow.summaryText == l10n.menuBarComputeMultiSlotSummary(running: 0, stopping: 1, sniper: 5, parked: 0, totalRateCU: 0))
+        #expect(!computeHeaderRow.summaryText.contains("运行"), "Stopping slot must NOT be counted as running: \(computeHeaderRow.summaryText)")
+
         // 1. Overflow cap at 4 visible + "+2" overflow row
         #expect(snap.computeSlots.count == 4, "Menu bar sub-list must cap at 4 rows and surface +N overflow")
         #expect(snap.computeSlotsOverflowCount == 2, "6 active slots minus 4 visible must produce overflowCount == 2")
@@ -391,9 +402,129 @@ struct StatusBarPopoverTests {
         let rep = try Self.captureOffscreen(view: rootView, width: MenuBarPopoverContentView.popoverWidth, scale: 1.0, isDark: true, window: window)
         #expect(rep.pixelsWide == Int(MenuBarPopoverContentView.popoverWidth))
         #expect(rep.pixelsHigh >= 260 && rep.pixelsHigh <= 640)
+    }
 
-        await stopBarrier.open()
+    @Test("Wave B2 Round 2: Pure stopping multi-slot summary never reports running or 0 parked, and non-412 red failed slots show localized failure copy instead of port")
+    @MainActor
+    func waveB2MenuBarPureStoppingAndNon412FailedSlotLabels() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-b2r2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false, autoStartTasks: false)
+        defer { sentinel.shutdown() }
+        let agVM = AntigravityViewModel(proxyHub: proxyHub, paths: paths, enableIO: false, overrideDiscoveredApps: [])
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "a@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "b@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 90.0, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA, acctB], simulatedDelayMs: 2)
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: StatusBarNoopActivityAsserter()
+        )
+        await computeVM.bootstrapIfNeeded()
+
+        // Start 2 slots (A and B) then pause BOTH in `.stopping` via AsyncTestBarriers
+        let slot1 = computeVM.selectedSlot
+        computeVM.selectRecipe(.notebook, for: slot1.id)
+        computeVM.setMountDrive(false, for: slot1.id)
+        computeVM.setCloudflareEnabled(false, for: slot1.id)
+        computeVM.requestStartRun(for: slot1.id)
+
+        let slot2 = try computeVM.createSlot(recipe: .notebook, accountID: "acct-b", select: false).get()
+        computeVM.setMountDrive(false, for: slot2.id)
+        computeVM.setCloudflareEnabled(false, for: slot2.id)
+        computeVM.requestStartRun(for: slot2.id)
+
+        for _ in 0..<250 {
+            if slot1.pipelineMachine.isRunning && slot2.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let ep1 = try #require(slot1.pipelineMachine.activeEndpoint)
+        let ep2 = try #require(slot2.pipelineMachine.activeEndpoint)
+        let barrier1 = AsyncTestBarrier()
+        let barrier2 = AsyncTestBarrier()
+        await backend.setStopBarrier(barrier1, forEndpoint: ep1)
+        await backend.setStopBarrier(barrier2, forEndpoint: ep2)
+
+        computeVM.stopSlot(slot1.id, token: UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep1), reason: .manualStop)
+        computeVM.stopSlot(slot2.id, token: UserReleaseToken(source: .stopConfirmationSheet, endpoint: ep2), reason: .manualStop)
+
+        for _ in 0..<250 {
+            if slot1.coordinatorPhase == .stopping && slot2.coordinatorPhase == .stopping { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let bothStopping = (slot1.coordinatorPhase == .stopping && slot2.coordinatorPhase == .stopping)
+
+        // Slot 3: non-412 allocation failure (red dot, NOT 412)
+        let slot3 = try computeVM.createSlot(recipe: .notebook, accountID: "acct-b", select: true).get()
+        computeVM.setMountDrive(false, for: slot3.id)
+        computeVM.setCloudflareEnabled(false, for: slot3.id)
+        await backend.setAllocateErrorQueue([.backendFailure(code: "503_unavailable")], forAccount: "acct-b")
+        computeVM.requestStartRun(for: slot3.id)
+        for _ in 0..<250 {
+            if case .failed = slot3.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let l10n = L10n(.zhHans)
+        let snap = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark,
+            palette: .alpenglow,
+            l10n: l10n,
+            isDark: true,
+            proxyHub: proxyHub,
+            sentinel: sentinel,
+            antigravity: agVM,
+            usage: usageVM,
+            logs: logsVM,
+            compute: computeVM,
+            isProbeRevealed: false
+        )
+
+        // Release barriers & tear down immediately after capturing immutable snapshot
+        await barrier1.open()
+        await barrier2.open()
         await computeVM.shutdownLocalSubprocessesOnAppTerminate()
+
+        #expect(bothStopping, "Both slots must reach .stopping simultaneously")
+
+        // 1. Pure stopping summary MUST show "2 停止中", NEVER "运行" and NEVER "0 停泊"
+        let computeRow = try #require(snap.modules.first(where: { $0.moduleID == .compute }))
+        #expect(computeRow.summaryText == "2 停止中", "Pure stopping summary got: \(computeRow.summaryText)")
+        #expect(!computeRow.summaryText.contains("运行"))
+        #expect(!computeRow.summaryText.contains("0 停泊"))
+
+        // 2. Non-412 red failed slot MUST display localized failed label (NEVER unlistening ":port")
+        let failedRow = try #require(snap.computeSlots.first(where: { $0.slotID == slot3.id }))
+        #expect(failedRow.dotTone == .red)
+        #expect(failedRow.metaText == l10n.menuBarComputeSlotMetaFailed)
+        #expect(!failedRow.metaText.contains(":\(slot3.localPort)"), "Failed slot must not display unlistening port \(failedRow.metaText)")
+
+        // 3. All 5 locales: zero-count fallback never produces "0 parked" / "0 停泊"
+        for lang in [AppLanguage.en, .zhHans, .zhHant, .ja, .de] {
+            let loc = L10n(lang)
+            let zeroText = loc.menuBarComputeMultiSlotSummary(running: 0, stopping: 0, sniper: 0, parked: 0, totalRateCU: 0)
+            #expect(zeroText == loc.menuBarComputeIdle)
+            let pureStop = loc.menuBarComputeMultiSlotSummary(running: 0, stopping: 2, sniper: 0, parked: 0, totalRateCU: 0)
+            #expect(!pureStop.contains("0"))
+            #expect(pureStop.contains("2"))
+        }
     }
 
     // MARK: - 3. 2x Retina Offscreen Visual Rendering & Direct BitmapData Verification

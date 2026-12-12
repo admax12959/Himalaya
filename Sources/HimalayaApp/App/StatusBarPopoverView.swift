@@ -778,8 +778,13 @@ internal struct MenuBarPopoverContainerView: View {
             case .neutral: .accent
             case nil: .neutral
             }
+            let activeNonStoppingCount = max(
+                summary.activeRunningSlotCount,
+                max(0, summary.billingSlotCount - summary.stoppingSlotCount)
+            )
             let summaryText = l10n.menuBarComputeMultiSlotSummary(
-                running: max(summary.activeRunningSlotCount, summary.billingSlotCount),
+                running: activeNonStoppingCount,
+                stopping: summary.stoppingSlotCount,
                 sniper: summary.sniperActiveSlotCount,
                 parked: summary.parkedSlotCount,
                 totalRateCU: summary.totalActiveRateCUPerHour
@@ -1058,6 +1063,8 @@ internal struct MenuBarPopoverContainerView: View {
                 l10n.menuBarComputeSlotMetaSniping
             } else if tab.has412ConcurrencyHint {
                 l10n.computeSlotMeta412
+            } else if tab.statusTone == .red {
+                l10n.menuBarComputeSlotMetaFailed
             } else {
                 ":\(tab.localPort)"
             }

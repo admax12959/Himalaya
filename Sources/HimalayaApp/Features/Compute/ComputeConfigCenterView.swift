@@ -166,22 +166,37 @@ struct ComputeConfigCenterView: View {
         return navModels
     }
 
+    nonisolated internal static func resolvedAccountCheckStatus(
+        account: ComputeAccountSummary,
+        globalAccountCheckStatus: ComputeCheckStatus,
+        hasVerifiedSync: Bool
+    ) -> ComputeCheckStatus {
+        if account.isExpired {
+            return .failed(.expired)
+        }
+        if account.isActive {
+            return globalAccountCheckStatus
+        }
+        switch globalAccountCheckStatus {
+        case .checking:
+            return .checking
+        case .failed(let kind) where kind != .expired && kind != .notAdopted:
+            return .failed(kind)
+        case .unchecked, .passed, .failed:
+            return hasVerifiedSync ? .passed : .unchecked
+        }
+    }
+
     private func buildAccountRows(status: ComputeCheckStatus) -> [ComputeAccountRowModel] {
         var rows: [ComputeAccountRowModel] = []
         for (idx, account) in viewModel.accounts.enumerated() {
             let liveCU = account.isExpired ? nil : (viewModel.usageSnapshot(for: account.id)?.balanceCU ?? account.lastKnownBalanceCU)
             let hasVerifiedSync = (viewModel.usageSnapshot(for: account.id) != nil || account.lastSyncedAt != nil)
-            let rowStatus: ComputeCheckStatus = if account.isExpired {
-                .failed(.expired)
-            } else if account.isActive {
-                status
-            } else if status == .checking {
-                .checking
-            } else if status == .unchecked && !hasVerifiedSync {
-                .unchecked
-            } else {
-                .passed
-            }
+            let rowStatus = Self.resolvedAccountCheckStatus(
+                account: account,
+                globalAccountCheckStatus: status,
+                hasVerifiedSync: hasVerifiedSync
+            )
             rows.append(ComputeAccountRowModel(
                 account: account,
                 accountBadge: viewModel.accountBadge(for: account.id),

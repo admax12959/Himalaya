@@ -112,7 +112,7 @@ public struct ComputeModuleView: View {
                     }
                     return "\(String(format: "%.1f", sum)) CU"
                 }
-                return anyExpired ? l10n.computeBalanceExpired : "—"
+                return (validAccounts.isEmpty && anyExpired) ? l10n.computeBalanceExpired : "—"
             }
             if let account = slotAccount {
                 let liveCU = viewModel.usageSnapshot(for: account.id)?.balanceCU ?? account.lastKnownBalanceCU
@@ -255,7 +255,13 @@ public struct ComputeModuleView: View {
     }
 
     private var workspaceShortcutHooks: some View {
-        let canUseStageShortcuts = (viewModel.activeRoute == .stage && viewModel.activeSheet == nil)
+        let canUseStageShortcuts = (
+            viewModel.activeRoute == .stage
+                && viewModel.activeSheet == nil
+                && viewModel.activePopoverToken == nil
+                && !viewModel.isBalanceHoverVisible
+        )
+        let canCloseSelectedIdleSlot = viewModel.slotTabs.first(where: \.isSelected)?.canCloseDirectly == true
         return ZStack {
             Button(l10n.computeStartRun) { _ = viewModel.handleCommandReturn() }
                 .keyboardShortcut(.return, modifiers: .command)
@@ -267,13 +273,17 @@ public struct ComputeModuleView: View {
                 }
                 .keyboardShortcut("t", modifiers: .command)
 
-                if viewModel.slots.count > 1 {
+                // Only intercept ⌘W when the selected slot is actually idle & closeable;
+                // otherwise pass ⌘W through to macOS native File > Close Window without interrupting any active GPU.
+                if canCloseSelectedIdleSlot {
                     Button(l10n.computeSlotCloseHelp) {
                         guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
                         if viewModel.closeSelectedSlotIfIdle() { HimalayaHaptics.tap() }
                     }
                     .keyboardShortcut("w", modifiers: .command)
+                }
 
+                if viewModel.slots.count > 1 {
                     Button("Next Slot") {
                         guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
                         HimalayaHaptics.snap()
@@ -506,28 +516,39 @@ private struct ComputeSlotSwitcherBarView: View {
                 }
             } else {
                 HStack(spacing: 8) {
-                    HimalayaScrollView(.horizontal, indicators: .hidden) {
-                        HStack(spacing: 6) {
-                            ForEach(tabs) { @Sendable tab in
-                                ComputeSlotTabPillView(
-                                    tab: tab,
-                                    isCompact: compactLayout,
-                                    isDark: isDark,
-                                    increasedContrast: increasedContrast,
-                                    accent: accent,
-                                    reduceMotion: isReduceMotion,
-                                    l10n: currentL10n,
-                                    onSelect: { onSelect(tab.id) },
-                                    onClose: { onClose(tab.id) },
-                                    onRequestStop: { onRequestStop(tab.id) },
-                                    onCancelSniper: { onCancelSniper(tab.id) },
-                                    onCancelLaunch: { onCancelLaunch(tab.id) }
-                                )
+                    ScrollViewReader { scrollProxy in
+                        HimalayaScrollView(.horizontal, indicators: .hidden) {
+                            HStack(spacing: 6) {
+                                ForEach(tabs) { @Sendable tab in
+                                    ComputeSlotTabPillView(
+                                        tab: tab,
+                                        isCompact: compactLayout,
+                                        isDark: isDark,
+                                        increasedContrast: increasedContrast,
+                                        accent: accent,
+                                        reduceMotion: isReduceMotion,
+                                        l10n: currentL10n,
+                                        onSelect: { onSelect(tab.id) },
+                                        onClose: { onClose(tab.id) },
+                                        onRequestStop: { onRequestStop(tab.id) },
+                                        onCancelSniper: { onCancelSniper(tab.id) },
+                                        onCancelLaunch: { onCancelLaunch(tab.id) }
+                                    )
+                                    .id(tab.id)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onAppear {
+                            scrollProxy.scrollTo(viewModel.selectedSlotID, anchor: .trailing)
+                        }
+                        .onChange(of: viewModel.selectedSlotID) { _, nextID in
+                            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                                scrollProxy.scrollTo(nextID, anchor: .trailing)
                             }
                         }
-                        .padding(.vertical, 2)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
 
                     ComputeNewSlotActionButton(
                         title: currentL10n.computeSlotNewAction,
@@ -677,7 +698,7 @@ private struct ComputeSlotTabPillView: View {
         let shortMeta = resolvedShortMeta()
         let accountTooltip = resolvedAccountTooltip()
 
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             Button(action: onSelect) {
                 HStack(spacing: isCompact ? 4 : 6) {
                     statusDotView
@@ -723,18 +744,16 @@ private struct ComputeSlotTabPillView: View {
             if tab.canCloseDirectly {
                 let closeShape = RoundedRectangle(cornerRadius: 5, style: .continuous)
                 Button(action: onClose) {
-                    HimalayaIcon("xmark", size: 9)
+                    HimalayaIcon("xmark", size: 8.5)
                         .foregroundStyle(isCloseHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
-                        .frame(width: 24, height: 26)
+                        .frame(width: 18, height: 24)
                         .background(isCloseHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: closeShape)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .himalayaKeyboardFocusRing(shape: closeShape)
                 .padding(.trailing, 4)
-                .opacity(showCloseAffordance ? 1 : 0)
-                .allowsHitTesting(showCloseAffordance)
-                .accessibilityHidden(!showCloseAffordance)
+                .opacity(showCloseAffordance ? 1.0 : 0.34)
                 .help(l10n.computeSlotCloseHelp)
                 .accessibilityLabel(l10n.computeSlotCloseAccessibility(alias: tab.displayAlias))
                 .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: showCloseAffordance)

@@ -2591,29 +2591,40 @@ struct DesignSystemContractTests {
         #expect(sharedSource.contains("viewModel.activePopoverToken == token"))
         #expect(browserSource.contains(".onGeometryChange(for: ComputeModelBrowserWidthBand.self)"))
 
-        // 3. Honest multi-account balance capsule (no single-account badge on all-account sum, excludes expired accounts, distinguishes managed vs external burn, a11y + focus ring)
+        // 3. Honest multi-account balance capsule (no single-account badge on all-account sum, excludes expired accounts, never false-expires unsynced valid accounts, distinguishes managed vs external burn, a11y + focus ring)
         let balanceCapsuleBlock = try #require(structBlock(named: "private var balanceCapsuleTrigger: some View", in: moduleSource))
         #expect(balanceCapsuleBlock.contains("accounts.filter { !$0.isExpired }"), "Multi-account total must exclude expired accounts' stale lastKnownBalanceCU")
+        #expect(balanceCapsuleBlock.contains("(validAccounts.isEmpty && anyExpired) ? l10n.computeBalanceExpired : \"—\""), "Unsynced valid accounts must not be masked as Expired")
         #expect(balanceCapsuleBlock.contains("HimalayaIcon(\"person.2.fill\""), "Multi-account capsule must use aggregate icon instead of single-account badge")
         #expect(balanceCapsuleBlock.contains(".himalayaKeyboardFocusRing(shape: capsuleShape)"))
         #expect(balanceCapsuleBlock.contains(".accessibilityLabel(accessibilitySummary)"))
         #expect(moduleSource.contains("computeBalanceManagedBurnLabel") && moduleSource.contains("computeBalanceExternalBurnLabel"))
 
-        // 4. Zero-shift (0pt) tab bar, distinct .stopping label, safe scoped shortcuts, a11y traits & focus rings
+        // 4. Zero-shift (0pt) tab bar with ScrollViewReader auto-scroll, distinct .stopping label, safe scoped shortcuts (never hijacking ⌘W on active slots or leaking over popovers), a11y traits & focus rings
+        let switcherBlock = try #require(structBlock(named: "private struct ComputeSlotSwitcherBarView: View", in: moduleSource))
+        #expect(switcherBlock.contains("ScrollViewReader { scrollProxy in"), "Slot switcher must auto-scroll selected slot into view at narrow widths")
+        #expect(switcherBlock.contains(".id(tab.id)"))
+        #expect(switcherBlock.contains("scrollProxy.scrollTo("))
+
         let tabPillBlock = try #require(structBlock(named: "private struct ComputeSlotTabPillView: View", in: moduleSource))
         #expect(tabPillBlock.contains("if tab.canCloseDirectly {"), "Closable tabs must always reserve fixed trailing close slot for 0pt hover shift")
-        #expect(tabPillBlock.contains(".opacity(showCloseAffordance ? 1 : 0)"))
-        #expect(tabPillBlock.contains(".allowsHitTesting(showCloseAffordance)"))
+        #expect(tabPillBlock.contains(".opacity(showCloseAffordance ? 1.0 : 0.34)"), "Closable tabs must keep balanced subtle resting close affordance at 0pt shift")
         #expect(tabPillBlock.contains(".accessibilityAddTraits(tab.isSelected ? .isSelected : [])"))
         #expect(tabPillBlock.contains("if tab.isStopping {"))
         #expect(tabPillBlock.contains("l10n.computeSlotMetaStopping"))
         let configHeaderBtnBlock = try #require(structBlock(named: "private struct ComputeConfigHeaderButton: View", in: moduleSource))
         #expect(configHeaderBtnBlock.contains(".himalayaKeyboardFocusRing(shape: shape)"))
-        #expect(moduleSource.contains(".keyboardShortcut(\"t\", modifiers: .command)"))
-        #expect(moduleSource.contains(".keyboardShortcut(\"w\", modifiers: .command)"))
-        #expect(moduleSource.contains("viewModel.closeSelectedSlotIfIdle()"))
-        #expect(moduleSource.contains("viewModel.selectNextSlot()"))
-        #expect(moduleSource.contains("viewModel.selectPreviousSlot()"))
+        let shortcutHooksBlock = try #require(structBlock(named: "private var workspaceShortcutHooks: some View", in: moduleSource))
+        #expect(shortcutHooksBlock.contains("viewModel.activePopoverToken == nil"))
+        #expect(shortcutHooksBlock.contains("!viewModel.isBalanceHoverVisible"))
+        #expect(shortcutHooksBlock.contains("if canCloseSelectedIdleSlot {"), "⌘W must ONLY mount when selected slot is idle/closeable so native macOS Close Window is never hijacked")
+        #expect(shortcutHooksBlock.contains(".keyboardShortcut(\"t\", modifiers: .command)"))
+        #expect(shortcutHooksBlock.contains(".keyboardShortcut(\"w\", modifiers: .command)"))
+        #expect(shortcutHooksBlock.contains("viewModel.closeSelectedSlotIfIdle()"))
+        #expect(shortcutHooksBlock.contains("viewModel.selectNextSlot()"))
+        #expect(shortcutHooksBlock.contains("viewModel.selectPreviousSlot()"))
+        #expect(sentenceSource.contains("let isSlotAccountExpired = (slotAccount?.isExpired == true)"), "Sentence account pill must exclude expired account stale balance")
+        #expect(sentenceSource.contains("l10n.computeBalanceExpired"))
 
         // 5. HTTP 412 single primary CTA, hidden sniper/duplicate error bar, standby busy-account hint, coding agent error feedback, natural sniper flow, VRAM legend border, SSH URL dedup
         let failedBodyBlock = try #require(structBlock(named: "private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View", in: stageSource))
@@ -2678,7 +2689,10 @@ struct DesignSystemContractTests {
                 l10n.computeSwitchAccountArmedSnipersWarning(slots: "LLM #2 (:8001)"),
                 l10n.menuBarComputeSlotMetaSniping,
                 l10n.menuBarComputeSlotMetaParked,
+                l10n.menuBarComputeSlotMetaFailed,
                 l10n.menuBarComputeSlotsOverflow(count: 2),
+                l10n.menuBarComputeMultiSlotSummary(running: 0, stopping: 2, sniper: 0, parked: 0, totalRateCU: 0),
+                l10n.menuBarComputeMultiSlotSummary(running: 2, stopping: 1, sniper: 2, parked: 0, totalRateCU: 26.2),
                 l10n.computeAgentsOwnershipFailedFallback
             ]
             for text in waveB2Strings {
@@ -2754,5 +2768,42 @@ struct DesignSystemContractTests {
             }
         }
         #expect(multiLineCasesVerified >= 80, "Anti-vacuous: expected >= 80 multi-line wrapped layouts verified across all 4 locales")
+    }
+
+    @Test("Config Center non-default account check status fails closed on global faults and unsynced accounts (anti-false-green)")
+    func verifyConfigCenterNonDefaultAccountCheckStatusFailClosed() {
+        let secondaryValid = ComputeAccountSummary(id: "b", email: "b@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: nil, lastSyncedAt: nil)
+        let secondaryExpired = ComputeAccountSummary(id: "c", email: "c@example.com", isActive: false, isExpired: true, lastKnownBalanceCU: 50.0, lastSyncedAt: Date())
+        let primaryValid = ComputeAccountSummary(id: "a", email: "a@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 90.0, lastSyncedAt: Date())
+
+        // 1. Expired non-default account always reports .failed(.expired) regardless of global check
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryExpired, globalAccountCheckStatus: .passed, hasVerifiedSync: true) == .failed(.expired))
+
+        // 2. Global environment/network failures MUST propagate to non-default accounts (never fake .passed!)
+        let globalFailures: [ComputeCheckFailureKind] = [.locked, .offline, .missing, .unavailable, .timeout]
+        for failure in globalFailures {
+            #expect(
+                ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .failed(failure), hasVerifiedSync: true) == .failed(failure),
+                "Global failure \(failure) must propagate to non-default accounts"
+            )
+        }
+
+        // 3. Never-synced non-default account MUST fail closed to .unchecked even when default account passed
+        #expect(
+            ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .passed, hasVerifiedSync: false) == .unchecked,
+            "Unsynced non-default account must NEVER report .passed"
+        )
+        #expect(
+            ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .unchecked, hasVerifiedSync: false) == .unchecked
+        )
+
+        // 4. Synced non-default account passes when global check is .passed or active-account-only failure (.expired / .notAdopted)
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .passed, hasVerifiedSync: true) == .passed)
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .failed(.expired), hasVerifiedSync: true) == .passed)
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .failed(.notAdopted), hasVerifiedSync: true) == .passed)
+
+        // 5. Checking state propagates; active account always reflects authoritative global status
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: secondaryValid, globalAccountCheckStatus: .checking, hasVerifiedSync: true) == .checking)
+        #expect(ComputeConfigCenterView.resolvedAccountCheckStatus(account: primaryValid, globalAccountCheckStatus: .failed(.timeout), hasVerifiedSync: true) == .failed(.timeout))
     }
 }
