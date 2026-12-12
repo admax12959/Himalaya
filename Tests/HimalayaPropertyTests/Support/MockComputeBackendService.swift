@@ -310,6 +310,10 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var allocateCancelHandler: (@Sendable (ComputeAllocationRequest) async -> Void)?
     private var stopVerificationQueueByEndpoint: [String: [Bool]] = [:]
     private var stopErrorByEndpoint: [String: ComputeBackendError] = [:]
+    private var stopBarrierByEndpoint: [String: AsyncTestBarrier] = [:]
+    private var allocateReturnEndpointIgnoringCancel: String?
+    private var simulatedAllocationVRAMQueueByAccelerator: [ColabAccelerator: [Double]] = [:]
+    private var registerAllocatedSessionInServerList = false
 
     public init(
         accounts: [ComputeAccountSummary]? = nil,
@@ -391,6 +395,12 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func setAllocateCancelHandler(_ handler: (@Sendable (ComputeAllocationRequest) async -> Void)?) { allocateCancelHandler = handler }
     public func setStopVerificationQueue(_ queue: [Bool], forEndpoint endpoint: String) { stopVerificationQueueByEndpoint[endpoint] = queue }
     public func setStopError(_ error: ComputeBackendError?, forEndpoint endpoint: String) { stopErrorByEndpoint[endpoint] = error }
+    public func setStopBarrier(_ barrier: AsyncTestBarrier?, forEndpoint endpoint: String) { stopBarrierByEndpoint[endpoint] = barrier }
+    public func setAllocateReturnEndpointIgnoringCancel(_ endpoint: String?) { allocateReturnEndpointIgnoringCancel = endpoint }
+    public func setSimulatedAllocationVRAMQueue(_ queue: [Double], for accelerator: ColabAccelerator) {
+        simulatedAllocationVRAMQueueByAccelerator[accelerator] = queue
+    }
+    public func setRegisterAllocatedSessionInServerList(_ enabled: Bool) { registerAllocatedSessionInServerList = enabled }
     public func checkActiveLeaseChecker(forAccount accountID: String) async -> Bool {
         guard let checker = activeLeaseChecker else { return false }
         return await checker(accountID)
@@ -677,6 +687,18 @@ public actor MockComputeBackendService: ComputeBackendService {
             if let handler = allocateCancelHandler {
                 await handler(request)
             }
+            if let forcedEndpoint = allocateReturnEndpointIgnoringCancel {
+                allocateReturnEndpointIgnoringCancel = nil
+                let vram = simulatedAllocationVRAMGBByAccelerator[request.accelerator]
+                    ?? (request.require80GB ? 80.0 : request.accelerator.nominalVRAMGB)
+                return ComputeAllocationResult(
+                    endpoint: forcedEndpoint,
+                    sessionName: request.sessionName,
+                    accelerator: request.accelerator,
+                    measuredVRAMGB: vram,
+                    isHighMem: request.requestHighMem
+                )
+            }
             throw ComputeBackendError.cancelled
         }
         if var acctQueue = allocateErrorQueueByAccount[request.accountID], !acctQueue.isEmpty {
@@ -689,8 +711,28 @@ public actor MockComputeBackendService: ComputeBackendService {
         let nextSeq = (allocationCountByAccelerator[request.accelerator] ?? 0) + 1
         allocationCountByAccelerator[request.accelerator] = nextSeq
         let endpoint = nextSeq == 1 ? "m-s-preview-\(request.accelerator.rawValue)" : "m-s-preview-\(request.accelerator.rawValue)-\(nextSeq)"
-        let vram = simulatedAllocationVRAMGBByAccelerator[request.accelerator]
+        var vramFromQueue: Double?
+        if var q = simulatedAllocationVRAMQueueByAccelerator[request.accelerator], !q.isEmpty {
+            vramFromQueue = q.removeFirst()
+            simulatedAllocationVRAMQueueByAccelerator[request.accelerator] = q
+        }
+        let vram = vramFromQueue
+            ?? simulatedAllocationVRAMGBByAccelerator[request.accelerator]
             ?? (request.require80GB ? 80.0 : (request.requiresBlockingVRAMProbe ? request.accelerator.nominalVRAMGB : request.accelerator.conservativeWorstCaseVRAMGB))
+        if registerAllocatedSessionInServerList {
+            sessions.removeAll { $0.endpoint == endpoint }
+            sessions.append(ColabServerSession(
+                endpoint: endpoint,
+                sessionName: request.sessionName,
+                accelerator: request.accelerator,
+                hardwareLabel: request.accelerator.cliFlagValue,
+                isHighMem: request.requestHighMem,
+                origin: .managedByHimalaya,
+                estimatedCUPerHour: request.accelerator.estimatedCUPerHour,
+                ageMinutes: 0,
+                accountID: request.accountID
+            ))
+        }
         return ComputeAllocationResult(
             endpoint: endpoint, sessionName: request.sessionName,
             accelerator: request.accelerator, measuredVRAMGB: vram, isHighMem: request.requestHighMem
@@ -753,6 +795,9 @@ public actor MockComputeBackendService: ComputeBackendService {
     public func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
         guard !isAppTerminating else {
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
+        }
+        if let stopBarrier = stopBarrierByEndpoint[endpoint] {
+            await stopBarrier.arriveAndWait()
         }
         try await pace()
         stoppedEndpoints.append(endpoint)

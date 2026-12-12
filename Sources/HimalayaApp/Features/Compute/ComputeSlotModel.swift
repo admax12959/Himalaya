@@ -463,6 +463,7 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored internal var lastPublishedCodingAgentDescriptor: CodingAgentEndpointDescriptor?
     @ObservationIgnored internal var inFlightCodingAgentDescriptor: CodingAgentEndpointDescriptor?
     @ObservationIgnored internal var activeAllocationTask: Task<Void, Never>?
+    @ObservationIgnored internal var cancelledAllocationLateResult: (endpoint: String, sessionName: String?)?
 
     public init(
         id: ComputeSlotID,
@@ -665,6 +666,7 @@ public final class ComputeSlotModel: Identifiable {
         sniperRequestedActivityMode = .none
         activeAllocationTask?.cancel()
         activeAllocationTask = nil
+        cancelledAllocationLateResult = nil
         tasks.cancelAll()
         if renewalPhase != .idle { renewalPhase = .idle }
         if modelSwapMachine.state != .idle { _ = modelSwapMachine.transition(.abortForPipelineExit) }

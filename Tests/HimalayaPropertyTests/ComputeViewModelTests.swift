@@ -7577,16 +7577,57 @@ struct ComputeViewModelTests {
         #expect(leafCostInvalidated.withLock { $0 }, "Isolated leaf liveBilledCostCU(for:) MUST observe 1Hz updates")
         #expect(vm.liveBilledCostCU(for: s1.id) == 0.45)
 
-        // Distinct .stopping status in cached snapshots
-        await backend.setStopError(nil, forEndpoint: try #require(s3.activeEndpoint))
+        // Distinct .stopping status in cached snapshots (non-vacuous barrier-gated check!)
+        let ep3 = try #require(s3.activeEndpoint)
+        await backend.setStopError(nil, forEndpoint: ep3)
         let stopBarrier = AsyncTestBarrier()
-        _ = stopBarrier
+        await backend.setStopBarrier(stopBarrier, forEndpoint: ep3)
         vm.confirmWindDownStop(for: s3.id, reason: .manualStop)
-        #expect(vm.slotTabs.first(where: { $0.id == s3.id })?.isStopping == true || !s3.pipelineMachine.isBilling)
+        await stopBarrier.waitUntilArrived(atLeast: 1)
+        #expect(vm.slotTabs.first(where: { $0.id == s3.id })?.isStopping == true, "UX P1-3: Stopping slot must distinctly report isStopping == true")
+        #expect(vm.menuBarSummary.stoppingSlotCount == 1, "UX P1-3: menuBarSummary must distinctly report stoppingSlotCount == 1")
+        await stopBarrier.open()
+        await backend.setStopBarrier(nil, forEndpoint: ep3)
         #expect(try await waitUntil { !s3.pipelineMachine.isBilling })
+        #expect(vm.menuBarSummary.stoppingSlotCount == 0)
+
+        // UX-R1 P1-1: Observing `selectedSlotStageReadiness` / `standbyBusyAccountHint` on Slot 4 MUST fire onChange when sibling Slot 1 stops on shared acct-a!
+        let s4 = try vm.createSlot(recipe: .comfyui, accountID: "acct-a", select: true).get()
+        #expect(vm.standbyBusyAccountHint(for: s4.id)?.accountID == "acct-a")
+        let standbyHintInvalidated = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = vm.selectedSlotStageReadiness
+            _ = vm.standbyBusyAccountHint(for: s4.id)
+        } onChange: {
+            standbyHintInvalidated.withLock { $0 = true }
+        }
+        vm.confirmWindDownStop(for: s1.id, reason: .manualStop)
+        #expect(try await waitUntil { !s1.pipelineMachine.isBilling })
+        #expect(standbyHintInvalidated.withLock { $0 }, "UX-R1 P1-1: Sibling slot stop MUST invalidate selectedSlotStageReadiness / standbyBusyAccountHint observers")
+        #expect(vm.standbyBusyAccountHint(for: s4.id) == nil, "UX-R1 P1-1: After sibling Slot 1 stops on acct-a, standbyBusyAccountHint must clear to nil")
+
+        // UX-R1 P1-3: Coordinator direct `clearPendingAllocation` (via allocate abort/error) immediately refreshes `cachedSlotTabs.canClose`!
+        let s5 = try vm.createSlot(recipe: .notebook, accountID: "acct-a", select: false).get()
+        #expect(vm.slotTabs.first(where: { $0.id == s5.id })?.canClose == true)
+        let allocErrBarrier = AsyncTestBarrier()
+        await backend.setAllocateBarrier(allocErrBarrier, forAccount: "acct-a")
+        await backend.setAllocateErrorQueue([.allocationCapacity503], forAccount: "acct-a")
+        vm.setMountDrive(false, for: s5.id)
+        vm.requestStartRun(for: s5.id)
+        await allocErrBarrier.waitUntilArrived(atLeast: 1)
+        #expect(vm.coordinator.pendingAllocation(for: s5.id) != nil)
+        #expect(vm.slotTabs.first(where: { $0.id == s5.id })?.canClose == false)
+        await allocErrBarrier.open()
+        await backend.setAllocateBarrier(nil, forAccount: "acct-a")
+        #expect(try await waitUntil {
+            if case .failed = s5.pipelineMachine.state { return true }
+            return false
+        })
+        #expect(vm.coordinator.pendingAllocation(for: s5.id) == nil)
+        #expect(vm.slotTabs.first(where: { $0.id == s5.id })?.canClose == true, "UX-R1 P1-3: Clearing pending allocation must immediately refresh cachedSlotTabs.canClose")
+        try vm.closeSlot(s5.id).get()
 
         // 4. UX P1-1: Tracked sniperMachine & driveConsentMachine derived getters fire onChange!
-        let s4 = try vm.createSlot(recipe: .comfyui, accountID: "acct-a", select: false).get()
         let sniperDerivedChanged = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
             _ = s4.coordinatorPhase
@@ -7625,7 +7666,7 @@ struct ComputeViewModelTests {
         let readiness = vm.stageReadiness(for: s4.id)
         #expect(readiness.slotID == s4.id)
         #expect(readiness.launchGateVerdict == vm.launchGateVerdict(for: s4.id))
-        #expect(readiness.standbyBusyAccountHint?.accountID == "acct-a")
+        #expect(readiness.standbyBusyAccountHint == nil)
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
@@ -7685,10 +7726,15 @@ struct ComputeViewModelTests {
         // (C) Auto-import disabled with no imported/stale bindings -> NEVER flashes hitstop, surfaces error/retry state!
         vm.cleanupCodingAgents(agents: nil)
         #expect(try await waitUntil { vm.codingAgentActionPhase == .idle && vm.importedCodingAgents.isEmpty })
+        #expect(vm.codingAgentOwnershipErrorSlotID == nil, "UX-R1 P1-2: cleanupCodingAgents must clear stale ownership error")
         vm.agentPreferences.autoImportOnReady = false
         _ = vm.transferCodingAgentOwnership(to: s2.id)
         #expect(try await waitUntil { vm.codingAgentOwnershipErrorSlotID == s2.id })
         #expect(vm.codingAgentOwnershipConfirmedSlotID == nil, "UX P1-8: Disabled auto-import with 0 bindings must NEVER flash checkmark hitstop")
+        // UX-R1 P1-2: Manual importSelectedCodingAgents clears ownership error cleanly once imported!
+        vm.importSelectedCodingAgents(for: s2.id)
+        #expect(try await waitUntil { vm.codingAgentActionPhase == .idle && !vm.importedCodingAgents.isEmpty })
+        #expect(vm.codingAgentOwnershipErrorSlotID == nil && vm.codingAgentOwnershipErrorMessage == nil, "UX-R1 P1-2: Manual importSelectedCodingAgents must clear stale ownership error")
 
         // 3. UX P1-5: switchDefaultAccountInline switches inline with hitstop (no modal) when no unbound armed snipers exist,
         //    and falls back to .switchAccount sheet ONLY when an unbound armed sniper would be affected!
@@ -7696,6 +7742,15 @@ struct ComputeViewModelTests {
         vm.switchDefaultAccountInline(to: "acct-b")
         #expect(vm.activeSheet == nil, "UX P1-5: Inline switch with 0 affected snipers must NOT open modal sheet")
         #expect(try await waitUntil { vm.activeAccount?.id == "acct-b" && vm.defaultAccountSwitchConfirmedID == "acct-b" })
+        // UX-R1 P2-2: Modal confirmSwitchAccount clears stale defaultAccountSwitchConfirmedID hitstop!
+        vm.presentSheet(.switchAccount(acctA))
+        vm.confirmSwitchAccount(acctA)
+        #expect(vm.defaultAccountSwitchConfirmedID == nil, "UX-R1 P2-2: confirmSwitchAccount must clear lingering defaultAccountSwitchConfirmedID")
+        #expect(try await waitUntil { vm.activeAccount?.id == "acct-a" })
+        vm.dismissActiveSheet()
+        // Switch back inline to acct-b so the sniper test below targets acct-a
+        vm.switchDefaultAccountInline(to: "acct-b")
+        #expect(try await waitUntil { vm.activeAccount?.id == "acct-b" })
 
         let s3 = try vm.createSlot(recipe: .notebook, accountID: nil, select: true).get()
         try vm.setSlotAccount(s3.id, accountID: nil).get()
@@ -7736,5 +7791,184 @@ struct ComputeViewModelTests {
         #expect(vm.slots.count == 2)
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Wave B1 Round 2 [Stability-R1 P0-1]: Late allocateSession result after cancelSlot stops zombie GPU without corrupting error or dropping reservation")
+    @MainActor
+    func waveB1Round2CancelAllocationLateResultReleasesZombieAndPreservesReservation() async throws {
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "a@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA], sessions: [], simulatedDelayMs: 1)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        let slot1 = vm.selectedSlot
+        vm.selectRecipe(.notebook, for: slot1.id)
+        vm.setMountDrive(false, for: slot1.id)
+        vm.setCloudflareEnabled(false, for: slot1.id)
+        let slot2 = try vm.createSlot(recipe: .notebook, accountID: "acct-a", select: false).get()
+
+        let allocBarrier = AsyncTestBarrier()
+        await backend.setAllocateBarrier(allocBarrier, forAccount: "acct-a")
+        // Simulate cross-actor cancel race: allocateSession already created a remote GPU and returns it right after cancelSlot!
+        await backend.setAllocateReturnEndpointIgnoringCancel("m-s-cancel-race-zombie")
+
+        vm.requestStartRun(for: slot1.id)
+        await allocBarrier.waitUntilArrived(atLeast: 1)
+        #expect(vm.coordinator.pendingAllocation(for: slot1.id) != nil)
+
+        // Cancel Slot 1 while allocateSession is suspended across the actor boundary.
+        vm.cancelSlot(slot1.id)
+        #expect(slot1.pipelineMachine.isCanceling, "Slot 1 must enter .canceling(.inFlightAllocation)")
+        #expect(vm.coordinator.pendingAllocation(for: slot1.id) != nil, "PendingAllocationReservation must stay preserved while .canceling")
+
+        // Release barrier so allocateSession delivers its late endpoint while listServerSessions is still empty [].
+        await allocBarrier.open()
+        await backend.setAllocateBarrier(nil, forAccount: "acct-a")
+
+        #expect(try await waitUntil { slot1.pipelineMachine.state == .idle }, "Slot 1 must settle cleanly to .idle after stopping zombie GPU")
+        let stopped = await backend.recordedStoppedEndpoints()
+        #expect(stopped.contains("m-s-cancel-race-zombie"), "Stability-R1 P0-1: Late-returned zombie GPU MUST be stopped even when listServerSessions is empty")
+        #expect(slot1.lastErrorDetails != "endpoint_already_owned", "Stability-R1 P0-1: Late cancel race must NEVER overwrite lastErrorDetails with endpoint_already_owned")
+        #expect(slot2.pipelineMachine.state == .idle, "Idle sibling Slot 2 must remain untouched")
+        #expect(vm.coordinator.pendingAllocation(for: slot1.id) == nil, "PendingAllocationReservation must clear once settled to .idle")
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Wave B1 Round 2 [Stability-R1 P1-1]: 40GB A100 rejection isolates releasing endpoint so concurrent scan cannot hijack it onto idle Slot 2")
+    @MainActor
+    func waveB1Round2Strict80GBRejectionProtectsReleasing40GBEndpointFromSiblingHijack() async throws {
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "a@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA], sessions: [], simulatedDelayMs: 1)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        let slot1 = vm.selectedSlot
+        vm.selectRecipe(.notebook, for: slot1.id)
+        vm.selectAccelerator(.a100, for: slot1.id)
+        vm.setRequire80GB(true, for: slot1.id)
+        vm.setMountDrive(false, for: slot1.id)
+        vm.setCloudflareEnabled(false, for: slot1.id)
+        let slot2 = try vm.createSlot(recipe: .notebook, accountID: "acct-a", select: false).get()
+
+        await backend.setSimulatedAllocationVRAMQueue([40.0, 80.0], for: .a100)
+        await backend.setRegisterAllocatedSessionInServerList(true)
+        let stopBarrier = AsyncTestBarrier()
+        await backend.setStopBarrier(stopBarrier, forEndpoint: "m-s-preview-a100")
+
+        vm.requestStartRun(for: slot1.id)
+        await stopBarrier.waitUntilArrived(atLeast: 1)
+
+        // Mid-rejection stop window: 40GB endpoint is still listed on server, yet MUST NOT be hijacked by Slot 2 or shown as orphan!
+        #expect(vm.coordinator.pendingAllocation(for: slot1.id) != nil, "Stability-R1 P1-1: PendingAllocationReservation must stay held during 40GB rejection teardown")
+        await vm.refreshUsageAndSessions(for: "acct-a")
+        #expect(slot2.pipelineMachine.state == .idle, "Stability-R1 P1-1: Concurrent scan must NEVER auto-recover releasing 40GB endpoint onto idle Slot 2")
+        #expect(!vm.externalSessionsOrdered.contains(where: { $0.endpoint == "m-s-preview-a100" }), "Stability-R1 P1-1: Releasing 40GB endpoint must NOT surface as external/orphan banner")
+
+        // Open barrier -> 40GB endpoint stops cleanly -> retry allocates 80GB A100!
+        await backend.setStopBarrier(nil, forEndpoint: "m-s-preview-a100")
+        await stopBarrier.open()
+
+        #expect(try await waitUntil { slot1.pipelineMachine.isRunning && slot1.activeEndpoint == "m-s-preview-a100-2" })
+        #expect(slot1.activeMeasuredVRAMGB == 80.0)
+        #expect(await backend.recordedStoppedEndpoints().contains("m-s-preview-a100"))
+        #expect(slot2.pipelineMachine.state == .idle)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Wave B1 Round 2 [Stability-R1 P1-2]: Sticky pendingProxyPoolReset and forceTunnelRebuild survive offline proxy edit and overlapping NWPathMonitor cancel")
+    @MainActor
+    func waveB1Round2StickyProxyPoolResetAndForceRebuildAcrossOfflineEditAndOverlap() async throws {
+        // Sub-case A: Offline proxy change while Slot 1 is .allocating -> network returns online -> resetAssignWorkerPool MUST still run!
+        let dirA = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-vm-p12a-\(UUID().uuidString)", isDirectory: true)
+        let pathsA = AppSupportPaths(rootURL: dirA)
+        let proxyHubA = ProxyHubViewModel(
+            paths: pathsA,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: false, latencyMs: nil, socksReachable: false, httpReachable: false, httpsReachable: false),
+            autoStartTasks: false
+        )
+        proxyHubA.config.routingMode = .direct // initially online so Slot 1 can enter .allocating
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "a@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100, lastSyncedAt: Date())
+        let backendA = MockComputeBackendService(accounts: [acctA], sessions: [], simulatedDelayMs: 1)
+        let vmA = ComputeViewModel(
+            proxyHub: proxyHubA,
+            backend: backendA,
+            codingAgentManager: PreviewCodingAgentBindingManager(),
+            paths: pathsA,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        vmA.networkPathDebounceMs = 1
+        await vmA.bootstrapIfNeeded()
+
+        let allocBarrier = AsyncTestBarrier()
+        await backendA.setAllocateBarrier(allocBarrier, forAccount: "acct-a")
+        let s1A = vmA.selectedSlot
+        vmA.selectRecipe(.notebook, for: s1A.id)
+        vmA.setMountDrive(false, for: s1A.id)
+        vmA.setCloudflareEnabled(false, for: s1A.id)
+        vmA.requestStartRun(for: s1A.id)
+        await allocBarrier.waitUntilArrived(atLeast: 1)
+
+        // Switch proxy to offline externalProxy -> isNetworkOnlineForCompute == false!
+        let resetsBeforeOfflineEdit = await backendA.recordedResetAssignWorkerPoolCallCount()
+        proxyHubA.config.routingMode = .externalProxy
+        proxyHubA.config.mixedPort = 7899
+        #expect(!vmA.isNetworkOnlineForCompute)
+        vmA.handleProxyConfigChanged()
+        // Offline edit must defer pool reset until online.
+        #expect(await backendA.recordedResetAssignWorkerPoolCallCount() == resetsBeforeOfflineEdit)
+
+        // Network returns while s1A is STILL .allocating -> sticky pendingProxyPoolReset MUST force resetAssignWorkerPool!
+        vmA.handleNetworkPathChanged(isSatisfied: true)
+        #expect(try await waitUntilAsync {
+            await backendA.recordedResetAssignWorkerPoolCallCount() == resetsBeforeOfflineEdit + 1
+        }, "Stability-R1 P1-2: Sticky pendingProxyPoolReset must survive offline proxy edit and execute once online even with active .allocating slot")
+
+        vmA.cancelSlot(s1A.id)
+        await allocBarrier.open()
+        await backendA.setAllocateBarrier(nil, forAccount: "acct-a")
+        #expect(try await waitUntil { s1A.pipelineMachine.state == .idle })
+        await vmA.shutdownLocalSubprocessesOnAppTerminate()
+
+        // Sub-case B: Overlapping online proxy_changed (Gen 1) cancelled by nw_path_satisfied (Gen 2) preserves BOTH pool reset AND forceTunnelRebuildIfReady!
+        let backendB = MockComputeBackendService(accounts: [acctA], sessions: [], simulatedDelayMs: 1)
+        let (vmB, _) = makeFixture(backend: backendB)
+        vmB.networkPathDebounceMs = 1
+        await vmB.bootstrapIfNeeded()
+
+        let s1B = vmB.selectedSlot
+        vmB.selectRecipe(.notebook, for: s1B.id)
+        vmB.setMountDrive(false, for: s1B.id)
+        vmB.setCloudflareEnabled(false, for: s1B.id)
+        vmB.requestStartRun(for: s1B.id)
+        #expect(try await waitUntil { s1B.pipelineMachine.isRunning && s1B.tunnelMachine.isSSHConnected })
+
+        let tunnelAttemptsBefore = await backendB.recordedTunnelOpenAttempts()
+        let resetBarrier = AsyncTestBarrier()
+        await backendB.setResetAssignWorkerPoolBarrier(resetBarrier)
+
+        // Gen 1: proxy_changed (forceTunnelRebuildIfReady = true) parks on resetBarrier.
+        vmB.proxyHub.config.mixedPort = 7899
+        vmB.handleProxyConfigChanged()
+        await resetBarrier.waitUntilArrived(atLeast: 1)
+
+        // Gen 2: overlapping nw_path_satisfied (forceTunnelRebuildIfReady = false) cancels Gen 1 and ALSO enters resetBarrier.
+        vmB.handleNetworkPathChanged(isSatisfied: true)
+        await resetBarrier.waitUntilArrived(atLeast: 2)
+
+        await backendB.setResetAssignWorkerPoolBarrier(nil)
+        await resetBarrier.open()
+
+        #expect(try await waitUntilAsync {
+            await backendB.recordedTunnelOpenAttempts() > tunnelAttemptsBefore
+        }, "Stability-R1 P1-2: Overlapping nw_path_satisfied superseding proxy_changed must preserve sticky forceTunnelRebuildIfReady and rebuild SSH tunnel")
+
+        await vmB.shutdownLocalSubprocessesOnAppTerminate()
     }
 }
