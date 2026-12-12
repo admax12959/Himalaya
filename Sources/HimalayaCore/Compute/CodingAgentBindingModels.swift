@@ -158,15 +158,48 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
         return ["qwen3", "qwen4", "deepseek-r1", "qwq", "-r1", "_r1", "glm-4.5", "glm-4.6", "glm-4.7", "glm-z1", "gpt-oss", "magistral", "minimax-m1"].contains { target.contains($0) }
     }
 
+    public static func resolvedContextWindow(
+        actualContextWindow: Int?,
+        config: ComputeDraftConfig,
+        modelSpec: ComputeModelSpec?,
+        measuredVRAMGB: Double?
+    ) -> Int {
+        if let actual = actualContextWindow, actual > 0 {
+            return actual
+        }
+        if let override = config.extraLlamaContextOverride {
+            if override > 0 { return override }
+            if override == 0 {
+                if let maxCtx = modelSpec?.maxContextTokens, maxCtx > 0 {
+                    return maxCtx
+                }
+                return recommendedContextWindow(measuredVRAMGB: measuredVRAMGB, accelerator: config.accelerator)
+            }
+        }
+        if let explicit = config.contextLength.tokenCount {
+            if let maxCtx = modelSpec?.maxContextTokens, maxCtx > 0 {
+                return min(explicit, maxCtx)
+            }
+            return explicit
+        }
+        return recommendedContextWindow(measuredVRAMGB: measuredVRAMGB, accelerator: config.accelerator)
+    }
+
     public static func make(
         endpointID: String,
         localPort: Int,
         config: ComputeDraftConfig,
         modelSpec: ComputeModelSpec?,
-        measuredVRAMGB: Double?
+        measuredVRAMGB: Double?,
+        actualContextWindow: Int? = nil
     ) -> CodingAgentEndpointDescriptor {
         let root = "http://127.0.0.1:\(localPort)"
-        let contextWindow = recommendedContextWindow(measuredVRAMGB: measuredVRAMGB, accelerator: config.accelerator)
+        let contextWindow = resolvedContextWindow(
+            actualContextWindow: actualContextWindow,
+            config: config,
+            modelSpec: modelSpec,
+            measuredVRAMGB: measuredVRAMGB
+        )
         return CodingAgentEndpointDescriptor(
             endpointID: endpointID,
             baseURLRoot: root,

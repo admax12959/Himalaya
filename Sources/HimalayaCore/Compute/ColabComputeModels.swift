@@ -709,12 +709,45 @@ public struct ComputeArtifactSyncConfig: Sendable, Equatable, Hashable, Codable 
     }
 }
 
+/// Explicit `llama-server` context length preset (`Auto` selects 16K–64K by GPU VRAM).
+public enum ComputeContextLengthOption: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case auto, k32, k64, k128, k256
+
+    public var id: String { rawValue }
+
+    /// Explicit token count when a fixed preset is selected, or `nil` for `.auto`.
+    public var tokenCount: Int? {
+        switch self {
+        case .auto: nil
+        case .k32: 32_768
+        case .k64: 65_536
+        case .k128: 131_072
+        case .k256: 262_144
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .auto: "Auto"
+        case .k32: "32K"
+        case .k64: "64K"
+        case .k128: "128K"
+        case .k256: "256K"
+        }
+    }
+
+    public static func matching(tokenCount: Int) -> ComputeContextLengthOption? {
+        allCases.first { $0.tokenCount == tokenCount }
+    }
+}
+
 public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public static let minAllowedPort: Int = 1024, maxAllowedPort: Int = 65535, forbiddenColabRuntimePort: Int = 8080
 
     public var recipe: ComputeRecipe, accelerator: ColabAccelerator, require80GB: Bool, requestHighMem: Bool, modelID: String
     public var customModelRepoID: String? { didSet { customModelRepoID = nonEmptyTrimmed(customModelRepoID) } }
-    public var quantization: QuantizationPreset, mountDrive: Bool, localPort: Int, enableCloudflareTunnel: Bool
+    public var quantization: QuantizationPreset, contextLength: ComputeContextLengthOption
+    public var mountDrive: Bool, localPort: Int, enableCloudflareTunnel: Bool
     public var cloudflareExposureMinutes: Int { didSet { cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes) } }
     public var idleShutdownMinutes: Int { didSet { idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes) } }
     public var saveBeforeShutdown: Bool
@@ -723,13 +756,15 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public init(
         recipe: ComputeRecipe, accelerator: ColabAccelerator, require80GB: Bool, requestHighMem: Bool = false,
         modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto,
+        contextLength: ComputeContextLengthOption = .auto,
         mountDrive: Bool = true, localPort: Int, enableCloudflareTunnel: Bool = true,
         cloudflareExposureMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
         idleShutdownMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, saveBeforeShutdown: Bool = true,
         extraLlamaArgs: String = ""
     ) {
         self.recipe = recipe; self.accelerator = accelerator; self.require80GB = require80GB; self.requestHighMem = requestHighMem
-        self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID); self.quantization = quantization
+        self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID)
+        self.quantization = quantization; self.contextLength = contextLength
         self.mountDrive = mountDrive; self.localPort = localPort; self.enableCloudflareTunnel = enableCloudflareTunnel
         self.cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes)
         self.idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes)
@@ -738,7 +773,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case recipe, accelerator, require80GB, requestHighMem, modelID, customModelRepoID, quantization
+        case recipe, accelerator, require80GB, requestHighMem, modelID, customModelRepoID, quantization, contextLength
         case mountDrive, localPort, enableCloudflareTunnel, cloudflareExposureMinutes, idleShutdownMinutes, saveBeforeShutdown
         case extraLlamaArgs
     }
@@ -752,7 +787,9 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
             requestHighMem: try c.opt(.requestHighMem, false),
             modelID: try c.opt(.modelID, recipe.defaultModelID),
             customModelRepoID: try c.decodeIfPresent(String.self, forKey: .customModelRepoID),
-            quantization: try c.opt(.quantization, .auto), mountDrive: try c.opt(.mountDrive, true),
+            quantization: try c.opt(.quantization, .auto),
+            contextLength: try c.opt(.contextLength, .auto),
+            mountDrive: try c.opt(.mountDrive, true),
             localPort: try c.opt(.localPort, recipe.defaultLocalPort),
             enableCloudflareTunnel: try c.opt(.enableCloudflareTunnel, true),
             cloudflareExposureMinutes: try c.opt(.cloudflareExposureMinutes, ComputeGuardsConfig.sessionLifetimeCloudflareMinutes),
@@ -764,6 +801,42 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
 
     public var extraLlamaArgsValidationError: ColabLlamaArgsValidationError? { ColabLlamaArgsSanitizer.validate(extraLlamaArgs) }
     public var isExtraLlamaArgsValid: Bool { extraLlamaArgsValidationError == nil }
+
+    /// Explicit `-c` / `--ctx-size` token override parsed from `extraLlamaArgs` (`0` means model native max).
+    public var extraLlamaContextOverride: Int? {
+        ColabLlamaArgsSanitizer.extractContextSizeOverride(from: extraLlamaArgs)
+    }
+
+    /// Effective UI preset reflecting an exact `-c` / `--ctx-size` preset override (e.g. `-c 262144` -> `.k256`),
+    /// falling back to the structured `contextLength` option when absent or non-preset (e.g. `-c 0`).
+    public var effectiveContextLengthPreset: ComputeContextLengthOption {
+        extraLlamaContextOverride.flatMap(ComputeContextLengthOption.matching(tokenCount:)) ?? contextLength
+    }
+
+    /// Resolves effective target context tokens for host VRAM estimation, remote `swapd.py`, and Coding Agents.
+    /// Priority: explicit `extraLlamaArgs` (`-c`/`--ctx-size`) -> `contextLength` selector -> GPU auto recommendation.
+    public func resolvedTargetContextWindow(
+        measuredVRAMGB: Double?,
+        modelMaxContextTokens: Int? = nil
+    ) -> Int {
+        let autoCtx = CodingAgentEndpointDescriptor.recommendedContextWindow(
+            measuredVRAMGB: measuredVRAMGB,
+            accelerator: accelerator
+        )
+        if let override = extraLlamaContextOverride {
+            if override > 0 { return override }
+            if override == 0 {
+                if let maxCtx = modelMaxContextTokens, maxCtx > 0 { return maxCtx }
+                return autoCtx
+            }
+        }
+        if let explicit = contextLength.tokenCount {
+            if let maxCtx = modelMaxContextTokens, maxCtx > 0 { return min(explicit, maxCtx) }
+            return explicit
+        }
+        if let maxCtx = modelMaxContextTokens, maxCtx > 0 { return min(autoCtx, maxCtx) }
+        return autoCtx
+    }
 
     public var isCloudflareSessionLifetime: Bool { cloudflareExposureMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes }
 
@@ -906,6 +979,8 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
     public let shuttleState: RemoteOwnerLeaseState?
     public let lastKnownLeaseEpoch: Int?
     public let handedOffToDeviceName: String?
+    public let contextLength: ComputeContextLengthOption?
+    public let extraLlamaArgs: String?
 
     public init(
         slotID: ComputeSlotID = .primary,
@@ -919,7 +994,9 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         acquiredAt: Date = Date(),
         shuttleState: RemoteOwnerLeaseState? = nil,
         lastKnownLeaseEpoch: Int? = nil,
-        handedOffToDeviceName: String? = nil
+        handedOffToDeviceName: String? = nil,
+        contextLength: ComputeContextLengthOption? = nil,
+        extraLlamaArgs: String? = nil
     ) {
         self.slotID = slotID
         self.accountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -933,6 +1010,8 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         self.shuttleState = shuttleState
         self.lastKnownLeaseEpoch = lastKnownLeaseEpoch.flatMap { $0 >= 0 ? $0 : nil }
         self.handedOffToDeviceName = nonEmptyTrimmed(handedOffToDeviceName)
+        self.contextLength = contextLength
+        self.extraLlamaArgs = nonEmptyTrimmed(extraLlamaArgs)
     }
 
     public var isValid: Bool {
@@ -941,7 +1020,7 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
 
     private enum CodingKeys: String, CodingKey {
         case slotID, accountID, endpoint, sessionName, accelerator, localPort, recipe, enableCloudflare, acquiredAt
-        case shuttleState, lastKnownLeaseEpoch, handedOffToDeviceName
+        case shuttleState, lastKnownLeaseEpoch, handedOffToDeviceName, contextLength, extraLlamaArgs
     }
 
     public init(from decoder: any Decoder) throws {
@@ -970,7 +1049,9 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
             acquiredAt: try c.opt(.acquiredAt, Date()),
             shuttleState: try c.decodeIfPresent(RemoteOwnerLeaseState.self, forKey: .shuttleState),
             lastKnownLeaseEpoch: try c.decodeIfPresent(Int.self, forKey: .lastKnownLeaseEpoch),
-            handedOffToDeviceName: try c.decodeIfPresent(String.self, forKey: .handedOffToDeviceName)
+            handedOffToDeviceName: try c.decodeIfPresent(String.self, forKey: .handedOffToDeviceName),
+            contextLength: try c.decodeIfPresent(ComputeContextLengthOption.self, forKey: .contextLength),
+            extraLlamaArgs: try c.decodeIfPresent(String.self, forKey: .extraLlamaArgs)
         )
     }
 }
@@ -1543,29 +1624,72 @@ public enum ComputeVRAMEstimator {
         }
     }
 
+    private static func resolveEffectiveContext(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec,
+        actualMeasuredVRAMGB: Double?,
+        actualContextWindow: Int?
+    ) -> (effectiveContext: Int, hasExplicitOverride: Bool) {
+        if let actual = actualContextWindow, actual > 0 {
+            return (actual, true)
+        }
+        if let extra = config.extraLlamaContextOverride {
+            if extra > 0 {
+                return (extra, true)
+            }
+            if extra == 0 {
+                let fallback = CodingAgentEndpointDescriptor.recommendedContextWindow(
+                    measuredVRAMGB: actualMeasuredVRAMGB,
+                    accelerator: config.accelerator
+                )
+                return (model.maxContextTokens ?? fallback, true)
+            }
+        }
+        if let fixed = config.contextLength.tokenCount {
+            let eff = model.maxContextTokens.map { min($0, fixed) } ?? fixed
+            return (eff, true)
+        }
+        let autoCtx = CodingAgentEndpointDescriptor.recommendedContextWindow(
+            measuredVRAMGB: actualMeasuredVRAMGB,
+            accelerator: config.accelerator
+        )
+        let eff = model.maxContextTokens.map { min($0, autoCtx) } ?? autoCtx
+        return (eff, false)
+    }
+
     private static func resolveKVCacheGiB(
         model: ComputeModelSpec,
         recipe: ComputeRecipe,
         weightsGiB: Double,
-        gpuContextWindow: Int
+        effectiveContext: Int,
+        hasExplicitContextOverride: Bool
     ) -> Double? {
         // Explicit corrupted non-finite / negative metadata MUST still fail closed to `.unknown`.
         if let explicitKV = model.kvCacheGB, (!explicitKV.isFinite || explicitKV < 0) { return nil }
         if let bytesPerToken = model.kvBytesPerToken, (!bytesPerToken.isFinite || bytesPerToken <= 0) { return nil }
 
-        let effectiveContext = model.maxContextTokens.map { min($0, gpuContextWindow) } ?? gpuContextWindow
         if let bytesPerToken = model.kvBytesPerToken {
             let computed = (bytesPerToken * Double(effectiveContext)) / 1_073_741_824.0
             guard computed.isFinite else { return nil }
             return max(minimumDynamicKVCacheGiB, roundTenth(computed))
         }
         if let explicitKV = model.kvCacheGB {
+            if recipe == .llm && hasExplicitContextOverride {
+                let scaled = explicitKV * (Double(max(4_096, effectiveContext)) / 65_536.0)
+                guard scaled.isFinite else { return nil }
+                return max(minimumDynamicKVCacheGiB, roundTenth(scaled))
+            }
             return roundTenth(explicitKV)
         }
         return fallbackKVCacheGiB(recipe: recipe, weightsGiB: weightsGiB, contextWindow: effectiveContext)
     }
 
-    public static func estimate(config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double? = nil) -> ComputeVRAMEstimate {
+    public static func estimate(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        actualMeasuredVRAMGB: Double? = nil,
+        actualContextWindow: Int? = nil
+    ) -> ComputeVRAMEstimate {
         let rate = config.accelerator.estimatedCUPerHour
         let (phase, isConservative, capacityGB): (ComputeVRAMEstimationPhase, Bool, Double) = {
             if let measured = actualMeasuredVRAMGB, measured.isFinite, measured > 0 { return (.measuredNvidiaSMI, false, roundTenth(measured)) }
@@ -1578,9 +1702,11 @@ public enum ComputeVRAMEstimator {
         if model.isIncompatibleLLMFormat {
             return .incompatibleFormat(reason: .missingGGUFForLLM, capacityGB: capacityGB, isConservativeWorstCase: isConservative, phase: phase, estimatedCUPerHour: rate)
         }
-        let gpuContextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
-            measuredVRAMGB: actualMeasuredVRAMGB,
-            accelerator: config.accelerator
+        let ctxResolution = resolveEffectiveContext(
+            config: config,
+            model: model,
+            actualMeasuredVRAMGB: actualMeasuredVRAMGB,
+            actualContextWindow: actualContextWindow
         )
         let mmprojGB: Double = (config.recipe == .llm)
             ? (model.mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? roundTenth($0) : nil } ?? 0.0)
@@ -1594,7 +1720,11 @@ public enum ComputeVRAMEstimator {
             var chosenWeight: Double?
             var chosenKV: Double?
             for w in autoCands {
-                guard let kv = resolveKVCacheGiB(model: model, recipe: .llm, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return unknown }
+                guard let kv = resolveKVCacheGiB(
+                    model: model, recipe: .llm, weightsGiB: w,
+                    effectiveContext: ctxResolution.effectiveContext,
+                    hasExplicitContextOverride: ctxResolution.hasExplicitOverride
+                ) else { return unknown }
                 let totalW = roundTenth(w + mmprojGB)
                 if totalRequiredVRAMGiB(weightsGiB: totalW, kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
                     chosenWeight = w
@@ -1609,7 +1739,11 @@ public enum ComputeVRAMEstimator {
                 kvCacheGB = kv
             } else {
                 guard let smallest = autoCands.min(),
-                      let kv = resolveKVCacheGiB(model: model, recipe: .llm, weightsGiB: smallest, gpuContextWindow: gpuContextWindow)
+                      let kv = resolveKVCacheGiB(
+                          model: model, recipe: .llm, weightsGiB: smallest,
+                          effectiveContext: ctxResolution.effectiveContext,
+                          hasExplicitContextOverride: ctxResolution.hasExplicitOverride
+                      )
                 else { return unknown }
                 selectedBaseWeight = smallest
                 kvCacheGB = kv
@@ -1647,7 +1781,11 @@ public enum ComputeVRAMEstimator {
             var chosen: QuantizationPreset?
             for preset in available {
                 guard let w = weightsByQuant[preset], w.isFinite, w > 0 else { continue }
-                guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return unknown }
+                guard let kv = resolveKVCacheGiB(
+                    model: model, recipe: config.recipe, weightsGiB: w,
+                    effectiveContext: ctxResolution.effectiveContext,
+                    hasExplicitContextOverride: ctxResolution.hasExplicitOverride
+                ) else { return unknown }
                 if totalRequiredVRAMGiB(weightsGiB: roundTenth(w + mmprojGB), kvCacheGiB: kv) <= capacityGB * autoQuantSafetyHeadroomRatio {
                     chosen = preset
                     break
@@ -1659,7 +1797,11 @@ public enum ComputeVRAMEstimator {
         }
 
         guard let rawWeightsGB = weightsByQuant[selectedQuant], rawWeightsGB.isFinite, rawWeightsGB > 0 else { return unknown }
-        guard let kvCacheGB = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: rawWeightsGB, gpuContextWindow: gpuContextWindow) else { return unknown }
+        guard let kvCacheGB = resolveKVCacheGiB(
+            model: model, recipe: config.recipe, weightsGiB: rawWeightsGB,
+            effectiveContext: ctxResolution.effectiveContext,
+            hasExplicitContextOverride: ctxResolution.hasExplicitOverride
+        ) else { return unknown }
         let weightsGB = roundTenth(rawWeightsGB + mmprojGB)
         let overheadGB = systemOverheadGiB(forWeightsGiB: weightsGB)
         let requiredGB = totalRequiredVRAMGiB(weightsGiB: weightsGB, kvCacheGiB: kvCacheGB)
@@ -1675,18 +1817,29 @@ public enum ComputeVRAMEstimator {
         ))
     }
 
-    public static func suggestedQuantizationFix(config: ComputeDraftConfig, model: ComputeModelSpec?, actualMeasuredVRAMGB: Double? = nil) -> QuantizationPreset? {
+    public static func suggestedQuantizationFix(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        actualMeasuredVRAMGB: Double? = nil,
+        actualContextWindow: Int? = nil
+    ) -> QuantizationPreset? {
         guard config.recipe == .llm, let model, model.recipe == config.recipe, !model.isIncompatibleLLMFormat,
               let weightsByQuant = model.weightsGBByQuant else { return nil }
-        let cap = estimate(config: config, model: model, actualMeasuredVRAMGB: actualMeasuredVRAMGB).capacityGB
-        let gpuContextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
-            measuredVRAMGB: actualMeasuredVRAMGB,
-            accelerator: config.accelerator
+        let cap = estimate(config: config, model: model, actualMeasuredVRAMGB: actualMeasuredVRAMGB, actualContextWindow: actualContextWindow).capacityGB
+        let ctxResolution = resolveEffectiveContext(
+            config: config,
+            model: model,
+            actualMeasuredVRAMGB: actualMeasuredVRAMGB,
+            actualContextWindow: actualContextWindow
         )
         let mmprojGB = model.mmprojWeightGB.flatMap { ($0.isFinite && $0 > 0) ? roundTenth($0) : nil } ?? 0.0
         return QuantizationPreset.concretePresets.first { preset in
             guard preset != config.quantization, let w = weightsByQuant[preset], w.isFinite, w > 0 else { return false }
-            guard let kv = resolveKVCacheGiB(model: model, recipe: config.recipe, weightsGiB: w, gpuContextWindow: gpuContextWindow) else { return false }
+            guard let kv = resolveKVCacheGiB(
+                model: model, recipe: config.recipe, weightsGiB: w,
+                effectiveContext: ctxResolution.effectiveContext,
+                hasExplicitContextOverride: ctxResolution.hasExplicitOverride
+            ) else { return false }
             return totalRequiredVRAMGiB(weightsGiB: roundTenth(w + mmprojGB), kvCacheGiB: kv) <= cap
         }
     }
@@ -1697,28 +1850,51 @@ public enum ComputeVRAMEstimator {
 // MARK: - In-Place Model Hot-Swap Target & Planner
 
 public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
-    public let recipe: ComputeRecipe, modelID: String, customModelRepoID: String?, quantization: QuantizationPreset, displayName: String
+    public let recipe: ComputeRecipe, modelID: String, customModelRepoID: String?, quantization: QuantizationPreset
+    public let contextLength: ComputeContextLengthOption, displayName: String
 
-    public init(recipe: ComputeRecipe, modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto, displayName: String = "") {
+    public init(
+        recipe: ComputeRecipe,
+        modelID: String,
+        customModelRepoID: String? = nil,
+        quantization: QuantizationPreset = .auto,
+        contextLength: ComputeContextLengthOption = .auto,
+        displayName: String = ""
+    ) {
         let trimmedID = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedCustom = nonEmptyTrimmed(customModelRepoID).map { CanonicalHFRepoID.normalize($0) ?? $0 }
-        self.recipe = recipe; self.modelID = trimmedID; self.customModelRepoID = normalizedCustom; self.quantization = quantization
+        self.recipe = recipe; self.modelID = trimmedID; self.customModelRepoID = normalizedCustom
+        self.quantization = quantization; self.contextLength = contextLength
         self.displayName = nonEmptyTrimmed(displayName)
             ?? normalizedCustom.map { ComputeCustomModelEntry.defaultDisplayName(for: $0) }
             ?? ComputeModelCatalog.model(id: trimmedID)?.displayName
             ?? trimmedID
     }
 
-    private enum CodingKeys: String, CodingKey { case recipe, modelID, customModelRepoID, quantization, displayName }
+    private enum CodingKeys: String, CodingKey { case recipe, modelID, customModelRepoID, quantization, contextLength, displayName }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let recipe = try c.decode(ComputeRecipe.self, forKey: .recipe)
-        self.init(recipe: recipe, modelID: try c.opt(.modelID, recipe.defaultModelID), customModelRepoID: try c.decodeIfPresent(String.self, forKey: .customModelRepoID), quantization: try c.opt(.quantization, .auto), displayName: try c.opt(.displayName, ""))
+        self.init(
+            recipe: recipe,
+            modelID: try c.opt(.modelID, recipe.defaultModelID),
+            customModelRepoID: try c.decodeIfPresent(String.self, forKey: .customModelRepoID),
+            quantization: try c.opt(.quantization, .auto),
+            contextLength: try c.opt(.contextLength, .auto),
+            displayName: try c.opt(.displayName, "")
+        )
     }
 
     public static func fromConfig(_ config: ComputeDraftConfig, displayName: String? = nil) -> ComputeModelSwapTarget {
-        ComputeModelSwapTarget(recipe: config.recipe, modelID: config.modelID, customModelRepoID: config.customModelRepoID, quantization: config.quantization, displayName: displayName ?? "")
+        ComputeModelSwapTarget(
+            recipe: config.recipe,
+            modelID: config.modelID,
+            customModelRepoID: config.customModelRepoID,
+            quantization: config.quantization,
+            contextLength: config.effectiveContextLengthPreset,
+            displayName: displayName ?? ""
+        )
     }
 
     public func applying(to base: ComputeDraftConfig) -> ComputeDraftConfig {
@@ -1728,6 +1904,12 @@ public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
             if !modelID.isEmpty { updated.modelID = modelID }
         } else { updated.modelID = modelID; updated.customModelRepoID = nil }
         updated.quantization = quantization
+        if recipe == .llm {
+            if contextLength != base.effectiveContextLengthPreset || contextLength != base.contextLength {
+                updated.extraLlamaArgs = ColabLlamaArgsSanitizer.removingContextSizeFlags(from: updated.extraLlamaArgs)
+            }
+            updated.contextLength = contextLength
+        }
         return updated
     }
 
@@ -1743,7 +1925,8 @@ public struct ComputeModelSwapTarget: Sendable, Equatable, Hashable, Codable {
         } else {
             guard modelID == config.modelID.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         }
-        return recipe == .llm ? (quantization == config.quantization) : true
+        guard recipe == .llm else { return true }
+        return quantization == config.quantization && contextLength == config.effectiveContextLengthPreset
     }
 }
 
@@ -2724,20 +2907,47 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                 if let alias = serving.alias, alias == prevAlias {
                     return .previousModelLive(rolledBack: false)
                 }
-            } else if targetConfig.recipe == .llm,
-                      let servingQuantRaw = serving.quant?.trimmingCharacters(in: .whitespacesAndNewlines),
-                      !servingQuantRaw.isEmpty,
-                      targetConfig.quantization != previousConfig.quantization
-            {
-                if targetConfig.quantization.isConcrete,
-                   servingQuantRaw.caseInsensitiveCompare(targetConfig.quantization.rawValue) == .orderedSame
+            } else if targetConfig.recipe == .llm {
+                let quantChanged = targetConfig.quantization != previousConfig.quantization
+                let servingQuantRaw = serving.quant?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var quantMatchesTarget: Bool? = nil
+                var quantMatchesPrev: Bool? = nil
+                if quantChanged, !servingQuantRaw.isEmpty {
+                    if targetConfig.quantization.isConcrete {
+                        quantMatchesTarget = (servingQuantRaw.caseInsensitiveCompare(targetConfig.quantization.rawValue) == .orderedSame)
+                    }
+                    if previousConfig.quantization.isConcrete {
+                        quantMatchesPrev = (servingQuantRaw.caseInsensitiveCompare(previousConfig.quantization.rawValue) == .orderedSame)
+                    }
+                }
+
+                let ctxChanged = targetConfig.effectiveContextLengthPreset != previousConfig.effectiveContextLengthPreset
+                    || targetConfig.contextLength != previousConfig.contextLength
+                var ctxMatchesTarget: Bool? = nil
+                var ctxMatchesPrev: Bool? = nil
+                if ctxChanged, let servingCtx = actualContextWindow ?? serving.contextWindow, servingCtx > 0 {
+                    let resolvedVRAM = measuredVRAMGB ?? serving.measuredVRAMGB
+                    let modelMax = (targetConfig.customModelRepoID == nil ? ComputeModelCatalog.model(id: targetConfig.modelID)?.maxContextTokens : nil)
+                    let targetExpectedCtx = targetConfig.resolvedTargetContextWindow(measuredVRAMGB: resolvedVRAM, modelMaxContextTokens: modelMax)
+                    let prevExpectedCtx = previousConfig.resolvedTargetContextWindow(measuredVRAMGB: resolvedVRAM, modelMaxContextTokens: modelMax)
+                    if targetExpectedCtx != prevExpectedCtx {
+                        ctxMatchesTarget = (servingCtx == targetExpectedCtx)
+                        ctxMatchesPrev = (servingCtx == prevExpectedCtx)
+                    }
+                }
+
+                if ctxMatchesPrev == true && ctxMatchesTarget != true {
+                    return .previousModelLive(rolledBack: false)
+                }
+                if quantMatchesPrev == true && quantMatchesTarget != true {
+                    return .previousModelLive(rolledBack: false)
+                }
+                if (quantChanged || ctxChanged),
+                   (quantMatchesTarget ?? !quantChanged),
+                   (ctxMatchesTarget ?? !ctxChanged),
+                   (quantMatchesTarget == true || ctxMatchesTarget == true)
                 {
                     return .targetLive(target)
-                }
-                if previousConfig.quantization.isConcrete,
-                   servingQuantRaw.caseInsensitiveCompare(previousConfig.quantization.rawValue) == .orderedSame
-                {
-                    return .previousModelLive(rolledBack: false)
                 }
             }
 
@@ -2762,7 +2972,7 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                 // Passive recovery where `target` and `previousConfig` share the same alias:
                 // the remote server is alive, healthy, and ready; resolve the live serving target
                 // instead of misreporting `.noServerRunning(.backendError)` when `oldServerStopped == true`.
-                return .targetLive(resolvedLiveTarget(from: serving, fallback: target))
+                return .targetLive(resolvedLiveTarget(from: serving, fallback: target, previousConfig: previousConfig))
             }
             if !oldServerStopped {
                 return .previousModelLive(rolledBack: false)
@@ -2786,7 +2996,8 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
 
     private func resolvedLiveTarget(
         from serving: RemoteWorkloadServingInfo,
-        fallback: ComputeModelSwapTarget
+        fallback: ComputeModelSwapTarget,
+        previousConfig: ComputeDraftConfig
     ) -> ComputeModelSwapTarget {
         let recipe = serving.recipe.flatMap(ComputeRecipe.init(rawValue:)) ?? fallback.recipe
         let resolvedQuant: QuantizationPreset = {
@@ -2798,6 +3009,21 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
             }
             return fallback.quantization
         }()
+        let resolvedContext: ComputeContextLengthOption = {
+            guard recipe == .llm else { return fallback.contextLength }
+            guard let ctx = actualContextWindow ?? serving.contextWindow, ctx > 0,
+                  let matched = ComputeContextLengthOption.matching(tokenCount: ctx)
+            else { return fallback.contextLength }
+            if fallback.contextLength == .auto {
+                let resolvedVRAM = measuredVRAMGB ?? serving.measuredVRAMGB
+                let autoCtx = CodingAgentEndpointDescriptor.recommendedContextWindow(
+                    measuredVRAMGB: resolvedVRAM,
+                    accelerator: previousConfig.accelerator
+                )
+                if ctx == autoCtx { return .auto }
+            }
+            return matched
+        }()
         let servingRepoKey = serving.repo.flatMap { CanonicalHFRepoID.cacheKey($0) }
         if let modelID, let spec = ComputeModelCatalog.model(id: modelID), spec.recipe == recipe {
             let specRepoKey = spec.hfRepoID.flatMap { CanonicalHFRepoID.cacheKey($0) }
@@ -2807,6 +3033,7 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                     modelID: spec.id,
                     customModelRepoID: nil,
                     quantization: resolvedQuant,
+                    contextLength: resolvedContext,
                     displayName: displayName ?? spec.displayName
                 )
             }
@@ -2820,6 +3047,7 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                 modelID: matched.id,
                 customModelRepoID: nil,
                 quantization: resolvedQuant,
+                contextLength: resolvedContext,
                 displayName: displayName ?? matched.displayName
             )
         }
@@ -2829,6 +3057,7 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                 modelID: modelID ?? fallback.modelID,
                 customModelRepoID: repo,
                 quantization: resolvedQuant,
+                contextLength: resolvedContext,
                 displayName: displayName ?? ""
             )
         }
@@ -2841,10 +3070,18 @@ public struct RemoteWorkloadSnapshot: Sendable, Equatable, Hashable, Codable {
                 modelID: matched.id,
                 customModelRepoID: nil,
                 quantization: resolvedQuant,
+                contextLength: resolvedContext,
                 displayName: displayName ?? matched.displayName
             )
         }
-        return fallback
+        return ComputeModelSwapTarget(
+            recipe: fallback.recipe,
+            modelID: fallback.modelID,
+            customModelRepoID: fallback.customModelRepoID,
+            quantization: fallback.quantization,
+            contextLength: resolvedContext,
+            displayName: fallback.displayName
+        )
     }
 }
 
@@ -2883,7 +3120,8 @@ public protocol ComputeBackendService: Sendable {
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
     func cancelPendingDriveMount(accountID: String, sessionName: String) async
 
-    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws
+    @discardableResult
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot?
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot?
     func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws
@@ -3014,7 +3252,8 @@ public extension ComputeBackendService {
     func purgeAllAccountsAndKeychain() async throws { throw ComputeToolchainOperationUnsupportedError() }
     func prepareToolchainMutation() async {}
 
-    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+    @discardableResult
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int? = nil, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? {
         try await bootstrapWorkload(accountID: accountID, sessionName: sessionName, config: config, maxRunMinutesOverride: maxRunMinutesOverride, preserveWatchdogDeadline: false, onProgress: onProgress)
     }
 }

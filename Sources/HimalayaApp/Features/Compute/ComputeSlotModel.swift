@@ -36,6 +36,21 @@ internal enum ComputePendingUnknownVRAMAction: Sendable, Equatable {
     case startImmediateSniper
 }
 
+/// Preserves cold-start reattach verification parameters while a slot waits in `.channelUnavailable`
+/// before ownership (`inspectOnly` + `claimActive`) has ever been verified on this launch.
+internal struct PendingColdStartReattachContext: Sendable {
+    let runID: UInt64
+    let endpoint: String
+    let origin: ColabReattachOrigin
+    let forceClaim: Bool
+    let resolvedAccelerator: ColabAccelerator
+    let persistedLease: ActiveRunLease?
+
+    func matches(runID: UInt64, endpoint: String) -> Bool {
+        self.runID == runID && self.endpoint == endpoint
+    }
+}
+
 /// Structured HTTP 412 diagnostic context attached to a slot when allocation fails with 412.
 /// Distinguishes single-account concurrency caps from temporary GPU stockouts and surfaces
 /// alternate logged-in accounts without disturbing live sibling slots.
@@ -449,6 +464,8 @@ public final class ComputeSlotModel: Identifiable {
     @ObservationIgnored internal var pendingAttachRemoteSwapdAlive: Bool = false
     @ObservationIgnored internal var pendingAttachRemoteSwapTarget: ComputeModelSwapTarget?
     @ObservationIgnored internal var pendingReattachForceClaim: Bool = false
+    @ObservationIgnored internal var pendingColdStartReattach: PendingColdStartReattachContext?
+    @ObservationIgnored internal var pendingReattachWorkloadReconcileRunID: UInt64?
     @ObservationIgnored internal var lastValidExtraLlamaArgs: String = ""
     @ObservationIgnored internal var burnRateCalibrationBaseline: (accountID: String, accelerator: ColabAccelerator, snapshot: ComputeUsageSnapshot)?
     @ObservationIgnored internal var shuttleOperationGeneration: UInt64 = 0
@@ -667,6 +684,8 @@ public final class ComputeSlotModel: Identifiable {
         activeAllocationTask?.cancel()
         activeAllocationTask = nil
         cancelledAllocationLateResult = nil
+        pendingColdStartReattach = nil
+        pendingReattachWorkloadReconcileRunID = nil
         tasks.cancelAll()
         if renewalPhase != .idle { renewalPhase = .idle }
         if modelSwapMachine.state != .idle { _ = modelSwapMachine.transition(.abortForPipelineExit) }

@@ -242,21 +242,24 @@ public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
     public let pid: Int?
     public let publicURL: String?
     public let expiresAtEpoch: TimeInterval?
+    public let remotePort: Int?
 
     public init(
         active: Bool,
         pid: Int? = nil,
         publicURL: String? = nil,
-        expiresAtEpoch: TimeInterval? = nil
+        expiresAtEpoch: TimeInterval? = nil,
+        remotePort: Int? = nil
     ) {
         self.active = active
         self.pid = pid.flatMap { $0 > 0 ? $0 : nil }
         self.publicURL = shuttleTrimmed(publicURL)
         self.expiresAtEpoch = expiresAtEpoch.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        self.remotePort = remotePort.flatMap { ComputeDraftConfig.validatePort($0) == nil ? $0 : nil }
     }
 
     private enum CodingKeys: String, CodingKey {
-        case active, pid, publicURL, expiresAtEpoch
+        case active, pid, publicURL, expiresAtEpoch, remotePort
     }
 
     private enum LegacyCodingKeys: String, CodingKey {
@@ -265,6 +268,7 @@ public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
         case publicURLSnake = "public_url"
         case url
         case expiresAtEpochSnake = "expires_at_epoch"
+        case remotePortSnake = "remote_port"
     }
 
     public init(from decoder: any Decoder) throws {
@@ -286,7 +290,9 @@ public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
             ?? (try legacy.decodeIfPresent(String.self, forKey: .url))
         let expiresAtEpoch = try c.decodeIfPresent(TimeInterval.self, forKey: .expiresAtEpoch)
             ?? (try legacy.decodeIfPresent(TimeInterval.self, forKey: .expiresAtEpochSnake))
-        self.init(active: active, pid: pid, publicURL: publicURL, expiresAtEpoch: expiresAtEpoch)
+        let remotePort = try c.decodeIfPresent(Int.self, forKey: .remotePort)
+            ?? (try legacy.decodeIfPresent(Int.self, forKey: .remotePortSnake))
+        self.init(active: active, pid: pid, publicURL: publicURL, expiresAtEpoch: expiresAtEpoch, remotePort: remotePort)
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -295,6 +301,7 @@ public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
         try c.encodeIfPresent(pid, forKey: .pid)
         try c.encodeIfPresent(publicURL, forKey: .publicURL)
         try c.encodeIfPresent(expiresAtEpoch, forKey: .expiresAtEpoch)
+        try c.encodeIfPresent(remotePort, forKey: .remotePort)
     }
 
     public static func parse(fromJSONObject obj: [String: Any]) -> RemoteCloudflareSnapshot? {
@@ -304,7 +311,8 @@ public struct RemoteCloudflareSnapshot: Sendable, Equatable, Hashable, Codable {
             active: active,
             pid: shuttleOptionalInt(obj, "pid"),
             publicURL: shuttleString(obj, "public_url", "publicURL", "url"),
-            expiresAtEpoch: shuttleDouble(obj, "expires_at_epoch", "expiresAtEpoch")
+            expiresAtEpoch: shuttleDouble(obj, "expires_at_epoch", "expiresAtEpoch"),
+            remotePort: shuttleOptionalInt(obj, "remote_port", "remotePort")
         )
     }
 }
@@ -816,6 +824,77 @@ public enum ColabLlamaArgsSanitizer {
             }
         }
         return .success(tokens)
+    }
+
+    /// Extracts the last explicit context window override (`-c`, `--ctx-size`, `-c=N`, `--ctx-size=N`) from `raw`.
+    /// Returns `nil` when absent/unparseable, `0` for `-c 0` (model native max), or a positive integer token count.
+    public static func extractContextSizeOverride(from raw: String) -> Int? {
+        guard case .success(let tokens) = sanitize(raw), !tokens.isEmpty else { return nil }
+        var found: Int? = nil
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let lower = tok.lowercased()
+            if tok == "-c" || lower == "--ctx-size" {
+                if idx + 1 < tokens.count, let parsed = Int(tokens[idx + 1]), parsed >= 0 {
+                    found = parsed
+                    idx += 2
+                    continue
+                }
+            } else if lower.hasPrefix("--ctx-size=") {
+                let rawVal = String(tok.dropFirst("--ctx-size=".count))
+                if let parsed = Int(rawVal), parsed >= 0 {
+                    found = parsed
+                }
+            } else if tok.hasPrefix("-c=") {
+                let rawVal = String(tok.dropFirst("-c=".count))
+                if let parsed = Int(rawVal), parsed >= 0 {
+                    found = parsed
+                }
+            }
+            idx += 1
+        }
+        return found
+    }
+
+    /// Strips explicit `-c` / `--ctx-size` flags from `raw` while preserving all other arguments verbatim.
+    /// Returns `raw` untouched when no valid context size flag is present or `raw` fails tokenization.
+    public static func removingContextSizeFlags(from raw: String) -> String {
+        guard extractContextSizeOverride(from: raw) != nil,
+              case .success(let tokens) = sanitize(raw) else { return raw }
+        var kept: [String] = []
+        var idx = 0
+        while idx < tokens.count {
+            let tok = tokens[idx]
+            let lower = tok.lowercased()
+            if tok == "-c" || lower == "--ctx-size" {
+                if idx + 1 < tokens.count, let parsed = Int(tokens[idx + 1]), parsed >= 0 {
+                    idx += 2
+                    continue
+                }
+            } else if lower.hasPrefix("--ctx-size=") {
+                let rawVal = String(tok.dropFirst("--ctx-size=".count))
+                if let parsed = Int(rawVal), parsed >= 0 {
+                    idx += 1
+                    continue
+                }
+            } else if tok.hasPrefix("-c=") {
+                let rawVal = String(tok.dropFirst("-c=".count))
+                if let parsed = Int(rawVal), parsed >= 0 {
+                    idx += 1
+                    continue
+                }
+            }
+            kept.append(tok)
+            idx += 1
+        }
+        return kept.map { token in
+            if token.isEmpty || token.contains(" ") || token.contains("\t") || token.contains("\"") || token.contains("'") || token.contains("\\") {
+                let escaped = token.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+                return "\"\(escaped)\""
+            }
+            return token
+        }.joined(separator: " ")
     }
 }
 

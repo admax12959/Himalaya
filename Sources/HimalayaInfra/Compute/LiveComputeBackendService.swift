@@ -189,11 +189,12 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async { await cliRunner.closeCloudflareExposure(accountID: accountID, sessionName: sessionName) }
     public func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus { try await cliRunner.ensureEd25519SSHKey(regenerate: regenerate) }
 
+    @discardableResult
     public func bootstrapWorkload(
         accountID: String, sessionName: String, config: ComputeDraftConfig,
         maxRunMinutesOverride: Int? = nil, preserveWatchdogDeadline: Bool = false,
         onProgress: @Sendable (ComputeWorkloadProgress) -> Void
-    ) async throws {
+    ) async throws -> RemoteWorkloadSnapshot? {
         try await withToolchainInvalidation {
             try await cliRunner.bootstrapWorkload(
                 accountID: accountID, sessionName: sessionName, config: config,

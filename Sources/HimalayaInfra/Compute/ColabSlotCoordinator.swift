@@ -603,7 +603,7 @@ public actor ColabSlotCoordinator {
                 logWarning("Refused to remove account \(accountID) because active lease checker reported a live session")
                 throw ComputeBackendError.backendFailure(code: "account_has_active_session")
             }
-            if hasActiveManagedStateEntriesOnDisk(accountID: accountID) {
+            if await hasActiveManagedStateEntriesOnDisk(accountID: accountID) {
                 logWarning("Refused to remove account \(accountID) because colab-state.json still tracks active managed session(s)")
                 throw ComputeBackendError.backendFailure(code: "account_has_active_session")
             }
@@ -638,31 +638,84 @@ public actor ColabSlotCoordinator {
         }
     }
 
-    private func hasActiveManagedStateEntriesOnDisk(accountID: String) -> Bool {
-        guard let stateURL = try? paths.computeAccountStateFileURL(accountID: accountID),
-              FileManager.default.fileExists(atPath: stateURL.path) else { return false }
-        let lockPath = stateURL.standardizedFileURL.path + ".lock"
-        let lockFD = Darwin.open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
-        if lockFD >= 0 {
-            while himalayaPOSIXFlock(lockFD, LOCK_EX) != 0 && errno == EINTR {}
+    internal func hasActiveManagedStateEntriesOnDisk(
+        accountID: String,
+        lockTimeout: Duration = .seconds(5)
+    ) async -> Bool {
+        guard let stateURL = try? paths.computeAccountStateFileURL(accountID: accountID) else {
+            // Fail-closed: invalid or unresolvable account path must refuse destructive directory removal.
+            return true
         }
-        defer {
-            if lockFD >= 0 {
-                _ = himalayaPOSIXFlock(lockFD, LOCK_UN)
-                _ = Darwin.close(lockFD)
+        let stdStateURL = stateURL.standardizedFileURL
+        let parentDir = stdStateURL.deletingLastPathComponent()
+        var parentSt = stat()
+        if lstat(parentDir.path, &parentSt) != 0 {
+            if errno == ENOENT { return false }
+            return true
+        }
+        if (parentSt.st_mode & S_IFMT) != S_IFDIR {
+            // Fail-closed: refuse destructive directory removal on symlinked or non-directory account path.
+            return true
+        }
+        var stateSt = stat()
+        let stateExists: Bool
+        if lstat(stateURL.path, &stateSt) == 0 {
+            if (stateSt.st_mode & S_IFMT) == S_IFLNK {
+                // Fail-closed: refuse destructive directory removal on symlinked state file.
+                return true
             }
+            stateExists = true
+        } else if errno == ENOENT {
+            stateExists = false
+        } else {
+            // Fail-closed: cannot verify state file absence safely.
+            return true
+        }
+        let canonicalParentPath = SafeUserPathResolver.resolveRealPath(parentDir.path) ?? parentDir.resolvingSymlinksInPath().path
+        let lockPath = URL(fileURLWithPath: canonicalParentPath, isDirectory: true)
+            .appendingPathComponent(stdStateURL.lastPathComponent + ".himalaya.lock", isDirectory: false).path
+        var lockSt = stat()
+        let lockExists: Bool
+        if lstat(lockPath, &lockSt) == 0 {
+            if (lockSt.st_mode & S_IFMT) == S_IFLNK {
+                // Fail-closed: refuse destructive directory removal on symlinked lock file.
+                return true
+            }
+            lockExists = true
+        } else if errno == ENOENT {
+            lockExists = false
+        } else {
+            return true
+        }
+        if !stateExists && !lockExists {
+            return false
         }
         do {
-            try AtomicFileStore.rejectIfSymlink(at: stateURL)
-            let data = try AtomicFileStore.readData(at: stateURL)
-            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
-            return obj.values.contains { raw in
-                guard let entry = raw as? [String: Any],
-                      let endpoint = (entry["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
-                return !endpoint.isEmpty
+            return try await ColabCLIRunner.withPOSIXStateFileLock(
+                stateFileURL: stateURL,
+                timeout: lockTimeout
+            ) {
+                try AtomicFileStore.rejectIfSymlink(at: stateURL)
+                var lockedStateSt = stat()
+                if lstat(stateURL.path, &lockedStateSt) != 0 {
+                    if errno == ENOENT { return false }
+                    return true
+                }
+                if (lockedStateSt.st_mode & S_IFMT) == S_IFLNK { return true }
+                let data = try AtomicFileStore.readData(at: stateURL)
+                guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    // Fail-closed: corrupt non-object JSON in colab-state.json refuses destructive removal.
+                    return true
+                }
+                return obj.values.contains { raw in
+                    guard let entry = raw as? [String: Any],
+                          let endpoint = (entry["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+                    return !endpoint.isEmpty
+                }
             }
         } catch {
-            // Fail-closed: if state file exists and cannot be inspected safely, refuse destructive directory removal.
+            // Fail-closed: if lock cannot be opened (e.g. symlink / ELOOP / permissions), times out,
+            // is cancelled, or state file cannot be inspected safely, refuse destructive directory removal.
             return true
         }
     }

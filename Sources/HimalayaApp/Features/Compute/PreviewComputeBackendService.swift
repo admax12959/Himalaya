@@ -229,7 +229,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         try await pace(); return ComputeDriveMountResult(isMounted: true, mountPoint: "/content/drive", verifiedViaProcMounts: true, hasMyDriveDirectory: true)
     }
 
-    public func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+    @discardableResult
+    public func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? {
         let steps: [ComputeWorkloadProgress] = [
             ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.15, oldServerStopped: false),
             ComputeWorkloadProgress(stage: .pullingModel, fractionCompleted: 0.55, downloadedGB: 11.2, totalGB: 20.4, oldServerStopped: false),
@@ -237,6 +238,26 @@ public actor PreviewComputeBackendService: ComputeBackendService {
             ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, oldServerStopped: preserveWatchdogDeadline)
         ]
         for (idx, step) in steps.enumerated() { onProgress(step); if idx + 1 < steps.count { try await pace() } }
+        let ctx = config.resolvedTargetContextWindow(measuredVRAMGB: nil, modelMaxContextTokens: ComputeModelCatalog.model(id: config.modelID)?.maxContextTokens)
+        return RemoteWorkloadSnapshot(
+            epoch: 1,
+            phase: "ready",
+            stage: "healthChecking",
+            progress: 1.0,
+            serving: RemoteWorkloadServingInfo(
+                recipe: config.recipe.rawValue,
+                repo: config.customModelRepoID ?? ComputeModelCatalog.model(id: config.modelID)?.hfRepoID,
+                quant: config.quantization.rawValue,
+                alias: CodingAgentEndpointDescriptor.makeModelAlias(for: config),
+                port: config.localPort,
+                contextWindow: ctx
+            ),
+            isProcessAlive: true,
+            isHealthy: true,
+            modelID: config.modelID,
+            quantPref: config.quantization.rawValue,
+            actualContextWindow: ctx
+        )
     }
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws { try await pace() }

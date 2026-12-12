@@ -81,6 +81,7 @@ private actor SharedSimulatedColabCloud {
     private var swapdReconcileSnapshots: [RemoteWorkloadSnapshot] = []
     private var inspectOnlyErrorQueue: [ComputeBackendError?] = []
     private var claimActiveErrorQueue: [ComputeBackendError?] = []
+    private var parkErrorQueue: [ComputeBackendError?] = []
     private var forceNextClaimFencedOutBy: RemoteOwnerLease? = nil
     private var ssh429ErrorsByDevice: [String: Int] = [:]
     private var tunnelAliveByDevice: [String: Bool] = [:]
@@ -122,6 +123,7 @@ private actor SharedSimulatedColabCloud {
 
     func setInspectOnlyErrorQueue(_ queue: [ComputeBackendError?]) { inspectOnlyErrorQueue = queue }
     func setClaimActiveErrorQueue(_ queue: [ComputeBackendError?]) { claimActiveErrorQueue = queue }
+    func setParkErrorQueue(_ queue: [ComputeBackendError?]) { parkErrorQueue = queue }
     func setForceNextClaimFencedOutBy(_ owner: RemoteOwnerLease?) { forceNextClaimFencedOutBy = owner }
     func setCustomWorkloadOverride(_ snapshot: RemoteWorkloadSnapshot?) { customWorkloadOverride = snapshot }
     func setLiveAcceleratorOverride(_ accelerator: ColabAccelerator?) { liveAcceleratorOverride = accelerator }
@@ -274,6 +276,10 @@ private actor SharedSimulatedColabCloud {
             claimOrInspectCalls.append((device.deviceID, mode, expectedEpoch, false))
             throw injected
         }
+        if (mode == .parkKeepalive || mode == .parkOffline), !parkErrorQueue.isEmpty, let injected = parkErrorQueue.removeFirst() {
+            claimOrInspectCalls.append((device.deviceID, mode, expectedEpoch, false))
+            throw injected
+        }
         if mode == .claimActive, let forcedOwner = forceNextClaimFencedOutBy {
             forceNextClaimFencedOutBy = nil
             ownerLease = forcedOwner
@@ -381,6 +387,7 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
     private var allocateDelayMs: Int = 0
     private var allocateRequestsCount: Int = 0
     private var bootstrapWorkloadCallCount: Int = 0
+    private var reconcileWorkloadCallCount: Int = 0
     private var openCloudflareExposureCallCount: Int = 0
     private var stoppedLocalOnly = false
 
@@ -400,6 +407,7 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
     func setAllocateDelayMs(_ ms: Int) { allocateDelayMs = max(0, ms) }
     func recordedAllocateRequestsCount() -> Int { allocateRequestsCount }
     func recordedBootstrapWorkloadCallCount() -> Int { bootstrapWorkloadCallCount }
+    func recordedReconcileWorkloadCallCount() -> Int { reconcileWorkloadCallCount }
     func recordedOpenCloudflareExposureCallCount() -> Int { openCloudflareExposureCallCount }
 
     nonisolated func localDeviceIdentity() -> ColabDeviceIdentity { identity }
@@ -482,13 +490,16 @@ private actor SimulatedShuttleNodeBackend: ComputeBackendService {
 
     func cancelPendingDriveMount(accountID: String, sessionName: String) async {}
 
-    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {
+    @discardableResult
+    func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws -> RemoteWorkloadSnapshot? {
         bootstrapWorkloadCallCount += 1
         onProgress(ComputeWorkloadProgress(stage: .healthChecking, fractionCompleted: 1.0, measuredVRAMGB: 80.0))
+        return nil
     }
 
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? {
-        await cloud.nextReconcileWorkloadSnapshot()
+        reconcileWorkloadCallCount += 1
+        return await cloud.nextReconcileWorkloadSnapshot()
     }
 
     func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {}
@@ -1592,5 +1603,370 @@ struct ColabShuttleDualNodePropertyTests {
         #expect(await directMacB.backend.recordedOpenCloudflareExposureCallCount() == 0)
         #expect(await directCloud.recordedUnassignCalls().isEmpty)
         await directMacB.vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @MainActor
+    @Test("P1-3 Regression: Cold-start transient reattachFailed(isNotFound404: false) into .channelUnavailable schedules background recovery and self-heals (both local owner -> .ready and remote owner -> .handedOff fail-closed)")
+    func p13ColdStartTransientReattachSelfHealsViaBackgroundReconnect() async throws {
+        // Scenario A: Local Mac owns the VM; cold-start inspectOnly fails transiently twice (e.g. exec timeout / proxyOffline),
+        // enters .channelUnavailable while tunnelMachine is .disconnected, and MUST self-heal automatically to .ready via background reconnect!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-p13-selfheal-a-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-p13a00000001", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            // Inject 2 transient failures on inspectOnly (cold-start + 1st background tick), then 2nd background tick succeeds!
+            await cloud.setInspectOnlyErrorQueue([
+                .backendFailure(code: "shuttle_inspect_only_exec_timeout"),
+                .proxyOffline
+            ])
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-p13a00000001", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.backgroundReconnectDelayOverride = .milliseconds(35)
+            await macA2.vm.bootstrapIfNeeded()
+
+            // Must first enter `.channelUnavailable` (never silently drop to `.idle` or stall forever)
+            let enteredUnavailable = await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable }
+            #expect(enteredUnavailable, "Cold-start transient inspectOnly failure must enter .channelUnavailable")
+
+            // Must automatically self-heal to `.ready` with live SSH via background reconnect with zero user clicks!
+            let recoveredToReady = await waitUntil(timeoutMs: 6_000) {
+                if case .ready = macA2.vm.pipelineMachine.state, macA2.vm.tunnelMachine.isSSHConnected {
+                    return true
+                }
+                return false
+            }
+            #expect(recoveredToReady, "P1-3: cold-start .channelUnavailable MUST self-heal automatically to .ready via background reconnect (got pipeline=\(macA2.vm.pipelineMachine.state), tunnel=\(macA2.vm.tunnelMachine.state))")
+            #expect(macA2.vm.diagnosticTimeline.contains(where: { $0.stage == "background_reconnect_scheduled" }))
+            #expect(macA2.vm.diagnosticTimeline.contains(where: { $0.stage == "background_reconnect_tick" }))
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Scenario B: Mac B owns the VM while Mac A's cold-start inspectOnly fails transiently once, then succeeds on background tick.
+        // Mac A MUST self-heal cleanly from .channelUnavailable -> .handedOff("Mac Studio B") with ZERO claimActive and ZERO SSH!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-p13-selfheal-b-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-p13a00000002", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            await cloud.setOwnerLeaseForTesting(RemoteOwnerLease(
+                ownerDeviceID: "dev-p13b00000002",
+                ownerDeviceName: "Mac Studio B",
+                leaseEpoch: 11,
+                state: .active,
+                updatedAtEpoch: 1_800_000_500,
+                serverNowEpoch: 1_800_000_510
+            ))
+            await cloud.setInspectOnlyErrorQueue([.backendFailure(code: "shuttle_inspect_only_exec_timeout")])
+
+            let claimsBefore = (await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-p13a00000002" && $0.mode == .claimActive }.count
+            let sshBefore = await cloud.sshOpenCount(for: "dev-p13a00000002")
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-p13a00000002", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.backgroundReconnectDelayOverride = .milliseconds(35)
+            await macA2.vm.bootstrapIfNeeded()
+
+            let yieldedToHandedOff = await waitUntil(timeoutMs: 6_000) {
+                if case .handedOff(_, let ownerName, let epoch) = macA2.vm.pipelineMachine.state {
+                    return ownerName == "Mac Studio B" && epoch == 11
+                }
+                return false
+            }
+            #expect(yieldedToHandedOff, "P1-3 + P0-1C: cold-start background recovery seeing Mac B owner must yield to .handedOff with 0 claimActive and 0 SSH")
+            #expect((await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-p13a00000002" && $0.mode == .claimActive }.count == claimsBefore)
+            #expect(await cloud.sshOpenCount(for: "dev-p13a00000002") == sshBefore)
+            #expect(await cloud.currentOwnerLease()?.ownerDeviceID == "dev-p13b00000002")
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+    }
+
+    @MainActor
+    @Test("Adversarial P1-3: Cold-start .channelUnavailable MUST stay fail-closed under connectivity change & forceReconnectNow, restore parked state, clear stale error, and reconcile remote workload")
+    func adversarialColdStartChannelUnavailableBypassAndReconcile() async throws {
+        // Case A: Connectivity restored while in cold-start `.channelUnavailable` & Mac B owns VM,
+        // and the first post-connectivity `inspectOnly` ALSO fails transiently.
+        // Mac A MUST NOT fall through to fail-open `executeReconnectTunnel` / blind SSH open!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-adv-p13-a-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000001", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            await cloud.setOwnerLeaseForTesting(RemoteOwnerLease(
+                ownerDeviceID: "dev-adv13b000001",
+                ownerDeviceName: "Mac Studio B",
+                leaseEpoch: 22,
+                state: .active,
+                updatedAtEpoch: 1_800_000_500,
+                serverNowEpoch: 1_800_000_510
+            ))
+            // 1st failure: cold-start inspectOnly; 2nd failure: connectivity-triggered inspectOnly; 3rd call succeeds and reveals Mac B!
+            await cloud.setInspectOnlyErrorQueue([
+                .backendFailure(code: "shuttle_inspect_only_exec_timeout"),
+                .proxyOffline
+            ])
+
+            let claimsBefore = (await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000001" && $0.mode == .claimActive }.count
+            let sshBefore = await cloud.sshOpenCount(for: "dev-adv13a000001")
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000001", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.networkPathDebounceMs = 10
+            macA2.vm.backgroundReconnectDelayOverride = .milliseconds(80)
+            await macA2.vm.bootstrapIfNeeded()
+            #expect(await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable })
+
+            // Fire connectivity change while still in unverified cold-start `.channelUnavailable`!
+            macA2.vm.handleNetworkPathChanged(isSatisfied: true)
+
+            let yielded = await waitUntil(timeoutMs: 6_000) {
+                if case .handedOff(_, let name, let epoch) = macA2.vm.pipelineMachine.state {
+                    return name == "Mac Studio B" && epoch == 22
+                }
+                return false
+            }
+            #expect(yielded, "Connectivity change in cold-start .channelUnavailable must stay fail-closed and yield to Mac B (got \(macA2.vm.pipelineMachine.state))")
+            #expect((await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000001" && $0.mode == .claimActive }.count == claimsBefore, "Must make ZERO claimActive calls on Mac B's VM")
+            #expect(await cloud.sshOpenCount(for: "dev-adv13a000001") == sshBefore, "Must open ZERO SSH tunnels on Mac B's VM during transient connectivity failure")
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Case B: User clicks `forceReconnectNow()` while in cold-start `.channelUnavailable` and Mac B owns VM.
+        // Must verify ownership via `inspectOnly` and yield to `.handedOff` with 0 `claimActive` and 0 SSH!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-adv-p13-b-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000002", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            await cloud.setOwnerLeaseForTesting(RemoteOwnerLease(
+                ownerDeviceID: "dev-adv13b000002",
+                ownerDeviceName: "Mac Studio B",
+                leaseEpoch: 33,
+                state: .active,
+                updatedAtEpoch: 1_800_000_500,
+                serverNowEpoch: 1_800_000_510
+            ))
+            await cloud.setInspectOnlyErrorQueue([.backendFailure(code: "shuttle_inspect_only_exec_timeout")])
+
+            let claimsBefore = (await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000002" && $0.mode == .claimActive }.count
+            let sshBefore = await cloud.sshOpenCount(for: "dev-adv13a000002")
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000002", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            // Long background timer so `forceReconnectNow()` is what triggers recovery immediately.
+            macA2.vm.backgroundReconnectDelayOverride = .seconds(30)
+            await macA2.vm.bootstrapIfNeeded()
+            #expect(await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable })
+
+            macA2.vm.forceReconnectNow()
+
+            let yielded = await waitUntil(timeoutMs: 4_000) {
+                if case .handedOff(_, let name, let epoch) = macA2.vm.pipelineMachine.state {
+                    return name == "Mac Studio B" && epoch == 33
+                }
+                return false
+            }
+            #expect(yielded, "forceReconnectNow in cold-start .channelUnavailable must run cold-start inspectOnly and yield to Mac B (got \(macA2.vm.pipelineMachine.state))")
+            #expect((await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000002" && $0.mode == .claimActive }.count == claimsBefore)
+            #expect(await cloud.sshOpenCount(for: "dev-adv13a000002") == sshBefore)
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Case C: Connectivity change during cold-start `.channelUnavailable` when VM is locally `.parkedKeepalive`!
+        // Must restore `.parkedForShuttle(keepaliveActive: true, leaseEpoch: 44)` with 0 `claimActive` and 0 SSH!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-adv-p13-c-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000003", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            // Remote owner is local Mac A in parkedKeepalive state (local persisted lease was still `.active`)
+            await cloud.setOwnerLeaseForTesting(RemoteOwnerLease(
+                ownerDeviceID: "dev-adv13a000003",
+                ownerDeviceName: "Mac A",
+                leaseEpoch: 44,
+                state: .parkedKeepalive,
+                updatedAtEpoch: 1_800_000_500,
+                serverNowEpoch: 1_800_000_510
+            ))
+            await cloud.setInspectOnlyErrorQueue([.backendFailure(code: "shuttle_inspect_only_exec_timeout")])
+
+            let claimsBefore = (await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000003" && $0.mode == .claimActive }.count
+            let sshBefore = await cloud.sshOpenCount(for: "dev-adv13a000003")
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000003", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.networkPathDebounceMs = 10
+            macA2.vm.backgroundReconnectDelayOverride = .seconds(30)
+            await macA2.vm.bootstrapIfNeeded()
+            #expect(await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable })
+
+            macA2.vm.handleNetworkPathChanged(isSatisfied: true)
+
+            let restoredParked = await waitUntil(timeoutMs: 4_000) {
+                if case .parkedForShuttle(_, true, let epoch) = macA2.vm.pipelineMachine.state {
+                    return epoch == 44
+                }
+                return false
+            }
+            #expect(restoredParked, "Connectivity change in cold-start .channelUnavailable must restore local .parkedForShuttle (got \(macA2.vm.pipelineMachine.state))")
+            #expect((await cloud.recordedClaimOrInspectCalls()).filter { $0.deviceID == "dev-adv13a000003" && $0.mode == .claimActive }.count == claimsBefore)
+            #expect(await cloud.sshOpenCount(for: "dev-adv13a000003") == sshBefore)
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Case D: Successful cold-start background recovery clears stale `lastErrorDetails`, records `localOwnedLeaseEpoch`,
+        // AND triggers `reconcileRemoteWorkloadAfterReattach`!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-adv-p13-d-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000004", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            await cloud.setInspectOnlyErrorQueue([.backendFailure(code: "shuttle_inspect_only_exec_timeout")])
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000004", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.backgroundReconnectDelayOverride = .milliseconds(35)
+            await macA2.vm.bootstrapIfNeeded()
+            #expect(await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable })
+            #expect(macA2.vm.selectedSlot.lastErrorDetails != nil)
+
+            let recovered = await waitUntil(timeoutMs: 6_000) {
+                if case .ready = macA2.vm.pipelineMachine.state, macA2.vm.tunnelMachine.isSSHConnected {
+                    return true
+                }
+                return false
+            }
+            #expect(recovered)
+            #expect(macA2.vm.selectedSlot.lastErrorDetails == nil, "Recovered cold-start slot must clear stale lastErrorDetails")
+            #expect(macA2.vm.selectedSlot.localOwnedLeaseEpoch != nil, "Recovered cold-start slot must record localOwnedLeaseEpoch")
+            let reconciled = await waitUntil(timeoutMs: 3_000) {
+                await macA2.backend.recordedReconcileWorkloadCallCount() >= 1
+            }
+            #expect(reconciled, "Recovered cold-start slot must invoke reconcileRemoteWorkloadAfterReattach")
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Case E: `parkForShuttle` failing transiently while in cold-start `.channelUnavailable`
+        // MUST reschedule cold-start background reconnect instead of leaving the slot permanently silent!
+        do {
+            let cloud = SharedSimulatedColabCloud()
+            let dirA = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-adv-p13-e-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dirA) }
+
+            let macA1 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000005", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            await macA1.vm.bootstrapIfNeeded()
+            macA1.vm.requestTakeoverExternalSession(endpoint: cloud.liveEndpoint)
+            #expect(await waitUntil { macA1.vm.pipelineMachine.isRunning && macA1.vm.tunnelMachine.isSSHConnected })
+            await macA1.vm.flushPersistenceForTesting()
+            await macA1.vm.shutdownLocalSubprocessesOnAppTerminate()
+
+            // Cold-start inspect fails transiently; next parkKeepalive fails transiently; then background recovery succeeds!
+            await cloud.setInspectOnlyErrorQueue([.backendFailure(code: "shuttle_inspect_only_exec_timeout")])
+            await cloud.setParkErrorQueue([.proxyOffline])
+
+            let macA2 = makeNode(
+                cloud: cloud, deviceID: "dev-adv13a000005", deviceName: "Mac A",
+                localPort: 8000, maxRunMinutes: 60, enableIO: true, customRootDir: dirA
+            )
+            macA2.vm.backgroundReconnectDelayOverride = .milliseconds(50)
+            await macA2.vm.bootstrapIfNeeded()
+            #expect(await waitUntil { macA2.vm.pipelineMachine.isChannelUnavailable })
+
+            // Trigger parkForShuttle while in cold-start `.channelUnavailable`; park fails with `.proxyOffline`.
+            macA2.vm.parkForShuttle(mode: .keepalive)
+
+            // Slot MUST reschedule background recovery and self-heal to `.ready` with SSH!
+            let recoveredAfterFailedPark = await waitUntil(timeoutMs: 6_000) {
+                if case .ready = macA2.vm.pipelineMachine.state, macA2.vm.tunnelMachine.isSSHConnected {
+                    return true
+                }
+                return false
+            }
+            #expect(recoveredAfterFailedPark, "Failed parkForShuttle in cold-start .channelUnavailable must reschedule cold-start recovery instead of stalling silently")
+            await macA2.vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
     }
 }

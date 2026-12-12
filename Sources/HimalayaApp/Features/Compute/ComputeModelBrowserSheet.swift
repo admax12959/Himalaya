@@ -95,6 +95,7 @@ struct ComputeModelBrowserSheet: View {
     @State private var selectedCategory: HFModelCatalogCategory = .myModels
     @State private var selectedSort: HFModelCatalogSort = .trending
     @State private var selectedQuantization: QuantizationPreset = .auto
+    @State private var selectedContextLength: ComputeContextLengthOption = .auto
     @State private var selectedCandidate: ComputeBrowserCandidate?
     @State private var confirmedUnknownVRAM = false
     @State private var isNarrowLayout = false
@@ -113,6 +114,7 @@ struct ComputeModelBrowserSheet: View {
         let recipe = baseConfig.recipe
         let categories = HFModelCatalogCategory.categories(for: recipe)
         let effectiveQuant: QuantizationPreset = (recipe == .llm) ? selectedQuantization : baseConfig.quantization
+        let effectiveContext: ComputeContextLengthOption = (recipe == .llm) ? selectedContextLength : baseConfig.contextLength
         let isBusy = isHotSwap ? viewModel.isModelHotSwapInFlight : viewModel.pipelineMachine.isBusy
 
         let targetGPU: ColabAccelerator = isHotSwap
@@ -126,7 +128,7 @@ struct ComputeModelBrowserSheet: View {
         let trimmedQuery = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let directCanonicalRepo = CanonicalHFRepoID.normalize(trimmedQuery)
 
-        let pendingSwapTarget = resolvedSwapTarget(baseConfig: baseConfig, effectiveQuant: effectiveQuant)
+        let pendingSwapTarget = resolvedSwapTarget(baseConfig: baseConfig, effectiveQuant: effectiveQuant, effectiveContext: effectiveContext)
         let pendingKnownGated = selectedCandidate?.knownGated ?? false
         let rawHotSwapVerdict = (isHotSwap && pendingSwapTarget != nil)
             ? viewModel.evaluateModelSwap(pendingSwapTarget!, confirmedUnknownVRAM: false, knownGated: pendingKnownGated)
@@ -137,7 +139,7 @@ struct ComputeModelBrowserSheet: View {
             rawHotSwapVerdict
         }
 
-        let draftEval = (!isHotSwap ? evaluateDraftCandidate(baseConfig: baseConfig, effectiveQuant: effectiveQuant) : nil)
+        let draftEval = (!isHotSwap ? evaluateDraftCandidate(baseConfig: baseConfig, effectiveQuant: effectiveQuant, effectiveContext: effectiveContext) : nil)
         let isPrimaryDisabled: Bool = if isHotSwap {
             !(hotSwapVerdict?.isAllowed == true) || isBusy
         } else {
@@ -191,6 +193,7 @@ struct ComputeModelBrowserSheet: View {
                     commitSelection(
                         baseConfig: baseConfig,
                         effectiveQuant: effectiveQuant,
+                        effectiveContext: effectiveContext,
                         pendingSwapTarget: pendingSwapTarget,
                         pendingKnownGated: pendingKnownGated
                     )
@@ -219,6 +222,7 @@ struct ComputeModelBrowserSheet: View {
                             recipe: recipe,
                             baseConfig: baseConfig,
                             effectiveQuant: effectiveQuant,
+                            effectiveContext: effectiveContext,
                             hotSwapVerdict: hotSwapVerdict,
                             rawHotSwapVerdict: rawHotSwapVerdict,
                             draftEval: draftEval,
@@ -251,6 +255,7 @@ struct ComputeModelBrowserSheet: View {
                             recipe: recipe,
                             baseConfig: baseConfig,
                             effectiveQuant: effectiveQuant,
+                            effectiveContext: effectiveContext,
                             hotSwapVerdict: hotSwapVerdict,
                             rawHotSwapVerdict: rawHotSwapVerdict,
                             draftEval: draftEval,
@@ -281,6 +286,7 @@ struct ComputeModelBrowserSheet: View {
         .onAppear {
             let config = isHotSwap ? viewModel.effectiveExecutionConfig : viewModel.draftConfig
             selectedQuantization = config.quantization
+            selectedContextLength = config.effectiveContextLengthPreset
             confirmedUnknownVRAM = false
             selectedCandidate = initialCandidate(for: config)
             if let repo = selectedCandidate?.repoID, selectedCandidate?.isCustom == true {
@@ -295,6 +301,9 @@ struct ComputeModelBrowserSheet: View {
             viewModel.clearModelBrowserState()
         }
         .onChange(of: selectedQuantization) { _, _ in
+            confirmedUnknownVRAM = false
+        }
+        .onChange(of: selectedContextLength) { _, _ in
             confirmedUnknownVRAM = false
         }
         .onChange(of: searchText) { _, next in
@@ -957,6 +966,7 @@ struct ComputeModelBrowserSheet: View {
         recipe: ComputeRecipe,
         baseConfig: ComputeDraftConfig,
         effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption,
         hotSwapVerdict: ComputeModelSwapVRAMVerdict?,
         rawHotSwapVerdict: ComputeModelSwapVRAMVerdict?,
         draftEval: (spec: ComputeModelSpec?, estimate: ComputeVRAMEstimate, missingHFToken: Bool)?,
@@ -1037,7 +1047,7 @@ struct ComputeModelBrowserSheet: View {
                         )
                     }
 
-                    // 2. Quantization selector (LLM only)
+                    // 2. Quantization & Context Length selectors (LLM only)
                     if recipe == .llm {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(l10n.computeModelBrowserQuantizationTitle)
@@ -1049,6 +1059,32 @@ struct ComputeModelBrowserSheet: View {
                                 isDisabled: isBusy
                             )
                         }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 4) {
+                                Text(l10n.computeContextLengthLabel)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                HimalayaHelpPopoverTrigger(
+                                    accessibilityLabel: l10n.computeContextLengthLabel,
+                                    helpText: l10n.computeContextLengthLabel,
+                                    arrowEdge: .trailing
+                                ) {
+                                    Text(l10n.computeContextLengthHelp)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .frame(width: 248, alignment: .leading)
+                                        .padding(12)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            ComputeContextLengthSegmentedControl(
+                                selection: $selectedContextLength,
+                                l10n: l10n,
+                                isDisabled: isBusy,
+                                compact: true
+                            )
+                        }
                     }
 
                     // 3. Authoritative Real-Time VRAM Evaluation Card
@@ -1057,6 +1093,7 @@ struct ComputeModelBrowserSheet: View {
                         baseConfig: baseConfig,
                         candidate: candidate,
                         effectiveQuant: effectiveQuant,
+                        effectiveContext: effectiveContext,
                         hotSwapVerdict: hotSwapVerdict,
                         rawHotSwapVerdict: rawHotSwapVerdict,
                         draftEval: draftEval,
@@ -1161,6 +1198,7 @@ struct ComputeModelBrowserSheet: View {
         baseConfig: ComputeDraftConfig,
         candidate: ComputeBrowserCandidate,
         effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption,
         hotSwapVerdict: ComputeModelSwapVRAMVerdict?,
         rawHotSwapVerdict: ComputeModelSwapVRAMVerdict?,
         draftEval: (spec: ComputeModelSpec?, estimate: ComputeVRAMEstimate, missingHFToken: Bool)?,
@@ -1263,7 +1301,8 @@ struct ComputeModelBrowserSheet: View {
                             baseConfig: baseConfig,
                             breakdown: breakdown,
                             spec: draftEval?.spec,
-                            effectiveQuant: effectiveQuant
+                            effectiveQuant: effectiveQuant,
+                            effectiveContext: effectiveContext
                         )
                     }
                 } else if breakdown.capacityGB > 0 && breakdown.requiredGB >= breakdown.capacityGB * ComputeModelSwapPlanner.tightUsageThresholdRatio {
@@ -1353,23 +1392,43 @@ struct ComputeModelBrowserSheet: View {
         .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
     }
 
+    nonisolated static func recommendedLowerQuantForDraftOverflow(
+        recipe: ComputeRecipe,
+        baseConfig: ComputeDraftConfig,
+        spec: ComputeModelSpec?,
+        effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption
+    ) -> QuantizationPreset? {
+        guard recipe == .llm, let spec, effectiveQuant != .q4_K_M else { return nil }
+        var testCfg = baseConfig
+        testCfg.recipe = recipe
+        testCfg.quantization = .q4_K_M
+        if effectiveContext != testCfg.contextLength || effectiveContext != testCfg.effectiveContextLengthPreset {
+            testCfg.extraLlamaArgs = ColabLlamaArgsSanitizer.removingContextSizeFlags(from: testCfg.extraLlamaArgs)
+        }
+        testCfg.contextLength = effectiveContext
+        if case .estimated(let q4) = ComputeVRAMEstimator.estimate(config: testCfg, model: spec), q4.fits {
+            return .q4_K_M
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func draftOverflowQuickFixes(
         recipe: ComputeRecipe,
         baseConfig: ComputeDraftConfig,
         breakdown: ComputeVRAMBreakdown,
         spec: ComputeModelSpec?,
-        effectiveQuant: QuantizationPreset
+        effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption
     ) -> some View {
-        let lowerQuant: QuantizationPreset? = {
-            guard recipe == .llm, let spec, effectiveQuant != .q4_K_M else { return nil }
-            var testCfg = baseConfig
-            testCfg.quantization = .q4_K_M
-            if case .estimated(let q4) = ComputeVRAMEstimator.estimate(config: testCfg, model: spec), q4.fits {
-                return .q4_K_M
-            }
-            return nil
-        }()
+        let lowerQuant = Self.recommendedLowerQuantForDraftOverflow(
+            recipe: recipe,
+            baseConfig: baseConfig,
+            spec: spec,
+            effectiveQuant: effectiveQuant,
+            effectiveContext: effectiveContext
+        )
         let upgradeGPU = ComputeLaunchGateEvaluator.recommendedUpgradeAccelerator(
             for: breakdown.requiredGB,
             current: baseConfig.accelerator,
@@ -1414,13 +1473,7 @@ struct ComputeModelBrowserSheet: View {
                     isDark: isDark
                 )
                 let currentName = resolvedCurrentModelName(config: baseConfig)
-                let currentTarget = ComputeModelSwapTarget(
-                    recipe: baseConfig.recipe,
-                    modelID: baseConfig.modelID,
-                    customModelRepoID: baseConfig.customModelRepoID,
-                    quantization: baseConfig.quantization,
-                    displayName: currentName
-                )
+                let currentTarget = ComputeModelSwapTarget.fromConfig(baseConfig, displayName: currentName)
                 let reloadVerdict = viewModel.evaluateModelSwap(currentTarget, confirmedUnknownVRAM: true, allowReloadCurrent: true)
                 if baseConfig.recipe.supportsModelHotSwap && reloadVerdict.isAllowed {
                     HimalayaSecondaryButton(l10n.computeHotSwapReloadCurrentButton, systemImage: "arrow.clockwise", isDisabled: isBusy) {
@@ -1467,9 +1520,17 @@ struct ComputeModelBrowserSheet: View {
         viewModel.ensureCustomModelMetadataLoaded(repoID: repoID, recipe: recipe)
     }
 
+    nonisolated static func shouldCommitDraftContextLength(
+        baseConfig: ComputeDraftConfig,
+        effectiveContext: ComputeContextLengthOption
+    ) -> Bool {
+        effectiveContext != baseConfig.contextLength || effectiveContext != baseConfig.effectiveContextLengthPreset
+    }
+
     private func commitSelection(
         baseConfig: ComputeDraftConfig,
         effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption,
         pendingSwapTarget: ComputeModelSwapTarget?,
         pendingKnownGated: Bool
     ) {
@@ -1498,6 +1559,9 @@ struct ComputeModelBrowserSheet: View {
             }
             if baseConfig.recipe == .llm {
                 viewModel.selectQuantization(effectiveQuant)
+                if Self.shouldCommitDraftContextLength(baseConfig: baseConfig, effectiveContext: effectiveContext) {
+                    viewModel.selectContextLength(effectiveContext)
+                }
             }
             HimalayaHaptics.success()
             viewModel.dismissActiveSheet()
@@ -1517,13 +1581,17 @@ struct ComputeModelBrowserSheet: View {
         return ComputeModelCatalog.models(for: config.recipe).first.map { .builtIn($0) }
     }
 
-    private func resolvedSwapTarget(baseConfig: ComputeDraftConfig, effectiveQuant: QuantizationPreset) -> ComputeModelSwapTarget? {
+    private func resolvedSwapTarget(
+        baseConfig: ComputeDraftConfig,
+        effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption
+    ) -> ComputeModelSwapTarget? {
         guard isHotSwap, let candidate = selectedCandidate else { return nil }
         let target: ComputeModelSwapTarget = switch candidate {
         case .builtIn(let spec):
-            ComputeModelSwapTarget(recipe: baseConfig.recipe, modelID: spec.id, customModelRepoID: nil, quantization: effectiveQuant, displayName: spec.displayName)
+            ComputeModelSwapTarget(recipe: baseConfig.recipe, modelID: spec.id, customModelRepoID: nil, quantization: effectiveQuant, contextLength: effectiveContext, displayName: spec.displayName)
         case .custom(let repoID, let displayName, _):
-            ComputeModelSwapTarget(recipe: baseConfig.recipe, modelID: baseConfig.modelID, customModelRepoID: repoID, quantization: effectiveQuant, displayName: displayName)
+            ComputeModelSwapTarget(recipe: baseConfig.recipe, modelID: baseConfig.modelID, customModelRepoID: repoID, quantization: effectiveQuant, contextLength: effectiveContext, displayName: displayName)
         }
         return target.matches(baseConfig) ? nil : target
     }
@@ -1533,14 +1601,15 @@ struct ComputeModelBrowserSheet: View {
         case .builtIn(let spec):
             return spec
         case .custom(let repoID, let name, _):
-            let target = ComputeModelSwapTarget(recipe: recipe, modelID: viewModel.effectiveExecutionConfig.modelID, customModelRepoID: repoID, quantization: selectedQuantization, displayName: name)
+            let target = ComputeModelSwapTarget(recipe: recipe, modelID: viewModel.effectiveExecutionConfig.modelID, customModelRepoID: repoID, quantization: selectedQuantization, contextLength: selectedContextLength, displayName: name)
             return viewModel.modelSpec(for: target)
         }
     }
 
     private func evaluateDraftCandidate(
         baseConfig: ComputeDraftConfig,
-        effectiveQuant: QuantizationPreset
+        effectiveQuant: QuantizationPreset,
+        effectiveContext: ComputeContextLengthOption
     ) -> (spec: ComputeModelSpec?, estimate: ComputeVRAMEstimate, missingHFToken: Bool)? {
         guard let candidate = selectedCandidate else { return nil }
         switch candidate {
@@ -1550,6 +1619,7 @@ struct ComputeModelBrowserSheet: View {
                 modelID: spec.id,
                 customRepoID: nil,
                 quantization: effectiveQuant,
+                contextLength: effectiveContext,
                 knownGated: spec.requiresHFToken
             )
         case .custom(let repoID, _, let item):
@@ -1558,6 +1628,7 @@ struct ComputeModelBrowserSheet: View {
                 modelID: baseConfig.modelID,
                 customRepoID: repoID,
                 quantization: effectiveQuant,
+                contextLength: effectiveContext,
                 knownGated: item?.isGated ?? false
             )
         }
