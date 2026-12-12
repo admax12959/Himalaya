@@ -813,10 +813,88 @@ public struct UserReleaseToken: Sendable, Equatable, Hashable {
     }
 }
 
+// MARK: - Compute Slot Identity
+
+/// Stable identifier for an isolated Colab compute slot.
+/// Legacy single-slot persisted state migrates losslessly onto `.primary`.
+public struct ComputeSlotID: Sendable, Equatable, Hashable, Codable, CustomStringConvertible, Identifiable, CodingKeyRepresentable {
+    private struct StringCodingKey: CodingKey {
+        let stringValue: String
+        let intValue: Int?
+
+        init?(stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = Int(stringValue)
+        }
+
+        init?(intValue: Int) {
+            self.stringValue = String(intValue)
+            self.intValue = intValue
+        }
+
+        init(unchecked stringValue: String) {
+            self.stringValue = stringValue
+            self.intValue = Int(stringValue)
+        }
+    }
+
+    public static let primaryRawValue = "primary"
+    public static let primary = ComputeSlotID(uncheckedRawValue: primaryRawValue)
+
+    public let rawValue: String
+
+    public var id: String { rawValue }
+    public var description: String { rawValue }
+    public var isPrimary: Bool { self == .primary }
+
+    private init(uncheckedRawValue: String) {
+        self.rawValue = uncheckedRawValue
+    }
+
+    public init?(_ rawValue: String) {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        guard !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        self.rawValue = trimmed
+    }
+
+    public static func generate() -> ComputeSlotID {
+        ComputeSlotID(uncheckedRawValue: "slot-\(UUID().uuidString.lowercased())")
+    }
+
+    public var codingKey: any CodingKey {
+        StringCodingKey(unchecked: rawValue)
+    }
+
+    public init?<T: CodingKey>(codingKey: T) {
+        self.init(codingKey.stringValue)
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let parsed = ComputeSlotID(raw) else {
+            throw DecodingError.dataCorruptedError(
+                in: container,
+                debugDescription: "ComputeSlotID must be a non-empty string without control characters"
+            )
+        }
+        self = parsed
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
+    }
+}
+
 /// Minimal persisted control-plane anchor for an active Colab GPU lease.
 /// Written immediately when an endpoint is acquired and cleared only upon verified release or authoritative absence.
 /// Runtime model/quant/pid/deadline truth lives remotely in `/tmp/himalaya/workload.json`.
 public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
+    public let slotID: ComputeSlotID
     public let accountID: String
     public let endpoint: String
     public let sessionName: String?
@@ -830,6 +908,7 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
     public let handedOffToDeviceName: String?
 
     public init(
+        slotID: ComputeSlotID = .primary,
         accountID: String,
         endpoint: String,
         sessionName: String? = nil,
@@ -842,6 +921,7 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         lastKnownLeaseEpoch: Int? = nil,
         handedOffToDeviceName: String? = nil
     ) {
+        self.slotID = slotID
         self.accountID = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
         self.endpoint = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         self.sessionName = nonEmptyTrimmed(sessionName)
@@ -856,16 +936,17 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
     }
 
     public var isValid: Bool {
-        !accountID.isEmpty && !endpoint.isEmpty && ComputeDraftConfig.validatePort(localPort) == nil
+        !slotID.rawValue.isEmpty && !accountID.isEmpty && !endpoint.isEmpty && ComputeDraftConfig.validatePort(localPort) == nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case accountID, endpoint, sessionName, accelerator, localPort, recipe, enableCloudflare, acquiredAt
+        case slotID, accountID, endpoint, sessionName, accelerator, localPort, recipe, enableCloudflare, acquiredAt
         case shuttleState, lastKnownLeaseEpoch, handedOffToDeviceName
     }
 
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let slotID = try c.decodeIfPresent(ComputeSlotID.self, forKey: .slotID) ?? .primary
         let rawAccountID = try c.decode(String.self, forKey: .accountID)
         let rawEndpoint = try c.decode(String.self, forKey: .endpoint)
         guard let acct = nonEmptyTrimmed(rawAccountID) else {
@@ -878,6 +959,7 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
         let accelerator = try c.decode(ColabAccelerator.self, forKey: .accelerator)
         let port = try c.opt(.localPort, recipe.defaultLocalPort)
         self.init(
+            slotID: slotID,
             accountID: acct,
             endpoint: ep,
             sessionName: try c.decodeIfPresent(String.self, forKey: .sessionName),
@@ -890,6 +972,356 @@ public struct ActiveRunLease: Sendable, Equatable, Hashable, Codable {
             lastKnownLeaseEpoch: try c.decodeIfPresent(Int.self, forKey: .lastKnownLeaseEpoch),
             handedOffToDeviceName: try c.decodeIfPresent(String.self, forKey: .handedOffToDeviceName)
         )
+    }
+}
+
+// MARK: - Multi-Slot Persisted State & Lossless Legacy Migration
+
+/// Persisted armed scheduled-sniper payload for a single compute slot.
+public struct ArmedSniperPersistedState: Codable, Sendable, Equatable, Hashable {
+    public var schedule: SniperWindowSchedule
+    public var cadence: SniperCadence
+    public var candidates: [SniperCandidate]
+    public var maxAttempts: Int
+    public var keepMacAwake: Bool
+    public var windowStartAt: Date
+    public var windowEndAt: Date
+    public var confirmedUnknownVRAM: Bool
+
+    public init(
+        schedule: SniperWindowSchedule,
+        cadence: SniperCadence,
+        candidates: [SniperCandidate],
+        maxAttempts: Int,
+        keepMacAwake: Bool,
+        windowStartAt: Date,
+        windowEndAt: Date,
+        confirmedUnknownVRAM: Bool
+    ) {
+        self.schedule = schedule
+        self.cadence = cadence
+        self.candidates = candidates
+        self.maxAttempts = maxAttempts
+        self.keepMacAwake = keepMacAwake
+        self.windowStartAt = windowStartAt
+        self.windowEndAt = windowEndAt
+        self.confirmedUnknownVRAM = confirmedUnknownVRAM
+    }
+
+    public var isValid: Bool {
+        !candidates.isEmpty && maxAttempts > 0 && windowEndAt > windowStartAt
+    }
+}
+
+/// Minimal persisted slot descriptor storing only load-bearing configuration and account binding per slot.
+public struct ComputeSlotPersistedDescriptor: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let slotID: ComputeSlotID
+    public var draftConfig: ComputeDraftConfig
+    public var accountID: String?
+
+    public var id: ComputeSlotID { slotID }
+
+    public init(
+        slotID: ComputeSlotID,
+        draftConfig: ComputeDraftConfig,
+        accountID: String? = nil
+    ) {
+        self.slotID = slotID
+        self.draftConfig = draftConfig
+        self.accountID = nonEmptyTrimmed(accountID)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case slotID, draftConfig, accountID
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let slotID = try c.decode(ComputeSlotID.self, forKey: .slotID)
+        let draftConfig = try c.decode(ComputeDraftConfig.self, forKey: .draftConfig)
+        self.init(
+            slotID: slotID,
+            draftConfig: draftConfig,
+            accountID: try c.decodeIfPresent(String.self, forKey: .accountID)
+        )
+    }
+}
+
+private struct LossyDecodableElement<Element: Decodable>: Decodable {
+    let value: Element?
+
+    init(from decoder: any Decoder) throws {
+        self.value = try? Element(from: decoder)
+    }
+}
+
+/// Fault-tolerant persisted Compute state supporting multi-slot leases/snipers with lossless legacy single-slot migration.
+/// One corrupt lease, sniper entry, run history entry, custom model, or metadata entry never drops healthy siblings.
+public struct ComputePersistedState: Codable, Sendable, Equatable {
+    public static let currentMetadataCacheVersion = 3
+
+    public var draftConfig: ComputeDraftConfig
+    public var guardsConfig: ComputeGuardsConfig
+    public var artifactSyncConfig: ComputeArtifactSyncConfig
+    public var recentRuns: [ComputeRunHistoryEntry]
+    public var agentPreferences: CodingAgentBindingPreferences
+    public var savedCustomModels: [ComputeCustomModelEntry]
+    public var favoriteModelKeys: [String]
+    public var customModelMetadataCache: [String: ComputeModelSpec]
+    public var customModelMetadataCacheVersion: Int
+    public var autoRetryOnAllocationFailure: Bool
+    public var sniperScheduleConfig: SniperScheduleConfig
+    public var sniperTelemetry: SniperTelemetryRingBuffer
+    public var activeRunLeases: [ActiveRunLease]
+    public var armedSnipersBySlot: [ComputeSlotID: ArmedSniperPersistedState]
+    public var slotDescriptors: [ComputeSlotPersistedDescriptor]
+    public var codingAgentOwnerSlotID: ComputeSlotID?
+    public var selectedSlotID: ComputeSlotID?
+    public var customColabPath: String?
+
+    /// Source-compatible bridge for legacy single-slot callers.
+    public var activeRunLease: ActiveRunLease? {
+        get {
+            activeRunLeases.first(where: { $0.slotID == .primary }) ?? activeRunLeases.first
+        }
+        set {
+            if let lease = newValue {
+                guard lease.isValid else {
+                    activeRunLeases.removeAll { $0.slotID == lease.slotID }
+                    return
+                }
+                var updated = activeRunLeases.filter { $0.slotID != lease.slotID && $0.endpoint != lease.endpoint }
+                updated.insert(lease, at: 0)
+                activeRunLeases = updated
+            } else {
+                if activeRunLeases.contains(where: { $0.slotID == .primary }) {
+                    activeRunLeases.removeAll { $0.slotID == .primary }
+                } else if !activeRunLeases.isEmpty {
+                    activeRunLeases.removeFirst()
+                }
+            }
+        }
+    }
+
+    /// Source-compatible bridge for legacy single-slot sniper callers.
+    public var armedSniperState: ArmedSniperPersistedState? {
+        get {
+            if let primary = armedSnipersBySlot[.primary] { return primary }
+            guard let firstKey = armedSnipersBySlot.keys.sorted(by: { $0.rawValue < $1.rawValue }).first else { return nil }
+            return armedSnipersBySlot[firstKey]
+        }
+        set {
+            if let sniper = newValue {
+                if sniper.isValid {
+                    armedSnipersBySlot[.primary] = sniper
+                } else {
+                    armedSnipersBySlot.removeValue(forKey: .primary)
+                }
+            } else {
+                if armedSnipersBySlot[.primary] != nil {
+                    armedSnipersBySlot.removeValue(forKey: .primary)
+                } else if let firstKey = armedSnipersBySlot.keys.sorted(by: { $0.rawValue < $1.rawValue }).first {
+                    armedSnipersBySlot.removeValue(forKey: firstKey)
+                }
+            }
+        }
+    }
+
+    public init(
+        draftConfig: ComputeDraftConfig = .defaultConfig(for: .llm),
+        guardsConfig: ComputeGuardsConfig = ComputeGuardsConfig(),
+        artifactSyncConfig: ComputeArtifactSyncConfig = ComputeArtifactSyncConfig(),
+        recentRuns: [ComputeRunHistoryEntry] = [],
+        agentPreferences: CodingAgentBindingPreferences = CodingAgentBindingPreferences(),
+        savedCustomModels: [ComputeCustomModelEntry] = [],
+        favoriteModelKeys: [String] = [],
+        customModelMetadataCache: [String: ComputeModelSpec] = [:],
+        customModelMetadataCacheVersion: Int = ComputePersistedState.currentMetadataCacheVersion,
+        autoRetryOnAllocationFailure: Bool = false,
+        sniperScheduleConfig: SniperScheduleConfig = SniperScheduleConfig(),
+        sniperTelemetry: SniperTelemetryRingBuffer = SniperTelemetryRingBuffer(),
+        armedSnipersBySlot: [ComputeSlotID: ArmedSniperPersistedState] = [:],
+        armedSniperState: ArmedSniperPersistedState? = nil,
+        customColabPath: String? = nil,
+        activeRunLeases: [ActiveRunLease] = [],
+        activeRunLease: ActiveRunLease? = nil,
+        slotDescriptors: [ComputeSlotPersistedDescriptor] = [],
+        codingAgentOwnerSlotID: ComputeSlotID? = nil,
+        selectedSlotID: ComputeSlotID? = nil
+    ) {
+        self.draftConfig = draftConfig
+        self.guardsConfig = guardsConfig
+        self.artifactSyncConfig = artifactSyncConfig
+        self.recentRuns = recentRuns
+        self.agentPreferences = agentPreferences
+        self.savedCustomModels = savedCustomModels
+        self.favoriteModelKeys = favoriteModelKeys
+        self.customModelMetadataCache = customModelMetadataCache
+        self.customModelMetadataCacheVersion = customModelMetadataCacheVersion
+        self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure
+        self.sniperScheduleConfig = sniperScheduleConfig
+        self.sniperTelemetry = sniperTelemetry
+        self.customColabPath = nonEmptyTrimmed(customColabPath)
+
+        let rawLeases = activeRunLeases.isEmpty ? (activeRunLease.map { [$0] } ?? []) : activeRunLeases
+        self.activeRunLeases = Self.sanitizeLeases(rawLeases)
+
+        var validSnipers: [ComputeSlotID: ArmedSniperPersistedState] = [:]
+        if !armedSnipersBySlot.isEmpty {
+            for (slotID, sniper) in armedSnipersBySlot where sniper.isValid {
+                validSnipers[slotID] = sniper
+            }
+        } else if let legacySniper = armedSniperState, legacySniper.isValid {
+            validSnipers[.primary] = legacySniper
+        }
+        self.armedSnipersBySlot = validSnipers
+        self.slotDescriptors = Self.sanitizeDescriptors(slotDescriptors)
+        self.codingAgentOwnerSlotID = codingAgentOwnerSlotID
+        self.selectedSlotID = selectedSlotID
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case draftConfig, guardsConfig, artifactSyncConfig, recentRuns, agentPreferences
+        case savedCustomModels, favoriteModelKeys, customModelMetadataCache, customModelMetadataCacheVersion
+        case autoRetryOnAllocationFailure, sniperScheduleConfig, sniperTelemetry
+        case activeRunLeases, armedSnipersBySlot, slotDescriptors, codingAgentOwnerSlotID, selectedSlotID
+        case customColabPath
+        // Legacy singular keys (read-only migration fallback)
+        case activeRunLease, armedSniperState
+    }
+
+    private enum LegacyKeys: String, CodingKey {
+        case autoRetryInterval
+    }
+
+    private static func sanitizeLeases(_ leases: [ActiveRunLease]) -> [ActiveRunLease] {
+        var result: [ActiveRunLease] = []
+        var seenSlotIDs = Set<ComputeSlotID>()
+        var seenEndpoints = Set<String>()
+        for lease in leases where lease.isValid {
+            guard !seenSlotIDs.contains(lease.slotID),
+                  !seenEndpoints.contains(lease.endpoint)
+            else { continue }
+            seenSlotIDs.insert(lease.slotID)
+            seenEndpoints.insert(lease.endpoint)
+            result.append(lease)
+        }
+        return result
+    }
+
+    private static func sanitizeDescriptors(_ descriptors: [ComputeSlotPersistedDescriptor]) -> [ComputeSlotPersistedDescriptor] {
+        var result: [ComputeSlotPersistedDescriptor] = []
+        var seenSlotIDs = Set<ComputeSlotID>()
+        for desc in descriptors where seenSlotIDs.insert(desc.slotID).inserted {
+            result.append(desc)
+        }
+        return result
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        draftConfig = try c.decode(ComputeDraftConfig.self, forKey: .draftConfig)
+        guardsConfig = try c.decode(ComputeGuardsConfig.self, forKey: .guardsConfig)
+        artifactSyncConfig = (try? c.decodeIfPresent(ComputeArtifactSyncConfig.self, forKey: .artifactSyncConfig)) ?? ComputeArtifactSyncConfig()
+        recentRuns = ((try? c.decodeIfPresent([LossyDecodableElement<ComputeRunHistoryEntry>].self, forKey: .recentRuns)) ?? []).compactMap(\.value)
+        agentPreferences = (try? c.decodeIfPresent(CodingAgentBindingPreferences.self, forKey: .agentPreferences)) ?? CodingAgentBindingPreferences()
+        savedCustomModels = ((try? c.decodeIfPresent([LossyDecodableElement<ComputeCustomModelEntry>].self, forKey: .savedCustomModels)) ?? []).compactMap(\.value)
+        favoriteModelKeys = (try? c.decodeIfPresent([String].self, forKey: .favoriteModelKeys)) ?? []
+
+        let cacheVer = (try? c.decodeIfPresent(Int.self, forKey: .customModelMetadataCacheVersion)) ?? 0
+        customModelMetadataCacheVersion = Self.currentMetadataCacheVersion
+        var validCache: [String: ComputeModelSpec] = [:]
+        for (k, wrapped) in (try? c.decodeIfPresent([String: LossyDecodableElement<ComputeModelSpec>].self, forKey: .customModelMetadataCache)) ?? [:] {
+            guard let spec = wrapped.value, let canonical = CanonicalHFRepoID(k) else { continue }
+            if cacheVer < 2, let weights = spec.weightsGBByQuant, !weights.isEmpty {
+                let vals = weights.values
+                let minW = vals.min() ?? 0
+                let maxW = vals.max() ?? 0
+                let hasTinyWeight = minW <= 3.0
+                let hasRatioAnomaly = minW > 0 && (maxW / minW) > 3.5
+                let q8 = weights[.q8_0], q6 = weights[.q6_K], q4 = weights[.q4_K_M]
+                let isInverted = (q8 != nil && q6 != nil && q8! < q6!)
+                    || (q8 != nil && q4 != nil && q8! < q4!)
+                    || (q6 != nil && q4 != nil && q6! < q4!)
+                if hasTinyWeight || hasRatioAnomaly || isInverted {
+                    continue
+                }
+            }
+            validCache[canonical.normalizedKey] = spec
+        }
+        customModelMetadataCache = validCache
+
+        autoRetryOnAllocationFailure = (try? c.decodeIfPresent(Bool.self, forKey: .autoRetryOnAllocationFailure)) ?? false
+        if let decoded = try? c.decodeIfPresent(SniperScheduleConfig.self, forKey: .sniperScheduleConfig) {
+            sniperScheduleConfig = decoded
+        } else if let lc = try? decoder.container(keyedBy: LegacyKeys.self), let i = try? lc.decodeIfPresent(Int.self, forKey: .autoRetryInterval) {
+            sniperScheduleConfig = SniperScheduleConfig(cadence: i <= 30 ? .balanced : (i <= 60 ? .steady : .conservative))
+        } else if let lc = try? decoder.container(keyedBy: LegacyKeys.self), let s = try? lc.decodeIfPresent(String.self, forKey: .autoRetryInterval) {
+            sniperScheduleConfig = SniperScheduleConfig(cadence: (s == "seconds30" || s == "30") ? .balanced : ((s == "minute1" || s == "60") ? .steady : .conservative))
+        } else {
+            sniperScheduleConfig = SniperScheduleConfig()
+        }
+        sniperTelemetry = (try? c.decodeIfPresent(SniperTelemetryRingBuffer.self, forKey: .sniperTelemetry)) ?? SniperTelemetryRingBuffer()
+        customColabPath = nonEmptyTrimmed((try? c.decodeIfPresent(String.self, forKey: .customColabPath)) ?? nil)
+
+        // Multi-slot leases with per-element lossy recovery and lossless legacy singular fallback.
+        if c.contains(.activeRunLeases),
+           let rawLeases = (try? c.decodeIfPresent([LossyDecodableElement<ActiveRunLease>].self, forKey: .activeRunLeases)) ?? nil {
+            activeRunLeases = Self.sanitizeLeases(rawLeases.compactMap(\.value))
+        } else if let legacyLease = (try? c.decodeIfPresent(ActiveRunLease.self, forKey: .activeRunLease)) ?? nil,
+                  legacyLease.isValid {
+            activeRunLeases = [legacyLease]
+        } else {
+            activeRunLeases = []
+        }
+
+        // Multi-slot armed snipers with per-entry lossy recovery and lossless legacy singular fallback.
+        if c.contains(.armedSnipersBySlot),
+           let rawSnipers = (try? c.decodeIfPresent([String: LossyDecodableElement<ArmedSniperPersistedState>].self, forKey: .armedSnipersBySlot)) ?? nil {
+            var recovered: [ComputeSlotID: ArmedSniperPersistedState] = [:]
+            for (rawKey, wrapped) in rawSnipers.sorted(by: { $0.key < $1.key }) {
+                guard let slotID = ComputeSlotID(rawKey),
+                      let sniper = wrapped.value,
+                      sniper.isValid
+                else { continue }
+                if recovered[slotID] == nil || rawKey == slotID.rawValue {
+                    recovered[slotID] = sniper
+                }
+            }
+            armedSnipersBySlot = recovered
+        } else if let legacySniper = (try? c.decodeIfPresent(ArmedSniperPersistedState.self, forKey: .armedSniperState)) ?? nil,
+                  legacySniper.isValid {
+            armedSnipersBySlot = [.primary: legacySniper]
+        } else {
+            armedSnipersBySlot = [:]
+        }
+
+        let rawDescriptors = ((try? c.decodeIfPresent([LossyDecodableElement<ComputeSlotPersistedDescriptor>].self, forKey: .slotDescriptors)) ?? []).compactMap(\.value)
+        slotDescriptors = Self.sanitizeDescriptors(rawDescriptors)
+        codingAgentOwnerSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .codingAgentOwnerSlotID)) ?? nil
+        selectedSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .selectedSlotID)) ?? nil
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(draftConfig, forKey: .draftConfig)
+        try c.encode(guardsConfig, forKey: .guardsConfig)
+        try c.encode(artifactSyncConfig, forKey: .artifactSyncConfig)
+        try c.encode(recentRuns, forKey: .recentRuns)
+        try c.encode(agentPreferences, forKey: .agentPreferences)
+        try c.encode(savedCustomModels, forKey: .savedCustomModels)
+        try c.encode(favoriteModelKeys, forKey: .favoriteModelKeys)
+        try c.encode(customModelMetadataCache, forKey: .customModelMetadataCache)
+        try c.encode(customModelMetadataCacheVersion, forKey: .customModelMetadataCacheVersion)
+        try c.encode(autoRetryOnAllocationFailure, forKey: .autoRetryOnAllocationFailure)
+        try c.encode(sniperScheduleConfig, forKey: .sniperScheduleConfig)
+        try c.encode(sniperTelemetry, forKey: .sniperTelemetry)
+        try c.encode(activeRunLeases, forKey: .activeRunLeases)
+        try c.encode(armedSnipersBySlot, forKey: .armedSnipersBySlot)
+        try c.encode(slotDescriptors, forKey: .slotDescriptors)
+        try c.encodeIfPresent(codingAgentOwnerSlotID, forKey: .codingAgentOwnerSlotID)
+        try c.encodeIfPresent(selectedSlotID, forKey: .selectedSlotID)
+        try c.encodeIfPresent(customColabPath, forKey: .customColabPath)
     }
 }
 
@@ -2047,8 +2479,16 @@ public enum ComputeDiagnosticBundleFormatter: Sendable {
     }
 }
 
-public enum SystemActivityAssertionMode: String, Sendable, Equatable, Hashable, Codable {
+public enum SystemActivityAssertionMode: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case none, preventAppNap, preventAppNapAndIdleSleep
+
+    public var severityRank: Int {
+        switch self {
+        case .none: 0
+        case .preventAppNap: 1
+        case .preventAppNapAndIdleSleep: 2
+        }
+    }
 }
 
 public protocol SystemActivityAsserting: Sendable {

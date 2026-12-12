@@ -14,6 +14,8 @@ EXTENDS Naturals, Sequences, FiniteSets
     9. CombinedColabSpec (ColabPipelineMachine + ColabTunnelMachine + ColabDriveConsentMachine + OrphanInstancesBannerMachine)
     10. ModelSwapSpec (Orthogonal ColabModelSwapMachine coupled with CombinedColabSpec)
     11. PreflightSpec (ComputePreflightCheckMachine parallel fan-out & anti-vacuous readiness FSM)
+    12. DualNodeShuttleSpec (Node A x Node B x Remote VM Epoch Fencing)
+    13. MultiSlotCoordinatorSpec (ComputeMultiSlotCoordinator multi-slot disjointness, port mutex, Coding Agent single-owner & stop isolation)
 
   Plus the Combined joint specification coupling LaunchGateMachine and
   NetworkDiagnosticsMachine to prove launch-readiness verdict consistency,
@@ -4877,6 +4879,321 @@ DualNodeShuttleSafetyInvariant ==
     /\ (remoteSshHolder \in ShuttleNodes => shuttleSshActive[remoteSshHolder])
     /\ (\A n \in ShuttleNodes : shuttleSshActive[n] => (remoteOwner = n /\ remoteSshHolder = n))
 
+(***************************************************************************)
+(* 13. MultiSlotCoordinatorSpec (ComputeMultiSlotCoordinator)              *)
+(***************************************************************************)
+MultiSlotIDs == {"s1", "s2", "s3"}
+MultiSlotRecipe(s) == IF s = "s3" THEN "notebook" ELSE "llm"
+MultiSlotPhases == {"closed", "idle", "sniperActive", "starting", "running", "parkedForShuttle", "stopping"}
+MultiSlotEndpoints == {"ep1", "ep2"}
+MultiSlotReservedPort == 8080
+MultiSlotCandidatePorts == {8079, 8080, 8081, 8082}
+MultiSlotValidPorts == {8079, 8081, 8082}
+MultiSlotActions == {
+    "init",
+    "createSlot",
+    "updateIdlePort",
+    "armSniper",
+    "beginStarting",
+    "attachEndpoint",
+    "parkForShuttle",
+    "detachEndpoint",
+    "claimCodingAgent",
+    "releaseCodingAgent",
+    "beginStop",
+    "completeStop",
+    "closeIdleSlot"
+}
+
+VARIABLES
+    msPhase,
+    msEndpoint,
+    msPort,
+    msCodingAgentOwner,
+    msLastAction,
+    msLastTargetSlot,
+    msLastClearGlobalCodingAgent,
+    msPrevPhase,
+    msPrevEndpoint,
+    msPrevPort,
+    msPrevCodingAgentOwner
+
+MultiSlotVars == <<
+    msPhase,
+    msEndpoint,
+    msPort,
+    msCodingAgentOwner,
+    msLastAction,
+    msLastTargetSlot,
+    msLastClearGlobalCodingAgent,
+    msPrevPhase,
+    msPrevEndpoint,
+    msPrevPort,
+    msPrevCodingAgentOwner
+>>
+
+MultiSlotUsedPorts == {msPort[s] : s \in {x \in MultiSlotIDs : msPhase[x] /= "closed"}}
+MultiSlotFreeValidPorts == MultiSlotValidPorts \ MultiSlotUsedPorts
+
+MultiSlotNextFreePort(pref) ==
+    LET up == {p \in MultiSlotFreeValidPorts : p >= pref}
+    IN IF up /= {}
+       THEN CHOOSE p \in up : \A q \in up : p <= q
+       ELSE CHOOSE p \in MultiSlotFreeValidPorts : \A q \in MultiSlotFreeValidPorts : p <= q
+
+RecordMultiSlotPrev ==
+    /\ msPrevPhase' = msPhase
+    /\ msPrevEndpoint' = msEndpoint
+    /\ msPrevPort' = msPort
+    /\ msPrevCodingAgentOwner' = msCodingAgentOwner
+
+MultiSlotCoordinatorInit ==
+    /\ msPhase = [s \in MultiSlotIDs |-> "closed"]
+    /\ msEndpoint = [s \in MultiSlotIDs |-> "none"]
+    /\ msPort = [s \in MultiSlotIDs |-> 0]
+    /\ msCodingAgentOwner = "none"
+    /\ msLastAction = "init"
+    /\ msLastTargetSlot = "none"
+    /\ msLastClearGlobalCodingAgent = FALSE
+    /\ msPrevPhase = [s \in MultiSlotIDs |-> "closed"]
+    /\ msPrevEndpoint = [s \in MultiSlotIDs |-> "none"]
+    /\ msPrevPort = [s \in MultiSlotIDs |-> 0]
+    /\ msPrevCodingAgentOwner = "none"
+
+MultiSlotCreateSlot(s, prefPort) ==
+    /\ s \in MultiSlotIDs
+    /\ prefPort \in MultiSlotCandidatePorts
+    /\ msPhase[s] = "closed"
+    /\ MultiSlotFreeValidPorts /= {}
+    /\ LET allocPort == MultiSlotNextFreePort(prefPort)
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = "idle"]
+          /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
+          /\ msPort' = [msPort EXCEPT ![s] = allocPort]
+          /\ msCodingAgentOwner' = msCodingAgentOwner
+          /\ msLastAction' = "createSlot"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotUpdateIdlePort(s, targetPort) ==
+    /\ s \in MultiSlotIDs
+    /\ targetPort \in MultiSlotValidPorts
+    /\ targetPort /= MultiSlotReservedPort
+    /\ msPhase[s] = "idle"
+    /\ \A other \in MultiSlotIDs : (other /= s /\ msPhase[other] /= "closed") => msPort[other] /= targetPort
+    /\ RecordMultiSlotPrev
+    /\ msPort' = [msPort EXCEPT ![s] = targetPort]
+    /\ UNCHANGED <<msPhase, msEndpoint, msCodingAgentOwner>>
+    /\ msLastAction' = "updateIdlePort"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotArmSniper(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] = "idle"
+    /\ msEndpoint[s] = "none"
+    /\ RecordMultiSlotPrev
+    /\ msPhase' = [msPhase EXCEPT ![s] = "sniperActive"]
+    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner>>
+    /\ msLastAction' = "armSniper"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotBeginStarting(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] \in {"idle", "sniperActive"}
+    /\ RecordMultiSlotPrev
+    /\ msPhase' = [msPhase EXCEPT ![s] = "starting"]
+    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner>>
+    /\ msLastAction' = "beginStarting"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotAttachEndpoint(s, ep, targetPhase) ==
+    /\ s \in MultiSlotIDs
+    /\ ep \in MultiSlotEndpoints
+    /\ targetPhase \in {"starting", "running", "parkedForShuttle"}
+    /\ msPhase[s] \notin {"closed", "stopping"}
+    /\ (msEndpoint[s] = "none" \/ msEndpoint[s] = ep)
+    /\ \A other \in MultiSlotIDs : other /= s => msEndpoint[other] /= ep
+    /\ LET clearedOwner == (targetPhase /= "running" /\ msCodingAgentOwner = s)
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = targetPhase]
+          /\ msEndpoint' = [msEndpoint EXCEPT ![s] = ep]
+          /\ msPort' = msPort
+          /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msLastAction' = "attachEndpoint"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = clearedOwner
+
+MultiSlotParkForShuttle(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] \in {"starting", "running", "parkedForShuttle"}
+    /\ msEndpoint[s] \in MultiSlotEndpoints
+    /\ LET clearedOwner == (msCodingAgentOwner = s)
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = "parkedForShuttle"]
+          /\ UNCHANGED <<msEndpoint, msPort>>
+          /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msLastAction' = "parkForShuttle"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = clearedOwner
+
+MultiSlotDetachEndpoint(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] /= "closed"
+    /\ msEndpoint[s] \in MultiSlotEndpoints
+    /\ LET clearedOwner == (msCodingAgentOwner = s)
+           nextPhase == IF msPhase[s] = "starting" THEN "starting" ELSE "idle"
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = nextPhase]
+          /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
+          /\ msPort' = msPort
+          /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msLastAction' = "detachEndpoint"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = clearedOwner
+
+MultiSlotClaimCodingAgent(s) ==
+    /\ s \in MultiSlotIDs
+    /\ MultiSlotRecipe(s) = "llm"
+    /\ msPhase[s] = "running"
+    /\ msEndpoint[s] \in MultiSlotEndpoints
+    /\ RecordMultiSlotPrev
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort>>
+    /\ msCodingAgentOwner' = s
+    /\ msLastAction' = "claimCodingAgent"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotReleaseCodingAgent(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msCodingAgentOwner = s
+    /\ RecordMultiSlotPrev
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort>>
+    /\ msCodingAgentOwner' = "none"
+    /\ msLastAction' = "releaseCodingAgent"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = TRUE
+
+MultiSlotBeginStop(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] /= "closed"
+    /\ LET clearedOwner == (msCodingAgentOwner = s)
+           nextPhase == IF msPhase[s] \in {"idle", "sniperActive"} THEN "idle" ELSE "stopping"
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = nextPhase]
+          /\ UNCHANGED <<msEndpoint, msPort>>
+          /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msLastAction' = "beginStop"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = clearedOwner
+
+MultiSlotCompleteStop(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] /= "closed"
+    /\ LET clearedOwner == (msCodingAgentOwner = s)
+       IN /\ RecordMultiSlotPrev
+          /\ msPhase' = [msPhase EXCEPT ![s] = "idle"]
+          /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
+          /\ msPort' = msPort
+          /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msLastAction' = "completeStop"
+          /\ msLastTargetSlot' = s
+          /\ msLastClearGlobalCodingAgent' = clearedOwner
+
+MultiSlotCloseIdleSlot(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPhase[s] = "idle"
+    /\ msEndpoint[s] = "none"
+    /\ RecordMultiSlotPrev
+    /\ msPhase' = [msPhase EXCEPT ![s] = "closed"]
+    /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
+    /\ msPort' = [msPort EXCEPT ![s] = 0]
+    /\ msCodingAgentOwner' = msCodingAgentOwner
+    /\ msLastAction' = "closeIdleSlot"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotCoordinatorNext ==
+    \/ \E s \in MultiSlotIDs, p \in MultiSlotCandidatePorts : MultiSlotCreateSlot(s, p)
+    \/ \E s \in MultiSlotIDs, p \in MultiSlotValidPorts : MultiSlotUpdateIdlePort(s, p)
+    \/ \E s \in MultiSlotIDs : MultiSlotArmSniper(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotBeginStarting(s)
+    \/ \E s \in MultiSlotIDs, ep \in MultiSlotEndpoints, ph \in {"starting", "running", "parkedForShuttle"} :
+        MultiSlotAttachEndpoint(s, ep, ph)
+    \/ \E s \in MultiSlotIDs : MultiSlotParkForShuttle(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotDetachEndpoint(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotClaimCodingAgent(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotReleaseCodingAgent(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotBeginStop(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotCompleteStop(s)
+    \/ \E s \in MultiSlotIDs : MultiSlotCloseIdleSlot(s)
+
+MultiSlotCoordinatorSpec ==
+    MultiSlotCoordinatorInit /\ [][MultiSlotCoordinatorNext]_MultiSlotVars
+
+EndpointDisjoint ==
+    /\ \A s1, s2 \in MultiSlotIDs :
+        (s1 /= s2 /\ msEndpoint[s1] /= "none" /\ msEndpoint[s2] /= "none")
+        => (msEndpoint[s1] /= msEndpoint[s2])
+    /\ \A s \in MultiSlotIDs :
+        (msPhase[s] \in {"closed", "idle", "sniperActive"} => msEndpoint[s] = "none")
+    /\ \A s \in MultiSlotIDs :
+        (msPhase[s] \in {"running", "parkedForShuttle"} => msEndpoint[s] \in MultiSlotEndpoints)
+
+LocalPortDisjoint ==
+    /\ \A s \in MultiSlotIDs : (msPhase[s] = "closed") <=> (msPort[s] = 0)
+    /\ \A s \in MultiSlotIDs :
+        (msPhase[s] /= "closed") => (msPort[s] \in MultiSlotValidPorts /\ msPort[s] /= MultiSlotReservedPort)
+    /\ \A s1, s2 \in MultiSlotIDs :
+        (s1 /= s2 /\ msPhase[s1] /= "closed" /\ msPhase[s2] /= "closed")
+        => (msPort[s1] /= msPort[s2])
+
+CodingAgentSingleOwner ==
+    /\ msCodingAgentOwner \in (MultiSlotIDs \cup {"none"})
+    /\ (msCodingAgentOwner /= "none") =>
+        (msPhase[msCodingAgentOwner] = "running"
+         /\ MultiSlotRecipe(msCodingAgentOwner) = "llm"
+         /\ msEndpoint[msCodingAgentOwner] \in MultiSlotEndpoints)
+    /\ msCodingAgentOwner /= "s3"
+
+ClosedSlotMustBeIdle ==
+    /\ (msLastAction = "closeIdleSlot" /\ msLastTargetSlot \in MultiSlotIDs) =>
+        (msPrevPhase[msLastTargetSlot] = "idle"
+         /\ msPrevEndpoint[msLastTargetSlot] = "none"
+         /\ msPhase[msLastTargetSlot] = "closed")
+    /\ \A s \in MultiSlotIDs :
+        (msPrevPhase[s] \in {"sniperActive", "starting", "running", "parkedForShuttle", "stopping"})
+        => (msPhase[s] /= "closed")
+
+StopIsolation ==
+    (msLastAction \in {"beginStop", "completeStop"} /\ msLastTargetSlot \in MultiSlotIDs) =>
+        (/\ \A y \in MultiSlotIDs :
+            (y /= msLastTargetSlot) =>
+                (msPhase[y] = msPrevPhase[y]
+                 /\ msEndpoint[y] = msPrevEndpoint[y]
+                 /\ msPort[y] = msPrevPort[y])
+         /\ ((msPrevCodingAgentOwner /= "none" /\ msPrevCodingAgentOwner /= msLastTargetSlot) =>
+                (msCodingAgentOwner = msPrevCodingAgentOwner /\ msLastClearGlobalCodingAgent = FALSE))
+         /\ ((msPrevCodingAgentOwner = msLastTargetSlot) =>
+                (msCodingAgentOwner = "none" /\ msLastClearGlobalCodingAgent = TRUE))
+         /\ ((msPrevCodingAgentOwner = "none") =>
+                (msCodingAgentOwner = "none" /\ msLastClearGlobalCodingAgent = FALSE)))
+
+MultiSlotCoordinatorSafetyInvariant ==
+    /\ \A s \in MultiSlotIDs : msPhase[s] \in MultiSlotPhases
+    /\ \A s \in MultiSlotIDs : msEndpoint[s] \in (MultiSlotEndpoints \cup {"none"})
+    /\ \A s \in MultiSlotIDs : msPort[s] \in (MultiSlotValidPorts \cup {0})
+    /\ msLastAction \in MultiSlotActions
+    /\ msLastTargetSlot \in (MultiSlotIDs \cup {"none"})
+    /\ msLastClearGlobalCodingAgent \in BOOLEAN
+    /\ EndpointDisjoint
+    /\ LocalPortDisjoint
+    /\ CodingAgentSingleOwner
+    /\ ClosedSlotMustBeIdle
+    /\ StopIsolation
+
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
     /\ SidebarSafetyInvariant
@@ -4892,5 +5209,6 @@ AllMachinesSafetyInvariant ==
     /\ ModelSwapSafetyInvariant
     /\ PreflightSafetyInvariant
     /\ DualNodeShuttleSafetyInvariant
+    /\ MultiSlotCoordinatorSafetyInvariant
 
 =============================================================================

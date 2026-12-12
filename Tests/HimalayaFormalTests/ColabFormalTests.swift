@@ -6138,4 +6138,505 @@ struct ColabFormalTests {
             #expect(isReady, "Expected \(startState) + \(reconcileEvent) to converge to .ready(1, \(ep))")
         }
     }
+
+    // MARK: - 14. MultiSlotCoordinatorSpec Exhaustive BFS (ComputeMultiSlotCoordinator)
+
+    @Test("BFS 14: MultiSlotCoordinatorSpec proves EndpointDisjoint, LocalPortDisjoint (skipping 8080), CodingAgentSingleOwner, ClosedSlotMustBeIdle, StopIsolation, non-vacuous coverage, and reverse-BFS liveness back to all-idle")
+    func verifyMultiSlotCoordinatorExhaustiveBFS() throws {
+        // Verify specs/HimalayaMachines.tla stays 1:1 synced with MultiSlotCoordinatorSpec & all 5 invariants.
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let tlaSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("specs/HimalayaMachines.tla"),
+            encoding: .utf8
+        )
+        for requiredSymbol in [
+            "MultiSlotCoordinatorInit ==",
+            "MultiSlotCoordinatorNext ==",
+            "MultiSlotCoordinatorSpec ==",
+            "EndpointDisjoint ==",
+            "LocalPortDisjoint ==",
+            "CodingAgentSingleOwner ==",
+            "ClosedSlotMustBeIdle ==",
+            "StopIsolation ==",
+            "MultiSlotCoordinatorSafetyInvariant =="
+        ] {
+            #expect(tlaSource.contains(requiredSymbol), "Missing `\(requiredSymbol)` in specs/HimalayaMachines.tla")
+        }
+        #expect(!tlaSource.contains("=> TRUE"), "Anti-vacuous guard: specs/HimalayaMachines.tla must never contain `=> TRUE`")
+
+        let s1 = try #require(ComputeSlotID("s1"))
+        let s2 = try #require(ComputeSlotID("s2"))
+        let s3 = try #require(ComputeSlotID("s3"))
+        let slotIDs: [ComputeSlotID] = [s1, s2, s3]
+        let recipeBySlot: [ComputeSlotID: ComputeRecipe] = [s1: .llm, s2: .llm, s3: .notebook]
+        let accountBySlot: [ComputeSlotID: String] = [s1: "acct-a", s2: "acct-a", s3: "acct-b"]
+        let endpoints = ["ep1", "ep2"]
+        let candidatePorts = [8079, 8080, 8081, 8082]
+        let validPorts: Set<Int> = [8079, 8081, 8082]
+        let allowedRange = 8079...8082
+
+        struct SlotSnapshot: Hashable {
+            let exists: Bool
+            let phase: ComputeSlotLifecyclePhase?
+            let endpoint: String?
+            let port: Int
+            let activityMode: SystemActivityAssertionMode
+        }
+
+        struct CanonicalMultiSlotState: Hashable {
+            let slot1: SlotSnapshot
+            let slot2: SlotSnapshot
+            let slot3: SlotSnapshot
+            let codingAgentOwner: ComputeSlotID?
+
+            var isAllIdleOrClosed: Bool {
+                let all = [slot1, slot2, slot3]
+                return codingAgentOwner == nil && all.allSatisfy { s in
+                    !s.exists || (s.phase == .idle && s.endpoint == nil && s.activityMode == .none)
+                }
+            }
+        }
+
+        func snapshot(_ coord: ComputeMultiSlotCoordinator, _ id: ComputeSlotID) -> SlotSnapshot {
+            if let rec = coord.slot(for: id) {
+                return SlotSnapshot(
+                    exists: true,
+                    phase: rec.phase,
+                    endpoint: rec.endpoint,
+                    port: rec.localPort,
+                    activityMode: rec.activityMode
+                )
+            }
+            return SlotSnapshot(exists: false, phase: nil, endpoint: nil, port: 0, activityMode: .none)
+        }
+
+        func canonicalize(_ coord: ComputeMultiSlotCoordinator) -> CanonicalMultiSlotState {
+            CanonicalMultiSlotState(
+                slot1: snapshot(coord, s1),
+                slot2: snapshot(coord, s2),
+                slot3: snapshot(coord, s3),
+                codingAgentOwner: coord.codingAgentOwnerSlotID
+            )
+        }
+
+        func checkInvariants(_ coord: ComputeMultiSlotCoordinator) -> Bool {
+            // 1. EndpointDisjoint + phase-endpoint coupling + external orphan exclusion
+            var seenEndpoints = Set<String>()
+            var seenPorts = Set<Int>()
+            for rec in coord.slots {
+                if let ep = rec.endpoint {
+                    guard seenEndpoints.insert(ep).inserted else { return false }
+                }
+                if rec.phase.forbidsEndpoint && rec.endpoint != nil { return false }
+                if rec.phase.requiresEndpoint && rec.endpoint == nil { return false }
+                // 2. LocalPortDisjoint + reserved 8080 exclusion + allowed range
+                guard validPorts.contains(rec.localPort),
+                      rec.localPort != ComputeDraftConfig.forbiddenColabRuntimePort,
+                      seenPorts.insert(rec.localPort).inserted
+                else { return false }
+                // Idle slots never leak non-none sleep assertions
+                if rec.isIdle && rec.activityMode != .none { return false }
+            }
+            let unmanaged = coord.filterUnmanagedExternalEndpoints(["ep1", "ep2", "ep-ext"])
+            guard unmanaged.contains("ep-ext") else { return false }
+            for ep in seenEndpoints where unmanaged.contains(ep) { return false }
+
+            // 3. CodingAgentSingleOwner (nil or running LLM slot with live endpoint, NEVER non-LLM s3)
+            if let ownerID = coord.codingAgentOwnerSlotID {
+                guard ownerID != s3,
+                      let owner = coord.slot(for: ownerID),
+                      owner.recipe == .llm,
+                      owner.phase == .running,
+                      owner.endpoint != nil
+                else { return false }
+            }
+
+            // 4. selectedSlotID consistency
+            if let sel = coord.selectedSlotID {
+                guard coord.slot(for: sel) != nil else { return false }
+            } else if !coord.slots.isEmpty {
+                return false
+            }
+
+            // 5. Burn-rate calibration gate (fail-closed when >1 billing slot shares acct-a)
+            let acctABilling = coord.activeBillingSlotCount(forAccount: "acct-a")
+            if acctABilling != 1 {
+                guard !coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a") else { return false }
+            } else {
+                let onlySlot = coord.activeBillingSlots(forAccount: "acct-a")[0]
+                let expectedAllow = onlySlot.phase == .running
+                guard coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a") == expectedAllow else { return false }
+                guard !coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a", observedActiveAssignments: 2) else { return false }
+            }
+
+            // 6. Max-level SystemActivityAssertionMode aggregation
+            let expectedMaxMode = coord.slots.map(\.activityMode).reduce(SystemActivityAssertionMode.none) {
+                $1.severityRank > $0.severityRank ? $1 : $0
+            }
+            guard coord.aggregatedSystemActivityMode == expectedMaxMode else { return false }
+
+            return true
+        }
+
+        let initialCoord = ComputeMultiSlotCoordinator(allowedPortRange: allowedRange)
+        let initialKey = canonicalize(initialCoord)
+        #expect(checkInvariants(initialCoord))
+
+        var stateToID: [CanonicalMultiSlotState: Int] = [initialKey: 0]
+        var coords: [ComputeMultiSlotCoordinator] = [initialCoord]
+        var keys: [CanonicalMultiSlotState] = [initialKey]
+        var reverseAdj: [[Int]] = [[]]
+
+        var violations = 0
+        var deadlocks = 0
+        var totalTransitions = 0
+
+        // Non-vacuous action & adversarial rejection witnesses
+        var createSlotFired = 0
+        var createSlotSkipped8080 = 0
+        var updateIdlePortFired = 0
+        var updateIdlePortRejected8080 = 0
+        var updateIdlePortRejectedCollision = 0
+        var armSniperFired = 0
+        var beginStartingFired = 0
+        var attachEndpointFired = 0
+        var attachEndpointRejectedCollision = 0
+        var attachEndpointRejectedStopping = 0
+        var parkForShuttleFired = 0
+        var parkClearedOwner = 0
+        var detachEndpointFired = 0
+        var claimCodingAgentFired = 0
+        var claimCodingAgentTransferFired = 0
+        var claimCodingAgentRejectedNonLLM = 0
+        var claimCodingAgentRejectedNonRunning = 0
+        var releaseCodingAgentFired = 0
+        var beginStopFired = 0
+        var completeStopFired = 0
+        var stopOwnerSignaledClear = 0
+        var stopNonOwnerPreservedOwner = 0
+        var closeIdleSlotFired = 0
+        var closeNonIdleSlotRejected = 0
+        var twoSameAccountBillingCalibDisabled = 0
+        var maxActivityPreventIdleSleepWitness = 0
+
+        func enqueueIfNew(from sourceID: Int, nextCoord: ComputeMultiSlotCoordinator) {
+            totalTransitions += 1
+            if !checkInvariants(nextCoord) {
+                violations += 1
+                return
+            }
+            let nextKey = canonicalize(nextCoord)
+            if let existingID = stateToID[nextKey] {
+                if existingID != sourceID {
+                    reverseAdj[existingID].append(sourceID)
+                }
+            } else {
+                let newID = coords.count
+                stateToID[nextKey] = newID
+                coords.append(nextCoord)
+                keys.append(nextKey)
+                reverseAdj.append([sourceID])
+            }
+        }
+
+        var cursor = 0
+        while cursor < coords.count {
+            let current = coords[cursor]
+            let sourceID = cursor
+            cursor += 1
+
+            if current.activeBillingSlotCount(forAccount: "acct-a") == 2 &&
+                !current.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a") {
+                twoSameAccountBillingCalibDisabled += 1
+            }
+            if current.aggregatedSystemActivityMode == .preventAppNapAndIdleSleep {
+                maxActivityPreventIdleSleepWitness += 1
+            }
+
+            var outgoingCount = 0
+
+            // 1. CreateSlot(s, preferredPort)
+            for s in slotIDs {
+                for pref in candidatePorts {
+                    var next = current
+                    let res = next.createSlot(
+                        id: s,
+                        recipe: recipeBySlot[s]!,
+                        accountID: accountBySlot[s],
+                        preferredPort: pref
+                    )
+                    if case .success(let rec) = res {
+                        createSlotFired += 1
+                        if pref == ComputeDraftConfig.forbiddenColabRuntimePort && rec.localPort != 8080 {
+                            createSlotSkipped8080 += 1
+                        }
+                        outgoingCount += 1
+                        enqueueIfNew(from: sourceID, nextCoord: next)
+                    } else if next != current {
+                        violations += 1
+                    }
+                }
+            }
+
+            // 2. UpdateIdlePort(s, targetPort) — exercises 8080 & sibling collision rejections
+            for s in slotIDs {
+                for targetPort in candidatePorts {
+                    var next = current
+                    let res = next.updateSlotLocalPort(targetPort, for: s)
+                    switch res {
+                    case .success:
+                        if targetPort == 8080 { violations += 1 }
+                        updateIdlePortFired += 1
+                        outgoingCount += 1
+                        enqueueIfNew(from: sourceID, nextCoord: next)
+                    case .failure(let err):
+                        if next != current { violations += 1 }
+                        if case .portValidationFailed(.invalidPort(.reservedByColab8080)) = err {
+                            updateIdlePortRejected8080 += 1
+                        } else if case .portValidationFailed(.conflictWithSlot) = err {
+                            updateIdlePortRejectedCollision += 1
+                        }
+                    }
+                }
+            }
+
+            // 3. ArmSniper(s)
+            for s in slotIDs {
+                var next = current
+                if case .success = next.armSniper(slotID: s, keepMacAwake: true) {
+                    armSniperFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                } else if next != current {
+                    violations += 1
+                }
+            }
+
+            // 4. BeginStarting(s)
+            for s in slotIDs {
+                var next = current
+                if case .success = next.beginStarting(slotID: s) {
+                    beginStartingFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                } else if next != current {
+                    violations += 1
+                }
+            }
+
+            // 5. AttachEndpoint(s, ep, targetPhase) — exact 1:1 mirror of MultiSlotAttachEndpoint(s, ep, ph)
+            for s in slotIDs {
+                for ep in endpoints {
+                    for targetPhase in [ComputeSlotLifecyclePhase.starting, .running, .parkedForShuttle] {
+                        var next = current
+                        let res = next.attachEndpoint(ep, to: s, phase: targetPhase)
+                        switch res {
+                        case .success:
+                            attachEndpointFired += 1
+                            outgoingCount += 1
+                            enqueueIfNew(from: sourceID, nextCoord: next)
+                        case .failure(let err):
+                            if next != current { violations += 1 }
+                            if case .endpointAlreadyOwned = err { attachEndpointRejectedCollision += 1 }
+                            if case .slotStoppingCannotAttach = err { attachEndpointRejectedStopping += 1 }
+                        }
+                    }
+                }
+            }
+
+            // 6. ParkForShuttle(s)
+            for s in slotIDs {
+                var next = current
+                if case .success(let change) = next.parkSlotForShuttle(slotID: s, keepaliveActive: false) {
+                    parkForShuttleFired += 1
+                    if change.shouldClearGlobalCodingAgentConfig { parkClearedOwner += 1 }
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                } else if next != current {
+                    violations += 1
+                }
+            }
+
+            // 7. DetachEndpoint(s)
+            for s in slotIDs {
+                var next = current
+                if let outcome = next.detachEndpoint(from: s), outcome.detachedEndpoint != nil {
+                    detachEndpointFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                }
+            }
+
+            // 8. ClaimCodingAgent(s) & ReleaseCodingAgent(s)
+            for s in slotIDs {
+                var nextClaim = current
+                switch nextClaim.claimCodingAgentOwnership(for: s) {
+                case .success(let change):
+                    claimCodingAgentFired += 1
+                    if let prev = change.previousOwnerSlotID, prev != s {
+                        claimCodingAgentTransferFired += 1
+                        if !change.shouldRewriteGlobalCodingAgentConfig || change.shouldClearGlobalCodingAgentConfig {
+                            violations += 1
+                        }
+                    }
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: nextClaim)
+                case .failure(let err):
+                    if nextClaim != current { violations += 1 }
+                    if case .codingAgentRequiresLLMSlot = err { claimCodingAgentRejectedNonLLM += 1 }
+                    if case .codingAgentRequiresRunningSlot = err { claimCodingAgentRejectedNonRunning += 1 }
+                }
+
+                var nextRelease = current
+                let releaseChange = nextRelease.releaseCodingAgentOwnership(for: s)
+                if releaseChange.didChange {
+                    if !releaseChange.shouldClearGlobalCodingAgentConfig || nextRelease.codingAgentOwnerSlotID != nil {
+                        violations += 1
+                    }
+                    releaseCodingAgentFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: nextRelease)
+                } else if nextRelease != current {
+                    violations += 1
+                }
+            }
+
+            // 9. BeginStop(s) & CompleteStop(s) with explicit StopIsolation proof
+            for s in slotIDs {
+                for isComplete in [false, true] {
+                    var next = current
+                    let res = isComplete ? next.completeStop(slotID: s) : next.beginStop(slotID: s)
+                    if case .success(let outcome) = res {
+                        // StopIsolation: sibling slots MUST be 100% untouched!
+                        for y in slotIDs where y != s {
+                            if current.slot(for: y) != next.slot(for: y) {
+                                violations += 1
+                            }
+                        }
+                        let prevOwner = current.codingAgentOwnerSlotID
+                        if prevOwner == s {
+                            if next.codingAgentOwnerSlotID != nil || !outcome.shouldClearGlobalCodingAgentConfig {
+                                violations += 1
+                            }
+                            stopOwnerSignaledClear += 1
+                        } else if prevOwner != nil {
+                            if next.codingAgentOwnerSlotID != prevOwner || outcome.shouldClearGlobalCodingAgentConfig {
+                                violations += 1
+                            }
+                            stopNonOwnerPreservedOwner += 1
+                        } else {
+                            if next.codingAgentOwnerSlotID != nil || outcome.shouldClearGlobalCodingAgentConfig {
+                                violations += 1
+                            }
+                        }
+                        if isComplete { completeStopFired += 1 } else { beginStopFired += 1 }
+                        outgoingCount += 1
+                        enqueueIfNew(from: sourceID, nextCoord: next)
+                    } else if next != current {
+                        violations += 1
+                    }
+                }
+            }
+
+            // 10. CloseIdleSlot(s) with explicit ClosedSlotMustBeIdle proof
+            for s in slotIDs {
+                var next = current
+                let wasSlot = current.slot(for: s)
+                let res = next.closeIdleSlot(s)
+                switch res {
+                case .success:
+                    // ClosedSlotMustBeIdle: MUST have been `.idle` with nil endpoint!
+                    guard let rec = wasSlot, rec.phase == .idle, rec.endpoint == nil else {
+                        violations += 1
+                        continue
+                    }
+                    // Sibling slots and Coding Agent ownership MUST be untouched!
+                    for y in slotIDs where y != s {
+                        if current.slot(for: y) != next.slot(for: y) { violations += 1 }
+                    }
+                    if current.codingAgentOwnerSlotID != next.codingAgentOwnerSlotID {
+                        violations += 1
+                    }
+                    closeIdleSlotFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                case .failure(let err):
+                    if next != current { violations += 1 }
+                    if case .cannotCloseNonIdleSlot = err {
+                        closeNonIdleSlotRejected += 1
+                    }
+                }
+            }
+
+            if outgoingCount == 0 {
+                deadlocks += 1
+            }
+        }
+
+        // Reverse-BFS Liveness: every reachable state MUST be able to return cleanly to initial all-idle/empty state (ID 0).
+        var canReachInitial = Set<Int>([0])
+        var revQueue: [Int] = [0]
+        var revIdx = 0
+        while revIdx < revQueue.count {
+            let target = revQueue[revIdx]
+            revIdx += 1
+            for pred in reverseAdj[target] where canReachInitial.insert(pred).inserted {
+                revQueue.append(pred)
+            }
+        }
+
+        // Reverse-BFS to ANY all-idle state (0 busy slots, nil Coding Agent owner, .none activity mode).
+        var canReachAllIdle = Set<Int>()
+        var idleQueue: [Int] = []
+        for (idx, k) in keys.enumerated() where k.isAllIdleOrClosed {
+            canReachAllIdle.insert(idx)
+            idleQueue.append(idx)
+        }
+        var idleIdx = 0
+        while idleIdx < idleQueue.count {
+            let target = idleQueue[idleIdx]
+            idleIdx += 1
+            for pred in reverseAdj[target] where canReachAllIdle.insert(pred).inserted {
+                idleQueue.append(pred)
+            }
+        }
+
+        #expect(violations == 0, "Expected 0 MultiSlotCoordinator invariant violations across \(coords.count) states")
+        #expect(deadlocks == 0, "Expected 0 deadlock states")
+        #expect(canReachInitial.count == coords.count, "Every reachable MultiSlotCoordinator state must reach initial empty state")
+        #expect(canReachAllIdle.count == coords.count, "Every reachable MultiSlotCoordinator state must reach all-idle")
+
+        // Non-vacuous coverage assertions
+        #expect(coords.count >= 5_000, "Expected >= 5,000 explored states (got \(coords.count))")
+        #expect(totalTransitions >= 50_000, "Expected >= 50,000 explored transitions (got \(totalTransitions))")
+        #expect(createSlotFired > 0)
+        #expect(createSlotSkipped8080 > 0)
+        #expect(updateIdlePortFired > 0)
+        #expect(updateIdlePortRejected8080 > 0)
+        #expect(updateIdlePortRejectedCollision > 0)
+        #expect(armSniperFired > 0)
+        #expect(beginStartingFired > 0)
+        #expect(attachEndpointFired > 0)
+        #expect(attachEndpointRejectedCollision > 0)
+        #expect(attachEndpointRejectedStopping > 0)
+        #expect(parkForShuttleFired > 0)
+        #expect(parkClearedOwner > 0)
+        #expect(detachEndpointFired > 0)
+        #expect(claimCodingAgentFired > 0)
+        #expect(claimCodingAgentTransferFired > 0)
+        #expect(claimCodingAgentRejectedNonLLM > 0)
+        #expect(claimCodingAgentRejectedNonRunning > 0)
+        #expect(releaseCodingAgentFired > 0)
+        #expect(beginStopFired > 0)
+        #expect(completeStopFired > 0)
+        #expect(stopOwnerSignaledClear > 0)
+        #expect(stopNonOwnerPreservedOwner > 0)
+        #expect(closeIdleSlotFired > 0)
+        #expect(closeNonIdleSlotRejected > 0)
+        #expect(twoSameAccountBillingCalibDisabled > 0)
+        #expect(maxActivityPreventIdleSleepWitness > 0)
+    }
 }

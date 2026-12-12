@@ -2532,4 +2532,622 @@ struct ColabCorePropertyTests {
             ) == .sameAsCurrent
         )
     }
+
+    // MARK: - Phase 2: Multi-Slot Persisted State Migration, Lossy Decoding & ComputeMultiSlotCoordinator Properties
+
+    @Test("ComputePersistedState: lossless legacy single-slot migration (activeRunLease + armedSniperState -> .primary) and multi-slot JSON round-trip")
+    func verifyLosslessLegacyMigrationAndMultiSlotRoundTrip() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let tStart = Date(timeIntervalSince1970: 1_800_000_000)
+        let tEnd = Date(timeIntervalSince1970: 1_800_007_200)
+        let tAcquired = Date(timeIntervalSince1970: 1_799_999_000)
+        let draft = ComputeDraftConfig(
+            recipe: .llm,
+            accelerator: .a100,
+            require80GB: true,
+            requestHighMem: true,
+            modelID: "qwen3-32b",
+            quantization: .q6_K,
+            mountDrive: true,
+            localPort: 8000,
+            enableCloudflareTunnel: true
+        )
+        let guards = ComputeGuardsConfig(maxRunMinutes: 240, balanceFloorCU: 7.5, defaultIdleMinutes: 30, defaultCloudflareMinutes: 60)
+        let legacySniper = ArmedSniperPersistedState(
+            schedule: try #require(SniperWindowSchedule(startMinute: 60, endMinute: 180, recurrence: .daily)),
+            cadence: .balanced,
+            candidates: [SniperCandidate(accelerator: .a100, requestHighMem: true, require80GB: true)],
+            maxAttempts: 90,
+            keepMacAwake: true,
+            windowStartAt: tStart,
+            windowEndAt: tEnd,
+            confirmedUnknownVRAM: true
+        )
+
+        // Authentic legacy single-slot JSON: NO `slotID`, NO `activeRunLeases`, NO `armedSnipersBySlot`
+        let legacyPayload: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: encoder.encode(draft)),
+            "guardsConfig": try JSONSerialization.jsonObject(with: encoder.encode(guards)),
+            "autoRetryOnAllocationFailure": true,
+            "customColabPath": "/opt/homebrew/bin/colab",
+            "activeRunLease": [
+                "accountID": "acct-legacy-1",
+                "endpoint": "m-s-legacy-ep",
+                "sessionName": "himalaya-a100",
+                "accelerator": "a100",
+                "localPort": 8000,
+                "recipe": "llm",
+                "enableCloudflare": true,
+                "acquiredAt": tAcquired.timeIntervalSinceReferenceDate,
+                "shuttleState": "parked_keepalive",
+                "lastKnownLeaseEpoch": 4,
+                "handedOffToDeviceName": "Mac Studio"
+            ],
+            "armedSniperState": try JSONSerialization.jsonObject(with: encoder.encode(legacySniper))
+        ]
+        let legacyData = try JSONSerialization.data(withJSONObject: legacyPayload, options: [.sortedKeys])
+        let migrated = try decoder.decode(ComputePersistedState.self, from: legacyData)
+
+        // Every legacy lease field migrated losslessly under `.primary`
+        #expect(migrated.activeRunLeases.count == 1)
+        let lease = try #require(migrated.activeRunLeases.first)
+        #expect(lease.slotID == .primary)
+        #expect(lease.accountID == "acct-legacy-1")
+        #expect(lease.endpoint == "m-s-legacy-ep")
+        #expect(lease.sessionName == "himalaya-a100")
+        #expect(lease.accelerator == .a100)
+        #expect(lease.localPort == 8000)
+        #expect(lease.recipe == .llm)
+        #expect(lease.enableCloudflare == true)
+        #expect(abs(lease.acquiredAt.timeIntervalSince(tAcquired)) < 0.001)
+        #expect(lease.shuttleState == .parkedKeepalive)
+        #expect(lease.lastKnownLeaseEpoch == 4)
+        #expect(lease.handedOffToDeviceName == "Mac Studio")
+        #expect(migrated.activeRunLease == lease)
+
+        // Every legacy armed sniper field migrated losslessly under `.primary`
+        #expect(migrated.armedSnipersBySlot.count == 1)
+        #expect(migrated.armedSnipersBySlot[.primary] == legacySniper)
+        #expect(migrated.armedSniperState == legacySniper)
+        #expect(migrated.customColabPath == "/opt/homebrew/bin/colab")
+        #expect(migrated.autoRetryOnAllocationFailure == true)
+
+        // Multi-slot round-trip: verify `armedSnipersBySlot` encodes as JSON dictionary object keyed by slotID string
+        let slot2 = try #require(ComputeSlotID("slot-notebook-2"))
+        let lease2 = ActiveRunLease(
+            slotID: slot2,
+            accountID: "acct-b",
+            endpoint: "m-s-nb-2",
+            sessionName: "himalaya-nb",
+            accelerator: .t4,
+            localPort: 8888,
+            recipe: .notebook,
+            acquiredAt: tAcquired
+        )
+        let multi = ComputePersistedState(
+            draftConfig: draft,
+            guardsConfig: guards,
+            armedSnipersBySlot: [.primary: legacySniper, slot2: legacySniper],
+            activeRunLeases: [lease, lease2],
+            slotDescriptors: [
+                ComputeSlotPersistedDescriptor(slotID: .primary, draftConfig: draft, accountID: "acct-legacy-1"),
+                ComputeSlotPersistedDescriptor(slotID: slot2, draftConfig: .defaultConfig(for: .notebook), accountID: "acct-b")
+            ],
+            codingAgentOwnerSlotID: .primary,
+            selectedSlotID: slot2
+        )
+        let encodedMulti = try encoder.encode(multi)
+        let jsonObj = try #require(try JSONSerialization.jsonObject(with: encodedMulti) as? [String: Any])
+        let snipersJSON = try #require(jsonObj["armedSnipersBySlot"] as? [String: Any])
+        #expect(snipersJSON["primary"] != nil)
+        #expect(snipersJSON["slot-notebook-2"] != nil)
+
+        let decodedMulti = try decoder.decode(ComputePersistedState.self, from: encodedMulti)
+        #expect(decodedMulti == multi)
+        #expect(decodedMulti.codingAgentOwnerSlotID == ComputeSlotID.primary)
+        #expect(decodedMulti.selectedSlotID == slot2)
+    }
+
+    @Test("ComputePersistedState: per-element lossy recovery isolates corrupt leases/snipers without dropping healthy siblings and respects explicit empty multi-slot collections")
+    func verifyPerElementLossyRecoveryForMultiSlotLeasesAndSnipers() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        let slotA = ComputeSlotID.primary
+        let slotB = try #require(ComputeSlotID("slot-b"))
+        let slotC = try #require(ComputeSlotID("slot-c"))
+        let healthyA = ActiveRunLease(slotID: slotA, accountID: "acct-a", endpoint: "m-s-healthy-a", accelerator: .a100, localPort: 8000, recipe: .llm)
+        let healthyB = ActiveRunLease(slotID: slotB, accountID: "acct-b", endpoint: "m-s-healthy-b", accelerator: .t4, localPort: 8888, recipe: .notebook)
+        // Distinct endpoint with colliding port 8000 MUST still be preserved on decode (remapped on restore, never silently dropped!)
+        let collidingPortC = ActiveRunLease(slotID: slotC, accountID: "acct-b", endpoint: "m-s-healthy-c", accelerator: .l4, localPort: 8000, recipe: .comfyui)
+        // Duplicate endpoint claiming m-s-healthy-a MUST be dropped on decode
+        let dupEndpoint = ActiveRunLease(slotID: try #require(ComputeSlotID("slot-dup-ep")), accountID: "acct-b", endpoint: "m-s-healthy-a", accelerator: .t4, localPort: 8005, recipe: .llm)
+
+        let tStart = Date(timeIntervalSince1970: 1_800_010_000)
+        let tEnd = Date(timeIntervalSince1970: 1_800_020_000)
+        let validSniper = ArmedSniperPersistedState(
+            schedule: try #require(SniperWindowSchedule(startMinute: 120, endMinute: 240, recurrence: .once)),
+            cadence: .steady,
+            candidates: [SniperCandidate(accelerator: .l4)],
+            maxAttempts: 40,
+            keepMacAwake: false,
+            windowStartAt: tStart,
+            windowEndAt: tEnd,
+            confirmedUnknownVRAM: false
+        )
+
+        let payload: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeDraftConfig.defaultConfig(for: .llm))),
+            "guardsConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeGuardsConfig())),
+            "activeRunLeases": [
+                try JSONSerialization.jsonObject(with: encoder.encode(healthyA)),
+                ["slotID": "", "accountID": "acct-x", "endpoint": "m-s-bad-slot", "accelerator": "a100", "localPort": 8002, "recipe": "llm"],
+                ["accountID": "acct-x", "endpoint": "m-s-bad-port", "accelerator": "a100", "localPort": 8080, "recipe": "llm"],
+                ["corrupt": "completely-invalid-lease"],
+                try JSONSerialization.jsonObject(with: encoder.encode(dupEndpoint)),
+                try JSONSerialization.jsonObject(with: encoder.encode(healthyB)),
+                try JSONSerialization.jsonObject(with: encoder.encode(collidingPortC))
+            ],
+            "armedSnipersBySlot": [
+                "primary": try JSONSerialization.jsonObject(with: encoder.encode(validSniper)),
+                "slot-corrupt": ["broken": true],
+                "   ": try JSONSerialization.jsonObject(with: encoder.encode(validSniper)),
+                "slot-empty-cands": [
+                    "schedule": try JSONSerialization.jsonObject(with: encoder.encode(validSniper.schedule)),
+                    "cadence": "steady",
+                    "candidates": [],
+                    "maxAttempts": 10,
+                    "keepMacAwake": false,
+                    "windowStartAt": tStart.timeIntervalSinceReferenceDate,
+                    "windowEndAt": tEnd.timeIntervalSinceReferenceDate,
+                    "confirmedUnknownVRAM": false
+                ],
+                "slot-b": try JSONSerialization.jsonObject(with: encoder.encode(validSniper))
+            ],
+            "codingAgentOwnerSlotID": "",
+            "selectedSlotID": 999
+        ]
+
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [])
+        let decoded = try decoder.decode(ComputePersistedState.self, from: data)
+
+        // All 3 healthy leases survive (including distinct-endpoint port-collision lease), corrupt & duplicate-endpoint leases dropped!
+        #expect(decoded.activeRunLeases.map(\.endpoint) == ["m-s-healthy-a", "m-s-healthy-b", "m-s-healthy-c"])
+        #expect(decoded.armedSnipersBySlot.keys.sorted(by: { $0.rawValue < $1.rawValue }) == [slotA, slotB])
+        #expect(decoded.codingAgentOwnerSlotID == nil)
+        #expect(decoded.selectedSlotID == nil)
+
+        // Restoring into ComputeMultiSlotCoordinator MUST remap colliding port 8000 on slotC without dropping its live GPU lease!
+        var coord = ComputeMultiSlotCoordinator()
+        let report = coord.restoreFromPersistedState(decoded)
+        #expect(report.restoredLeaseSlotIDs == [slotA, slotB, slotC])
+        #expect(report.skippedLeaseEndpoints.isEmpty)
+        #expect(report.remappedPortsBySlotID[slotC] == 8001)
+        #expect(coord.slot(for: slotA)?.localPort == 8000)
+        #expect(coord.slot(for: slotB)?.localPort == 8888)
+        #expect(coord.slot(for: slotC)?.localPort == 8001)
+        #expect(Set(coord.slots.map(\.localPort)).count == 3)
+
+        // Explicit empty multi-slot arrays/maps MUST NOT resurrect stale legacy singular entries
+        let emptyOverridePayload: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeDraftConfig.defaultConfig(for: .llm))),
+            "guardsConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeGuardsConfig())),
+            "activeRunLeases": [],
+            "activeRunLease": try JSONSerialization.jsonObject(with: encoder.encode(healthyA)),
+            "armedSnipersBySlot": [:],
+            "armedSniperState": try JSONSerialization.jsonObject(with: encoder.encode(validSniper))
+        ]
+        let decodedEmpty = try decoder.decode(
+            ComputePersistedState.self,
+            from: try JSONSerialization.data(withJSONObject: emptyOverridePayload, options: [])
+        )
+        #expect(decodedEmpty.activeRunLeases.isEmpty)
+        #expect(decodedEmpty.armedSnipersBySlot.isEmpty)
+    }
+
+    @Test("ComputeMultiSlotCoordinator: port mutex skipping 8080 + wrap/exhaustion, endpoint 1-to-1 + orphan filter, Coding Agent single-owner transfer & non-owner stop isolation, billing aggregation & max sleep assertion")
+    func verifyMultiSlotCoordinatorCoreInvariants() throws {
+        // 1. Local port allocation skipping 8080, excluding custom proxy ports, wrapping 65535 -> 1024, and failing closed when exhausted
+        var portCoord = ComputeMultiSlotCoordinator()
+        #expect(portCoord.allocateLocalPort(preferred: 8080) == 8081)
+        #expect(portCoord.allocateLocalPort(preferred: 8079, excluding: [8079]) == 8081)
+        #expect(portCoord.allocateLocalPort(preferred: 65535, excluding: [65535]) == 1024)
+        #expect(portCoord.allocateLocalPort(preferred: 7897, excluding: [7897]) == 7898)
+
+        let p1 = try portCoord.createSlot(recipe: .llm, accountID: "acct-a", preferredPort: 8000).get()
+        let p2 = try portCoord.createSlot(recipe: .llm, accountID: "acct-a", preferredPort: 8000).get()
+        let p3 = try portCoord.createSlot(recipe: .llm, accountID: "acct-b", preferredPort: 8079).get()
+        let p4 = try portCoord.createSlot(recipe: .notebook, accountID: "acct-b", preferredPort: 8079).get()
+        #expect(p1.localPort == 8000 && p1.displayAlias == "LLM")
+        #expect(p2.localPort == 8001 && p2.displayAlias == "LLM #2")
+        #expect(p3.localPort == 8079 && p3.displayAlias == "LLM #3")
+        #expect(p4.localPort == 8081 && p4.displayAlias == "Notebook") // skipped 8080!
+        #expect(portCoord.validateLocalPort(8080, for: p1.id) == .invalidPort(.reservedByColab8080))
+        #expect(portCoord.validateLocalPort(1023, for: p1.id) == .invalidPort(.outOfRange))
+        #expect(portCoord.validateLocalPort(8001, for: p1.id) == .conflictWithSlot(p2.id))
+
+        // Gap reuse for aliases after closing idle LLM #2
+        try portCoord.closeIdleSlot(p2.id).get()
+        let p2Reborn = try portCoord.createSlot(recipe: .llm, accountID: "acct-a", preferredPort: 8000).get()
+        #expect(p2Reborn.displayAlias == "LLM #2")
+        #expect(p2Reborn.localPort == 8001)
+
+        // Bounded range exhaustion fails closed (`nil` / `.noAvailableLocalPort`)
+        var tinyCoord = ComputeMultiSlotCoordinator(allowedPortRange: 8079...8081)
+        let t1 = try tinyCoord.createSlot(recipe: .llm, preferredPort: 8079).get()
+        let t2 = try tinyCoord.createSlot(recipe: .llm, preferredPort: 8079).get()
+        #expect(t1.localPort == 8079)
+        #expect(t2.localPort == 8081) // skipped 8080!
+        #expect(tinyCoord.allocateLocalPort(preferred: 8079) == nil)
+        #expect(tinyCoord.createSlot(recipe: .notebook) == .failure(.noAvailableLocalPort))
+
+        // 2. Endpoint 1-to-1 collision rejection & external orphan filtering
+        var coord = ComputeMultiSlotCoordinator()
+        let idLLM2 = try #require(ComputeSlotID("slot-llm-2"))
+        let idNB = try #require(ComputeSlotID("slot-nb"))
+        let sLLM1 = try coord.createSlot(id: .primary, recipe: .llm, accelerator: .a100, accountID: "acct-a").get()
+        let sLLM2 = try coord.createSlot(id: idLLM2, recipe: .llm, accelerator: .l4, accountID: "acct-a").get()
+        let sNB = try coord.createSlot(id: idNB, recipe: .notebook, accelerator: .t4, accountID: "acct-b").get()
+
+        #expect(coord.canAttachEndpoint("m-s-1", for: sLLM1.id) == true)
+        #expect(coord.canAttachEndpoint("   ", for: sLLM1.id) == false)
+        _ = try coord.attachEndpoint("m-s-1", to: sLLM1.id, phase: .running).get()
+        #expect(coord.canAttachEndpoint("m-s-1", for: sLLM2.id) == false)
+        #expect(coord.attachEndpoint("m-s-1", to: sLLM2.id, phase: .starting) == .failure(.endpointAlreadyOwned(endpoint: "m-s-1", ownerSlotID: sLLM1.id)))
+        #expect(coord.attachEndpoint("m-s-other", to: sLLM1.id, phase: .running) == .failure(.slotAlreadyOwnsDifferentEndpoint(slotID: sLLM1.id, currentEndpoint: "m-s-1", requestedEndpoint: "m-s-other")))
+
+        _ = try coord.attachEndpoint("m-s-2", to: sLLM2.id, phase: .running).get()
+        _ = try coord.attachEndpoint("m-s-3", to: sNB.id, phase: .running).get()
+        #expect(coord.filterUnmanagedExternalEndpoints(["m-s-1", "m-s-2", "m-s-3", "m-s-ext-1", "m-s-ext-2"]) == ["m-s-ext-1", "m-s-ext-2"])
+
+        let mockSessions = [
+            ColabServerSession(endpoint: "m-s-1", sessionName: "s1", accelerator: .a100, hardwareLabel: "A100", isHighMem: true, origin: .managedByHimalaya, estimatedCUPerHour: 13.1, ageMinutes: 5, accountID: "acct-a"),
+            ColabServerSession(endpoint: "m-s-ext-9", sessionName: "ext", accelerator: .t4, hardwareLabel: "T4", isHighMem: false, origin: .externalBrowser, estimatedCUPerHour: 1.9, ageMinutes: 12, accountID: "acct-b")
+        ]
+        #expect(coord.filterUnmanagedExternalSessions(mockSessions).map(\.endpoint) == ["m-s-ext-9"])
+
+        // 3. Single-owner Coding Agent binding, non-LLM rejection, atomic transfer & non-owner stop isolation
+        #expect(coord.claimCodingAgentOwnership(for: sNB.id) == .failure(.codingAgentRequiresLLMSlot(sNB.id, actualRecipe: .notebook)))
+        let claim1 = try coord.claimCodingAgentOwnership(for: sLLM1.id).get()
+        #expect(claim1.previousOwnerSlotID == nil && claim1.newOwnerSlotID == sLLM1.id)
+        #expect(claim1.shouldRewriteGlobalCodingAgentConfig == true && claim1.shouldClearGlobalCodingAgentConfig == false)
+
+        // Stopping Notebook slot MUST NOT clear global Coding Agent config or affect LLM slots
+        let stopNB = try coord.beginStop(slotID: sNB.id).get()
+        #expect(stopNB.shouldClearGlobalCodingAgentConfig == false)
+        #expect(coord.codingAgentOwnerSlotID == sLLM1.id)
+        let doneNB = try coord.completeStop(slotID: sNB.id).get()
+        #expect(doneNB.shouldClearGlobalCodingAgentConfig == false)
+        #expect(coord.codingAgentOwnerSlotID == sLLM1.id)
+        #expect(coord.slot(for: sLLM1.id)?.endpoint == "m-s-1")
+        #expect(coord.slot(for: sLLM2.id)?.endpoint == "m-s-2")
+
+        // Atomic transfer sLLM1 -> sLLM2
+        let transfer = try coord.claimCodingAgentOwnership(for: sLLM2.id).get()
+        #expect(transfer.previousOwnerSlotID == sLLM1.id && transfer.newOwnerSlotID == sLLM2.id)
+        #expect(transfer.shouldRewriteGlobalCodingAgentConfig == true && transfer.shouldClearGlobalCodingAgentConfig == false)
+
+        // Stopping non-owner sLLM1 MUST NOT clear sLLM2's global Coding Agent ownership
+        let stopNonOwner = try coord.completeStop(slotID: sLLM1.id).get()
+        #expect(stopNonOwner.shouldClearGlobalCodingAgentConfig == false)
+        #expect(coord.codingAgentOwnerSlotID == sLLM2.id)
+
+        // Closing running slot sLLM2 is forbidden (fail-closed!)
+        if case .failure(let err) = coord.closeIdleSlot(sLLM2.id) {
+            #expect(err == .cannotCloseNonIdleSlot(sLLM2.id, phase: .running))
+        } else {
+            Issue.record("Expected closeIdleSlot on running slot to fail closed")
+        }
+
+        // Stopping owner sLLM2 MUST signal shouldClearGlobalCodingAgentConfig == true
+        let stopOwner = try coord.beginStop(slotID: sLLM2.id).get()
+        #expect(stopOwner.previousCodingAgentOwnerWasThisSlot == true)
+        #expect(stopOwner.shouldClearGlobalCodingAgentConfig == true)
+        #expect(coord.codingAgentOwnerSlotID == nil)
+        // Completing stop after beginStop does NOT double-signal clear
+        let completeOwner = try coord.completeStop(slotID: sLLM2.id).get()
+        #expect(completeOwner.shouldClearGlobalCodingAgentConfig == false)
+
+        // 4. Per-account billing aggregation & single-card burn-rate calibration disablement
+        _ = try coord.attachEndpoint("m-s-a1", to: sLLM1.id, phase: .running).get()
+        _ = try coord.attachEndpoint("m-s-b1", to: sNB.id, phase: .running).get()
+        let tNow = Date(timeIntervalSince1970: 1_800_100_000)
+        let calibratedA100 = MeasuredBurnRateSnapshot(
+            accelerator: .a100,
+            measuredCUPerHour: 12.5,
+            sampleDurationSeconds: 1800,
+            deltaCU: 6.25,
+            measuredAt: tNow
+        )
+
+        // Single slot on acct-a + single slot on acct-b -> BOTH allow single-card calibration
+        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a", observedActiveAssignments: 1) == true)
+        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-b", observedActiveAssignments: 1) == true)
+        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a", observedActiveAssignments: 2) == false)
+
+        let singleAgg = coord.evaluateAccountBillingAggregate(
+            forAccount: "acct-a",
+            usageSnapshot: ComputeUsageSnapshot(balanceCU: 20.0, usageRateCUPerHour: 13.1, activeAssignments: 1, fetchedAt: tNow),
+            balanceFloorCU: 5.0,
+            slotIncrementalCostsCU: [sLLM1.id: 2.0],
+            measuredBurnRate: calibratedA100
+        )
+        #expect(singleAgg.allowsSingleCardBurnRateCalibration == true)
+        #expect(abs(singleAgg.totalEstimatedBurnRateCUPerHour - 12.5) < 0.001)
+        #expect(singleAgg.isBalanceFloorAlertTriggered == false)
+
+        // Attach 2nd slot on acct-a (L4 = 4.8 CU/h) -> calibration DISABLED, static rates summed (13.10 + 4.80 = 17.90), combined delta triggers balance floor!
+        _ = try coord.attachEndpoint("m-s-a2", to: sLLM2.id, phase: .running).get()
+        #expect(coord.activeBillingSlotCount(forAccount: "acct-a") == 2)
+        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-a", observedActiveAssignments: 1) == false)
+        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: "acct-b", observedActiveAssignments: 1) == true)
+
+        let multiAgg = coord.evaluateAccountBillingAggregate(
+            forAccount: "acct-a",
+            usageSnapshot: ComputeUsageSnapshot(balanceCU: 12.0, usageRateCUPerHour: 17.9, activeAssignments: 2, fetchedAt: tNow),
+            balanceFloorCU: 5.0,
+            slotIncrementalCostsCU: [sLLM1.id: 4.5, sLLM2.id: 3.0, sNB.id: 99.0],
+            measuredBurnRate: calibratedA100
+        )
+        #expect(multiAgg.allowsSingleCardBurnRateCalibration == false)
+        #expect(abs(multiAgg.totalEstimatedBurnRateCUPerHour - (ColabAccelerator.a100.estimatedCUPerHour + ColabAccelerator.l4.estimatedCUPerHour)) < 0.001)
+        #expect(abs(multiAgg.totalIncrementalCostCU - 7.5) < 0.001) // sNB on acct-b MUST NOT contaminate acct-a!
+        #expect(abs((multiAgg.estimatedRemainingBalanceCU ?? -1) - 4.5) < 0.001)
+        #expect(multiAgg.isBalanceFloorAlertTriggered == true)
+
+        // 5. Max-level SystemActivityAssertionMode aggregation
+        #expect(ComputeMultiSlotCoordinator.aggregateSystemActivityMode([]) == .none)
+        #expect(ComputeMultiSlotCoordinator.aggregateSystemActivityMode([.none, .preventAppNap]) == .preventAppNap)
+        #expect(ComputeMultiSlotCoordinator.aggregateSystemActivityMode([.preventAppNap, .preventAppNapAndIdleSleep, .none]) == .preventAppNapAndIdleSleep)
+
+        let sSniper = try coord.createSlot(recipe: .comfyui, accountID: "acct-b").get()
+        _ = try coord.armSniper(slotID: sSniper.id, keepMacAwake: true).get()
+        #expect(coord.aggregatedSystemActivityMode == .preventAppNapAndIdleSleep)
+        // Closing sniper-active slot is forbidden!
+        if case .failure(let err) = coord.closeIdleSlot(sSniper.id) {
+            #expect(err == .cannotCloseNonIdleSlot(sSniper.id, phase: .sniperActive))
+        } else {
+            Issue.record("Expected closeIdleSlot on sniperActive slot to fail closed")
+        }
+        // Canceling sniper drops back to `.preventAppNap` from running slots
+        _ = try coord.beginStop(slotID: sSniper.id).get()
+        #expect(coord.slot(for: sSniper.id)?.phase == .idle)
+        #expect(coord.aggregatedSystemActivityMode == .preventAppNap)
+        // Stopping all running slots drops assertion back to `.none`
+        _ = try coord.completeStop(slotID: sLLM1.id).get()
+        _ = try coord.completeStop(slotID: sLLM2.id).get()
+        _ = try coord.completeStop(slotID: sNB.id).get()
+        #expect(coord.aggregatedSystemActivityMode == .none)
+    }
+
+    @Test("ComputeMultiSlotCoordinator: 120 randomized multi-slot trials preserve all 6 invariants across 5 slots, 3 accounts, and 3 recipes")
+    func verifyMultiSlotCoordinatorRandomizedInvariants() throws {
+        var rng = SplitMix64(seed: 0xC01A_B202_6002)
+        let slotPool = try (1...5).map { try #require(ComputeSlotID("rand-slot-\($0)")) }
+        let accountPool = ["acct-1", "acct-2", "acct-3"]
+        let endpointPool = ["m-s-r1", "m-s-r2", "m-s-r3", "m-s-r4"]
+        let portCandidates = [80, 1024, 7999, 8000, 8001, 8079, 8080, 8081, 8188, 8888, 65535, 70000]
+
+        var totalSteps = 0
+        var totalTransfers = 0
+        var totalOwnerClears = 0
+        var totalNonOwnerStopPreserves = 0
+        var totalRejectedNonIdleCloses = 0
+        var totalMultiCardCalibDisabled = 0
+
+        for _ in 0..<120 {
+            var coord = ComputeMultiSlotCoordinator()
+            _ = coord.createSlot(id: slotPool[0], recipe: .llm, accountID: accountPool[0])
+            _ = coord.createSlot(id: slotPool[1], recipe: .llm, accountID: accountPool[0])
+            _ = coord.createSlot(id: slotPool[2], recipe: .notebook, accountID: accountPool[1])
+            for _ in 0..<60 {
+                totalSteps += 1
+                let s = slotPool[rng.nextInt(in: 0...(slotPool.count - 1))]
+                let action = rng.nextInt(in: 0...14)
+                let before = coord
+
+                switch action {
+                case 0, 1:
+                    let recipes: [ComputeRecipe] = [.llm, .llm, .comfyui, .notebook]
+                    let recipe = recipes[rng.nextInt(in: 0...(recipes.count - 1))]
+                    let acct = accountPool[rng.nextInt(in: 0...(accountPool.count - 1))]
+                    let pref = portCandidates[rng.nextInt(in: 0...(portCandidates.count - 1))]
+                    _ = coord.createSlot(id: s, recipe: recipe, accountID: acct, preferredPort: pref)
+                case 2:
+                    let targetPort = portCandidates[rng.nextInt(in: 0...(portCandidates.count - 1))]
+                    _ = coord.updateSlotLocalPort(targetPort, for: s)
+                case 3:
+                    let recipe = ComputeRecipe.allCases[rng.nextInt(in: 0...(ComputeRecipe.allCases.count - 1))]
+                    let acct = accountPool[rng.nextInt(in: 0...(accountPool.count - 1))]
+                    _ = coord.updateIdleSlotConfiguration(slotID: s, recipe: recipe, accountID: .some(acct))
+                case 4:
+                    _ = coord.armSniper(slotID: s, keepMacAwake: rng.nextBool())
+                case 5:
+                    _ = coord.beginStarting(slotID: s)
+                case 6, 7, 8:
+                    let targetSlot: ComputeSlotID
+                    if let idleOrStarting = coord.slots.first(where: { $0.endpoint == nil && $0.phase != .stopping }), rng.nextBool() {
+                        targetSlot = idleOrStarting.id
+                    } else {
+                        targetSlot = s
+                    }
+                    let ep: String
+                    if let freeEp = endpointPool.first(where: { coord.ownerSlotID(forEndpoint: $0) == nil }), rng.nextBool() {
+                        ep = freeEp
+                    } else {
+                        ep = endpointPool[rng.nextInt(in: 0...(endpointPool.count - 1))]
+                    }
+                    let phases: [ComputeSlotLifecyclePhase] = [.running, .running, .running, .starting, .parkedForShuttle, .idle, .stopping]
+                    let ph = phases[rng.nextInt(in: 0...(phases.count - 1))]
+                    _ = coord.attachEndpoint(ep, to: targetSlot, phase: ph)
+                case 9:
+                    _ = coord.parkSlotForShuttle(slotID: s, keepaliveActive: rng.nextBool())
+                case 10:
+                    _ = coord.detachEndpoint(from: s)
+                case 11, 12:
+                    let claimTarget: ComputeSlotID
+                    let runningLLMs = coord.slots.filter { $0.recipe == .llm && $0.phase == .running }
+                    if !runningLLMs.isEmpty, rng.nextBool() {
+                        claimTarget = runningLLMs[rng.nextInt(in: 0...(runningLLMs.count - 1))].id
+                    } else {
+                        claimTarget = s
+                    }
+                    let prevOwner = coord.codingAgentOwnerSlotID
+                    if case .success(let ch) = coord.claimCodingAgentOwnership(for: claimTarget),
+                       let prev = prevOwner, prev != claimTarget, ch.newOwnerSlotID == claimTarget {
+                        totalTransfers += 1
+                    }
+                case 13:
+                    let stopTarget: ComputeSlotID
+                    if let owner = coord.codingAgentOwnerSlotID, rng.nextInt(in: 0...2) == 0 {
+                        stopTarget = owner
+                    } else {
+                        stopTarget = s
+                    }
+                    let isComplete = rng.nextBool()
+                    let prevOwner = coord.codingAgentOwnerSlotID
+                    let res = isComplete ? coord.completeStop(slotID: stopTarget) : coord.beginStop(slotID: stopTarget)
+                    if case .success(let outcome) = res {
+                        // StopIsolation across ALL sibling slots
+                        for sibling in slotPool where sibling != stopTarget {
+                            #expect(before.slot(for: sibling) == coord.slot(for: sibling))
+                        }
+                        if prevOwner == stopTarget {
+                            #expect(coord.codingAgentOwnerSlotID == nil)
+                            #expect(outcome.shouldClearGlobalCodingAgentConfig == true)
+                            totalOwnerClears += 1
+                        } else {
+                            #expect(coord.codingAgentOwnerSlotID == prevOwner)
+                            #expect(outcome.shouldClearGlobalCodingAgentConfig == false)
+                            if prevOwner != nil { totalNonOwnerStopPreserves += 1 }
+                        }
+                    }
+                default:
+                    let wasIdle = before.slot(for: s)?.isIdle ?? false
+                    let res = coord.closeIdleSlot(s)
+                    if case .success = res {
+                        #expect(wasIdle, "ClosedSlotMustBeIdle violated")
+                    } else {
+                        #expect(coord == before)
+                        if case .failure(.cannotCloseNonIdleSlot) = res {
+                            totalRejectedNonIdleCloses += 1
+                        }
+                    }
+                }
+
+                // Verify ALL 6 invariants after every single random operation
+                let endpoints = coord.slots.compactMap(\.endpoint)
+                #expect(Set(endpoints).count == endpoints.count, "EndpointDisjoint violated")
+                let ports = coord.slots.map(\.localPort)
+                #expect(Set(ports).count == ports.count, "LocalPortDisjoint violated")
+                #expect(!ports.contains(8080), "Reserved port 8080 allocated")
+                #expect(ports.allSatisfy { ComputeDraftConfig.validatePort($0) == nil })
+
+                if let ownerID = coord.codingAgentOwnerSlotID {
+                    let owner = try #require(coord.slot(for: ownerID))
+                    #expect(owner.recipe == .llm && owner.phase == .running && owner.endpoint != nil)
+                }
+
+                for acct in accountPool {
+                    let billingCount = coord.activeBillingSlotCount(forAccount: acct)
+                    if billingCount != 1 {
+                        #expect(coord.shouldAllowSingleCardBurnRateCalibration(forAccount: acct) == false)
+                        if billingCount >= 2 { totalMultiCardCalibDisabled += 1 }
+                    }
+                }
+
+                let expectedMode = ComputeMultiSlotCoordinator.aggregateSystemActivityMode(coord.slots.map(\.activityMode))
+                #expect(coord.aggregatedSystemActivityMode == expectedMode)
+            }
+        }
+
+        #expect(totalSteps == 7_200)
+        #expect(totalTransfers >= 10)
+        #expect(totalOwnerClears >= 10)
+        #expect(totalNonOwnerStopPreserves >= 10)
+        #expect(totalRejectedNonIdleCloses >= 10)
+        #expect(totalMultiCardCalibDisabled >= 50)
+    }
+
+    @Test("Carbon Audit Phase 2 regressions: duplicate slotDescriptors non-trapping restore, sanitizeLeases no seenSlotIDs poisoning, armed-sniper port remap reporting, and fail-closed invalid activeRunLease setter")
+    func verifyCarbonAuditPhase2Regressions() throws {
+        let s1 = ComputeSlotID.primary
+        let s2 = try #require(ComputeSlotID("slot-2"))
+        let sSniper = try #require(ComputeSlotID("slot-sniper"))
+
+        // 1. P0-2: sanitizeLeases MUST NOT poison `seenSlotIDs` when rejecting a duplicate-endpoint entry!
+        // Sequence: [(s1, ep1), (s2, ep1), (s2, ep2)] -> (s2, ep1) rejected without poisoning s2, so valid (s2, ep2) MUST survive!
+        let l1 = ActiveRunLease(slotID: s1, accountID: "acct-a", endpoint: "m-s-ep1", accelerator: .a100, localPort: 8000, recipe: .llm)
+        let lCorruptDupEP = ActiveRunLease(slotID: s2, accountID: "acct-a", endpoint: "m-s-ep1", accelerator: .l4, localPort: 8001, recipe: .llm)
+        let lValidS2 = ActiveRunLease(slotID: s2, accountID: "acct-b", endpoint: "m-s-ep2", accelerator: .t4, localPort: 8888, recipe: .notebook)
+
+        let stateFromInit = ComputePersistedState(activeRunLeases: [l1, lCorruptDupEP, lValidS2])
+        #expect(stateFromInit.activeRunLeases == [l1, lValidS2])
+
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        let rawPayload: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeDraftConfig.defaultConfig(for: .llm))),
+            "guardsConfig": try JSONSerialization.jsonObject(with: encoder.encode(ComputeGuardsConfig())),
+            "activeRunLeases": [
+                try JSONSerialization.jsonObject(with: encoder.encode(l1)),
+                try JSONSerialization.jsonObject(with: encoder.encode(lCorruptDupEP)),
+                try JSONSerialization.jsonObject(with: encoder.encode(lValidS2))
+            ]
+        ]
+        let decodedSanitized = try decoder.decode(
+            ComputePersistedState.self,
+            from: try JSONSerialization.data(withJSONObject: rawPayload, options: [])
+        )
+        #expect(decodedSanitized.activeRunLeases == [l1, lValidS2])
+
+        // 2. P0-1 & P1: Duplicate `slotDescriptors` on mutated `ComputePersistedState` MUST NOT trap,
+        // and an armed sniper whose preferred port `:8000` collides with a restored lease on `:8000` MUST appear in `remappedPortsBySlotID`!
+        let tStart = Date(timeIntervalSince1970: 1_800_050_000)
+        let tEnd = Date(timeIntervalSince1970: 1_800_060_000)
+        let validSniper = ArmedSniperPersistedState(
+            schedule: try #require(SniperWindowSchedule(startMinute: 60, endMinute: 180, recurrence: .daily)),
+            cadence: .balanced,
+            candidates: [SniperCandidate(accelerator: .l4)],
+            maxAttempts: 30,
+            keepMacAwake: true,
+            windowStartAt: tStart,
+            windowEndAt: tEnd,
+            confirmedUnknownVRAM: false
+        )
+        var persisted = ComputePersistedState(
+            draftConfig: .defaultConfig(for: .llm),
+            guardsConfig: ComputeGuardsConfig(),
+            armedSnipersBySlot: [sSniper: validSniper],
+            activeRunLeases: [l1]
+        )
+        let descFirst = ComputeSlotPersistedDescriptor(slotID: sSniper, draftConfig: .defaultConfig(for: .llm), accountID: "acct-first")
+        let descDuplicate = ComputeSlotPersistedDescriptor(slotID: sSniper, draftConfig: .defaultConfig(for: .notebook), accountID: "acct-second")
+        persisted.slotDescriptors = [descFirst, descDuplicate]
+
+        var coord = ComputeMultiSlotCoordinator()
+        let report = coord.restoreFromPersistedState(persisted)
+        #expect(report.restoredLeaseSlotIDs == [s1])
+        #expect(report.restoredSniperSlotIDs == [sSniper])
+        #expect(coord.slot(for: s1)?.localPort == 8000)
+        #expect(coord.slot(for: sSniper)?.localPort == 8001)
+        #expect(coord.slot(for: sSniper)?.accountID == "acct-first")
+        #expect(report.remappedPortsBySlotID[sSniper] == 8001)
+
+        // 3. P2: Setting an invalid `activeRunLease` (port 8080) fails closed by clearing that slot's lease, symmetric with `armedSniperState`
+        var bridged = ComputePersistedState(activeRunLeases: [l1, lValidS2])
+        let invalidPrimary = ActiveRunLease(slotID: s1, accountID: "acct-a", endpoint: "m-s-bad", accelerator: .a100, localPort: 8080, recipe: .llm)
+        #expect(!invalidPrimary.isValid)
+        bridged.activeRunLease = invalidPrimary
+        #expect(bridged.activeRunLeases == [lValidS2])
+        #expect(bridged.activeRunLease == lValidS2)
+
+        // Legacy descriptor JSON containing removed `displayAlias` key still decodes cleanly without error
+        let legacyDescJSON = Data(#"{"slotID":"slot-legacy","draftConfig":{"recipe":"llm","accelerator":"a100","localPort":8000},"accountID":"acct-z","displayAlias":"LLM"}"#.utf8)
+        let decodedLegacyDesc = try decoder.decode(ComputeSlotPersistedDescriptor.self, from: legacyDescJSON)
+        #expect(decodedLegacyDesc.slotID == ComputeSlotID("slot-legacy"))
+        #expect(decodedLegacyDesc.accountID == "acct-z")
+    }
 }
