@@ -49,7 +49,10 @@ def _install_slot_keyring_shim(account_id, timeout_sec=None, fail_exit_tag=None,
     if not callable(orig_get): _fail("Missing keyring.get_password; refusing fail-closed", RuntimeError, "keyring_unavailable")
     try:
         slot_secret = _run_with_timeout(timeout_sec, orig_get, SLOT_SERVICE, account_id) if timeout_sec else orig_get(SLOT_SERVICE, account_id)
-    except TimeoutError: raise
+    except TimeoutError:
+        if fail_exit_tag:
+            _fail("Timed out reading slot keyring", TimeoutError, "keyring_timeout")
+        raise TimeoutError("keyring_timeout")
     except BaseException as exc: _fail(f"Failed reading slot keyring ({type(exc).__name__})", RuntimeError, "keyring_unavailable")
     if not slot_secret: _fail("Slot token missing in keyring; refusing fallback to active slot", LookupError, "slot_not_found")
     def _remap(s, u): return (SLOT_SERVICE, account_id) if (s == ACTIVE_SERVICE and u == ACTIVE_USERNAME) else (s, u)
@@ -74,6 +77,21 @@ ENDPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{1,254}[A-Za-z0-9]$")
 def _is_valid_endpoint(ep):
     return bool(ep) and bool(ENDPOINT_RE.match(ep)) and (".." not in ep) and (not ep.isdigit()) and any(ch in "-_:" or ch.isdigit() for ch in ep)
 
+def _make_bounded_auth_request(request_cls, timeout_sec):
+    bound = max(1.0, float(timeout_sec))
+    try:
+        import requests as _req_mod
+        sess = _req_mod.Session()
+        orig_req = sess.request
+        def _bounded_req(method, url, *a, **kw):
+            if kw.get("timeout") is None:
+                kw["timeout"] = bound
+            return orig_req(method, url, *a, **kw)
+        sess.request = _bounded_req
+        return request_cls(session=sess)
+    except Exception:
+        return request_cls()
+
 def _build_slot_client_and_creds(account_id, timeout_sec, config_path=None):
     from colab_cli.client import Client, Prod
     if account_id:
@@ -90,7 +108,11 @@ def _build_slot_client_and_creds(account_id, timeout_sec, config_path=None):
             AuthorizedSession = _greq.AuthorizedSession
         creds = Credentials.from_authorized_user_info(info)
         if getattr(creds, "expired", False) and getattr(creds, "refresh_token", None):
-            creds.refresh(Request())
+            auth_req = _make_bounded_auth_request(Request, timeout_sec)
+            try:
+                _run_with_timeout(max(1.0, float(timeout_sec)), creds.refresh, auth_req)
+            except TimeoutError:
+                raise TimeoutError("oauth_refresh_timeout")
             tj = getattr(creds, "to_json", None)
             if callable(tj):
                 try: _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, account_id, tj())
@@ -272,7 +294,226 @@ def _seal_prune_session():
                 except Exception: pass
 """#
 
-    public static let proxyGuard: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
+    private static let flockStateStoreSnippet: String = #"""
+import contextlib as _hctx, errno as _herrno, fcntl as _hfcntl, uuid as _huuid
+from datetime import datetime as _hdt
+
+_HIMALAYA_FLOCK_GUARD = threading.Lock()
+_HIMALAYA_FLOCK_TABLE = {}
+
+def _himalaya_parse_iso_epoch(raw):
+    if not isinstance(raw, str): return None
+    s = raw.strip()
+    if not s: return None
+    if s.endswith("Z"): s = s[:-1] + "+00:00"
+    try: return _hdt.fromisoformat(s).timestamp()
+    except Exception: return None
+
+def _himalaya_merge_session_entry(prev, incoming):
+    if not isinstance(prev, dict): return dict(incoming) if isinstance(incoming, dict) else incoming
+    if not isinstance(incoming, dict): return dict(prev)
+    prev_ep = str(prev.get("endpoint") or "").strip()
+    inc_ep = str(incoming.get("endpoint") or "").strip()
+    if prev_ep and inc_ep and prev_ep != inc_ep:
+        return dict(incoming)
+    out = dict(prev)
+    for k, v in incoming.items():
+        if k in ("kernel_id", "session_id", "url", "endpoint"):
+            if isinstance(v, str) and v.strip(): out[k] = v
+        elif k in ("token", "token_expires_at"):
+            continue
+        elif v is not None:
+            out[k] = v
+    prev_tok = str(prev.get("token") or "").strip()
+    inc_tok = str(incoming.get("token") or "").strip()
+    prev_exp_raw = prev.get("token_expires_at")
+    inc_exp_raw = incoming.get("token_expires_at")
+    prev_exp = _himalaya_parse_iso_epoch(prev_exp_raw)
+    inc_exp = _himalaya_parse_iso_epoch(inc_exp_raw)
+    keep_prev_tok = False
+    if prev_tok and not inc_tok:
+        keep_prev_tok = True
+    elif prev_tok and inc_tok and prev_exp is not None and inc_exp is not None and prev_exp > inc_exp:
+        keep_prev_tok = True
+    if keep_prev_tok:
+        out["token"] = prev.get("token", "")
+        if prev_exp_raw is not None: out["token_expires_at"] = prev_exp_raw
+    else:
+        if "token" in incoming and incoming["token"] is not None: out["token"] = incoming["token"]
+        if inc_exp_raw is not None: out["token_expires_at"] = inc_exp_raw
+        elif prev_exp_raw is not None and inc_tok == prev_tok: out["token_expires_at"] = prev_exp_raw
+    return out
+
+def _himalaya_read_state_dict(state_path):
+    if not state_path or os.path.islink(state_path) or not os.path.isfile(state_path): return {}
+    try:
+        with open(state_path, "r", encoding="utf-8") as fh:
+            txt = fh.read().strip()
+        if not txt: return {}
+        parsed = json.loads(txt)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+def _himalaya_atomic_write_state_dict(state_path, data):
+    if not state_path or os.path.islink(state_path): return
+    parent = os.path.dirname(state_path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    tmp = f"{state_path}.tmp.{os.getpid()}.{_huuid.uuid4().hex[:8]}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, state_path)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
+
+@_hctx.contextmanager
+def _himalaya_state_flock(state_path):
+    if not state_path:
+        yield
+        return
+    lock_path = os.path.abspath(str(state_path)) + ".lock"
+    parent = os.path.dirname(lock_path) or "."
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    with _HIMALAYA_FLOCK_GUARD:
+        entry = _HIMALAYA_FLOCK_TABLE.get(lock_path)
+        if entry is None:
+            entry = {"rlock": threading.RLock(), "fd": None, "depth": 0}
+            _HIMALAYA_FLOCK_TABLE[lock_path] = entry
+    rlock = entry["rlock"]
+    rlock.acquire()
+    try:
+        if entry["depth"] == 0:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(lock_path, flags, 0o600)
+            try:
+                while True:
+                    try:
+                        _hfcntl.flock(fd, _hfcntl.LOCK_EX)
+                        break
+                    except OSError as exc:
+                        if exc.errno == _herrno.EINTR: continue
+                        raise
+            except BaseException:
+                os.close(fd)
+                raise
+            entry["fd"] = fd
+        entry["depth"] += 1
+        try:
+            yield
+        finally:
+            entry["depth"] -= 1
+            if entry["depth"] == 0 and entry["fd"] is not None:
+                fd = entry["fd"]
+                entry["fd"] = None
+                try: _hfcntl.flock(fd, _hfcntl.LOCK_UN)
+                finally: os.close(fd)
+    finally:
+        rlock.release()
+
+def _himalaya_resolve_store_path(store_obj):
+    for attr in ("path", "file_path", "_path", "config_path", "state_path"):
+        val = getattr(store_obj, attr, None)
+        if isinstance(val, (str, os.PathLike)):
+            try:
+                s = os.fspath(val)
+                if isinstance(s, str) and s.strip(): return s
+            except Exception:
+                pass
+    try:
+        import colab_cli.common as _cmn
+        cp = getattr(getattr(_cmn, "state", None), "config_path", None)
+        if isinstance(cp, (str, os.PathLike)):
+            s = os.fspath(cp)
+            if isinstance(s, str) and s.strip(): return s
+    except Exception:
+        pass
+    return None
+
+def _himalaya_patch_store_class(cls):
+    if cls is None or getattr(cls, "_himalaya_flock_patched", False): return
+    orig_add = getattr(cls, "add", None)
+    orig_remove = getattr(cls, "remove", None)
+    orig_get = getattr(cls, "get", None)
+    orig_list = getattr(cls, "list", None)
+
+    if callable(orig_add):
+        def _locked_add(self, session, *a, **kw):
+            path = _himalaya_resolve_store_path(self)
+            with _himalaya_state_flock(path):
+                before = _himalaya_read_state_dict(path) if path else {}
+                target_name = getattr(session, "name", None)
+                if not isinstance(target_name, str) and isinstance(session, dict):
+                    target_name = session.get("name")
+                res = orig_add(self, session, *a, **kw)
+                if path and os.path.isfile(path) and not os.path.islink(path):
+                    after = _himalaya_read_state_dict(path)
+                    merged = dict(before)
+                    if isinstance(target_name, str) and target_name:
+                        inc = after.get(target_name)
+                        if isinstance(inc, dict):
+                            merged[target_name] = _himalaya_merge_session_entry(before.get(target_name), inc)
+                        else:
+                            for k, v in after.items():
+                                merged[k] = _himalaya_merge_session_entry(before.get(k), v) if isinstance(v, dict) else v
+                    else:
+                        for k, v in after.items():
+                            merged[k] = _himalaya_merge_session_entry(before.get(k), v) if isinstance(v, dict) else v
+                    _himalaya_atomic_write_state_dict(path, merged)
+                return res
+        cls.add = _locked_add
+
+    if callable(orig_remove):
+        def _locked_remove(self, name, *a, **kw):
+            path = _himalaya_resolve_store_path(self)
+            with _himalaya_state_flock(path):
+                before = _himalaya_read_state_dict(path) if path else {}
+                res = orig_remove(self, name, *a, **kw)
+                if path and isinstance(name, str) and (before or (os.path.isfile(path) and not os.path.islink(path))):
+                    before.pop(name, None)
+                    _himalaya_atomic_write_state_dict(path, before)
+                return res
+        cls.remove = _locked_remove
+
+    if callable(orig_get):
+        def _locked_get(self, *a, **kw):
+            path = _himalaya_resolve_store_path(self)
+            with _himalaya_state_flock(path):
+                return orig_get(self, *a, **kw)
+        cls.get = _locked_get
+
+    if callable(orig_list):
+        def _locked_list(self, *a, **kw):
+            path = _himalaya_resolve_store_path(self)
+            with _himalaya_state_flock(path):
+                return orig_list(self, *a, **kw)
+        cls.list = _locked_list
+
+    cls._himalaya_flock_patched = True
+
+def _install_flock_state_store_patch():
+    for mod_name in ("colab_cli.state", "colab_cli.common"):
+        try: mod = __import__(mod_name, fromlist=["*"])
+        except Exception: continue
+        _himalaya_patch_store_class(getattr(mod, "StateStore", None))
+        st_obj = getattr(mod, "state", None)
+        if st_obj is not None:
+            raw_dict = getattr(st_obj, "__dict__", None)
+            if isinstance(raw_dict, dict):
+                for attr in ("store", "_store"):
+                    store_inst = raw_dict.get(attr)
+                    if store_inst is not None:
+                        _himalaya_patch_store_class(type(store_inst))
+"""#
+
+    public static let proxyGuard: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + flockStateStoreSnippet + "\n" + #"""
 def _blocked_assign(*_a, **_kw):
     sys.stderr.write("[himalaya-proxy-guard] Blocked forbidden Client.assign during SSH proxy reconnect\n"); sys.stderr.flush(); os._exit(3)
 
@@ -295,6 +536,7 @@ def _install_guard():
         sys.stderr.write("[himalaya-proxy-guard] Missing Client.assign symbol; refusing to run fail-closed\n"); sys.stderr.flush(); os._exit(3)
     cls.assign = _blocked_assign
     _seal_prune_session()
+    _install_flock_state_store_patch()
     try:
         import socket as _sock, websocket as _ws
         wcls = getattr(_ws, "WebSocket", None); orig = getattr(wcls, "connect", None) if wcls is not None else None
@@ -318,7 +560,9 @@ def _install_guard():
 
 def main():
     account_id, filtered_args = _extract_himalaya_account_id(sys.argv[1:])
-    _install_slot_keyring_shim(account_id, fail_exit_tag="himalaya-keyring-error", fail_exit_code=4)
+    try: kr_timeout = max(1.0, float(os.environ.get("HIMALAYA_KEYRING_TIMEOUT_SEC", "10")))
+    except Exception: kr_timeout = 10.0
+    _install_slot_keyring_shim(account_id, timeout_sec=kr_timeout, fail_exit_tag="himalaya-keyring-error", fail_exit_code=4)
     _install_guard()
     try: from colab_cli.cli import main as colab_main
     except BaseException as exc: sys.stderr.write(f"[himalaya-proxy-guard] Missing colab_cli.cli.main ({type(exc).__name__})\n"); sys.stderr.flush(); os._exit(3)
@@ -359,7 +603,7 @@ if __name__ == "__main__": main()
 
     public static let verifyFuseDriveMount: String = verifyFuseDriveMountScript(mountPoint: "/content/drive")
 
-    public static let driveMountBridge: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
+    public static let driveMountBridge: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + sealPruneSessionSnippet + "\n" + flockStateStoreSnippet + "\n" + #"""
 import argparse, builtins, inspect
 
 class _DriveMountCancelled(BaseException): pass
@@ -418,9 +662,14 @@ def main():
     cancelled_emitted = prop_failed = False
     cap_ids = {"kernel_id": None, "session_id": None}
     try:
-        if args.account_id: _install_slot_keyring_shim(args.account_id)
+        if args.account_id:
+            try:
+                _install_slot_keyring_shim(args.account_id, timeout_sec=min(10.0, max(1.0, float(args.timeout))))
+            except TimeoutError:
+                _emit_event({"event": "error", "error_code": "keyring_unavailable", "error_type": "TimeoutError", "http_status": None}); sys.exit(1)
         import colab_cli.common as common, colab_cli.commands.automation as auto_mod
         _seal_prune_session()
+        _install_flock_state_store_patch()
         common_ref, auto = common, auto_mod
         _validate_automation_symbols(auto)
         common.state.config_path = args.config
@@ -545,7 +794,7 @@ if __name__ == "__main__": main()
 
     // MARK: - 4. Unassign Endpoint Bridge (One-Shot Fallback)
 
-    public static let unassignEndpointBridge: String = commonPrelude + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
+    public static let unassignEndpointBridge: String = commonPrelude + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + flockStateStoreSnippet + "\n" + #"""
 import argparse
 
 def main():
@@ -559,11 +808,14 @@ def main():
     try:
         import colab_cli.common as common
         _seal_prune_session()
+        _install_flock_state_store_patch()
         common.state.config_path = args.config
         client, _ = _build_slot_client_and_creds(args.account_id, args.timeout, args.config)
         ag, pr, va, att = _unassign_and_verify_endpoint(client, None if args.skip_state_remove else common.state.store, args.endpoint, args.skip_unassign, not args.skip_verify, args.verify_timeout, args.verify_poll_interval)
         _emit({"ok": True, "endpoint": args.endpoint, "already_gone": ag, "pruned_local": pr, "verified_absent": va, "attempts": att, "http_status": 404 if ag else None}, 0)
-    except TimeoutError: _emit({"ok": False, "endpoint": args.endpoint, "verified_absent": False, "error_code": "keyring_timeout", "error_type": "TimeoutError", "http_status": None}, 1)
+    except TimeoutError as exc:
+        ec = "oauth_refresh_timeout" if str(exc) == "oauth_refresh_timeout" else "keyring_timeout"
+        _emit({"ok": False, "endpoint": args.endpoint, "verified_absent": False, "error_code": ec, "error_type": "TimeoutError", "http_status": None}, 1)
     except Exception as exc:
         pl = {"ok": False, "endpoint": args.endpoint, "verified_absent": False, "error_type": type(exc).__name__, "http_status": _extract_http_status(exc)}
         if str(exc) in ("slot_not_found", "invalid_slot_payload"): pl["error_code"] = str(exc)
@@ -1128,9 +1380,9 @@ def main():
 if __name__ == "__main__": sys.exit(main())
 """#
 
-    // MARK: - 6. Persistent Warm Control-Plane Worker (`assign`, `reconcile`, `usage`, `sessions`, `unassign_and_verify`)
+    // MARK: - 6. Persistent Warm Control-Plane Worker (`assign`, `reconcile`, `usage`, `sessions`, `account_sync`, `unassign_and_verify`)
 
-    public static let colabAssignWorker: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
+    public static let colabAssignWorker: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + flockStateStoreSnippet + "\n" + #"""
 import argparse, email.utils, math, uuid
 
 _MARKERS = (
@@ -1231,7 +1483,8 @@ def _err_pl(rid, cmd, exc):
         ec = "proxy_offline"
     elif et == "RefreshError" or sc == 401 or "UNAUTHENTICATED" in bc: ec, sc = "oauth_authorization_required", sc or 401
     elif et == "LookupError" or str(exc) == "slot_not_found": ec = "slot_not_found"
-    elif isinstance(exc, TimeoutError) and str(exc) == "": ec = "keyring_timeout"
+    elif isinstance(exc, TimeoutError) and str(exc) in ("", "keyring_timeout"): ec = "keyring_timeout"
+    elif isinstance(exc, TimeoutError) and str(exc) == "oauth_refresh_timeout": ec = "proxy_offline"
     elif str(exc) in ("invalid_endpoint", "missing_endpoint"): ec = str(exc)
     is_rt = (("ReadTimeout" in {c.__name__ for c in type(exc).__mro__}) or isinstance(exc, TimeoutError)) and ec != "keyring_timeout"
     pl = {"id": rid, "ok": False, "cmd": cmd, "error_type": et, "status_code": sc, "retry_after_seconds": _retry_after(exc), "body_codes": bc, "is_read_timeout": is_rt, "is_proxy_error": net_refresh or ((not is_rt) and (sc is None) and _is_proxy_err(exc))}
@@ -1279,11 +1532,15 @@ def main():
         from colab_cli.state import SessionState, StateStore
     except Exception as exc: _emit({"event": "ready", "ok": False, "error_code": "worker_import_error", "error_type": type(exc).__name__}); return 0
     _seal_prune_session()
+    _install_flock_state_store_patch()
     try:
         if args.account_id: _install_slot_keyring_shim(args.account_id, timeout_sec=args.timeout)
         store = StateStore(args.config)
         client, creds = _build_slot_client_and_creds(args.account_id, args.timeout, args.config)
-    except TimeoutError: _emit({"event": "ready", "ok": False, "error_code": "keyring_timeout", "error_type": "TimeoutError"}); return 1
+    except TimeoutError as exc:
+        if str(exc) == "oauth_refresh_timeout":
+            _emit({"event": "ready", "ok": False, "error_code": "proxy_offline", "error_type": "TimeoutError", "is_proxy_error": True}); return 1
+        _emit({"event": "ready", "ok": False, "error_code": "keyring_timeout", "error_type": "TimeoutError"}); return 1
     except Exception as exc:
         et, hs = type(exc).__name__, _extract_http_status(exc)
         net_refresh = (et == "RefreshError") and (hs is None) and _is_network_refresh_error(exc)
@@ -1340,6 +1597,37 @@ def main():
                     it = _ser_assign(a, Shape, include_token=True)
                     if it is not None: it["name"] = lbe.get(it["endpoint"]); out.append(it)
                 _emit({"id": rid, "ok": True, "cmd": "sessions", "sessions": out}); continue
+
+            if cmd == "account_sync":
+                bal = rate = cnt = sub_tier = None
+                fn = getattr(client, "get_consumption_user_info", None)
+                if callable(fn):
+                    ccu = fn()
+                    bal = getattr(ccu, "paid_compute_units_balance", None)
+                    if bal is None: bal = getattr(ccu, "balance", None)
+                    rate = getattr(ccu, "consumption_rate_hourly", None)
+                    if rate is None: rate = getattr(ccu, "burn_rate", None)
+                    cnt = getattr(ccu, "assignments_count", None)
+                    sub_tier = _enum_str(getattr(ccu, "subscription_tier", None), True)
+                assigns = client.list_assignments() or []; _sync_creds(args.account_id, creds, tok_box, args.timeout)
+                lbe = {}
+                try:
+                    for sn, so in (store.list() or {}).items():
+                        sep = getattr(so, "endpoint", None)
+                        if sep and sep not in lbe: lbe[sep] = sn
+                except Exception: pass
+                out = []
+                for a in assigns:
+                    it = _ser_assign(a, Shape, include_token=True)
+                    if it is not None: it["name"] = lbe.get(it["endpoint"]); out.append(it)
+                _emit({
+                    "id": rid, "ok": True, "cmd": "account_sync",
+                    "balance_cu": float(bal) if isinstance(bal, (int, float)) and math.isfinite(bal) else None,
+                    "burn_rate_cu_per_hour": float(rate) if isinstance(rate, (int, float)) and math.isfinite(rate) else None,
+                    "assignments_count": int(cnt) if isinstance(cnt, int) else len(out),
+                    "subscription_tier": sub_tier,
+                    "sessions": out,
+                }); continue
 
             if cmd == "assign":
                 os.environ["COLAB_CLI_ASSIGN_RETRIES"] = "0"

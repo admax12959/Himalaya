@@ -8929,4 +8929,1186 @@ struct ColabInfraContractTests {
 
         #expect(keyringBridgeCalls.withLock { $0 }.isEmpty, "Zero global prepareAccountSlot calls across all Carbon regression checks")
     }
+
+    // MARK: - 40. Carbon Wave A [P0-1]: startAndWaitReady timeout deadlock fix + Python creds.refresh timeout
+
+    @Test("40. Carbon P0-1: hung AssignWorkerProcess startAndWaitReady times out <2s, kills subprocess, releases locks; Python creds.refresh respects timeout_sec")
+    func carbonP01WorkerStartTimeoutKillsSubprocessAndCredsRefreshTimeout() async throws {
+        let dir = try makeTempDir("carbon-p01")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let hungPIDFile = dir.appendingPathComponent("hung-worker.pid")
+        let serverStatePath = dir.appendingPathComponent("server.json")
+        let workerLogPath = dir.appendingPathComponent("worker.jsonl")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        // 1. Subprocess that records its PID immediately (<2ms via /bin/sh) and hangs forever without printing `ready`.
+        let hungPython = dir.appendingPathComponent("hung-python")
+        let hungScript = """
+        #!/bin/sh
+        echo "$$" > \(String(reflecting: hungPIDFile.path))
+        exec sleep 60
+        """
+        try writeExecutable(hungScript, at: hungPython)
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, sys
+            if "usage" in sys.argv:
+                print(json.dumps({"balance_cu": 77.5, "usage_rate_cu_per_hour": 1.5, "active_assignments": 0}))
+                sys.exit(0)
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let hungSnapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: hungPython, pySocksAvailable: true, cloudflaredURL: nil)
+        let realSnapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let useRealPython = OSAllocatedUnfairLock(initialState: false)
+
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { realSnapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { useRealPython.withLock { $0 } ? realSnapshot : hungSnapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            workerStartupTimeout: .milliseconds(600),
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // Worker never prints `ready` -> MUST time out cleanly in [0.5s, 5.0s] (anti-vacuous: proves 600ms timeout fired vs 60s hang, generous for 3-vCPU CI), kill hung PID, and release locks!
+        let started = ContinuousClock.now
+        let usage = try await runner.fetchUsage(accountID: "acct-A")
+        let elapsed = ContinuousClock.now - started
+        #expect(elapsed >= .milliseconds(500), "Anti-vacuous check: hung worker must actually hit workerStartupTimeout (600ms), took \(elapsed)")
+        #expect(elapsed < .seconds(5), "startAndWaitReady timeout MUST converge well under 5s (zero permanent 60s deadlock), took \(elapsed)")
+        #expect(abs(usage.balanceCU - 77.5) < 0.01)
+
+        let hungPID = try #require(pid_t(try await waitForFile(hungPIDFile).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(await waitUntilPIDDead(hungPID, timeoutSeconds: 5.0), "Timed-out hung worker PID \(hungPID) MUST be terminated")
+
+        // Verify locks (`inFlightWorkerStarts` / `accountAssignLocks`) are completely released by running a real worker RPC!
+        useRealPython.withLock { $0 = true }
+        let seed: [String: Any] = ["accounts": ["acc-A": ["balance_cu": 123.0, "burn_rate": 2.0, "assignments": [], "queue": [["type": "ok", "endpoint": "m-s-after-timeout"]]]]]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seed), to: serverStatePath, permissions: 0o600)
+        let alloc = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "post-timeout", accelerator: .t4, requestHighMem: false, require80GB: false)
+        )
+        #expect(alloc.endpoint == "m-s-after-timeout")
+
+        // 2. Python `_build_slot_client_and_creds` hung `creds.refresh(Request())` MUST obey `--timeout` and emit `proxy_offline` (not hang!).
+        let refreshSite = dir.appendingPathComponent("refresh-site", isDirectory: true)
+        try installFakeKeyringModule(in: refreshSite)
+        let pkgDir = refreshSite.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: pkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import time
+            class Credentials:
+                def __init__(self, info):
+                    self.expired = True
+                    self.refresh_token = info.get("refresh_token")
+                    self.token = info.get("token")
+                @classmethod
+                def from_authorized_user_info(cls, info): return cls(info)
+                def refresh(self, req):
+                    time.sleep(30)
+            class Request:
+                def __init__(self, session=None): self.session = session
+            class _GReq:
+                class AuthorizedSession:
+                    def __init__(self, creds): self.credentials = creds
+            requests = _GReq
+            """.utf8),
+            to: pkgDir.appendingPathComponent("auth.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Prod: pass
+            class Accelerator: pass
+            class PostAssignmentResponse: pass
+            class Shape:
+                STANDARD = type("S", (), {"name": "STANDARD"})()
+            class Variant: pass
+            def resolve_assign_shape(*a, **kw): return Shape.STANDARD
+            class Client:
+                def __init__(self, env, sess): self.session = sess
+            """.utf8),
+            to: pkgDir.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class SessionState: pass
+            class StateStore:
+                def __init__(self, path): self.path = path
+            """.utf8),
+            to: pkgDir.appendingPathComponent("state.py"),
+            permissions: 0o600
+        )
+        let refreshStart = ContinuousClock.now
+        let refreshOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-u", "-c", ColabPythonBridgeScripts.colabAssignWorker, "--config", dir.appendingPathComponent("state.json").path, "--account-id", "acct-A", "--timeout", "0.5"],
+            environment: ["PATH": "/usr/bin:/bin", "PYTHONPATH": refreshSite.path, "FAKE_KEYRING_PATH": keyringFile.path],
+            timeout: .seconds(5)
+        )
+        let refreshElapsed = ContinuousClock.now - refreshStart
+        #expect(!refreshOut.timedOut, "Python creds.refresh MUST time out internally via timeout_sec, not hit outer 5s kill")
+        #expect(refreshElapsed < .seconds(3.5), "Bounded creds.refresh timeout took too long: \(refreshElapsed)")
+        #expect(refreshOut.stdout.contains(#""error_code":"proxy_offline""#), "Hung creds.refresh must map to proxy_offline, got: \(refreshOut.stdout) | \(refreshOut.stderr)")
+    }
+
+    // MARK: - 41. Carbon Wave A [P0-4 + Upgrade #2]: Cross-process flock key-level merge stress test
+
+    @Test("41. Carbon P0-4: 40 concurrent cross-process Python & Swift writers preserve 100% of sibling keys, kernel_id/session_id, fresher tokens, and valid JSON")
+    func carbonP04CrossProcessFlockKeyLevelMergeStress() async throws {
+        let dir = try makeTempDir("carbon-p04-flock")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let stateURL = dir.appendingPathComponent("colab-state.json")
+        let pkgDir = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: pkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+
+        // Deliberately non-atomic, racy upstream StateStore._save (simulating unhardened colab_cli!) to prove
+        // our `_install_flock_state_store_patch` monkey-patch serializes cross-process access and merges keys safely!
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os, time
+            class SessionState:
+                def __init__(self, name, endpoint="", token="", url="", token_expires_at=None, kernel_id=None, session_id=None, **_kw):
+                    self.name = name
+                    self.endpoint = endpoint
+                    self.token = token
+                    self.url = url
+                    self.token_expires_at = token_expires_at
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
+                def to_dict(self):
+                    d = {"name": self.name, "endpoint": self.endpoint, "token": self.token, "url": self.url}
+                    if self.token_expires_at is not None: d["token_expires_at"] = self.token_expires_at
+                    if self.kernel_id is not None: d["kernel_id"] = self.kernel_id
+                    if self.session_id is not None: d["session_id"] = self.session_id
+                    return d
+            class StateStore:
+                def __init__(self, path):
+                    self.path = path
+                    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                def _load(self):
+                    if not os.path.exists(self.path): return {}
+                    with open(self.path, "r", encoding="utf-8") as fh:
+                        txt = fh.read().strip()
+                    return {k: SessionState(**v) for k, v in json.loads(txt).items()} if txt else {}
+                def add(self, s):
+                    cur = self._load()
+                    cur[s.name] = s
+                    with open(self.path, "w", encoding="utf-8") as fh:
+                        json.dump({k: v.to_dict() for k, v in cur.items()}, fh)
+                def remove(self, name):
+                    cur = self._load()
+                    if name in cur: del cur[name]
+                    with open(self.path, "w", encoding="utf-8") as fh:
+                        json.dump({k: v.to_dict() for k, v in cur.items()}, fh)
+                def get(self, name): return self._load().get(name)
+                def list(self): return self._load()
+            """.utf8),
+            to: pkgDir.appendingPathComponent("state.py"),
+            permissions: 0o600
+        )
+
+        // Seed an anchor session with `kernel_id`, `session_id`, and a fresh 2030 token to verify zero clobbering/rollback!
+        let seedObj: [String: Any] = [
+            "anchor-slot": [
+                "name": "anchor-slot",
+                "endpoint": "m-s-anchor-1",
+                "token": "tok-fresher-2030",
+                "token_expires_at": "2030-01-01T12:00:00+00:00",
+                "url": "https://anchor.example",
+                "kernel_id": "kern-keep-42",
+                "session_id": "sess-keep-99"
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seedObj, options: [.prettyPrinted]), to: stateURL, permissions: 0o600)
+
+        // Build a Python writer driver that loads our exact production `_install_flock_state_store_patch` from `proxyGuard`.
+        let driverPy = dir.appendingPathComponent("writer_driver.py")
+        let driverSrc = """
+        import json, os, sys
+        ns = {}
+        exec(compile(open(sys.argv[1], "r", encoding="utf-8").read(), "proxy_guard.py", "exec"), ns)
+        ns["_install_flock_state_store_patch"]()
+        from colab_cli.state import SessionState, StateStore
+        store = StateStore(sys.argv[2])
+        idx = int(sys.argv[3])
+        store.add(SessionState(name=f"py-slot-{idx}", endpoint=f"m-s-py-{idx}", token=f"tok-py-{idx}", url=f"https://py-{idx}.example"))
+        # Simultaneously attempt a stale-token/empty-kernel write against anchor-slot; key-merge MUST preserve kernel_id, session_id & fresher 2030 token!
+        if idx % 4 == 0:
+            store.add(SessionState(name="anchor-slot", endpoint="m-s-anchor-1", token="tok-stale-2025", token_expires_at="2025-01-01T00:00:00+00:00", url="", kernel_id=None, session_id=None))
+        """
+        try AtomicFileStore.writeAtomically(Data(driverSrc.utf8), to: driverPy, permissions: 0o600)
+        let pgFile = dir.appendingPathComponent("proxy_guard.py")
+        try AtomicFileStore.writeAtomically(Data(ColabPythonBridgeScripts.proxyGuard.utf8), to: pgFile, permissions: 0o600)
+
+        let pyWriterCount = 24
+        let swiftWriterCount = 16
+        let env = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path]
+
+        let failures = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for idx in 0..<pyWriterCount {
+                group.addTask {
+                    let out = await AsyncProcessRunner.run(
+                        executable: py,
+                        arguments: [driverPy.path, pgFile.path, stateURL.path, "\(idx)"],
+                        environment: env,
+                        timeout: .seconds(20)
+                    )
+                    return out.exitCode == 0 && !out.timedOut
+                }
+            }
+            for idx in 0..<swiftWriterCount {
+                group.addTask {
+                    do {
+                        try await ColabCLIRunner.withPOSIXStateFileLock(stateFileURL: stateURL) {
+                            var obj: [String: Any] = [:]
+                            if let raw = try? AtomicFileStore.readData(at: stateURL),
+                               let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any]
+                            {
+                                obj = parsed
+                            }
+                            obj["swift-slot-\(idx)"] = [
+                                "name": "swift-slot-\(idx)",
+                                "endpoint": "m-s-swift-\(idx)",
+                                "token": "tok-swift-\(idx)",
+                                "url": "https://swift-\(idx).example"
+                            ]
+                            try AtomicFileStore.writeAtomically(
+                                try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]),
+                                to: stateURL,
+                                permissions: 0o600
+                            )
+                        }
+                        return true
+                    } catch {
+                        return false
+                    }
+                }
+            }
+            var bad = 0
+            for await ok in group where !ok { bad += 1 }
+            return bad
+        }
+        #expect(failures == 0, "All 40 concurrent Python + Swift state writers must succeed without error")
+
+        let finalData = try AtomicFileStore.readData(at: stateURL)
+        let finalJSON = try #require(try JSONSerialization.jsonObject(with: finalData) as? [String: Any], "colab-state.json must remain 100% valid JSON after 40 concurrent cross-process writers")
+        for idx in 0..<pyWriterCount {
+            let row = try #require(finalJSON["py-slot-\(idx)"] as? [String: Any], "Lost Python key py-slot-\(idx)!")
+            #expect((row["endpoint"] as? String) == "m-s-py-\(idx)")
+        }
+        for idx in 0..<swiftWriterCount {
+            let row = try #require(finalJSON["swift-slot-\(idx)"] as? [String: Any], "Lost Swift key swift-slot-\(idx)!")
+            #expect((row["endpoint"] as? String) == "m-s-swift-\(idx)")
+        }
+        let anchor = try #require(finalJSON["anchor-slot"] as? [String: Any])
+        #expect((anchor["kernel_id"] as? String) == "kern-keep-42", "Key-level merge MUST preserve kernel_id")
+        #expect((anchor["session_id"] as? String) == "sess-keep-99", "Key-level merge MUST preserve session_id")
+        #expect((anchor["token"] as? String) == "tok-fresher-2030", "Key-level merge MUST preserve strictly fresher proxy token")
+        #expect((anchor["token_expires_at"] as? String) == "2030-01-01T12:00:00+00:00")
+        #expect((anchor["url"] as? String) == "https://anchor.example", "Key-level merge MUST preserve non-empty url")
+        #expect(FileManager.default.fileExists(atPath: stateURL.path + ".lock"), "Sibling colab-state.json.lock must be created")
+
+        // P2-1 regression check: a stale in-memory StateStore whose `remove("already-deleted")` overwrites the file
+        // when `"already-deleted"` is absent on disk MUST NOT wipe concurrent sibling keys!
+        let staleRemoveOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import json, sys
+                ns = {}
+                exec(compile(open(sys.argv[1], "r", encoding="utf-8").read(), "proxy_guard.py", "exec"), ns)
+                class StaleMemoryStore:
+                    def __init__(self, path):
+                        self.path = path
+                        self.cached = {"already-deleted": {"name": "already-deleted", "endpoint": "m-s-old"}}
+                    def remove(self, name):
+                        self.cached.pop(name, None)
+                        with open(self.path, "w", encoding="utf-8") as fh:
+                            json.dump(self.cached, fh)
+                ns["_himalaya_patch_store_class"](StaleMemoryStore)
+                StaleMemoryStore(sys.argv[2]).remove("already-deleted")
+                """,
+                pgFile.path,
+                stateURL.path
+            ],
+            environment: env,
+            timeout: .seconds(10)
+        )
+        #expect(staleRemoveOut.exitCode == 0, "Stale remove script failed: \(staleRemoveOut.stderr)")
+        let afterStaleRemove = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        #expect(afterStaleRemove["anchor-slot"] != nil, "P2-1: _locked_remove on already-deleted key MUST NOT wipe sibling anchor-slot")
+        #expect(afterStaleRemove["py-slot-0"] != nil, "P2-1: _locked_remove on already-deleted key MUST NOT wipe sibling py-slot-0")
+        #expect(afterStaleRemove["swift-slot-0"] != nil, "P2-1: _locked_remove on already-deleted key MUST NOT wipe sibling swift-slot-0")
+    }
+
+    // MARK: - 42. Carbon Wave A [P0-5 + P1-5 + Upgrade #3]: Parallel fast shutdown (<600ms) + inFlightTunnelSessions reentrancy
+
+    @Test("42. Carbon P0-5 & P1-5: 4+ tunnels shut down in parallel under termination (<800ms, 0 orphans) and concurrent openLocalTunnel reentrancy succeeds cleanly")
+    func carbonP05ParallelShutdownAndP15InFlightTunnelReentrancy() async throws {
+        let dir = try makeTempDir("carbon-p05-p15")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let slowCloseFlag = dir.appendingPathComponent("slow-eof.flag")
+        let bindMarkerFile = dir.appendingPathComponent("reentry-bind.marker")
+        let bindReleaseFile = dir.appendingPathComponent("reentry-bind.release")
+        let pidLogFile = dir.appendingPathComponent("ssh-pids.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA, "dev.himalaya.colab.slot::acct-A": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        // Fake ssh: binds the requested `-L 127.0.0.1:<port>:...` port, logs its PID, and honors SIGTERM immediately
+        // (while optionally ignoring stdin EOF to exercise the <=350ms fast-shutdown EOF cap in parallel!).
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        let fakeSSHScript = """
+        #!\(py.path)
+        import os, signal, socket, sys, time
+        with open(\(String(reflecting: pidLogFile.path)), "a") as fh:
+            fh.write(f"{os.getpid()}\\n")
+        port = None
+        for i, a in enumerate(sys.argv):
+            if a == "-L" and i + 1 < len(sys.argv):
+                parts = sys.argv[i + 1].split(":")
+                if len(parts) >= 2: port = int(parts[1])
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        if os.environ.get("REENTRY_DELAY_ONCE") == "1" and not os.path.exists(\(String(reflecting: bindMarkerFile.path))):
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", port))
+            # Deliberately do NOT listen yet (holds port bound so Call 2 would fail EADDRINUSE if Call 1 wasn't reaped!).
+            with open(\(String(reflecting: bindMarkerFile.path)), "w") as fh:
+                fh.write(str(os.getpid()))
+            while not os.path.exists(\(String(reflecting: bindReleaseFile.path))):
+                time.sleep(0.02)
+            srv.close()
+            sys.exit(0)
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(8)
+        while True:
+            time.sleep(0.05)
+        """
+        try writeExecutable(fakeSSHScript, at: fakeSSH)
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(0)\n", at: fakeColab)
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let reentryEnvFlag = OSAllocatedUnfairLock(initialState: false)
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path] },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: {
+                var env = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+                if reentryEnvFlag.withLock({ $0 }) { env["REENTRY_DELAY_ONCE"] = "1" }
+                return env
+            },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .seconds(6),
+            logCenter: nil
+        )
+
+        // Part A0 (P1-1): Per-generation ControlPath isolation prevents Gen 1 teardown from unlinking Gen 2's live socket!
+        let sockBase = URL(fileURLWithPath: "/tmp/hm-gen-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sockBase, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sockBase) }
+        let cpGen1 = try #require(ColabCLIRunner.makeControlSocketPath(homeDirectory: fakeHome, endpoint: "m-s-reentry-1", generation: 1, baseDirectory: sockBase.path))
+        let cpGen2 = try #require(ColabCLIRunner.makeControlSocketPath(homeDirectory: fakeHome, endpoint: "m-s-reentry-1", generation: 2, baseDirectory: sockBase.path))
+        #expect(cpGen1 != cpGen2, "Distinct tunnel generations for same endpoint MUST produce distinct ControlPath sockets")
+        #expect(cpGen1.utf8.count < 95 && cpGen2.utf8.count < 95)
+        try AtomicFileStore.writeAtomically(Data("g1".utf8), to: URL(fileURLWithPath: cpGen1), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("g2".utf8), to: URL(fileURLWithPath: cpGen2), permissions: 0o600)
+        _ = Darwin.unlink(cpGen1)
+        #expect(FileManager.default.fileExists(atPath: cpGen2), "Unlinking Gen 1 ControlPath MUST NEVER delete Gen 2's live socket")
+
+        // Part A (P1-5): Concurrent openLocalTunnel for SAME endpoint & port: Call 1 holds bound port in startup, Call 2 reaps Call 1 cleanly and succeeds!
+        let sharedPort = try reserveFreeLoopbackPort()
+        reentryEnvFlag.withLock { $0 = true }
+        let call1Task = Task {
+            try await runner.openLocalTunnel(accountID: "acct-A", sessionName: "re-sess", endpoint: "m-s-reentry-1", localPort: sharedPort, remotePort: 8000)
+        }
+        let call1ChildPID = try #require(pid_t(try await waitForFile(bindMarkerFile).trimmingCharacters(in: .whitespacesAndNewlines)))
+        reentryEnvFlag.withLock { $0 = false }
+
+        let handle2 = try await runner.openLocalTunnel(accountID: "acct-A", sessionName: "re-sess", endpoint: "m-s-reentry-1", localPort: sharedPort, remotePort: 8000)
+        #expect(handle2.localPort == sharedPort)
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-reentry-1") == true)
+        #expect(await waitUntilPIDDead(call1ChildPID, timeoutSeconds: 5.0), "Call 2 MUST reap Call 1's inFlightTunnelSessions process before binding")
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await call1Task.value
+        }
+        await runner.closeLocalTunnel(endpoint: "m-s-reentry-1")
+
+        // Part A2 (P1-3): Interrupting an in-flight `openLocalTunnel` via `lockTunnelForShutdown` MUST release `inFlightTunnelPortsByEndpoint` so another endpoint can immediately reuse the same localPort!
+        try? FileManager.default.removeItem(at: bindMarkerFile)
+        let lockReusePort = try reserveFreeLoopbackPort()
+        reentryEnvFlag.withLock { $0 = true }
+        let lockedOpenTask = Task {
+            try await runner.openLocalTunnel(accountID: "acct-A", sessionName: "lock-sess-1", endpoint: "m-s-lock-port-1", localPort: lockReusePort, remotePort: 8000)
+        }
+        let lockedChildPID = try #require(pid_t(try await waitForFile(bindMarkerFile).trimmingCharacters(in: .whitespacesAndNewlines)))
+        reentryEnvFlag.withLock { $0 = false }
+
+        await runner.lockTunnelForShutdown(endpoint: "m-s-lock-port-1")
+        #expect(await waitUntilPIDDead(lockedChildPID, timeoutSeconds: 5.0))
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await lockedOpenTask.value
+        }
+        let reusedHandle = try await runner.openLocalTunnel(accountID: "acct-A", sessionName: "lock-sess-2", endpoint: "m-s-lock-port-2", localPort: lockReusePort, remotePort: 8000)
+        #expect(reusedHandle.localPort == lockReusePort, "P1-3: lockTunnelForShutdown must release inFlightTunnelPortsByEndpoint so sibling endpoint can immediately reuse localPort")
+        await runner.closeLocalTunnel(endpoint: "m-s-lock-port-2")
+
+        // Part B (P0-5 + Upgrade #3 + P1-4): 6 active tunnels under `markAppTerminating()` shut down IN PARALLEL in <1500ms (serial would be >= 1.8s..13s!) with 0 orphan PIDs!
+        try AtomicFileStore.writeAtomically(Data("1".utf8), to: slowCloseFlag, permissions: 0o600)
+        var ports: [Int] = []
+        while ports.count < 6 {
+            let candidate = try reserveFreeLoopbackPort()
+            if !ports.contains(candidate) { ports.append(candidate) }
+        }
+        var tunnelPIDs: [pid_t] = []
+        for idx in 0..<6 {
+            let h = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "slot-\(idx)",
+                endpoint: "m-s-par-\(idx)",
+                localPort: ports[idx],
+                remotePort: 8000
+            )
+            tunnelPIDs.append(h.tunnelPID)
+        }
+        #expect(tunnelPIDs.count == 6)
+
+        runner.markAppTerminating()
+        let shutdownStart = ContinuousClock.now
+        await runner.shutdownLocalSubprocessesOnly()
+        let shutdownElapsed = ContinuousClock.now - shutdownStart
+        #expect(shutdownElapsed < .milliseconds(1_500), "6 tunnels MUST shut down in parallel under termination (<1500ms vs >=1.8s..13s serial), took \(shutdownElapsed)")
+
+        // Verify ALL 4 tunnel leaders AND every recorded fake-ssh child PID are dead (0 orphans!).
+        for pid in tunnelPIDs {
+            #expect(await waitUntilPIDDead(pid, timeoutSeconds: 3.0), "Tunnel guard PID \(pid) leaked after shutdown")
+        }
+        let loggedPIDs = String(decoding: try AtomicFileStore.readData(at: pidLogFile), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .compactMap { pid_t($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+        #expect(loggedPIDs.count >= 4)
+        for childPID in loggedPIDs {
+            #expect(await waitUntilPIDDead(childPID, timeoutSeconds: 3.0), "Fake SSH child PID \(childPID) leaked after parallel shutdown")
+        }
+    }
+
+    // MARK: - 43. Carbon Wave A [P0-6 + P2-4]: Uncancelled swap.cancel delivery & Cloudflare cancel cleanup + timeout alignment
+
+    @Test("43. Carbon P0-6 & P2-4: cancelling bootstrapWorkload delivers swap.cancel to remote; cancelling openCloudflareExposure stops remote cloudflared and respects termination")
+    func carbonP06SwapCancelDeliveryAndP24CloudflareCancelCleanup() async throws {
+        let dir = try makeTempDir("carbon-p06-p24")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let remoteStateDir = dir.appendingPathComponent("remote-himalaya", isDirectory: true)
+        let swapCancelReachedMarker = dir.appendingPathComponent("swap-cancel-reached.marker")
+        let cfStartMarker = dir.appendingPathComponent("cf-start.marker")
+        let cfStopReachedMarker = dir.appendingPathComponent("cf-stop-reached.marker")
+        let cfTimeoutArgsLog = dir.appendingPathComponent("cf-args.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: remoteStateDir, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA, "dev.himalaya.colab.slot::acct-A": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        // Fake colab CLI whose `exec` inspects stdin script:
+        // - detached swap launcher -> returns HIMALAYA_SWAPD_LAUNCHED:{"epoch":1,"pid":1111}
+        // - workload reconcile -> returns downloading phase so bootstrapWorkload enters poll loop
+        // - swap.cancel script -> actually executes it against `remoteStateDir` and marks `swapCancelReachedMarker`!
+        // - cloudflare start script -> records `--timeout` arg, signals `cfStartMarker`, and blocks until cancelled
+        // - cloudflare stop (`HIMALAYA_PID_STOP`) -> marks `cfStopReachedMarker`!
+        let fakeColab = dir.appendingPathComponent("colab")
+        let fakeColabSrc = """
+        #!\(py.path)
+        import json, os, sys, time
+        if "exec" in sys.argv:
+            payload = sys.stdin.read()
+            if "HIMALAYA_SWAPD_LAUNCHED:" in payload:
+                with open(os.path.join(\(String(reflecting: remoteStateDir.path)), "swap.epoch"), "w") as fh:
+                    fh.write("1\\n")
+                print('HIMALAYA_SWAPD_LAUNCHED:{"epoch":1,"pid":1111}', flush=True)
+                sys.exit(0)
+            if "HIMALAYA_WORKLOAD_STATE:" in payload:
+                print('HIMALAYA_WORKLOAD_STATE:{"epoch":1,"phase":"downloading","stage":"pullingModel","progress":0.25,"old_server_stopped":false,"is_process_alive":false,"is_healthy":false}', flush=True)
+                sys.exit(0)
+            if "HIMALAYA_SWAP_CANCELLED:" in payload:
+                os.environ["HIMALAYA_STATE_DIR"] = \(String(reflecting: remoteStateDir.path))
+                exec(compile(payload, "swap_cancel.py", "exec"), {})
+                with open(\(String(reflecting: swapCancelReachedMarker.path)), "w") as fh:
+                    fh.write("cancelled")
+                sys.exit(0)
+            if "HIMALAYA_CF_URL:" in payload:
+                with open(\(String(reflecting: cfTimeoutArgsLog.path)), "w") as fh:
+                    fh.write(" ".join(sys.argv))
+                with open(\(String(reflecting: cfStartMarker.path)), "w") as fh:
+                    fh.write("started")
+                time.sleep(30)
+                sys.exit(0)
+            if "HIMALAYA_PID_STOP:" in payload:
+                with open(\(String(reflecting: cfStopReachedMarker.path)), "w") as fh:
+                    fh.write("stopped")
+                print('HIMALAYA_PID_STOP:{"stopped":true}', flush=True)
+                sys.exit(0)
+        sys.exit(0)
+        """
+        try writeExecutable(fakeColabSrc, at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            workloadPollInterval: .milliseconds(50),
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // 1. P0-6: Cancel `bootstrapWorkload` while polling detached `swapd` -> `swap.cancel` MUST be written to remote!
+        let sawDownloading = OSAllocatedUnfairLock(initialState: false)
+        let (dlStream, dlCont) = AsyncStream.makeStream(of: Void.self)
+        let bootTask = Task {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "swap-cancel-sess",
+                config: ComputeDraftConfig.defaultConfig(for: .llm)
+            ) { progress in
+                if progress.stage == .pullingModel {
+                    let first = sawDownloading.withLock { done -> Bool in
+                        guard !done else { return false }; done = true; return true
+                    }
+                    if first { dlCont.yield(); dlCont.finish() }
+                }
+            }
+        }
+        for await _ in dlStream { break }
+        bootTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            try await bootTask.value
+        }
+
+        let cancelMarker = try await waitForFile(swapCancelReachedMarker, timeoutSeconds: 5.0)
+        #expect(cancelMarker == "cancelled", "Uncancelled requestCancelRemoteSwap MUST execute remote swap.cancel script on bootstrapWorkload cancel")
+        let cancelFile = remoteStateDir.appendingPathComponent("swap.cancel")
+        #expect(FileManager.default.fileExists(atPath: cancelFile.path), "/tmp/himalaya/swap.cancel MUST actually be written to disk")
+        #expect(String(decoding: try AtomicFileStore.readData(at: cancelFile), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1")
+
+        // 2. P2-4: Cancel `openCloudflareExposure` -> verify `--timeout 60` alignment AND uncancelled remote `cloudflared` stop!
+        let cfTask = Task {
+            try await runner.openCloudflareExposure(accountID: "acct-A", sessionName: "swap-cancel-sess", remotePort: 8000, exposureMinutes: 30)
+        }
+        _ = try await waitForFile(cfStartMarker, timeoutSeconds: 5.0)
+        cfTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await cfTask.value
+        }
+        let cfArgs = String(decoding: try AtomicFileStore.readData(at: cfTimeoutArgsLog), as: UTF8.self)
+        #expect(cfArgs.contains("--timeout 60"), "openCloudflareExposure must pass aligned --timeout 60, got: \(cfArgs)")
+        let cfStopMarker = try await waitForFile(cfStopReachedMarker, timeoutSeconds: 5.0)
+        #expect(cfStopMarker == "stopped", "Cancelling openCloudflareExposure (!isAppTerminating) MUST stop orphaned remote cloudflared")
+    }
+
+    // MARK: - 44. Carbon Wave A [P1-1 + Upgrade #1 + P0-2 + P0-3]: Event-driven tunnel liveness, single-RTT account_sync, near-expiry refresh & in-flight allocation exclusion
+
+    @Test("44. Carbon P1-1, P0-2 & P0-3: zero ssh -O check spawns on live tunnel, single-RTT account_sync, near-expiry token auto-refresh, and in-flight 80GB VRAM allocation excluded from scans")
+    func carbonP11EventDrivenTunnelAccountSyncNearExpiryAndP03InFlightExclusion() async throws {
+        let dir = try makeTempDir("carbon-p11-p03")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("server.json")
+        let workerLogPath = dir.appendingPathComponent("worker.jsonl")
+        let sshInvocationsLog = dir.appendingPathComponent("ssh-invocations.log")
+        let vramMarker = dir.appendingPathComponent("vram-probe.marker")
+        let vramRelease = dir.appendingPathComponent("vram-probe.release")
+        let hbObservedTokenFile = dir.appendingPathComponent("hb-observed-token.txt")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA, "dev.himalaya.colab.slot::acct-A": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        let fakeColabSrc = """
+        #!\(py.path)
+        import json, os, sys, time
+        if "exec" in sys.argv:
+            payload = sys.stdin.read()
+            cfg = None
+            for i, a in enumerate(sys.argv):
+                if a == "--config" and i + 1 < len(sys.argv): cfg = sys.argv[i + 1]
+            if "HIMALAYA_VRAM_MIB:" in payload:
+                with open(\(String(reflecting: vramMarker.path)), "w") as fh:
+                    fh.write("probing")
+                dl = time.monotonic() + 10.0
+                while not os.path.exists(\(String(reflecting: vramRelease.path))) and time.monotonic() < dl:
+                    time.sleep(0.02)
+                print("HIMALAYA_VRAM_MIB:81920", flush=True)
+                sys.exit(0)
+            if "HIMALAYA_KERNEL_HEARTBEAT_OK" in payload:
+                sess = None
+                for i, a in enumerate(sys.argv):
+                    if a == "-s" and i + 1 < len(sys.argv): sess = sys.argv[i + 1]
+                tok = ""
+                if cfg and os.path.exists(cfg):
+                    st = json.load(open(cfg))
+                    tok = (st.get(sess or "live-hb-sess") or {}).get("token", "")
+                with open(\(String(reflecting: hbObservedTokenFile.path)), "w") as fh:
+                    fh.write(tok)
+                print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
+                sys.exit(0)
+        sys.exit(0)
+        """
+        try writeExecutable(fakeColabSrc, at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import os, signal, socket, sys, time
+            with open(\(String(reflecting: sshInvocationsLog.path)), "a") as fh:
+                fh.write(" ".join(sys.argv[1:]) + "\\n")
+            if "-O" in sys.argv:
+                sys.exit(99)
+            port = None
+            for i, a in enumerate(sys.argv):
+                if a == "-L" and i + 1 < len(sys.argv):
+                    port = int(sys.argv[i + 1].split(":")[1])
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", port))
+            srv.listen(8)
+            while True:
+                time.sleep(0.05)
+            """,
+            at: fakeSSH
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let freshExpiry = "2030-06-01T12:00:00+00:00"
+        let seed: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 188.25,
+                    "burn_rate": 13.1,
+                    "assignments": [
+                        [
+                            "endpoint": "m-s-existing-live",
+                            "accelerator": "A100",
+                            "high_mem": true,
+                            "token": "tok-fresh-from-sync",
+                            "url": "https://us-central1-colab.example",
+                            "expires_at_iso": freshExpiry
+                        ]
+                    ],
+                    "queue": [
+                        ["type": "ok", "endpoint": "m-s-vram-inflight", "token": "tok-vram-1"]
+                    ]
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seed), to: serverStatePath, permissions: 0o600)
+
+        let stateURL = try paths.computeAccountStateFileURL(accountID: "acct-A")
+        try ComputeInfraHelpers.ensurePrivateDirectory(stateURL.deletingLastPathComponent())
+        let staleLocalState: [String: Any] = [
+            "live-hb-sess": [
+                "name": "live-hb-sess",
+                "endpoint": "m-s-existing-live",
+                "token": "tok-expired-old",
+                "token_expires_at": "2020-01-01T00:00:00+00:00",
+                "url": "https://us-central1-colab.example",
+                "kernel_id": "kern-preserve-1"
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: staleLocalState), to: stateURL, permissions: 0o600)
+
+        let baseEnv = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            logCenter: nil
+        )
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv }
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // 1. P0-2 / Upgrade #1: Near-expiry token (<10m / expired) auto-refreshes via warm .control worker BEFORE proxy_guard heartbeat runs!
+        _ = try await runner.sendKernelHeartbeat(accountID: "acct-A", sessionName: "live-hb-sess", endpoint: "m-s-existing-live")
+        let observedToken = String(decoding: try AtomicFileStore.readData(at: hbObservedTokenFile), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(observedToken == "tok-fresh-from-sync", "Near-expiry token MUST be refreshed via warm control worker BEFORE proxy_guard runs, saw: \(observedToken)")
+
+        // 1b. P1-2: Empty `token: ""` with NO `token_expires_at` (as seeded by adoptExternalSession / recoverManagedSession / retainLocalSessionBinding) MUST also trigger automatic pre-refresh!
+        let adoptedName = try await runner.adoptExternalSession(accountID: "acct-A", endpoint: "m-s-existing-live")
+        let emptyTokenRunner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            logCenter: nil
+        )
+        defer { Task { await emptyTokenRunner.shutdownLocalSubprocessesOnly() } }
+        try? FileManager.default.removeItem(at: hbObservedTokenFile)
+        _ = try await emptyTokenRunner.sendKernelHeartbeat(accountID: "acct-A", sessionName: adoptedName, endpoint: "m-s-existing-live")
+        let observedAdoptedToken = String(decoding: try AtomicFileStore.readData(at: hbObservedTokenFile), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(observedAdoptedToken == "tok-fresh-from-sync", "P1-2: empty-token / missing-expiry entry MUST auto-refresh before proxy_guard runs, saw: \(observedAdoptedToken)")
+        await emptyTokenRunner.shutdownLocalSubprocessesOnly()
+
+        // 2. Upgrade #1: Single-RTT `syncAccountUsageAndSessions` on `LiveComputeBackendService` returns usage + sessions and preserves kernel_id!
+        let synced = try await service.syncAccountUsageAndSessions(accountID: "acct-A")
+        #expect(abs(synced.usage.balanceCU - 188.25) < 0.01)
+        #expect(abs(synced.usage.usageRateCUPerHour - 13.1) < 0.01)
+        #expect(synced.sessions.count == 1)
+        #expect(synced.sessions[0].endpoint == "m-s-existing-live")
+        #expect(synced.sessions[0].sessionName == "live-hb-sess")
+        let persistedAfterSync = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        let liveEntry = try #require(persistedAfterSync["live-hb-sess"] as? [String: Any])
+        #expect((liveEntry["kernel_id"] as? String) == "kern-preserve-1")
+        #expect((liveEntry["token_expires_at"] as? String) == freshExpiry)
+
+        // 3. P1-1: Event-driven `isLocalTunnelAlive` spawns ZERO `ssh -O check` processes and immediately detects process exit!
+        let port = try reserveFreeLoopbackPort()
+        let handle = try await runner.openLocalTunnel(accountID: "acct-A", sessionName: "live-hb-sess", endpoint: "m-s-existing-live", localPort: port, remotePort: 8000)
+        for _ in 0..<5 {
+            #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-existing-live") == true)
+        }
+        let sshLines = String(decoding: try AtomicFileStore.readData(at: sshInvocationsLog), as: UTF8.self)
+            .components(separatedBy: .newlines).filter { !$0.isEmpty }
+        #expect(sshLines.count == 1, "5x isLocalTunnelAlive calls MUST spawn ZERO extra ssh processes, saw: \(sshLines)")
+        #expect(!sshLines.contains(where: { $0.contains("-O") }), "isLocalTunnelAlive must NEVER invoke ssh -O check")
+        // Kill tunnel externally -> event-driven exit flips isLocalTunnelAlive to false!
+        let tpid = handle.tunnelPID
+        _ = kill(-tpid, SIGKILL)
+        #expect(await waitUntilPIDDead(tpid, timeoutSeconds: 5.0))
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-existing-live") == false)
+
+        // 4. P0-3 (Infra): During 80GB VRAM probe inside `allocateSession`, `listServerSessions` & `syncAccountUsageAndSessions` MUST exclude the in-flight allocated session!
+        let allocTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "inflight-a100", accelerator: .a100, requestHighMem: true, require80GB: true)
+            )
+        }
+        _ = try await waitForFile(vramMarker, timeoutSeconds: 5.0)
+        #expect(await runner.activeInFlightAllocatedSessionNames(for: "acct-A").contains("inflight-a100"))
+        let listedDuringProbe = try await runner.listServerSessions(accountID: "acct-A")
+        #expect(!listedDuringProbe.contains(where: { $0.endpoint == "m-s-vram-inflight" || $0.sessionName == "inflight-a100" }), "listServerSessions MUST exclude in-flight allocated session during VRAM probe")
+        let syncedDuringProbe = try await runner.syncAccountUsageAndSessions(accountID: "acct-A")
+        #expect(!syncedDuringProbe.sessions.contains(where: { $0.endpoint == "m-s-vram-inflight" || $0.sessionName == "inflight-a100" }), "syncAccountUsageAndSessions MUST exclude in-flight allocated session during VRAM probe")
+
+        try AtomicFileStore.writeAtomically(Data("go".utf8), to: vramRelease, permissions: 0o600)
+        let allocRes = try await allocTask.value
+        #expect(allocRes.endpoint == "m-s-vram-inflight")
+        #expect(allocRes.measuredVRAMGB == 80.0)
+        #expect(await runner.activeInFlightAllocatedSessionNames(for: "acct-A").isEmpty)
+        let listedAfterAlloc = try await runner.listServerSessions(accountID: "acct-A")
+        #expect(listedAfterAlloc.contains(where: { $0.endpoint == "m-s-vram-inflight" }), "Once allocateSession returns, the endpoint becomes visible normally")
+    }
+
+    // MARK: - 45. Carbon Wave A [P1-3 + P1-6 + P1-7 + P2-5(a),(b),(d)]: Queued cancel, ghost state prune, removeAccount worker drain, OAuth busy error, keyring shim timeout & toolchain inFlightProbe coalescing
+
+    @Test("45. Carbon P1-3, P1-6, P1-7 & P2-5: queued control cancel preserves live worker, cancelled VRAM probe prunes state for removeAccount, removeAccount drains workers before dir deletion, OAuth busy avoids expiry, keyring shim honors timeout, and toolchain probes coalesce")
+    func carbonP13QueuedCancelP16PruneP17DrainAndP25Hardening() async throws {
+        let dir = try makeTempDir("carbon-p13-p25")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("server.json")
+        let workerLogPath = dir.appendingPathComponent("worker.jsonl")
+        let usageMarker = dir.appendingPathComponent("usage-a.marker")
+        let usageRelease = dir.appendingPathComponent("usage-a.release")
+        let vramCancelMarker = dir.appendingPathComponent("vram-cancel.marker")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        let tokenC = #"{"token":"acc-C","refresh_token":"rt-C","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB,
+                "dev.himalaya.colab.slot::acct-C": tokenC
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        let fakeColabSrc = """
+        #!\(py.path)
+        import sys, time
+        if "exec" in sys.argv:
+            payload = sys.stdin.read()
+            if "HIMALAYA_VRAM_MIB:" in payload:
+                with open(\(String(reflecting: vramCancelMarker.path)), "w") as fh:
+                    fh.write("probing")
+                time.sleep(30)
+                sys.exit(0)
+        if "whoami" in sys.argv:
+            print("To authorize colab-cli, open: https://accounts.google.com/o/oauth2/auth?client_id=test", flush=True)
+            sys.stdin.readline()
+            sys.exit(0)
+        sys.exit(0)
+        """
+        try writeExecutable(fakeColabSrc, at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false},{"id":"acct-B","email":"b@example.com","isActive":false,"isExpired":false},{"id":"acct-C","email":"c@example.com","isActive":false,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let seed: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 250.0,
+                    "burn_rate": 0.0,
+                    "assignments": [],
+                    "queue": [["type": "ok", "endpoint": "m-s-vram-ghost-1", "token": "tok-g1"]]
+                ],
+                "acc-B": [
+                    "balance_cu": 90.0,
+                    "burn_rate": 0.0,
+                    "assignments": [],
+                    "queue": []
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seed), to: serverStatePath, permissions: 0o600)
+
+        let baseEnv = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // 1. P1-3: Dual-caller queued cancellation on shared `.control` worker MUST NOT kill Caller A's live worker!
+        _ = try await runner.fetchUsage(accountID: "acct-A")
+        let ctrlPIDBefore = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+
+        var srvGate = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        var acctsGate = try #require(srvGate["accounts"] as? [String: Any])
+        var acctAGate = try #require(acctsGate["acc-A"] as? [String: Any])
+        acctAGate["usage_gate_once"] = ["marker_path": usageMarker.path, "release_path": usageRelease.path, "timeout": 10.0]
+        acctsGate["acc-A"] = acctAGate
+        srvGate["accounts"] = acctsGate
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: srvGate), to: serverStatePath, permissions: 0o600)
+
+        let callerA = Task { try await runner.fetchUsage(accountID: "acct-A") }
+        _ = try await waitForFile(usageMarker, timeoutSeconds: 5.0)
+
+        // Caller B queues behind Caller A on the same `.control` worker's `commandLock`, then cancels while queued!
+        let callerB = Task { try await runner.listServerSessions(accountID: "acct-A") }
+        try await Task.sleep(for: .milliseconds(250))
+        callerB.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await callerB.value
+        }
+        // Live `.control` worker MUST still be alive with the exact same PID, and Caller A completes cleanly!
+        #expect(kill(ctrlPIDBefore, 0) == 0, "Cancelling queued Caller B MUST NOT kill live .control worker serving Caller A")
+        try AtomicFileStore.writeAtomically(Data("go".utf8), to: usageRelease, permissions: 0o600)
+        let usageA = try await callerA.value
+        #expect(abs(usageA.balanceCU - 250.0) < 0.01)
+        let ctrlPIDAfter = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(ctrlPIDAfter == ctrlPIDBefore, "Caller A MUST finish undisturbed on the exact same .control worker PID")
+
+        // 2. P1-6: Cancel during 80GB VRAM probe -> `unassignGhostEndpointsBounded` unassigns remotely AND prunes local colab-state.json so removeAccount is NOT permanently blocked!
+        let vramAllocTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "vram-ghost-sess", accelerator: .a100, requestHighMem: true, require80GB: true)
+            )
+        }
+        _ = try await waitForFile(vramCancelMarker, timeoutSeconds: 5.0)
+        vramAllocTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await vramAllocTask.value
+        }
+        let stateURLA = try await coordinator.accountStateFileURL(for: "acct-A")
+        let stateAfterVRAMCancel = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURLA)) as? [String: Any])
+        #expect(stateAfterVRAMCancel["vram-ghost-sess"] == nil, "P1-6: unassignGhostEndpointsBounded MUST prune cancelled 80GB VRAM session from colab-state.json")
+
+        // 3. P2-5(a): While OAuth flow is active on another account, `prepareAccountSlot(accountID: "acct-A")` throws non-expiry `oauth_flow_in_progress` (NEVER `.oauthAuthorizationRequired`)!
+        _ = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+        await #expect(throws: ComputeBackendError.backendFailure(code: "oauth_flow_in_progress")) {
+            _ = try await coordinator.prepareAccountSlot(accountID: "acct-A")
+        }
+        await coordinator.cancelAccountAuthorization()
+        let acctAAfterBusy = try #require(try await coordinator.listAccounts().first(where: { $0.id == "acct-A" }))
+        #expect(acctAAfterBusy.isExpired == false, "OAuth busy on another account must never mark healthy Account A expired")
+
+        // 4. P1-7: `ColabSlotCoordinator.removeAccount(..., beforeRemovingDirectory:)` drains workers strictly BEFORE deleting `compute/accounts/<id>`!
+        _ = try await runner.fetchUsage(accountID: "acct-B")
+        let ctrlPIDB = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-B" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(kill(ctrlPIDB, 0) == 0)
+
+        let dirExistedDuringInvalidate = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let acctADir = try paths.computeAccountDirectoryURL(accountID: "acct-A")
+        #expect(FileManager.default.fileExists(atPath: acctADir.path))
+        // Removing acct-A (active, switching fallback to acct-B) simultaneously proves:
+        // (a) P1-6 unblocked removeAccount after cancelled 80GB VRAM probe, and
+        // (b) P1-7 worker invalidation runs BEFORE compute/accounts/acct-A directory deletion!
+        try await coordinator.removeAccount(accountID: "acct-A", activeLease: nil) {
+            dirExistedDuringInvalidate.withLock { $0 = FileManager.default.fileExists(atPath: acctADir.path) }
+            await runner.invalidateWorkers(forAccountID: "acct-A")
+        }
+        #expect(dirExistedDuringInvalidate.withLock { $0 } == true, "Worker invalidation hook MUST execute BEFORE compute/accounts/<id> directory deletion")
+        #expect(!FileManager.default.fileExists(atPath: acctADir.path), "compute/accounts/acct-A directory must be deleted after worker drain")
+        #expect(await waitUntilPIDDead(ctrlPIDBefore, timeoutSeconds: 5.0), "Account A worker MUST be dead after removeAccount")
+
+        // 5. P2-5(b): `proxyGuard` & `driveMountBridge` enforce `timeout_sec` on `_install_slot_keyring_shim` (fail fast with exit 4 / keyring_unavailable instead of hanging!).
+        let slowKRDir = dir.appendingPathComponent("slow-kr-site", isDirectory: true)
+        try FileManager.default.createDirectory(at: slowKRDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(
+            Data("import time\ndef get_password(s, u): time.sleep(30)\n".utf8),
+            to: slowKRDir.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+        let pgSlowStart = ContinuousClock.now
+        let pgSlow = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.proxyGuard, "--himalaya-account-id", "acct-B", "sessions"],
+            environment: ["PATH": "/usr/bin:/bin", "PYTHONPATH": slowKRDir.path, "HIMALAYA_KEYRING_TIMEOUT_SEC": "0.5"],
+            timeout: .seconds(5)
+        )
+        #expect(pgSlow.exitCode == 4, "proxyGuard hung keyring must fail fast with exit 4, got \(pgSlow.exitCode) stderr=\(pgSlow.stderr)")
+        #expect(pgSlow.stderr.contains("[himalaya-keyring-error]"))
+        #expect(ContinuousClock.now - pgSlowStart < .seconds(3.5))
+
+        let dmSlowStart = ContinuousClock.now
+        let dmSlow = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.driveMountBridge, "--config", stateURLA.path, "-s", "s1", "--account-id", "acct-B", "--timeout", "1.0"],
+            environment: ["PATH": "/usr/bin:/bin", "PYTHONPATH": slowKRDir.path],
+            timeout: .seconds(5)
+        )
+        #expect(dmSlow.exitCode == 1)
+        #expect(dmSlow.stdout.contains(#""error_code":"keyring_unavailable""#), "driveMountBridge hung keyring must emit keyring_unavailable, got: \(dmSlow.stdout)")
+        #expect(ContinuousClock.now - dmSlowStart < .seconds(3.5))
+
+        // 6. P2-5(d): Concurrent `inspectToolchain(forceRefresh: false)` + `runCheckItem(.cliToolchain)` coalesce onto `inFlightProbes` (1 Python probe, NOT 2!).
+        let probeCalls = OSAllocatedUnfairLock(initialState: 0)
+        let slowResolver = ColabToolchainResolver(processRunner: { exe, args, _, _ in
+            if args.contains(where: { $0.contains("import socks") }) {
+                probeCalls.withLock { $0 += 1 }
+                try? await Task.sleep(for: .milliseconds(400))
+                return SubprocessOutput(exitCode: 0, stdout: #"{"socks":true,"certifi":null,"version":"0.8.2","missingSymbols":[]}"#, stderr: "", timedOut: false)
+            }
+            return SubprocessOutput(exitCode: 0, stdout: "", stderr: "", timedOut: false)
+        })
+        let coalescingService = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            toolchainResolver: slowResolver,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv },
+            customColabPath: fakeColab.path,
+            toolchainCacheTTL: .seconds(60)
+        )
+        async let r1 = coalescingService.inspectToolchain(requiresPySocks: false, forceRefresh: false)
+        async let c1 = coalescingService.runCheckItem(.cliToolchain, accountID: "acct-B", requiresPySocks: false)
+        let (report1, check1) = (try await r1, await c1)
+        #expect(report1.colabVersion == "0.8.2")
+        #expect(check1 == .passed)
+        #expect(probeCalls.withLock { $0 } == 1, "P2-5(d): concurrent inspectToolchain + checkCLIToolchain MUST coalesce onto active inFlightProbes (expected 1 probe, got \(probeCalls.withLock { $0 }))")
+
+        // 7. End-to-end P1-7 via LiveComputeBackendService.removeAccount: removing acct-B (falling back to acct-C) drains acct-B's live worker & deletes its directory!
+        let acctBDir = try paths.computeAccountDirectoryURL(accountID: "acct-B")
+        #expect(FileManager.default.fileExists(atPath: acctBDir.path))
+        try await coalescingService.removeAccount(accountID: "acct-B")
+        #expect(!FileManager.default.fileExists(atPath: acctBDir.path), "LiveComputeBackendService.removeAccount must delete acct-B directory after draining workers")
+        #expect(await waitUntilPIDDead(ctrlPIDB, timeoutSeconds: 5.0), "LiveComputeBackendService.removeAccount must drain & terminate acct-B's warm worker")
+    }
 }

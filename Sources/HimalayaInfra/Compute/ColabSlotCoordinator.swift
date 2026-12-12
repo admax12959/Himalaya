@@ -204,7 +204,7 @@ public actor ColabSlotCoordinator {
     }
 
     private func ensureActiveSlotUnlocked(accountID: String, forceBridgeCheck: Bool) async throws -> URL {
-        guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
+        guard pendingOAuth == nil else { throw ComputeBackendError.backendFailure(code: "oauth_flow_in_progress") }
         let accounts = try await registryLock.withLock { try loadAccountsUnlocked() }
         guard let targetAccount = accounts.first(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
 
@@ -558,7 +558,7 @@ public actor ColabSlotCoordinator {
 
     public func switchActiveAccount(accountID: String) async throws {
         try await slotLock.withLock {
-            guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
+            guard pendingOAuth == nil else { throw ComputeBackendError.backendFailure(code: "oauth_flow_in_progress") }
             let existing = try await registryLock.withLock { try loadAccountsUnlocked() }
             guard let targetAccount = existing.first(where: { $0.id == accountID }) else { throw ComputeBackendError.oauthAuthorizationRequired }
             do {
@@ -585,12 +585,16 @@ public actor ColabSlotCoordinator {
     }
 
     public func removeAccount(accountID: String) async throws {
-        try await removeAccount(accountID: accountID, activeLease: nil)
+        try await removeAccount(accountID: accountID, activeLease: nil, beforeRemovingDirectory: nil)
     }
 
-    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
+    public func removeAccount(
+        accountID: String,
+        activeLease: ActiveRunLease?,
+        beforeRemovingDirectory: (@Sendable () async -> Void)? = nil
+    ) async throws {
         try await slotLock.withLock {
-            guard pendingOAuth == nil else { throw ComputeBackendError.oauthAuthorizationRequired }
+            guard pendingOAuth == nil else { throw ComputeBackendError.backendFailure(code: "oauth_flow_in_progress") }
             if let lease = activeLease, lease.isValid, lease.accountID == accountID {
                 logWarning("Refused to remove account \(accountID) because an active run lease exists for endpoint \(lease.endpoint)")
                 throw ComputeBackendError.backendFailure(code: "account_has_active_session")
@@ -605,6 +609,9 @@ public actor ColabSlotCoordinator {
             }
             let existing = try await registryLock.withLock { try loadAccountsUnlocked() }
             guard let removeIdx = existing.firstIndex(where: { $0.id == accountID }) else { return }
+            if let beforeRemovingDirectory {
+                await beforeRemovingDirectory()
+            }
             let knownIDs = existing.map(\.id)
             var fallbackID: String?
             if existing[removeIdx].isActive, let fallback = existing.first(where: { $0.id != accountID }) {
@@ -634,6 +641,17 @@ public actor ColabSlotCoordinator {
     private func hasActiveManagedStateEntriesOnDisk(accountID: String) -> Bool {
         guard let stateURL = try? paths.computeAccountStateFileURL(accountID: accountID),
               FileManager.default.fileExists(atPath: stateURL.path) else { return false }
+        let lockPath = stateURL.standardizedFileURL.path + ".lock"
+        let lockFD = Darwin.open(lockPath, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        if lockFD >= 0 {
+            while himalayaPOSIXFlock(lockFD, LOCK_EX) != 0 && errno == EINTR {}
+        }
+        defer {
+            if lockFD >= 0 {
+                _ = himalayaPOSIXFlock(lockFD, LOCK_UN)
+                _ = Darwin.close(lockFD)
+            }
+        }
         do {
             try AtomicFileStore.rejectIfSymlink(at: stateURL)
             let data = try AtomicFileStore.readData(at: stateURL)

@@ -900,7 +900,8 @@ struct ColabShuttleDualNodePropertyTests {
                     maxRunMinutes: 60
                 )
                 defer { try? FileManager.default.removeItem(at: thirdMac.rootDir) }
-                await thirdMac.backend.setAllocateDelayMs(120)
+                // Generous cancellable delay (>= 3s) prevents 3-vCPU CI scheduling jitter from completing before .allocating observation (P1-9).
+                await thirdMac.backend.setAllocateDelayMs(5_000)
                 await thirdMac.vm.bootstrapIfNeeded()
                 thirdMac.vm.requestStartRun()
                 let allocating = await waitUntil {

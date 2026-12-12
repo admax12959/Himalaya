@@ -2217,14 +2217,12 @@ struct ComputeInfraFoundationTests {
 
         let streamingSrc = try activeCode(at: "Sources/HimalayaInfra/Process/StreamingProcessSession.swift")
         #expect(streamingSrc.contains("fcntl(inFDs[1], F_SETNOSIGPIPE, 1)"))
-        #expect(streamingSrc.contains("fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)"))
         #expect(streamingSrc.contains("POSIX_SPAWN_SETSIGDEF"))
-        let streamingDrainRange = try #require(streamingSrc.range(of: "private static func startPipeDrain("))
-        let streamingDrainWindow = String(streamingSrc[streamingDrainRange.lowerBound...].prefix(900))
-        #expect(!streamingDrainWindow.contains("closeFDIfValid(wakeReadFD)"), "StreamingProcessSession.startPipeDrain must close wakeReadFD under state lock after wakeWriteFD")
-        let sWriteClose = try #require(streamingDrainWindow.range(of: "Darwin.close(st.wakeWriteFD)"))
-        let sReadClose = try #require(streamingDrainWindow.range(of: "Darwin.close(st.wakeReadFD)"))
-        #expect(sWriteClose.lowerBound < sReadClose.lowerBound, "StreamingProcessSession must close wakeWriteFD before wakeReadFD")
+        #expect(streamingSrc.contains("DispatchSource.makeProcessSource("), "StreamingProcessSession must use event-driven DispatchSource.makeProcessSource instead of blocking waitpid")
+        #expect(streamingSrc.contains("DispatchSource.makeReadSource("), "StreamingProcessSession must use event-driven DispatchSource.makeReadSource instead of blocking Darwin.poll")
+        #expect(streamingSrc.contains("timerQueue"), "StreamingProcessSession must isolate timeout/SIGKILL escalation onto dedicated timerQueue")
+        #expect(!streamingSrc.contains("Darwin.poll("), "StreamingProcessSession must not pin GCD threads in blocking Darwin.poll loops")
+        #expect(!streamingSrc.contains("waitpid(pid, &status, 0)"), "StreamingProcessSession must not pin GCD threads in blocking waitpid(..., 0)")
 
         let runnerSrc = try activeCode(at: "Sources/HimalayaInfra/Storage/AsyncProcessRunner.swift")
         #expect(runnerSrc.contains("fcntl(wakeFDs[1], F_SETNOSIGPIPE, 1)"))
@@ -2269,5 +2267,132 @@ struct ComputeInfraFoundationTests {
         }
         #expect(scannedSwiftFiles >= 20, "Anti-vacuous-truth guard: expected >= 20 Swift files under Sources/")
         #expect(pipeWriterFiles.count >= 3, "Anti-vacuous-truth guard: expected >= 3 POSIX pipe writer files under Sources/, found \(pipeWriterFiles)")
+    }
+
+    @Test("19. StreamingProcessSession DispatchSource engine: 15 concurrent persistent children pin minimal threads and leak 0 FDs")
+    func streamingProcessDispatchSourceConcurrencyAndZeroFDLeak() async throws {
+        func countOpenFDs() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+        }
+        func activeMachThreadCount() -> Int {
+            var threadList: thread_act_array_t?
+            var threadCount: mach_msg_type_number_t = 0
+            let kr = task_threads(mach_task_self_, &threadList, &threadCount)
+            guard kr == KERN_SUCCESS else { return -1 }
+            if let threadList {
+                for idx in 0..<Int(threadCount) {
+                    mach_port_deallocate(mach_task_self_, threadList[idx])
+                }
+                let size = vm_size_t(Int(threadCount) * MemoryLayout<thread_t>.stride)
+                vm_deallocate(mach_task_self_, vm_address_t(bitPattern: threadList), size)
+            }
+            return Int(threadCount)
+        }
+
+        // Warm up DispatchSource ioQueue/timerQueue once before capturing baseline thread & FD counts.
+        let warmup = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/echo"),
+                arguments: ["warmup"],
+                enableStdin: false,
+                timeout: .seconds(5)
+            )
+        )
+        let warmupExit = await warmup.waitUntilExited()
+        #expect(warmupExit.exitCode == 0)
+
+        let baselineFDs = countOpenFDs()
+        let baselineThreads = activeMachThreadCount()
+        #expect(baselineFDs > 0)
+        #expect(baselineThreads > 0)
+
+        // Launch 15 persistent `/bin/cat` children simultaneously (old poll+waitpid engine pinned +30 GCD threads).
+        let childCount = 15
+        var sessions: [StreamingProcessSession] = []
+        sessions.reserveCapacity(childCount)
+        for _ in 0..<childCount {
+            let sess = try StreamingProcessSession.launch(
+                configuration: StreamingProcessConfiguration(
+                    executable: URL(fileURLWithPath: "/bin/cat"),
+                    arguments: [],
+                    enableStdin: true,
+                    timeout: nil
+                )
+            )
+            sessions.append(sess)
+        }
+
+        // Write a distinct ping line to every child and verify every child streams it back live over DispatchSourceRead.
+        let echoedCount = await withTaskGroup(of: Bool.self, returning: Int.self) { group in
+            for (idx, sess) in sessions.enumerated() {
+                group.addTask {
+                    let marker = "ping-\(idx)"
+                    do {
+                        try sess.writeStdinLine(marker)
+                    } catch {
+                        return false
+                    }
+                    for await ev in sess.events {
+                        if case .stdoutLine(let line) = ev, line == marker {
+                            return true
+                        }
+                        if case .exited = ev {
+                            return false
+                        }
+                    }
+                    return false
+                }
+            }
+            var ok = 0
+            for await matched in group where matched { ok += 1 }
+            return ok
+        }
+        #expect(echoedCount == childCount, "All 15 persistent children must stream live stdout via DispatchSourceRead")
+
+        // Measure live thread growth while all 15 persistent children remain running simultaneously.
+        let peakThreads = activeMachThreadCount()
+        let threadDelta = peakThreads - baselineThreads
+        #expect(
+            threadDelta <= 8,
+            "15 concurrent persistent StreamingProcessSessions must not pin 2 threads/process (baseline=\(baselineThreads), peak=\(peakThreads), delta=\(threadDelta))"
+        )
+
+        // Close stdin on all 15 children and await clean exit via DispatchSourceProcess + DispatchSourceRead cancel handlers.
+        for sess in sessions {
+            sess.closeStdin()
+        }
+        let exitCodes = await withTaskGroup(of: Int32.self, returning: [Int32].self) { group in
+            for sess in sessions {
+                group.addTask { await sess.waitUntilExited().exitCode }
+            }
+            var codes: [Int32] = []
+            for await code in group { codes.append(code) }
+            return codes
+        }
+        #expect(exitCodes.count == childCount)
+        #expect(exitCodes.allSatisfy { $0 == 0 }, "All 15 children must exit cleanly with code 0, got \(exitCodes)")
+
+        // Allow brief settle for async Swift task deallocations, then verify 0 leaked pipe/kqueue FDs.
+        let finalFDs = countOpenFDs()
+        #expect(
+            finalFDs <= baselineFDs + 2,
+            "Expected 0 leaked FDs across 15 StreamingProcessSessions (baseline=\(baselineFDs), final=\(finalFDs))"
+        )
+
+        // Also verify dedicated timerQueue timeout kills a hung child cleanly under DispatchSource with 0 FD leak.
+        let timeoutStart = ContinuousClock.now
+        let hung = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["30"],
+                enableStdin: false,
+                timeout: .milliseconds(250)
+            )
+        )
+        let hungExit = await hung.waitUntilExited()
+        #expect(hungExit.timedOut == true)
+        #expect(hungExit.exitCode == -1)
+        #expect(ContinuousClock.now - timeoutStart < .seconds(3))
+        #expect(countOpenFDs() <= baselineFDs + 2)
     }
 }

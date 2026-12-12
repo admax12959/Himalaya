@@ -4,6 +4,9 @@ import CryptoKit
 import Darwin
 import os
 
+@_silgen_name("flock")
+internal func himalayaPOSIXFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 /// Snapshot of an active local SSH tunnel registered with `ManagedProcessInspector` identity tuple.
 public struct ActiveColabTunnelRecord: Sendable, Equatable {
     public let endpoint: String
@@ -24,6 +27,7 @@ public protocol ColabCLIRunning: Sendable {
     func markAppTerminating()
     func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot
     func listServerSessions(accountID: String) async throws -> [ColabServerSession]
+    func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession])
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
     func adoptExternalSession(accountID: String, endpoint: String) async throws -> String
     func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
@@ -72,6 +76,11 @@ public protocol ColabCLIRunning: Sendable {
 public extension ColabCLIRunning {
     var isAppTerminating: Bool { false }
     func markAppTerminating() {}
+    func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        let usage = try await fetchUsage(accountID: accountID)
+        let sessions = try await listServerSessions(accountID: accountID)
+        return (usage, sessions)
+    }
     func unlockEndpointForReattach(_ endpoint: String) async {}
     func retainLocalSessionBinding(accountID: String, sessionName: String, endpoint: String) async {
         await closeLocalTunnel(endpoint: endpoint)
@@ -183,7 +192,7 @@ private final class DriveMountEventCollector: @unchecked Sendable {
 }
 
 private final class TunnelLifecycleCollector: @unchecked Sendable {
-    private struct State { var stderrLines: [String] = []; var intentionalClose = false }
+    private struct State { var stderrLines: [String] = []; var intentionalClose = false; var exited = false }
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let exitWaiter = OneShotTimedEventWaiter<StreamingProcessExitResult>()
 
@@ -195,7 +204,11 @@ private final class TunnelLifecycleCollector: @unchecked Sendable {
     }
     func markIntentionalClose() { state.withLock { $0.intentionalClose = true } }
     func isIntentionalClose() -> Bool { state.withLock { $0.intentionalClose } }
-    func markExited(_ result: StreamingProcessExitResult) { exitWaiter.succeed(result) }
+    func hasExited() -> Bool { state.withLock { $0.exited } }
+    func markExited(_ result: StreamingProcessExitResult) {
+        state.withLock { $0.exited = true }
+        exitWaiter.succeed(result)
+    }
     func joinedStderr() -> String { state.withLock { $0.stderrLines.joined(separator: "\n") } }
     func waitForEarlyExit(gracePeriod: Duration) async -> StreamingProcessExitResult? {
         try? await exitWaiter.wait(timeout: gracePeriod, timeoutError: { CancellationError() }, cancelError: { CancellationError() })
@@ -298,7 +311,7 @@ private struct AssignWorkerResponse: Sendable {
 }
 
 private enum AssignWorkerCommand: Sendable {
-    case usage, sessions
+    case usage, sessions, accountSync
     case assign(sessionName: String, accelerator: String, variant: String, highMem: Bool, requestTimeoutSeconds: Int, notebookHash: String)
     case persistSession(AssignWorkerSessionPayload)
     case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?, strictNBHOnly: Bool = false, pendingSessionPrefix: String? = nil, persist: Bool = true)
@@ -310,6 +323,7 @@ private enum AssignWorkerCommand: Sendable {
         switch self {
         case .usage: obj["cmd"] = "usage"
         case .sessions: obj["cmd"] = "sessions"
+        case .accountSync: obj["cmd"] = "account_sync"
         case .assign(let sn, let acc, let v, let hm, let t, let nbh):
             obj["cmd"] = "assign"; obj["session_name"] = sn; obj["accelerator"] = acc; obj["variant"] = v; obj["high_mem"] = hm; obj["request_timeout_sec"] = t; obj["notebook_hash"] = nbh; obj["persist"] = false
         case .persistSession(let p):
@@ -332,6 +346,9 @@ private enum AssignWorkerCommand: Sendable {
 
 private struct AssignWorkerTimeoutError: Error, Sendable {}
 private struct AssignWorkerImportUnavailableError: Error, Sendable {}
+/// Thrown when a caller cancels while waiting in `commandLock` (stdin was NEVER written),
+/// so callers MUST NOT kill a healthy shared worker serving another slot.
+private struct AssignWorkerQueuedCancelError: Error, Sendable {}
 
 private actor AssignWorkerProcess {
     enum StartupOutcome: Sendable { case ready, importUnavailable }
@@ -365,8 +382,15 @@ private actor AssignWorkerProcess {
             try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { g in
                 g.addTask { [self] in try await self.waitForReadyResponse() }
                 g.addTask { try await Task.sleep(for: timeout); throw AssignWorkerTimeoutError() }
-                guard let first = try await g.next() else { throw AssignWorkerTimeoutError() }
-                g.cancelAll(); return first
+                do {
+                    guard let first = try await g.next() else { throw AssignWorkerTimeoutError() }
+                    g.cancelAll()
+                    return first
+                } catch {
+                    g.cancelAll()
+                    await self.terminateNow()
+                    throw error
+                }
             }
         } onCancel: { Task { await self.terminateNow() } }
         if resp.ok { supportsNBHReconcile = resp.supportsNBHReconcile; return .ready }
@@ -376,20 +400,32 @@ private actor AssignWorkerProcess {
     }
 
     func send(_ command: AssignWorkerCommand, timeout: Duration) async throws -> AssignWorkerResponse {
-        do { return try await commandLock.withLock { try await self._sendUnlocked(command, timeout: timeout) } }
-        catch is CancellationError { throw ComputeBackendError.cancelled }
+        var enteredExecution = false
+        do {
+            return try await commandLock.withLock {
+                enteredExecution = true
+                return try await self._sendUnlocked(command, timeout: timeout)
+            }
+        } catch is CancellationError {
+            if !enteredExecution {
+                throw AssignWorkerQueuedCancelError()
+            }
+            throw ComputeBackendError.cancelled
+        }
     }
 
-    func shutdown() async {
+    func shutdown(fastShutdown: Bool = false) async {
         let already = waiterState.withLock { st -> Bool in if st.isClosed { return true }; st.isClosed = true; return false }
         if !already {
             _ = try? session.writeStdinLine(#"{"id":"quit","cmd":"quit"}"#); session.closeStdin()
-            let exited = await Task.detached(priority: .userInitiated) { [session] in
-                let dl = ContinuousClock.now.advanced(by: .milliseconds(350))
-                while ContinuousClock.now < dl { if !session.isSameProcessAlive() { return true }; try? await Task.sleep(for: .milliseconds(25)) }
-                return !session.isSameProcessAlive()
+            let quitGrace: Duration = fastShutdown ? .milliseconds(150) : .milliseconds(350)
+            let exited = await Task.detached(priority: .userInitiated) { [session, quitGrace] in
+                (try? await ComputeInfraHelpers.waitForExit(session, timeout: quitGrace, timeoutError: { CancellationError() })) != nil
             }.value
-            if !exited && session.isSameProcessAlive() { session.terminate(gracePeriodMs: 200); _ = await session.waitUntilExited() }
+            if !exited && session.isSameProcessAlive() {
+                session.terminate(gracePeriodMs: fastShutdown ? 100 : 200)
+                _ = await session.waitUntilExited()
+            }
         }
         failAllWaiters(with: ComputeBackendError.cancelled); drainTask?.cancel(); drainTask = nil
     }
@@ -427,32 +463,51 @@ private actor AssignWorkerProcess {
     }
 
     private func waitForReadyResponse() async throws -> AssignWorkerResponse {
-        try await withCheckedThrowingContinuation { cont in
-            let imm: Result<AssignWorkerResponse, any Error>? = waiterState.withLock { st in
-                if let b = st.bufferedReady { st.bufferedReady = nil; return .success(b) }
-                if let e = st.exitError { return .failure(e) }
-                if st.isClosed { return .failure(ComputeBackendError.cancelled) }
-                st.readyWaiter = cont; return nil
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                let imm: Result<AssignWorkerResponse, any Error>? = waiterState.withLock { st in
+                    if Task.isCancelled { return .failure(ComputeBackendError.cancelled) }
+                    if let b = st.bufferedReady { st.bufferedReady = nil; return .success(b) }
+                    if let e = st.exitError { return .failure(e) }
+                    if st.isClosed { return .failure(ComputeBackendError.cancelled) }
+                    st.readyWaiter = cont; return nil
+                }
+                if let imm { cont.resume(with: imm) }
             }
-            if let imm { cont.resume(with: imm) }
+        } onCancel: {
+            let cont: CheckedContinuation<AssignWorkerResponse, any Error>? = self.waiterState.withLock { st in
+                let w = st.readyWaiter; st.readyWaiter = nil; return w
+            }
+            cont?.resume(throwing: ComputeBackendError.cancelled)
         }
     }
 
     private func _sendUnlocked(_ command: AssignWorkerCommand, timeout: Duration) async throws -> AssignWorkerResponse {
+        if Task.isCancelled { throw AssignWorkerQueuedCancelError() }
         guard isAlive else { throw ComputeBackendError.backendFailure(code: "assign_worker_not_alive") }
         nextReqID &+= 1; let reqID = "req-\(nextReqID)"; let line = try command.jsonLine(id: reqID)
+        if Task.isCancelled { throw AssignWorkerQueuedCancelError() }
         return try await withTaskCancellationHandler {
             try await withThrowingTaskGroup(of: AssignWorkerResponse.self) { g in
                 g.addTask { [self] in
-                    try await withCheckedThrowingContinuation { cont in
-                        let fail: (any Error)? = self.waiterState.withLock { st in
-                            if let e = st.exitError { return e }; if st.isClosed { return ComputeBackendError.cancelled }; st.replyWaiter = (reqID, cont); return nil
+                    try await withTaskCancellationHandler {
+                        try await withCheckedThrowingContinuation { cont in
+                            let fail: (any Error)? = self.waiterState.withLock { st in
+                                if Task.isCancelled { return ComputeBackendError.cancelled }
+                                if let e = st.exitError { return e }; if st.isClosed { return ComputeBackendError.cancelled }; st.replyWaiter = (reqID, cont); return nil
+                            }
+                            if let fail { cont.resume(throwing: fail); return }
+                            do { try self.session.writeStdinLine(line) } catch {
+                                let w = self.waiterState.withLock { st -> CheckedContinuation<AssignWorkerResponse, any Error>? in let c = st.replyWaiter?.continuation; st.replyWaiter = nil; return c }
+                                w?.resume(throwing: ComputeBackendError.backendFailure(code: "assign_worker_stdin_failed"))
+                            }
                         }
-                        if let fail { cont.resume(throwing: fail); return }
-                        do { try self.session.writeStdinLine(line) } catch {
-                            let w = self.waiterState.withLock { st -> CheckedContinuation<AssignWorkerResponse, any Error>? in let c = st.replyWaiter?.continuation; st.replyWaiter = nil; return c }
-                            w?.resume(throwing: ComputeBackendError.backendFailure(code: "assign_worker_stdin_failed"))
+                    } onCancel: {
+                        let w = self.waiterState.withLock { st -> CheckedContinuation<AssignWorkerResponse, any Error>? in
+                            guard st.replyWaiter?.id == reqID else { return nil }
+                            let c = st.replyWaiter?.continuation; st.replyWaiter = nil; return c
                         }
+                        w?.resume(throwing: ComputeBackendError.cancelled)
                     }
                 }
                 g.addTask { try await Task.sleep(for: timeout); throw AssignWorkerTimeoutError() }
@@ -512,11 +567,33 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return teardownSignalPrefixedRegex?.firstMatch(in: trimmed, range: range) != nil
     }
 
-    private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String?; var controlMasterInvalidated: Bool = false }
+    private struct ActiveTunnelEntry {
+        let generation: UInt64
+        let record: ActiveColabTunnelRecord
+        let session: StreamingProcessSession
+        let lifecycleCollector: TunnelLifecycleCollector
+        let drainTask: Task<Void, Never>
+        let controlSocketPath: String?
+        var controlMasterInvalidated: Bool = false
+        var processExited: Bool = false
+    }
+    private struct InFlightTunnelEntry {
+        let generation: UInt64
+        let session: StreamingProcessSession
+        let lifecycleCollector: TunnelLifecycleCollector
+        let drainTask: Task<Void, Never>
+        let controlSocketPath: String?
+    }
     private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let stderrTail: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
     private struct ProxyGuardDiskCache { let url: URL; let dev: dev_t; let ino: ino_t; let size: off_t; let mtimeSec: Int; let mtimeNsec: Int }
     private struct WorkerPoolEntry: Sendable { let key: AssignWorkerKey; let worker: AssignWorkerProcess }
     private struct InFlightWorkerStart { let key: AssignWorkerKey; let generation: UInt64; let epoch: UInt64; let task: Task<AssignWorkerProcess, any Error>; var waiters: [UUID: WorkerStartWaiter] }
+
+    /// Dedicated serial dispatch queue for short POSIX `flock(LOCK_EX)` state-file critical sections
+    /// so cross-process lock waits never block Swift's cooperative thread pool.
+    private static let stateFileLockQueue = DispatchQueue(label: "dev.himalaya.infra.colab-state-flock", qos: .userInitiated)
+    private static let proxyTokenNearExpiryLeadSeconds: TimeInterval = 600.0
+    private static let nearExpiryRefreshCooldown: Duration = .seconds(15)
 
     public nonisolated let paths: AppSupportPaths
     public nonisolated let homeDirectoryURL: URL
@@ -538,16 +615,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let endpointAbsenceRecheckDelay: Duration
     private let workloadPollInterval: Duration
     private let workloadIdleTimeout: Duration
+    private let workerStartupTimeout: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
     /// Lock ordering DAG (strictly acyclic):
-    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `worker.commandLock`
+    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `worker.commandLock` -> `flock(colab-state.json.lock)`
+    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `flock(colab-state.json.lock)`
     /// and `accountAssignLocks[acct]` -> `slotCoordinator.slotLock` (CLI fallback only) -> `slotCoordinator.registryLock`.
     private let accountAssignLocks = KeyedAsyncMutex<String>()
     private let accountStateLocks = KeyedAsyncMutex<String>()
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
-    private var inFlightTunnelPortsByEndpoint: [String: Int] = [:]
+    private var inFlightTunnelSessions: [String: InFlightTunnelEntry] = [:]
+    private var inFlightTunnelPortsByEndpoint: [String: (generation: UInt64, port: Int)] = [:]
     private var invalidatedTunnelEndpoints: Set<String> = []
     private var activeArtifactSyncSessions: [UUID: (endpoint: String, session: StreamingProcessSession)] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
@@ -557,6 +637,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var tunnelOpenGenerationByEndpoint: [String: UInt64] = [:]
     private var measuredVRAMGBBySession: [String: Double] = [:]
     private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
+    private var inFlightAllocatedEndpoints: [String: Set<String>] = [:]
+    private var lastNearExpiryTokenRefreshByAccount: [String: ContinuousClock.Instant] = [:]
     private var controlWorkers: [String: WorkerPoolEntry] = [:]
     private var assignWorkers: [String: WorkerPoolEntry] = [:]
     private var inFlightWorkerStarts: [WorkerSlotID: InFlightWorkerStart] = [:]
@@ -572,6 +654,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         terminatingFlag.withLock { $0 = true }
     }
 
+    public func activeInFlightAllocatedSessionNames(for accountID: String) -> Set<String> {
+        inFlightAllocatedSessionNames[accountID] ?? []
+    }
+
     public init(
         paths: AppSupportPaths = AppSupportPaths(), slotCoordinator: ColabSlotCoordinator, secretStore: ComputeSecretStore,
         proxyConfigProvider: @escaping @Sendable () -> ProxyConfig, toolchainProvider: @escaping @Sendable () async -> ColabToolchainSnapshot,
@@ -584,6 +670,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         endpointAbsenceRecheckDelay: Duration = .milliseconds(300),
         workloadPollInterval: Duration = .milliseconds(1_500),
         workloadIdleTimeout: Duration = .seconds(180),
+        workerStartupTimeout: Duration = .seconds(10),
         logCenter: AppLogCenter? = .shared, logCategory: AppLogCategory = .compute
     ) {
         self.paths = paths; self.slotCoordinator = slotCoordinator; self.secretStore = secretStore
@@ -596,6 +683,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         self.endpointAbsenceRecheckDelay = max(.zero, endpointAbsenceRecheckDelay)
         self.workloadPollInterval = max(.milliseconds(50), workloadPollInterval)
         self.workloadIdleTimeout = max(.seconds(5), workloadIdleTimeout)
+        self.workerStartupTimeout = max(.milliseconds(100), workerStartupTimeout)
         self.logCenter = logCenter; self.logCategory = logCategory
     }
 
@@ -615,6 +703,119 @@ public actor ColabCLIRunner: ColabCLIRunning {
         catch is CancellationError { throw ComputeBackendError.cancelled }
     }
 
+    /// Acquires BOTH the in-process per-account state mutex AND the cross-process POSIX
+    /// `flock(LOCK_EX)` on sibling `colab-state.json.lock` (matching Python's patched `StateStore`)
+    /// so Swift and Python processes never overwrite sibling slots, `kernel_id`, or fresher tokens.
+    private func withAccountStateFileLock<T: Sendable>(
+        accountID: String,
+        stateFileURL: URL,
+        _ op: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withAccountStateLock(accountID: accountID) {
+            try await Self.withPOSIXStateFileLock(stateFileURL: stateFileURL, op)
+        }
+    }
+
+    internal static func withPOSIXStateFileLock<T: Sendable>(
+        stateFileURL: URL,
+        _ op: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            stateFileLockQueue.async {
+                do {
+                    let value = try performUnderPOSIXStateFileLock(stateFileURL: stateFileURL, op)
+                    continuation.resume(returning: value)
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func performUnderPOSIXStateFileLock<T>(
+        stateFileURL: URL,
+        _ op: () throws -> T
+    ) throws -> T {
+        let stdURL = stateFileURL.standardizedFileURL
+        let parentDir = stdURL.deletingLastPathComponent()
+        try ComputeInfraHelpers.ensurePrivateDirectory(parentDir)
+        let lockURL = URL(fileURLWithPath: stdURL.path + ".lock", isDirectory: false)
+        try AtomicFileStore.rejectIfSymlink(at: lockURL)
+        let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            throw AtomicFileStoreError.openFailed(errno, lockURL.path)
+        }
+        defer {
+            _ = himalayaPOSIXFlock(fd, LOCK_UN)
+            _ = Darwin.close(fd)
+        }
+        while himalayaPOSIXFlock(fd, LOCK_EX) != 0 {
+            if errno == EINTR { continue }
+            throw AtomicFileStoreError.writeFailed(errno, lockURL.path)
+        }
+        return try op()
+    }
+
+    /// Best-effort near-expiry proxy token refresh (`< 10 min` remaining) via the warm `.control` worker
+    /// before invoking `proxy_guard.py`, preventing 1-hour runtime proxy token expiry from tripping
+    /// `Client.assign` (`exit 3` / `.proxyGuardBlockedAssign`) during long-running sessions.
+    private func refreshLocalProxyTokenIfNearExpiry(
+        accountID: String,
+        sessionName: String?,
+        endpoint: String?,
+        stateFileURL: URL,
+        cliPythonURL: URL,
+        environment: [String: String]
+    ) async {
+        guard !isAppTerminating, !Task.isCancelled else { return }
+        let needsRefresh = (try? await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
+            Self.isLocalProxyTokenNearExpiry(stateFileURL: stateFileURL, sessionName: sessionName, endpoint: endpoint)
+        }) ?? false
+        guard needsRefresh else { return }
+        let now = ContinuousClock.now
+        if let last = lastNearExpiryTokenRefreshByAccount[accountID], now - last < Self.nearExpiryRefreshCooldown {
+            return
+        }
+
+        let proxyConfig = proxyConfigProvider()
+        let snapshot = await toolchainProvider()
+        guard let colabURL = snapshot.colabExecutableURL else { return }
+        let key = makeWorkerKey(
+            accountID: accountID,
+            proxyConfig: proxyConfig,
+            certifi: snapshot.certifiBundlePath,
+            colabURL: colabURL,
+            cliPythonURL: cliPythonURL
+        )
+        let controlSlot = WorkerSlotID(accountID: accountID, lane: .control)
+        guard let worker = try? await ensureWorker(
+            lane: .control,
+            key: key,
+            cliPythonURL: cliPythonURL,
+            stateFileURL: stateFileURL,
+            environment: environment
+        ) else { return }
+        do {
+            let resp = try await worker.send(.sessions, timeout: .seconds(8))
+            guard resp.ok else { return }
+            lastNearExpiryTokenRefreshByAccount[accountID] = ContinuousClock.now
+            guard !resp.listedSessions.isEmpty else { return }
+            _ = try? await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
+                Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
+            }
+        } catch is AssignWorkerQueuedCancelError {
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+            }
+        } catch is AssignWorkerTimeoutError {
+            await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+        } catch {
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+            }
+        }
+    }
+
     /// Unified guarded `colab exec` runner routing through `proxy_guard.py --himalaya-account-id`
     /// without holding `withAccountStateLock` across network I/O.
     private func runGuardedColabExec(
@@ -628,6 +829,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         stdinPayload: String,
         onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
+        await refreshLocalProxyTokenIfNearExpiry(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: nil,
+            stateFileURL: stateFileURL,
+            cliPythonURL: cliPythonURL,
+            environment: environment
+        )
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
         var args = [
             proxyGuardURL.path,
@@ -790,27 +999,29 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let resolvedName: String
         if let existingName = matched.sessionName, !existingName.isEmpty {
             resolvedName = existingName
-            try await withAccountStateLock(accountID: lease.accountID) {
+            try await withAccountStateFileLock(accountID: lease.accountID, stateFileURL: stateFileURL) {
                 var rootObj = Self.readRawStateJSON(at: stateFileURL)
                 let alreadyMapped = rootObj.values.contains { ($0 as? [String: Any])?["endpoint"] as? String == lease.endpoint }
                 if !alreadyMapped {
-                    rootObj[existingName] = [
+                    let incoming: [String: Any] = [
                         "name": existingName, "endpoint": lease.endpoint, "token": "", "url": "",
                         "variant": "GPU", "accelerator": (matched.accelerator ?? lease.accelerator).cliFlagValue,
                         "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
                     ]
+                    rootObj[existingName] = Self.mergeSessionEntry(existing: rootObj[existingName] as? [String: Any], incoming: incoming)
                     try Self.writeRawStateJSON(rootObj, to: stateFileURL)
                 }
             }
         } else if let leaseName = lease.sessionName, !leaseName.isEmpty {
             resolvedName = leaseName
-            try await withAccountStateLock(accountID: lease.accountID) {
+            try await withAccountStateFileLock(accountID: lease.accountID, stateFileURL: stateFileURL) {
                 var rootObj = Self.readRawStateJSON(at: stateFileURL)
-                rootObj[leaseName] = [
+                let incoming: [String: Any] = [
                     "name": leaseName, "endpoint": lease.endpoint, "token": "", "url": "",
                     "variant": "GPU", "accelerator": (matched.accelerator ?? lease.accelerator).cliFlagValue,
                     "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
                 ]
+                rootObj[leaseName] = Self.mergeSessionEntry(existing: rootObj[leaseName] as? [String: Any], incoming: incoming)
                 try Self.writeRawStateJSON(rootObj, to: stateFileURL)
             }
         } else {
@@ -894,17 +1105,25 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             }
             throw mapped
+        } catch is AssignWorkerQueuedCancelError {
+            // Cancelled while queued in `commandLock` (stdin never written): NEVER kill a healthy shared `.control` worker!
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            }
+            throw ComputeBackendError.cancelled
         } catch let err as ComputeBackendError {
             if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
                 await invalidateAndTerminateWorker(slot: slot, expected: worker)
                 return nil
             }
-            if err == .cancelled {
+            if err == .cancelled, !(await worker.isAlive) {
                 await invalidateAndTerminateWorker(slot: slot, expected: worker)
             }
             throw err
         } catch is CancellationError {
-            await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            }
             throw ComputeBackendError.cancelled
         } catch is AssignWorkerTimeoutError {
             await invalidateAndTerminateWorker(slot: slot, expected: worker)
@@ -934,7 +1153,53 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return snap
     }
 
+    /// Single-RTT warm `.control` worker sync returning usage + server sessions while atomically refreshing
+    /// local 1-hour runtime proxy tokens under `flock(LOCK_EX)` and excluding in-flight allocations.
+    public func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        let proxyConfig = proxyConfigProvider()
+        let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+
+        if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .accountSync) {
+            let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
+                Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
+            }
+            let allSessions = Self.buildServerSessions(
+                from: resp.listedSessions,
+                accountID: accountID,
+                localManaged: localManaged,
+                localProxyURLs: localProxyURLs
+            )
+            knownServerEndpointsByAccount[accountID] = Set(allSessions.map(\.endpoint))
+            let visibleSessions = filterInFlightAllocations(allSessions, accountID: accountID)
+
+            let usage: ComputeUsageSnapshot
+            if let bal = resp.balanceCU {
+                let snap = ComputeUsageSnapshot(
+                    balanceCU: max(0.0, bal),
+                    usageRateCUPerHour: max(0.0, resp.burnRateCUPerHour ?? 0.0),
+                    activeAssignments: max(0, resp.activeAssignments ?? allSessions.count),
+                    fetchedAt: Date()
+                )
+                _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
+                usage = snap
+            } else {
+                usage = try await fetchUsage(accountID: accountID)
+            }
+            return (usage, visibleSessions)
+        }
+
+        let usage = try await fetchUsage(accountID: accountID)
+        let sessions = try await listServerSessions(accountID: accountID)
+        return (usage, sessions)
+    }
+
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
+        try await listServerSessionsInternal(accountID: accountID, includeInFlightAllocations: false)
+    }
+
+    private func listServerSessionsInternal(accountID: String, includeInFlightAllocations: Bool) async throws -> [ColabServerSession] {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
@@ -942,17 +1207,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
         if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .sessions) {
-            let (localManaged, localProxyURLs) = try await withAccountStateLock(accountID: accountID) {
+            let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
                 Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
             }
-            let sessions = resp.listedSessions.map { row -> ColabServerSession in
-                let accel = ColabAccelerator.parseCLIHardware(row.accelerator), managed = localManaged[row.endpoint]
-                let origin: ColabSessionOrigin = managed != nil ? .managedByHimalaya : (row.name == nil ? .unnamedExternal : .externalTerminal)
-                let region = ColabRuntimeRegion.parse(runtimeProxyURL: row.runtimeProxyURL ?? localProxyURLs[row.endpoint])
-                return ColabServerSession(endpoint: row.endpoint, sessionName: managed ?? row.name, accelerator: accel, hardwareLabel: row.accelerator, isHighMem: row.machineShape.uppercased().contains("HIGH"), origin: origin, estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0, ageMinutes: nil, accountID: accountID, runtimeRegion: region)
-            }
+            let sessions = Self.buildServerSessions(
+                from: resp.listedSessions,
+                accountID: accountID,
+                localManaged: localManaged,
+                localProxyURLs: localProxyURLs
+            )
             knownServerEndpointsByAccount[accountID] = Set(sessions.map(\.endpoint))
-            return sessions
+            return includeInFlightAllocations ? sessions : filterInFlightAllocations(sessions, accountID: accountID)
         }
         // Bare CLI fallback only: requires global active Keychain slot.
         // Snapshot `localManaged` and pass an isolated disposable copy of `colab-state.json` to `colab sessions`
@@ -961,7 +1226,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let readonlyStateURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("himalaya-ro-sessions-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: readonlyStateURL) }
-        let (localManaged, localProxyURLs) = try await withAccountStateLock(accountID: accountID) {
+        let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: fallbackStateFileURL) {
             if FileManager.default.fileExists(atPath: fallbackStateFileURL.path),
                let raw = try? AtomicFileStore.readData(at: fallbackStateFileURL)
             {
@@ -975,7 +1240,32 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", configPathForReadOnlyCLI, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
         let parsed = Self.parseServerSessions(stdout: result.stdout, accountID: accountID, localManagedByEndpoint: localManaged, localProxyURLByEndpoint: localProxyURLs)
         knownServerEndpointsByAccount[accountID] = Set(parsed.map(\.endpoint))
-        return parsed
+        return includeInFlightAllocations ? parsed : filterInFlightAllocations(parsed, accountID: accountID)
+    }
+
+    private static func buildServerSessions(
+        from listed: [AssignWorkerListedSession],
+        accountID: String,
+        localManaged: [String: String],
+        localProxyURLs: [String: String]
+    ) -> [ColabServerSession] {
+        listed.map { row -> ColabServerSession in
+            let accel = ColabAccelerator.parseCLIHardware(row.accelerator), managed = localManaged[row.endpoint]
+            let origin: ColabSessionOrigin = managed != nil ? .managedByHimalaya : (row.name == nil ? .unnamedExternal : .externalTerminal)
+            let region = ColabRuntimeRegion.parse(runtimeProxyURL: row.runtimeProxyURL ?? localProxyURLs[row.endpoint])
+            return ColabServerSession(endpoint: row.endpoint, sessionName: managed ?? row.name, accelerator: accel, hardwareLabel: row.accelerator, isHighMem: row.machineShape.uppercased().contains("HIGH"), origin: origin, estimatedCUPerHour: accel?.estimatedCUPerHour ?? 0.0, ageMinutes: nil, accountID: accountID, runtimeRegion: region)
+        }
+    }
+
+    private func filterInFlightAllocations(_ sessions: [ColabServerSession], accountID: String) -> [ColabServerSession] {
+        let reservedNames = inFlightAllocatedSessionNames[accountID] ?? []
+        let reservedEndpoints = inFlightAllocatedEndpoints[accountID] ?? []
+        guard !reservedNames.isEmpty || !reservedEndpoints.isEmpty else { return sessions }
+        return sessions.filter { session in
+            if reservedEndpoints.contains(session.endpoint) { return false }
+            if let name = session.sessionName, reservedNames.contains(name) { return false }
+            return true
+        }
     }
 
     // MARK: - Runtime Allocation
@@ -995,19 +1285,35 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: request.accountID)
         let workerKey = makeWorkerKey(accountID: request.accountID, proxyConfig: proxyConfig, certifi: certifiBundlePath, colabURL: colabURL, cliPythonURL: cliPythonURL)
 
+        // Track reserved session name + allocated endpoint across the ENTIRE `allocateSession` call
+        // (including any blocking 30s 80GB VRAM probe) so concurrent `listServerSessions` / `account_sync`
+        // NEVER exposes an in-flight allocation for a sibling slot to hijack (P0-3).
+        var reservedSessionName: String?
+        var reservedEndpoint: String?
+        defer {
+            if let name = reservedSessionName {
+                var nameSet = self.inFlightAllocatedSessionNames[request.accountID] ?? []
+                nameSet.remove(name)
+                self.inFlightAllocatedSessionNames[request.accountID] = nameSet.isEmpty ? nil : nameSet
+            }
+            if let ep = reservedEndpoint {
+                var epSet = self.inFlightAllocatedEndpoints[request.accountID] ?? []
+                epSet.remove(ep)
+                self.inFlightAllocatedEndpoints[request.accountID] = epSet.isEmpty ? nil : epSet
+            }
+        }
+
         // Serialize `assign` / `reconcile` per accountID while remaining completely parallel across distinct accounts
         // and completely non-blocking for same-account control-plane RPCs (`usage`, `sessions`, `unassign`).
         let allocatedInfo: (endpoint: String, sessionName: String, runtimeProxyURL: String?) = try await withAccountAssignLock(accountID: request.accountID) {
-            let uniqueSessionName = try await self.withAccountStateLock(accountID: request.accountID) {
-                try await self.reserveSessionNameUnlocked(accountID: request.accountID, requested: request.sessionName, stateFileURL: stateFileURL)
+            let existingReserved = self.inFlightAllocatedSessionNames[request.accountID] ?? []
+            let uniqueSessionName = try await self.withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
+                try Self.resolveCollisionFreeSessionName(requested: request.sessionName, stateFileURL: stateFileURL, additionalReservedNames: existingReserved)
             }
-            defer {
-                var set = self.inFlightAllocatedSessionNames[request.accountID] ?? []
-                set.remove(uniqueSessionName)
-                self.inFlightAllocatedSessionNames[request.accountID] = set.isEmpty ? nil : set
-            }
+            self.inFlightAllocatedSessionNames[request.accountID, default: []].insert(uniqueSessionName)
+            reservedSessionName = uniqueSessionName
 
-            let localEndpoints = try await self.withAccountStateLock(accountID: request.accountID) {
+            let localEndpoints = try await self.withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
                 Set(Self.readRawStateJSON(at: stateFileURL).values.compactMap { ($0 as? [String: Any])?["endpoint"] as? String }.filter { !$0.isEmpty })
             }
             var preAssignKnown = localEndpoints.union(self.knownServerEndpointsByAccount[request.accountID] ?? [])
@@ -1035,7 +1341,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             } else {
                 // Bare CLI fallback only: requires global active Keychain slot.
                 let fallbackStateFileURL = try await self.slotCoordinator.prepareAccountSlot(accountID: request.accountID)
-                if let existingSessions = try? await self.listServerSessions(accountID: request.accountID) {
+                if let existingSessions = try? await self.listServerSessionsInternal(accountID: request.accountID, includeInFlightAllocations: true) {
                     preAssignKnown.formUnion(existingSessions.map(\.endpoint))
                 }
                 let allocated = try await self.allocateViaCLIFallback(
@@ -1047,6 +1353,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 allocatedProxyURL = allocated.runtimeProxyURL
             }
 
+            self.inFlightAllocatedEndpoints[request.accountID, default: []].insert(endpoint)
+            reservedEndpoint = endpoint
             self.knownServerEndpointsByAccount[request.accountID, default: []].insert(endpoint)
             return (endpoint, uniqueSessionName, allocatedProxyURL)
         }
@@ -1114,12 +1422,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return ComputeAllocationResult(endpoint: endpoint, sessionName: uniqueSessionName, accelerator: request.accelerator, measuredVRAMGB: measuredGB, isHighMem: effectiveHighMem, runtimeRegion: runtimeRegion)
     }
 
-    private func reserveSessionNameUnlocked(accountID: String, requested: String, stateFileURL: URL) throws -> String {
-        let resolved = try Self.resolveCollisionFreeSessionName(requested: requested, stateFileURL: stateFileURL, additionalReservedNames: inFlightAllocatedSessionNames[accountID] ?? [])
-        inFlightAllocatedSessionNames[accountID, default: []].insert(resolved)
-        return resolved
-    }
-
     private func makeWorkerKey(accountID: String, proxyConfig: ProxyConfig, certifi: String?, colabURL: URL, cliPythonURL: URL) -> AssignWorkerKey {
         let fp = "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(proxyConfig.host)|\(proxyConfig.mixedPort)|\(proxyConfig.socksPort)|\(proxyConfig.httpPort)|\(proxyConfig.httpsPort)|\(proxyConfig.noProxy)|\(certifi ?? "")"
         return AssignWorkerKey(accountID: accountID, proxyConfigFingerprint: fp, colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
@@ -1175,10 +1477,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 workerGenerationBySlot[slot, default: 0] &+= 1
                 startGen = workerGenerationBySlot[slot] ?? 1
                 startEpoch = globalWorkerPoolEpoch
+                let startTimeout = workerStartupTimeout
                 let task = Task<AssignWorkerProcess, any Error> {
                     let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
                     do {
-                        switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
+                        switch try await worker.startAndWaitReady(timeout: startTimeout) {
                         case .ready:
                             if Task.isCancelled {
                                 await worker.terminateNow()
@@ -1456,9 +1759,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private func persistSessionRecordDirectly(accountID: String, payload: AssignWorkerSessionPayload, stateFileURL: URL) async {
         // Run inside an uncancelled Task so app-termination and cancellation-fallback writes are never dropped by CancellableAsyncMutex.
         await Task {
-            _ = try? await self.withAccountStateLock(accountID: accountID) {
+            _ = try? await self.withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
                 var rootObj = Self.readRawStateJSON(at: stateFileURL)
-                var entry: [String: Any] = [
+                var incoming: [String: Any] = [
                     "name": payload.sessionName,
                     "endpoint": payload.endpoint,
                     "token": payload.runtimeProxyToken,
@@ -1467,8 +1770,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     "accelerator": payload.accelerator,
                     "machine_shape": payload.machineShape
                 ]
-                if let exp = payload.tokenExpiresAtISO { entry["token_expires_at"] = exp }
-                rootObj[payload.sessionName] = entry
+                if let exp = payload.tokenExpiresAtISO { incoming["token_expires_at"] = exp }
+                rootObj[payload.sessionName] = Self.mergeSessionEntry(existing: rootObj[payload.sessionName] as? [String: Any], incoming: incoming)
                 try Self.writeRawStateJSON(rootObj, to: stateFileURL)
             }
         }.value
@@ -1545,7 +1848,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
             ), resp.ok {
                 for ep in resp.newMatchingEndpoints where !knownEndpoints.contains(ep) {
                     guard !isAppTerminating else { return }
-                    _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
+                    if let uResp = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6)), uResp.ok {
+                        await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: ep, stateFileURL: stateFileURL, adoptedOnly: false)
+                    }
                     knownServerEndpointsByAccount[accountID]?.remove(ep)
                 }
                 return
@@ -1554,11 +1859,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // Narrowed fallback: ONLY match sessions whose name equals the exact reserved `pendingSessionName`.
         // NEVER prefix-match sibling slots (e.g. `"slot-a"` vs `"slot-a-1"`) or blind-match unnamed sessions by accelerator.
         guard !isAppTerminating else { return }
-        if let sessions = try? await listServerSessions(accountID: accountID) {
+        if let sessions = try? await listServerSessionsInternal(accountID: accountID, includeInFlightAllocations: true) {
             for s in sessions where !knownEndpoints.contains(s.endpoint) {
                 guard !isAppTerminating else { return }
                 guard let name = s.sessionName, name == pendingSessionName else { continue }
-                _ = try? await runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: s.endpoint, accountID: accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
+                if let res = try? await runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: s.endpoint, accountID: accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200)), res.ok {
+                    await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: s.endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
+                }
                 knownServerEndpointsByAccount[accountID]?.remove(s.endpoint)
             }
         }
@@ -1572,10 +1879,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
         await Task {
             for ep in endpoints where Self.isValidEndpoint(ep) {
                 guard !self.isAppTerminating else { return }
-                if let worker = try? await self.ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment) {
-                    _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
-                } else {
-                    _ = try? await self.runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: ep, accountID: workerKey.accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
+                var unassigned = false
+                if let worker = try? await self.ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
+                   let resp = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6)),
+                   resp.ok
+                {
+                    unassigned = true
+                } else if let res = try? await self.runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: ep, accountID: workerKey.accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200)),
+                          res.ok
+                {
+                    unassigned = true
+                }
+                if unassigned {
+                    await self.pruneLocalStateEntriesForEndpoint(accountID: workerKey.accountID, endpoint: ep, stateFileURL: stateFileURL, adoptedOnly: false)
                 }
                 self.knownServerEndpointsByAccount[workerKey.accountID]?.remove(ep)
             }
@@ -1614,7 +1930,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
             throw mapped
         }
-        let parsed = try await withAccountStateLock(accountID: request.accountID) {
+        let parsed = try await withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
             let ep = Self.parseAllocatedEndpoint(stdout: newResult.stdout, stderr: newResult.stderr, sessionName: uniqueSessionName, stateFileURL: stateFileURL)
             let proxyURL = Self.parseAllocatedRuntimeProxyURL(stdout: newResult.stdout, sessionName: uniqueSessionName, stateFileURL: stateFileURL)
             return (ep, proxyURL)
@@ -1624,16 +1940,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func reconcileViaCLIFallback(accountID: String, sessionName: String, stateFileURL: URL, knownEndpoints: Set<String>, expectedAccelerator: ColabAccelerator) async throws -> (claimedEndpoint: String?, runtimeProxyURL: String?, activeAssignments: Int) {
-        let sessions = try await listServerSessions(accountID: accountID)
+        let sessions = try await listServerSessionsInternal(accountID: accountID, includeInFlightAllocations: true)
         if let matched = sessions.first(where: { !knownEndpoints.contains($0.endpoint) && ($0.accelerator == nil || $0.accelerator == expectedAccelerator) }) {
-            let proxyURL = try await withAccountStateLock(accountID: accountID) { () -> String? in
+            let proxyURL = try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) { () -> String? in
                 var rootObj = Self.readRawStateJSON(at: stateFileURL)
                 let existingURL = (rootObj[sessionName] as? [String: Any])?["url"] as? String
-                rootObj[sessionName] = [
+                let incoming: [String: Any] = [
                     "name": sessionName, "endpoint": matched.endpoint, "token": "", "url": existingURL ?? "",
                     "variant": "GPU", "accelerator": (matched.accelerator ?? expectedAccelerator).cliFlagValue,
                     "machine_shape": matched.isHighMem ? "HIGH_RAM" : "STANDARD"
                 ]
+                rootObj[sessionName] = Self.mergeSessionEntry(existing: rootObj[sessionName] as? [String: Any], incoming: incoming)
                 try Self.writeRawStateJSON(rootObj, to: stateFileURL)
                 return existingURL?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? existingURL : nil
             }
@@ -1648,9 +1965,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "invalid_endpoint") }
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         let syntheticName = try Self.makeSyntheticSessionName(for: endpoint)
-        try await withAccountStateLock(accountID: accountID) {
+        try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
             var rootObj = Self.readRawStateJSON(at: stateFileURL)
-            rootObj[syntheticName] = ["name": syntheticName, "endpoint": endpoint, "token": "", "url": ""]
+            let incoming: [String: Any] = ["name": syntheticName, "endpoint": endpoint, "token": "", "url": ""]
+            rootObj[syntheticName] = Self.mergeSessionEntry(existing: rootObj[syntheticName] as? [String: Any], incoming: incoming)
             try Self.writeRawStateJSON(rootObj, to: stateFileURL)
         }
         lockedShutdownEndpoints.remove(endpoint)
@@ -1679,7 +1997,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         else {
             return
         }
-        _ = try? await withAccountStateLock(accountID: accountID) {
+        _ = try? await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
             var rootObj = Self.readRawStateJSON(at: stateFileURL)
             let hasSessionEntry = rootObj[sessionName] is [String: Any]
             let hasEndpointEntry = rootObj.values.contains { ($0 as? [String: Any])?["endpoint"] as? String == endpoint }
@@ -1785,11 +2103,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         throw mapped
                     }
                     if case .keyringUnavailable = mapped { throw mapped }
+                } catch is AssignWorkerQueuedCancelError {
+                    if !(await worker.isAlive) {
+                        await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                    }
+                    throw ComputeBackendError.cancelled
                 } catch let err as ComputeBackendError {
                     if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
                         await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
                     } else if err == .cancelled {
-                        await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                        if !(await worker.isAlive) {
+                            await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                        }
                         throw err
                     } else if err == .oauthAuthorizationRequired || err == .keyringUnavailable {
                         throw err
@@ -1849,7 +2174,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func pruneLocalStateEntriesForEndpoint(accountID: String, endpoint: String, stateFileURL: URL, adoptedOnly: Bool) async {
-        try? await withAccountStateLock(accountID: accountID) {
+        try? await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
             var rootObj = Self.readRawStateJSON(at: stateFileURL)
             var changed = false
             for (name, rawEntry) in rootObj {
@@ -2239,28 +2564,35 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     /// Signals remote `swapd.py` to cancel cleanly at its next boundary by writing `/tmp/himalaya/swap.cancel`.
+    /// Runs inside an uncancelled bounded `Task` (8s) guarded by `!isAppTerminating` so cancellation of
+    /// `bootstrapWorkload` / hot-swap downloads actually delivers `/tmp/himalaya/swap.cancel` to the VM.
     public func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {
+        guard !isAppTerminating else { return }
         do { try ColabHistoryRedactor.validateSessionName(sessionName) } catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
-        let proxyConfig = proxyConfigProvider()
-        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
-        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        try await Task<Void, any Error> {
+            guard !self.isAppTerminating else { return }
+            let proxyConfig = self.proxyConfigProvider()
+            let (_, cliPythonURL, certifiBundlePath) = try await self.resolveValidatedToolchain(for: proxyConfig)
+            let env = try self.makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
+            let stateFileURL = try await self.slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+            guard !self.isAppTerminating else { return }
 
-        let res = try await runGuardedColabExec(
-            accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, extraExecArguments: ["--timeout", "10"],
-            environment: env, timeout: .seconds(15),
-            stdinPayload: Self.remoteSwapCancelScript
-        )
-        if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
-        if res.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
-        if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
-            throw guardErr
-        }
-        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
-        if res.exit.exitCode != 0 {
-            throw ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
-        }
+            let res = try await self.runGuardedColabExec(
+                accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
+                sessionName: sessionName, extraExecArguments: ["--timeout", "6"],
+                environment: env, timeout: .seconds(8),
+                stdinPayload: Self.remoteSwapCancelScript
+            )
+            if res.exit.oauthPromptDetected { await self.slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
+            if res.exit.cancelled { throw ComputeBackendError.cancelled }
+            if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
+                throw guardErr
+            }
+            if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+            if res.exit.exitCode != 0 {
+                throw ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
+            }
+        }.value
     }
 
     private static func stageForSwapPhase(_ phase: String) -> ComputeWorkloadStage {
@@ -2716,6 +3048,14 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: request.accountID)
+        await refreshLocalProxyTokenIfNearExpiry(
+            accountID: request.accountID,
+            sessionName: request.sessionName,
+            endpoint: request.endpoint,
+            stateFileURL: stateFileURL,
+            cliPythonURL: cliPythonURL,
+            environment: env
+        )
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
         if Task.isCancelled || lockedShutdownEndpoints.contains(request.endpoint) { throw ComputeBackendError.cancelled }
 
@@ -2861,7 +3201,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
 
     // MARK: - Hardened Local SSH Tunnel (FD-3 Guard + ControlMaster + `proxy_guard.py`)
 
-    internal static func makeControlSocketPath(homeDirectory: URL, endpoint: String, baseDirectory: String = "/tmp") -> String? {
+    internal static func makeControlSocketPath(
+        homeDirectory: URL,
+        endpoint: String,
+        generation: UInt64? = nil,
+        baseDirectory: String = "/tmp"
+    ) -> String? {
         let uid = Darwin.getuid()
         let dirPath = "\(baseDirectory)/hm-\(uid)"
         if Darwin.mkdir(dirPath, 0o700) != 0, errno != EEXIST { return nil }
@@ -2871,7 +3216,8 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
               st.st_uid == uid else { return nil }
         if (st.st_mode & 0o777) != 0o700, Darwin.chmod(dirPath, 0o700) != 0 { return nil }
         let hash = SHA256.hash(data: Data("\(homeDirectory.path)|\(endpoint)".utf8)).prefix(6).map { String(format: "%02x", $0) }.joined()
-        let path = "\(dirPath)/hc-\(hash).sock"
+        let suffix = generation.map { "-\($0)" } ?? ""
+        let path = "\(dirPath)/hc-\(hash)\(suffix).sock"
         return path.utf8.count < 95 ? path : nil
     }
 
@@ -2896,14 +3242,14 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
         let hasPortConflict = activeTunnels.contains(where: { $0.key != endpoint && $0.value.record.localPort == localPort })
-            || inFlightTunnelPortsByEndpoint.contains(where: { $0.key != endpoint && $0.value == localPort })
+            || inFlightTunnelPortsByEndpoint.contains(where: { $0.key != endpoint && $0.value.port == localPort })
         guard !hasPortConflict else { throw ComputeBackendError.localPortInUse(localPort) }
 
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
         let openGen = tunnelOpenGenerationByEndpoint[endpoint] ?? 1
-        inFlightTunnelPortsByEndpoint[endpoint] = localPort
+        inFlightTunnelPortsByEndpoint[endpoint] = (generation: openGen, port: localPort)
         defer {
-            if tunnelOpenGenerationByEndpoint[endpoint] == openGen {
+            if inFlightTunnelPortsByEndpoint[endpoint]?.generation == openGen {
                 inFlightTunnelPortsByEndpoint.removeValue(forKey: endpoint)
             }
         }
@@ -2930,6 +3276,14 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        await refreshLocalProxyTokenIfNearExpiry(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: endpoint,
+            stateFileURL: stateFileURL,
+            cliPythonURL: cliPythonURL,
+            environment: env
+        )
         if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
 
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
@@ -2937,9 +3291,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
         let rawProxyCommand = Self.buildProxyGuardCommand(cliPythonURL: cliPythonURL, proxyGuardURL: proxyGuardURL, accountID: accountID, stateFileURL: stateFileURL, targetSessionArg: targetSessionArg, identityFilePath: identityFilePath)
 
-        // Enable SSH ControlMaster multiplexing with a short (<95 bytes) socket path when using real OpenSSH.
+        // Enable SSH ControlMaster multiplexing with a per-generation short (<95 bytes) socket path when using real OpenSSH
+        // so concurrent reentrant `openLocalTunnel` generations can never unlink a newer generation's live socket.
         let controlSocketPath: String? = (sshExecutableURL.path == "/usr/bin/ssh")
-            ? Self.makeControlSocketPath(homeDirectory: homeDirectoryURL, endpoint: endpoint)
+            ? Self.makeControlSocketPath(homeDirectory: homeDirectoryURL, endpoint: endpoint, generation: openGen)
             : nil
         if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
 
@@ -2966,7 +3321,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         Self.logger.info("\(startupBanner, privacy: .public)")
         lc?.info(category: cat, source: "ComputeTunnel", startupBanner)
 
-        let drainTask = Task {
+        let drainTask = Task { [weak self] in
             for await event in session.events {
                 switch event {
                 case .stderrLine(let line):
@@ -2978,6 +3333,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 case .exited(let result):
                     if !lifecycleCollector.isIntentionalClose(), let cp = controlSocketPath { _ = Darwin.unlink(cp) }
                     lifecycleCollector.markExited(result)
+                    if !lifecycleCollector.isIntentionalClose() {
+                        await self?.markTunnelProcessExitedUnexpectedly(endpoint: endpoint, generation: openGen)
+                    }
                     if !result.cancelled && !lifecycleCollector.isIntentionalClose() && result.exitCode != 0 {
                         let s = Self.sanitizeDiagnosticDetail(lifecycleCollector.joinedStderr(), homeDirectory: home, maxCharacters: 1_024) ?? ""
                         lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel exited unexpectedly with code \(result.exitCode)\(s.isEmpty ? "" : " (\(s))")")
@@ -2987,9 +3345,24 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             }
         }
 
+        // Track in-flight tunnel immediately (zero suspension point since launch) so concurrent
+        // `openLocalTunnel`, `closeLocalTunnel`, and `shutdownLocalSubprocessesOnly` always reap it!
+        inFlightTunnelSessions[endpoint] = InFlightTunnelEntry(
+            generation: openGen,
+            session: session,
+            lifecycleCollector: lifecycleCollector,
+            drainTask: drainTask,
+            controlSocketPath: controlSocketPath
+        )
+        defer {
+            if inFlightTunnelSessions[endpoint]?.generation == openGen {
+                inFlightTunnelSessions.removeValue(forKey: endpoint)
+            }
+        }
+
         func abortTunnelSession() async -> StreamingProcessExitResult {
             lifecycleCollector.markIntentionalClose()
-            session.closeStdin(); session.terminate(gracePeriodMs: 200)
+            session.closeStdin(); session.terminate(gracePeriodMs: isAppTerminating ? 150 : 200)
             let ex = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
             if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
             return ex
@@ -3003,6 +3376,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         case .exited(let earlyExit):
             await drainTask.value
             if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+            if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) || lifecycleCollector.isIntentionalClose() {
+                throw ComputeBackendError.cancelled
+            }
             let earlyStderr = lifecycleCollector.joinedStderr()
             if let specific = Self.mapSpecificTunnelFailure(exitResult: earlyExit, stderr: earlyStderr, localPort: localPort) { throw specific }
             if Self.isLocalProxyRefusal(stderr: earlyStderr, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
@@ -3010,6 +3386,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         case .graceElapsed where !Self.isLoopbackPortReachable(localPort):
             let exitResult = await abortTunnelSession()
             await drainTask.value
+            if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) {
+                throw ComputeBackendError.cancelled
+            }
             let stderrText = lifecycleCollector.joinedStderr()
             if let specific = Self.mapSpecificTunnelFailure(exitResult: exitResult, stderr: stderrText, localPort: localPort) { throw specific }
             if Self.isLocalProxyRefusal(stderr: stderrText, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
@@ -3021,20 +3400,45 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         default: break
         }
 
+        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) {
+            _ = await abortTunnelSession(); drainTask.cancel()
+            throw ComputeBackendError.cancelled
+        }
         if !session.isSameProcessAlive() {
             let ex = await session.waitUntilExited(); await drainTask.value
             if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
             throw Self.mapTunnelFailure(exitResult: ex, stderr: lifecycleCollector.joinedStderr(), localPort: localPort, homeDirectory: homeDirectoryURL)
         }
-        if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) {
-            _ = await abortTunnelSession(); drainTask.cancel()
-            throw ComputeBackendError.cancelled
-        }
 
-        await closeLocalTunnel(endpoint: endpoint)
+        // Promote from `inFlightTunnelSessions` to `activeTunnels` atomically (closing any displaced active entry first).
+        if inFlightTunnelSessions[endpoint]?.generation == openGen {
+            inFlightTunnelSessions.removeValue(forKey: endpoint)
+        }
+        if let displaced = activeTunnels.removeValue(forKey: endpoint) {
+            await Self.teardownTunnelProcess(
+                session: displaced.session,
+                lifecycleCollector: displaced.lifecycleCollector,
+                drainTask: displaced.drainTask,
+                controlSocketPath: displaced.controlSocketPath,
+                fastShutdown: isAppTerminating
+            )
+            if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) {
+                _ = await abortTunnelSession(); drainTask.cancel()
+                throw ComputeBackendError.cancelled
+            }
+        }
         invalidatedTunnelEndpoints.remove(endpoint)
         let record = ActiveColabTunnelRecord(endpoint: endpoint, localPort: localPort, remotePort: remotePort, pid: session.pid, identitySnapshot: session.identitySnapshot)
-        activeTunnels[endpoint] = ActiveTunnelEntry(record: record, session: session, lifecycleCollector: lifecycleCollector, drainTask: drainTask, controlSocketPath: controlSocketPath, controlMasterInvalidated: false)
+        activeTunnels[endpoint] = ActiveTunnelEntry(
+            generation: openGen,
+            record: record,
+            session: session,
+            lifecycleCollector: lifecycleCollector,
+            drainTask: drainTask,
+            controlSocketPath: controlSocketPath,
+            controlMasterInvalidated: false,
+            processExited: lifecycleCollector.hasExited()
+        )
         guard let localURL = URL(string: "http://127.0.0.1:\(localPort)") else {
             await closeLocalTunnel(endpoint: endpoint)
             throw ComputeBackendError.localPortInUse(localPort)
@@ -3043,25 +3447,80 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         return ComputeTunnelHandle(endpoint: endpoint, localPort: localPort, remotePort: remotePort, localURL: localURL, publicURL: nil, publicExpiresAt: nil, tunnelPID: session.pid)
     }
 
-    public func closeLocalTunnel(endpoint: String) async {
-        invalidatedTunnelEndpoints.remove(endpoint)
-        guard let entry = activeTunnels.removeValue(forKey: endpoint) else { return }
-        entry.lifecycleCollector.markIntentionalClose()
-        entry.session.closeStdin()
-        let exited = await Task.detached(priority: .userInitiated) {
-            (try? await ComputeInfraHelpers.waitForExit(entry.session, timeout: .seconds(2), timeoutError: { CancellationError() })) != nil
-        }.value
-        if !exited {
-            entry.session.terminate(gracePeriodMs: 200)
-            _ = await Task.detached(priority: .userInitiated) { await entry.session.waitUntilExited() }.value
+    private func markTunnelProcessExitedUnexpectedly(endpoint: String, generation: UInt64) {
+        if var entry = activeTunnels[endpoint], entry.generation == generation {
+            entry.processExited = true
+            activeTunnels[endpoint] = entry
         }
-        entry.drainTask.cancel()
-        if let cp = entry.controlSocketPath { _ = Darwin.unlink(cp) }
     }
 
+    private static func teardownTunnelProcess(
+        session: StreamingProcessSession,
+        lifecycleCollector: TunnelLifecycleCollector,
+        drainTask: Task<Void, Never>,
+        controlSocketPath: String?,
+        fastShutdown: Bool
+    ) async {
+        lifecycleCollector.markIntentionalClose()
+        session.closeStdin()
+        if session.isSameProcessAlive() {
+            let eofGrace: Duration = fastShutdown ? .milliseconds(300) : .seconds(2)
+            let exited = await Task.detached(priority: .userInitiated) {
+                (try? await ComputeInfraHelpers.waitForExit(session, timeout: eofGrace, timeoutError: { CancellationError() })) != nil
+            }.value
+            if !exited && session.isSameProcessAlive() {
+                session.terminate(gracePeriodMs: fastShutdown ? 150 : 200)
+                _ = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
+            }
+        } else {
+            _ = await Task.detached(priority: .userInitiated) { await session.waitUntilExited() }.value
+        }
+        drainTask.cancel()
+        if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+    }
+
+    public func closeLocalTunnel(endpoint: String) async {
+        invalidatedTunnelEndpoints.remove(endpoint)
+        let active = activeTunnels.removeValue(forKey: endpoint)
+        let inFlight = inFlightTunnelSessions.removeValue(forKey: endpoint)
+        guard active != nil || inFlight != nil else { return }
+        let fast = isAppTerminating
+        await withTaskGroup(of: Void.self) { group in
+            if let entry = active {
+                group.addTask {
+                    await Self.teardownTunnelProcess(
+                        session: entry.session,
+                        lifecycleCollector: entry.lifecycleCollector,
+                        drainTask: entry.drainTask,
+                        controlSocketPath: entry.controlSocketPath,
+                        fastShutdown: fast
+                    )
+                }
+            }
+            if let pending = inFlight {
+                group.addTask {
+                    await Self.teardownTunnelProcess(
+                        session: pending.session,
+                        lifecycleCollector: pending.lifecycleCollector,
+                        drainTask: pending.drainTask,
+                        controlSocketPath: pending.controlSocketPath,
+                        fastShutdown: fast
+                    )
+                }
+            }
+        }
+    }
+
+    /// Event-driven, zero-subprocess tunnel liveness check (`0 /usr/bin/ssh -O check` spawns/min):
+    /// combines `StreamingProcessSession` `.exited` observation + `isSameProcessAlive()` + loopback port reachability
+    /// + ControlMaster socket existence + artifact-sync mux invalidation signal.
     public func isLocalTunnelAlive(endpoint: String) async -> Bool {
         guard let entry = activeTunnels[endpoint] else { return false }
-        if entry.controlMasterInvalidated || invalidatedTunnelEndpoints.contains(endpoint) {
+        if entry.controlMasterInvalidated
+            || entry.processExited
+            || entry.lifecycleCollector.hasExited()
+            || invalidatedTunnelEndpoints.contains(endpoint)
+        {
             await closeLocalTunnel(endpoint: endpoint)
             return false
         }
@@ -3069,22 +3528,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             await closeLocalTunnel(endpoint: endpoint)
             return false
         }
-        if let ctrlPath = entry.controlSocketPath {
-            guard FileManager.default.fileExists(atPath: ctrlPath) else {
-                await closeLocalTunnel(endpoint: endpoint)
-                return false
-            }
-            let checkOut = await AsyncProcessRunner.run(
-                executable: sshExecutableURL,
-                arguments: ["-O", "check", "-S", ctrlPath, "-F", "/dev/null", "-o", "BatchMode=yes", "root@colab-runtime"],
-                environment: nil,
-                timeout: .milliseconds(1_500)
-            )
-            if checkOut.timedOut || checkOut.exitCode != 0 {
-                logCenter?.warning(category: logCategory, source: "ComputeTunnel", "SSH ControlMaster liveness check failed for \(endpoint) (exit=\(checkOut.exitCode), timedOut=\(checkOut.timedOut)); tearing down half-open tunnel")
-                await closeLocalTunnel(endpoint: endpoint)
-                return false
-            }
+        if let ctrlPath = entry.controlSocketPath, !FileManager.default.fileExists(atPath: ctrlPath) {
+            await closeLocalTunnel(endpoint: endpoint)
+            return false
         }
         return true
     }
@@ -3095,6 +3541,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
 
     public func lockTunnelForShutdown(endpoint: String) async {
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
+        inFlightTunnelPortsByEndpoint.removeValue(forKey: endpoint)
         lockedShutdownEndpoints.insert(endpoint)
         await closeLocalTunnel(endpoint: endpoint)
         for (token, entry) in activeArtifactSyncSessions where entry.endpoint == endpoint {
@@ -3194,7 +3641,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             found = shutil.which("cloudflared")
             if found: return found
             if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK): return BIN_FALLBACK
-            subprocess.run(["curl", "-fsSL", "--connect-timeout", "10", "--max-time", "25", "--retry", "2", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
+            subprocess.run(["curl", "-fsSL", "--connect-timeout", "8", "--max-time", "15", "--retry", "1", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
             os.chmod(BIN_FALLBACK, 0o755); return BIN_FALLBACK
         def _emit_cloudflared_failure(reason, prior_tail=""):
             sys.stderr.write(f"HIMALAYA_CF_ERROR: {reason}\\n")
@@ -3220,14 +3667,14 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         try: cf_bin = _ensure_cf()
         except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}"); sys.exit(1)
         attempts = [
-            ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], 15.0),
-            ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], 20.0),
+            ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], 14.0),
+            ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], 16.0),
         ]
         proc, found_url, last_reason, prior_tail = None, None, "timed out waiting for cloudflared public URL", ""
         for idx, (cmd, wait_s) in enumerate(attempts):
             if idx > 0:
                 _stop_old_pid(PID_FILE, 1.0)
-                time.sleep(1.5)
+                time.sleep(0.5)
             print(f"HIMALAYA_CF_PROGRESS:attempt_{idx + 1}", flush=True)
             try:
                 with open(LOG_FILE, "w", encoding="utf-8") as lfh:
@@ -3268,13 +3715,26 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let coord = slotCoordinator
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
         let stateFileURL = try await coord.ensureAccountExistsAndStateFileURL(accountID: accountID)
+        await refreshLocalProxyTokenIfNearExpiry(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: nil,
+            stateFileURL: stateFileURL,
+            cliPythonURL: cliPythonURL,
+            environment: env
+        )
         let execOutcome = try await Self.runStreamingCommand(
             executable: cliPythonURL,
-            arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "45"],
+            arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "60"],
             environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
         )
         if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
-        if execOutcome.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
+        if execOutcome.exit.cancelled || Task.isCancelled {
+            if !isAppTerminating {
+                await closeCloudflareExposureUncancelled(accountID: accountID, sessionName: sessionName, timeout: .seconds(8))
+            }
+            throw ComputeBackendError.cancelled
+        }
         if let guardErr = Self.classifyProxyGuardExit(exitCode: execOutcome.exit.exitCode, combinedLower: "\(execOutcome.stdout)\n\(execOutcome.stderr)".lowercased()) {
             throw guardErr
         }
@@ -3286,6 +3746,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let logDet = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: 1_024).map { ": \($0)" } ?? ""
 
         if execOutcome.exit.timedOut {
+            if !isAppTerminating {
+                await closeCloudflareExposureUncancelled(accountID: accountID, sessionName: sessionName, timeout: .seconds(8))
+            }
             if Self.isLocalProxyRefusal(stderr: rawDiag, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
             logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel startup timed out (session=\(sessionName))\(logDet)")
             throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized ?? "Timed out waiting for cloudflared tunnel startup")
@@ -3302,6 +3765,17 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     }
 
     public func closeCloudflareExposure(accountID: String, sessionName: String) async {
+        await performCloseCloudflareExposure(accountID: accountID, sessionName: sessionName, timeout: .seconds(15))
+    }
+
+    private func closeCloudflareExposureUncancelled(accountID: String, sessionName: String, timeout: Duration) async {
+        guard !isAppTerminating else { return }
+        await Task {
+            await self.performCloseCloudflareExposure(accountID: accountID, sessionName: sessionName, timeout: timeout)
+        }.value
+    }
+
+    private func performCloseCloudflareExposure(accountID: String, sessionName: String, timeout: Duration) async {
         // Phase 0/1: never close remote Cloudflare tunnel during app termination (local-only teardown).
         guard !isAppTerminating else { return }
         guard (try? ColabHistoryRedactor.validateSessionName(sessionName)) != nil else { return }
@@ -3309,13 +3783,15 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         guard let (_, cliPythonURL, certifi) = try? await resolveValidatedToolchain(for: proxyConfig),
               let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi),
               let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID) else { return }
+        guard !isAppTerminating else { return }
         let baseEnv = baseEnvironmentProvider()
         let pidFile = (baseEnv["HIMALAYA_CLOUDFLARE_PID_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp/himalaya-cloudflared.pid"
         let stateFile = (baseEnv["HIMALAYA_CLOUDFLARE_STATE_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp/himalaya-cloudflare.json"
         _ = try? await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, environment: env, timeout: .seconds(15),
-            stdinPayload: ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: pidFile, graceSeconds: 3.0, cleanupPaths: [stateFile])
+            sessionName: sessionName, extraExecArguments: ["--timeout", "6"],
+            environment: env, timeout: timeout,
+            stdinPayload: ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: pidFile, graceSeconds: 2.0, cleanupPaths: [stateFile])
         )
     }
 
@@ -3361,22 +3837,103 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     }
 
     public func shutdownLocalSubprocessesOnly() async {
-        for endpoint in Array(activeTunnels.keys) { await closeLocalTunnel(endpoint: endpoint) }
+        let fast = isAppTerminating
+        let tunnels = Array(activeTunnels.values); activeTunnels.removeAll()
+        let inFlightTunnels = Array(inFlightTunnelSessions.values); inFlightTunnelSessions.removeAll()
+        let inFlightPortEndpoints = Array(inFlightTunnelPortsByEndpoint.keys)
+        inFlightTunnelPortsByEndpoint.removeAll()
+        for ep in Set(inFlightPortEndpoints).union(tunnels.map(\.record.endpoint)) {
+            tunnelOpenGenerationByEndpoint[ep, default: 0] &+= 1
+        }
+        invalidatedTunnelEndpoints.removeAll()
+
         let syncs = Array(activeArtifactSyncSessions.values); activeArtifactSyncSessions.removeAll()
-        for entry in syncs { entry.session.terminate(gracePeriodMs: 200) }
+
+        var inFlightDrives: [StreamingProcessSession] = []
         for key in Array(inFlightDriveSessions.keys) {
             driveMountGenerationByKey[key, default: 0] &+= 1
             if let proc = inFlightDriveSessions.removeValue(forKey: key) {
-                await Self.gracefulCancelDriveSession(proc, drainTask: nil, graceDuration: .milliseconds(500))
+                inFlightDrives.append(proc)
             }
         }
-        let pending = Array(pendingDriveMounts.values); pendingDriveMounts.removeAll()
-        for entry in pending {
+        let pendingDrives = Array(pendingDriveMounts.values); pendingDriveMounts.removeAll()
+        for entry in pendingDrives {
             entry.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
-            await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: .milliseconds(500))
         }
-        await shutdownAllWorkers()
-        await slotCoordinator.shutdownLocalSubprocessesOnly()
+
+        // Snapshot & clear all resident workers synchronously before parallel teardown.
+        globalWorkerPoolEpoch &+= 1
+        assignWorkerImportUnsupportedKeys.removeAll()
+        let inflightStarts = Array(inFlightWorkerStarts.values); inFlightWorkerStarts.removeAll()
+        var cancelledStartTasks: [Task<AssignWorkerProcess, any Error>] = []
+        cancelledStartTasks.reserveCapacity(inflightStarts.count)
+        for inflight in inflightStarts {
+            for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
+            inflight.task.cancel()
+            cancelledStartTasks.append(inflight.task)
+        }
+        var workersToShutdown: [AssignWorkerProcess] = []
+        workersToShutdown.reserveCapacity(controlWorkers.count + assignWorkers.count)
+        for entry in controlWorkers.values { workersToShutdown.append(entry.worker) }
+        for entry in assignWorkers.values { workersToShutdown.append(entry.worker) }
+        controlWorkers.removeAll()
+        assignWorkers.removeAll()
+
+        let driveGrace: Duration = fast ? .milliseconds(300) : .milliseconds(500)
+        let coord = slotCoordinator
+        await withTaskGroup(of: Void.self) { group in
+            for entry in tunnels {
+                group.addTask {
+                    await Self.teardownTunnelProcess(
+                        session: entry.session,
+                        lifecycleCollector: entry.lifecycleCollector,
+                        drainTask: entry.drainTask,
+                        controlSocketPath: entry.controlSocketPath,
+                        fastShutdown: fast
+                    )
+                }
+            }
+            for entry in inFlightTunnels {
+                group.addTask {
+                    await Self.teardownTunnelProcess(
+                        session: entry.session,
+                        lifecycleCollector: entry.lifecycleCollector,
+                        drainTask: entry.drainTask,
+                        controlSocketPath: entry.controlSocketPath,
+                        fastShutdown: fast
+                    )
+                }
+            }
+            for entry in syncs {
+                group.addTask {
+                    entry.session.terminate(gracePeriodMs: fast ? 150 : 200)
+                    _ = await entry.session.waitUntilExited()
+                }
+            }
+            for proc in inFlightDrives {
+                group.addTask {
+                    await Self.gracefulCancelDriveSession(proc, drainTask: nil, graceDuration: driveGrace)
+                }
+            }
+            for entry in pendingDrives {
+                group.addTask {
+                    await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: driveGrace)
+                }
+            }
+            for worker in workersToShutdown {
+                group.addTask { await worker.shutdown(fastShutdown: fast) }
+            }
+            for task in cancelledStartTasks {
+                group.addTask {
+                    if let worker = try? await task.value {
+                        await worker.shutdown(fastShutdown: fast)
+                    }
+                }
+            }
+            group.addTask {
+                await coord.shutdownLocalSubprocessesOnly()
+            }
+        }
     }
 
     // MARK: - Internal Helpers
@@ -3775,9 +4332,84 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         return byEp
     }
 
+    private static func parseISO8601Date(_ raw: String?) -> Date? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: trimmed) { return d }
+        let standard = ISO8601DateFormatter()
+        standard.formatOptions = [.withInternetDateTime]
+        return standard.date(from: trimmed)
+    }
+
+    private static func isLocalProxyTokenNearExpiry(stateFileURL: URL, sessionName: String?, endpoint: String?) -> Bool {
+        let rootObj = readRawStateJSON(at: stateFileURL)
+        guard !rootObj.isEmpty else { return false }
+        let entry: [String: Any]?
+        if let sn = sessionName, let byName = rootObj[sn] as? [String: Any] {
+            entry = byName
+        } else if let ep = endpoint, !ep.isEmpty {
+            entry = rootObj.values.compactMap { $0 as? [String: Any] }.first { ($0["endpoint"] as? String) == ep }
+        } else {
+            entry = nil
+        }
+        guard let entry else { return false }
+        // Empty/missing proxy token (e.g. from adoptExternalSession, recoverManagedSession, retainLocalSessionBinding)
+        // MUST trigger pre-refresh so `proxy_guard.py` does not hit `Client.assign` -> exit 3!
+        let token = (entry["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if token.isEmpty { return true }
+        guard let expDate = parseISO8601Date(entry["token_expires_at"] as? String) else { return false }
+        return expDate.timeIntervalSinceNow < proxyTokenNearExpiryLeadSeconds
+    }
+
+    /// Key-level session entry merger matching Python `_himalaya_merge_session_entry`:
+    /// preserves `kernel_id`, `session_id`, `url`, and strictly fresher `token`/`token_expires_at`
+    /// whenever the endpoint matches (never rolling back a newer token or dropping Jupyter kernel IDs).
+    private static func mergeSessionEntry(existing: [String: Any]?, incoming: [String: Any]) -> [String: Any] {
+        guard let prev = existing else { return incoming }
+        let prevEp = (prev["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let incEp = (incoming["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if !prevEp.isEmpty && !incEp.isEmpty && prevEp != incEp {
+            return incoming
+        }
+        var out = prev
+        for (k, v) in incoming {
+            if k == "kernel_id" || k == "session_id" || k == "url" || k == "endpoint" {
+                if let s = v as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    out[k] = s
+                }
+            } else if k == "token" || k == "token_expires_at" {
+                continue
+            } else {
+                out[k] = v
+            }
+        }
+        let prevTok = (prev["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let incTok = (incoming["token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let prevExpRaw = prev["token_expires_at"] as? String
+        let incExpRaw = incoming["token_expires_at"] as? String
+        let prevExp = parseISO8601Date(prevExpRaw)
+        let incExp = parseISO8601Date(incExpRaw)
+        var keepPrevToken = false
+        if !prevTok.isEmpty && incTok.isEmpty {
+            keepPrevToken = true
+        } else if !prevTok.isEmpty && !incTok.isEmpty, let pe = prevExp, let ie = incExp, pe > ie {
+            keepPrevToken = true
+        }
+        if keepPrevToken {
+            out["token"] = prev["token"] ?? ""
+            if let prevExpRaw { out["token_expires_at"] = prevExpRaw }
+        } else {
+            if let t = incoming["token"] { out["token"] = t }
+            if let incExpRaw { out["token_expires_at"] = incExpRaw }
+            else if let prevExpRaw, incTok == prevTok { out["token_expires_at"] = prevExpRaw }
+        }
+        return out
+    }
+
     /// Atomically refreshes `token`, `url`, and `token_expires_at` for existing local sessions matching live
     /// `list_assignments()` endpoints (preventing 1-hour runtime proxy token expiry zombie billing), while
-    /// preserving `kernel_id`/`session_id` and NEVER pruning missing entries.
+    /// preserving `kernel_id`/`session_id`, strictly fresher tokens, and NEVER pruning missing entries.
     private static func refreshLocalProxyTokensAndReadMaps(
         stateFileURL: URL,
         listedSessions: [AssignWorkerListedSession]
@@ -3790,23 +4422,22 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             }
             var changed = false
             for (name, rawEntry) in rootObj {
-                guard var entry = rawEntry as? [String: Any],
+                guard let entry = rawEntry as? [String: Any],
                       let ep = entry["endpoint"] as? String,
                       let fresh = freshByEndpoint[ep]
                 else { continue }
-                if let tok = fresh.runtimeProxyToken, !tok.isEmpty, (entry["token"] as? String) != tok {
-                    entry["token"] = tok
+                var incoming: [String: Any] = ["endpoint": ep]
+                if let tok = fresh.runtimeProxyToken, !tok.isEmpty { incoming["token"] = tok }
+                if let url = fresh.runtimeProxyURL, !url.isEmpty { incoming["url"] = url }
+                if let exp = fresh.tokenExpiresAtISO, !exp.isEmpty { incoming["token_expires_at"] = exp }
+                let merged = mergeSessionEntry(existing: entry, incoming: incoming)
+                if (merged["token"] as? String) != (entry["token"] as? String)
+                    || (merged["url"] as? String) != (entry["url"] as? String)
+                    || (merged["token_expires_at"] as? String) != (entry["token_expires_at"] as? String)
+                {
+                    rootObj[name] = merged
                     changed = true
                 }
-                if let url = fresh.runtimeProxyURL, !url.isEmpty, (entry["url"] as? String) != url {
-                    entry["url"] = url
-                    changed = true
-                }
-                if let exp = fresh.tokenExpiresAtISO, !exp.isEmpty, (entry["token_expires_at"] as? String) != exp {
-                    entry["token_expires_at"] = exp
-                    changed = true
-                }
-                rootObj[name] = entry
             }
             if changed {
                 try? writeRawStateJSON(rootObj, to: stateFileURL)

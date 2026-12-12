@@ -114,16 +114,20 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func cancelAccountAuthorization() async { await slotCoordinator.cancelAccountAuthorization() }
     public func switchActiveAccount(accountID: String) async throws { try await slotCoordinator.switchActiveAccount(accountID: accountID) }
     public func removeAccount(accountID: String) async throws {
-        try await slotCoordinator.removeAccount(accountID: accountID)
-        await cliRunner.invalidateWorkers(forAccountID: accountID)
+        try await removeAccount(accountID: accountID, activeLease: nil)
     }
     public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
-        try await slotCoordinator.removeAccount(accountID: accountID, activeLease: activeLease)
+        try await slotCoordinator.removeAccount(accountID: accountID, activeLease: activeLease) { [cliRunner] in
+            await cliRunner.invalidateWorkers(forAccountID: accountID)
+        }
         await cliRunner.invalidateWorkers(forAccountID: accountID)
     }
     public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async { await slotCoordinator.setActiveLeaseChecker(checker) }
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot { try await withToolchainInvalidation { try await cliRunner.fetchUsage(accountID: accountID) } }
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] { try await withToolchainInvalidation { try await cliRunner.listServerSessions(accountID: accountID) } }
+    public func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        try await withToolchainInvalidation { try await cliRunner.syncAccountUsageAndSessions(accountID: accountID) }
+    }
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult { try await withToolchainInvalidation { try await cliRunner.allocateSession(request: request) } }
     public func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { try await cliRunner.adoptExternalSession(accountID: accountID, endpoint: endpoint) }
     public func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async { await cliRunner.releaseAdoptedExternalBinding(accountID: accountID, endpoint: endpoint) }
@@ -315,7 +319,9 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
                 return r
             }) { return hit }
         }
-        await toolchainResolver.invalidateCache()
+        if forceRefresh {
+            await toolchainResolver.invalidateCache()
+        }
         async let sshProbe = cliRunner.inspectSSHKeyStatus()
         let snapshot = await resolveToolchainSnapshot()
         async let verProbe: String? = {
@@ -454,7 +460,6 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
 
     private func checkCLIToolchain(requiresPySocks: Bool) async -> ComputeCheckStatus {
         healStaleCustomColabPath()
-        await invalidateToolchainCache()
         let snapshot = await resolveToolchainSnapshot()
         let config = proxyConfigProvider()
         let needPySocks = requiresPySocks || (config.usesExternalProxy && !config.supportsHTTPProxy)
