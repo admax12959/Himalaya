@@ -4,10 +4,16 @@ public import HimalayaCore
 public struct HimalayaTheme: Sendable, Equatable {
     public let palette: AccentPalette
     public let colorScheme: ColorScheme
+    public let increasedContrast: Bool
 
-    public init(palette: AccentPalette = .alpenglow, colorScheme: ColorScheme = .light) {
+    public init(
+        palette: AccentPalette = .alpenglow,
+        colorScheme: ColorScheme = .light,
+        increasedContrast: Bool = false
+    ) {
         self.palette = palette
         self.colorScheme = colorScheme
+        self.increasedContrast = increasedContrast
     }
 
     public var isDark: Bool { colorScheme == .dark }
@@ -17,8 +23,16 @@ public struct HimalayaTheme: Sendable, Equatable {
     }
 
     public var accentForeground: Color {
+        accentForeground(increasedContrast: increasedContrast)
+    }
+
+    /// Returns the primary foreground color on top of `accent`.
+    /// Under dark Alpenglow (`#F5A623`) with macOS Increase Contrast enabled, switches to dark ink (`>= 8.8:1` WCAG AAA).
+    public func accentForeground(increasedContrast: Bool) -> Color {
         switch palette {
         case .graphite where isDark:
+            return Color(red: 0.08, green: 0.09, blue: 0.11)
+        case .alpenglow where isDark && increasedContrast:
             return Color(red: 0.08, green: 0.09, blue: 0.11)
         default:
             return .white

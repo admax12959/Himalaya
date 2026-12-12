@@ -23,13 +23,12 @@ struct ComputeStageCardView: View {
         let stageShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
         let cardPadding: CGFloat = isCompact ? 16 : 28
         let isStandbyIdle = (viewModel.pipelineMachine.state == .idle && viewModel.sniperMachine.state == .idle)
-        let idleEstimate: ComputeVRAMEstimate? = isStandbyIdle ? viewModel.currentVRAMEstimate : nil
-        let idleVerdict: ComputeLaunchGateVerdict? = isStandbyIdle ? viewModel.launchGateVerdict : nil
+        let idleReadiness: ComputeSlotStageReadiness? = isStandbyIdle ? viewModel.selectedSlotStageReadiness : nil
 
         VStack(alignment: .leading, spacing: 0) {
             stageHeader(isDark: isDark)
 
-            stageBody(isDark: isDark, idleEstimate: idleEstimate)
+            stageBody(isDark: isDark, idleEstimate: idleReadiness?.vramEstimate)
                 .padding(.top, 20)
                 .padding(.bottom, 22)
                 .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)
@@ -38,7 +37,7 @@ struct ComputeStageCardView: View {
 
             if showsStageFooter {
                 HimalayaRowDivider()
-                stageFooter(isDark: isDark, idleVerdict: idleVerdict)
+                stageFooter(isDark: isDark, idleReadiness: idleReadiness)
                     .frame(minHeight: HimalayaControlHeight.standard)
                     .padding(.top, 16)
             }
@@ -161,7 +160,7 @@ struct ComputeStageCardView: View {
     private func runningBody(isDark: Bool) -> some View {
         let isRecovering: Bool = if case .recoveringTunnel = viewModel.pipelineMachine.state { true } else { false }
         let isReadyConfirmed = viewModel.pipelineMachine.isReadyConfirmationActive && !isRecovering
-        let isCopyConfirmed = viewModel.stageUXMachine.hitstopPhase.isCopyConfirmed
+        let isCopyConfirmed = viewModel.activeHitstopPhase.isCopyConfirmed
         let accessURL = viewModel.effectiveAccessURLString
         let isCFPrimary = viewModel.isUsingCloudflareAsPrimaryEndpoint
         let heroKicker: String = isCFPrimary
@@ -442,88 +441,116 @@ struct ComputeStageCardView: View {
     private func codingAgentsRunningRow(isRecovering: Bool, isDark: Bool) -> some View {
         let isOwner = (viewModel.codingAgentOwnerSlotID == viewModel.selectedSlotID)
         let isOwnershipConfirmed = (viewModel.codingAgentOwnershipConfirmedSlotID == viewModel.selectedSlotID)
+        let hasOwnershipError = (viewModel.codingAgentOwnershipErrorSlotID == viewModel.selectedSlotID)
+        let ownershipErrorText = hasOwnershipError
+            ? (viewModel.codingAgentOwnershipErrorMessage?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty ?? l10n.computeAgentsOwnershipFailedFallback)
+            : nil
         let otherOwnerAlias = !isOwner ? viewModel.codingAgentOwnerSlot?.displayAlias : nil
         let imported = viewModel.importedCodingAgents, hasImported = !imported.isEmpty
         let hasFailure = viewModel.codingAgentStatuses.values.contains { $0.phase == .failed }
         let isBusy = viewModel.codingAgentActionPhase == .importing || viewModel.codingAgentActionPhase == .cleaning
 
-        if !isOwner {
-            let nonOwnerSummary = otherOwnerAlias.map { l10n.computeAgentsOtherOwnerSummary(alias: $0) } ?? l10n.computeAgentsUnownedSummary
-            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
-                HStack(spacing: 7) {
-                    Circle()
-                        .fill(HimalayaColor.textTertiary(isDark).opacity(0.55))
-                        .frame(width: 7, height: 7)
-                        .accessibilityHidden(true)
-                    Text(nonOwnerSummary)
-                        .font(.system(size: 12.5))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .lineLimit(isCompact ? 2 : 1)
-                        .truncationMode(.tail)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-            } trailing: {
-                HimalayaSecondaryButton(
-                    l10n.computeAgentsSetPrimaryOwnerAction,
-                    systemImage: "arrow.left.arrow.right",
-                    isDisabled: isBusy || isRecovering,
-                    fullWidth: isCompact
-                ) {
-                    _ = viewModel.transferCodingAgentOwnership(to: viewModel.selectedSlotID)
-                }
-            }
-        } else {
-            let dotColor = hasImported ? HimalayaColor.statusGreen(isDark) : (hasFailure ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark).opacity(0.6))
-            let summary = hasImported
-                ? l10n.computeAgentsImportedSummary(names: imported.map(\.displayName).joined(separator: l10n.computeListSeparator), count: imported.count)
-                : l10n.computeAgentsNoneImportedSummary
-
-            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
-                HStack(spacing: 6) {
-                    ComputeTokenPopoverTrigger(token: .codingAgents, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { hovered, active, open in
-                        Button(action: open) {
-                            HStack(spacing: 7) {
-                                if isOwnershipConfirmed {
-                                    LeadingIndicatorSlot(
-                                        idleContent: .none,
-                                        isLoading: false,
-                                        isConfirmed: true,
-                                        checkmarkSize: 11,
-                                        checkmarkColor: HimalayaColor.statusGreen(isDark)
-                                    )
-                                } else {
-                                    Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
-                                }
-                                Text(isOwnershipConfirmed ? l10n.computeAgentsPrimaryOwnerConfirmed : summary)
-                                    .font(.system(size: 12.5, weight: (hasImported || isOwnershipConfirmed) ? .medium : .regular))
-                                    .foregroundStyle(isOwnershipConfirmed ? HimalayaColor.statusGreen(isDark) : (hasImported ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)))
-                                    .lineLimit(1).truncationMode(.tail)
-                                if !isCompact && viewModel.slots.count > 1 {
-                                    Text(l10n.computeAgentsPrimaryOwnerBadge)
-                                        .font(.system(size: 10, weight: .semibold))
-                                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1.5)
-                                        .background(HimalayaColor.statusGreen(isDark).opacity(isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                }
-                                HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
-                            }
-                            .padding(.horizontal, 8).padding(.vertical, 5)
-                            .background(HimalayaColor.segmentedTrack(isDark).opacity((hovered || active) ? 0.90 : 0.60), in: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous))
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(HimalayaPressButtonStyle())
-                        .help(l10n.computeAgentsManageAction)
-                        .accessibilityLabel("\(summary), \(l10n.computeAgentsManageAction)")
+        VStack(alignment: .leading, spacing: 6) {
+            if !isOwner {
+                let nonOwnerSummary = otherOwnerAlias.map { l10n.computeAgentsOtherOwnerSummary(alias: $0) } ?? l10n.computeAgentsUnownedSummary
+                ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
+                    HStack(spacing: 7) {
+                        Circle()
+                            .fill(HimalayaColor.textTertiary(isDark).opacity(0.55))
+                            .frame(width: 7, height: 7)
+                            .accessibilityHidden(true)
+                        Text(nonOwnerSummary)
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(isCompact ? 2 : 1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                } trailing: {
+                    HimalayaSecondaryButton(
+                        l10n.computeAgentsSetPrimaryOwnerAction,
+                        systemImage: "arrow.left.arrow.right",
+                        isDisabled: isBusy || isRecovering,
+                        fullWidth: isCompact
+                    ) {
+                        _ = viewModel.transferCodingAgentOwnership(to: viewModel.selectedSlotID)
                     }
                 }
-            } trailing: {
-                if hasImported {
-                    HimalayaSecondaryButton(l10n.computeAgentsCleanupAction, isDisabled: isBusy) { viewModel.cleanupCodingAgents(agents: nil) }
-                } else {
-                    HimalayaSecondaryButton(l10n.computeAgentsImportAction, isDisabled: isBusy || isRecovering || viewModel.installedCodingAgents.isEmpty) { viewModel.importSelectedCodingAgents() }
+            } else {
+                let dotColor = hasImported ? HimalayaColor.statusGreen(isDark) : ((hasFailure || hasOwnershipError) ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark).opacity(0.6))
+                let summary = hasImported
+                    ? l10n.computeAgentsImportedSummary(names: imported.map(\.displayName).joined(separator: l10n.computeListSeparator), count: imported.count)
+                    : l10n.computeAgentsNoneImportedSummary
+
+                ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
+                    HStack(spacing: 6) {
+                        ComputeTokenPopoverTrigger(token: .codingAgents, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { hovered, active, open in
+                            Button(action: open) {
+                                HStack(spacing: 7) {
+                                    if isOwnershipConfirmed {
+                                        LeadingIndicatorSlot(
+                                            idleContent: .none,
+                                            isLoading: false,
+                                            isConfirmed: true,
+                                            checkmarkSize: 11,
+                                            checkmarkColor: HimalayaColor.statusGreen(isDark)
+                                        )
+                                    } else {
+                                        Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
+                                    }
+                                    Text(isOwnershipConfirmed ? l10n.computeAgentsPrimaryOwnerConfirmed : summary)
+                                        .font(.system(size: 12.5, weight: (hasImported || isOwnershipConfirmed) ? .medium : .regular))
+                                        .foregroundStyle(isOwnershipConfirmed ? HimalayaColor.statusGreen(isDark) : (hasImported ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)))
+                                        .lineLimit(1).truncationMode(.tail)
+                                    if !isCompact && viewModel.slots.count > 1 {
+                                        Text(l10n.computeAgentsPrimaryOwnerBadge)
+                                            .font(.system(size: 10, weight: .semibold))
+                                            .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(HimalayaColor.statusGreen(isDark).opacity(isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    }
+                                    HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
+                                }
+                                .padding(.horizontal, 8).padding(.vertical, 5)
+                                .background(HimalayaColor.segmentedTrack(isDark).opacity((hovered || active) ? 0.90 : 0.60), in: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(HimalayaPressButtonStyle())
+                            .help(l10n.computeAgentsManageAction)
+                            .accessibilityLabel("\(summary), \(l10n.computeAgentsManageAction)")
+                        }
+                    }
+                } trailing: {
+                    if hasImported {
+                        HimalayaSecondaryButton(l10n.computeAgentsCleanupAction, isDisabled: isBusy) { viewModel.cleanupCodingAgents(agents: nil) }
+                    } else {
+                        HimalayaSecondaryButton(l10n.computeAgentsImportAction, isDisabled: isBusy || isRecovering || viewModel.installedCodingAgents.isEmpty) { viewModel.importSelectedCodingAgents() }
+                    }
                 }
+            }
+
+            if let ownershipErrorText {
+                HStack(spacing: 8) {
+                    HimalayaIcon("exclamationmark.triangle.fill", size: 12)
+                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        .accessibilityHidden(true)
+                    Text(ownershipErrorText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 6)
+                    HimalayaSecondaryButton(l10n.retryAction, isDisabled: isBusy || isRecovering) {
+                        if isOwner {
+                            viewModel.importSelectedCodingAgents()
+                        } else {
+                            _ = viewModel.transferCodingAgentOwnership(to: viewModel.selectedSlotID)
+                        }
+                    }
+                }
+                .padding(.horizontal, 8)
             }
         }
     }
@@ -622,6 +649,8 @@ struct ComputeStageCardView: View {
             activeSniperBody(reason: reason, sniperState: sniperState, isDark: isDark)
         } else {
             let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
+            let ctx412 = viewModel.concurrencyLimit412Context
+            let is412Concurrency = (ctx412?.isLikelyConcurrencyLimit == true)
             let stoppedReason: ComputeSniperMachine.StopReason? = {
                 if case .stopped(let sr) = sniperState, sr != .acquired && sr != .cancelled { return sr }
                 return nil
@@ -629,10 +658,11 @@ struct ComputeStageCardView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(stoppedReason.map(resolvedSniperStoppedHeading) ?? l10n.computeFailedTitle)
                     .font(.system(size: 20, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
-                if let ctx412 = viewModel.concurrencyLimit412Context, ctx412.isLikelyConcurrencyLimit {
+                if let ctx412, is412Concurrency {
                     concurrencyLimit412Callout(context: ctx412, isDark: isDark)
+                } else {
+                    HimalayaErrorCardView(summary: presentation.summary, details: presentation.details, showDetailsLabel: l10n.showDetails, hideDetailsLabel: l10n.hideDetails, copyHelpText: l10n.copyError)
                 }
-                HimalayaErrorCardView(summary: presentation.summary, details: presentation.details, showDetailsLabel: l10n.showDetails, hideDetailsLabel: l10n.hideDetails, copyHelpText: l10n.copyError)
                 HStack { ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n); Spacer(minLength: 0) }
                 if let sr = stoppedReason {
                     HStack(alignment: .top, spacing: 8) {
@@ -640,7 +670,7 @@ struct ComputeStageCardView: View {
                         Text(resolvedSniperStoppedSummary(sr)).font(.system(size: 12.5)).foregroundStyle(HimalayaColor.statusAmber(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
-                if reason.supportsAutoRetry {
+                if reason.supportsAutoRetry && !is412Concurrency {
                     let cadenceLabel = l10n.computeSniperCadenceShort(viewModel.sniperScheduleConfig.cadence)
                     ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
                         HStack(spacing: 8) {
@@ -713,7 +743,7 @@ struct ComputeStageCardView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(HimalayaColor.textSecondary(isDark))
                             .fixedSize(horizontal: false, vertical: true)
-                        HimalayaSecondaryButton(l10n.computeAddAccountAction, systemImage: "plus") {
+                        HimalayaPrimaryButton(l10n.computeAddAccountAction, systemImage: "plus", fullWidth: isCompact) {
                             viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
                         }
                     }
@@ -763,7 +793,7 @@ struct ComputeStageCardView: View {
     // MARK: - Stage Footer (CE #14: Unified Sniper Schedule Popover Trigger)
 
     @ViewBuilder
-    private func stageFooter(isDark: Bool, idleVerdict: ComputeLaunchGateVerdict?) -> some View {
+    private func stageFooter(isDark: Bool, idleReadiness: ComputeSlotStageReadiness?) -> some View {
         switch viewModel.pipelineMachine.state {
         case .idle:
             let sniperState = viewModel.sniperMachine.state
@@ -774,9 +804,11 @@ struct ComputeStageCardView: View {
             } else if case .stopped(let sr) = sniperState, sr != .acquired && sr != .cancelled {
                 sniperScheduleEditFooter(leadingTitle: l10n.computeReturnToStandby) { viewModel.dismissStoppedSniperToIdle() }
             } else {
-                let verdict = idleVerdict ?? viewModel.launchGateVerdict
+                let readiness = idleReadiness ?? viewModel.selectedSlotStageReadiness
+                let verdict = readiness.launchGateVerdict
+                let busyHint = readiness.standbyBusyAccountHint
                 ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 12, regularSpacing: 14, spacerMinLength: 10) {
-                    standbyReasonSlot(verdict: verdict, isDark: isDark)
+                    standbyReasonSlot(verdict: verdict, busyHint: busyHint, isDark: isDark)
                 } trailing: {
                     if case .blocked(.cliToolchainUnavailable) = verdict, viewModel.isFirstRunToolchainMissing {
                         // First run: the hero CTA becomes the guided install (neutral, never a red error).
@@ -853,6 +885,7 @@ struct ComputeStageCardView: View {
             }
         case .sessionLost, .failed:
             let isSessionLost: Bool = if case .sessionLost = viewModel.pipelineMachine.state { true } else { false }
+            let is412Concurrency = (viewModel.concurrencyLimit412Context?.isLikelyConcurrencyLimit == true)
             let sniperState = viewModel.sniperMachine.state
             if sniperState.isArmed {
                 sniperScheduleEditFooter(leadingTitle: l10n.computeAutoRetryStopShort) {
@@ -862,7 +895,11 @@ struct ComputeStageCardView: View {
                 activeSniperFooter(isAttempting: sniperState.isProbing)
             } else if isCompact {
                 VStack(alignment: .leading, spacing: 10) {
-                    HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero, fullWidth: true) { viewModel.rerunAfterSessionLost() }
+                    if is412Concurrency {
+                        HimalayaSecondaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", fullWidth: true) { viewModel.rerunAfterSessionLost() }
+                    } else {
+                        HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero, fullWidth: true) { viewModel.rerunAfterSessionLost() }
+                    }
                     if isSessionLost {
                         HimalayaSecondaryButton(l10n.computeScanAndReattachAction, systemImage: "antenna.radiowaves.left.and.right", fullWidth: true) { viewModel.scanAndReattachAfterSessionLost() }
                     }
@@ -875,7 +912,11 @@ struct ComputeStageCardView: View {
                         HimalayaSecondaryButton(l10n.computeScanAndReattachAction, systemImage: "antenna.radiowaves.left.and.right") { viewModel.scanAndReattachAfterSessionLost() }
                     }
                     Spacer()
-                    HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero) { viewModel.rerunAfterSessionLost() }
+                    if is412Concurrency {
+                        HimalayaSecondaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise") { viewModel.rerunAfterSessionLost() }
+                    } else {
+                        HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero) { viewModel.rerunAfterSessionLost() }
+                    }
                 }
             }
         }
@@ -911,7 +952,7 @@ struct ComputeStageCardView: View {
     }
 
     @ViewBuilder
-    private func standbyReasonSlot(verdict: ComputeLaunchGateVerdict, isDark: Bool) -> some View {
+    private func standbyReasonSlot(verdict: ComputeLaunchGateVerdict, busyHint: ComputeStandbyBusyAccountHint?, isDark: Bool) -> some View {
         if let argsError = viewModel.extraLlamaArgsValidationError {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 7) {
@@ -940,31 +981,87 @@ struct ComputeStageCardView: View {
                 blockQuickFixButtons(reason)
             }
         case .requiresUnknownVRAMConfirmation(let rate, let runnableSeconds):
-            if viewModel.isFetchingCurrentModelMetadata || viewModel.isAwaitingMetadataBeforeLaunch {
-                HStack(spacing: 7) {
-                    LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
-                    Text(l10n.computeVRAMFetchingLegend).font(.system(size: 13)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+            VStack(alignment: .leading, spacing: 6) {
+                if viewModel.isFetchingCurrentModelMetadata || viewModel.isAwaitingMetadataBeforeLaunch {
+                    HStack(spacing: 7) {
+                        LeadingIndicatorSlot(idleContent: .none, isLoading: true, isConfirmed: false, checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: theme.accent)
+                        Text(l10n.computeVRAMFetchingLegend).font(.system(size: 13)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    }
+                } else {
+                    HStack(spacing: 7) {
+                        HimalayaIcon("exclamationmark.triangle.fill", size: 13).foregroundStyle(HimalayaColor.statusAmber(isDark)).accessibilityHidden(true)
+                        Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
+                            .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    }
                 }
-            } else {
-                HStack(spacing: 7) {
-                    HimalayaIcon("exclamationmark.triangle.fill", size: 13).foregroundStyle(HimalayaColor.statusAmber(isDark)).accessibilityHidden(true)
-                    Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
-                        .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.statusAmber(isDark))
+                if let busyHint {
+                    standbyBusyAccountHintLine(hint: busyHint, isDark: isDark)
                 }
             }
         case .ready(let rate, let runnableSeconds):
-            switch viewModel.footerNotice {
-            case .cancelledNoCharge:
-                Text(l10n.computeCancelledNoCharge).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
-            case .cancelledReattachDetached:
-                Text(l10n.computeCancelledReattachNote).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
-            case .errorMessage(let msg):
-                Text(msg).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
-            case .none:
-                Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
-                    .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+            VStack(alignment: .leading, spacing: 6) {
+                switch viewModel.footerNotice {
+                case .cancelledNoCharge:
+                    Text(l10n.computeCancelledNoCharge).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                case .cancelledReattachDetached:
+                    Text(l10n.computeCancelledReattachNote).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                case .errorMessage(let msg):
+                    Text(msg).font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
+                case .none:
+                    Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }))
+                        .font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+                }
+                if let busyHint {
+                    standbyBusyAccountHintLine(hint: busyHint, isDark: isDark)
+                }
             }
         }
+        }
+    }
+
+    private func standbyBusyAccountHintLine(hint: ComputeStandbyBusyAccountHint, isDark: Bool) -> some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        let currentBadge = viewModel.accountBadge(for: hint.accountID) ?? hint.accountEmail
+        let warningText = l10n.computeStandbyBusyAccountWarning(badge: currentBadge, activeCount: hint.activeSessionCount)
+        let pillShape = Capsule(style: .circular)
+
+        return SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 4) {
+            HStack(spacing: 5) {
+                HimalayaIcon("exclamationmark.triangle.fill", size: 11.5)
+                    .foregroundStyle(amber)
+                    .accessibilityHidden(true)
+                Text(warningText)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(amber)
+                    .lineLimit(1)
+            }
+            if let alt = hint.suggestedAlternateAccount {
+                let altBadge = viewModel.accountBadge(for: alt.id) ?? alt.email
+                let pillTitle = l10n.computeStandbySwitchAccountPill(badge: altBadge, balanceCU: hint.suggestedAlternateBalanceCU)
+                Button {
+                    HimalayaHaptics.snap()
+                    _ = viewModel.setSelectedSlotAccount(alt.id)
+                } label: {
+                    HStack(spacing: 4) {
+                        HimalayaIcon("arrow.left.arrow.right", size: 9.5)
+                            .accessibilityHidden(true)
+                        Text(pillTitle)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .monospacedDigit()
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(theme.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(theme.accent.opacity(isDark ? 0.16 : 0.11), in: pillShape)
+                    .overlay(pillShape.strokeBorder(theme.accent.opacity(0.32), lineWidth: 1).allowsHitTesting(false))
+                    .contentShape(pillShape)
+                }
+                .buttonStyle(HimalayaPressButtonStyle())
+                .himalayaKeyboardFocusRing(shape: pillShape)
+                .help("\(alt.email) · \(pillTitle)")
+                .accessibilityLabel("\(pillTitle), \(alt.email)")
+            }
         }
     }
 
@@ -1320,8 +1417,18 @@ private struct ComputeDualChannelPanelView: View {
         case .failed: cfActive ? l10n.computeChannelSSHOfflineSafeNote : l10n.computeChannelFailedShort
         case .disabled: l10n.computeChannelOfflineShort
         }
+        let isSSHShownInHero = (phase == .connected && !viewModel.isUsingCloudflareAsPrimaryEndpoint)
+        let condensedSSHStatus = ":\(viewModel.effectiveExecutionConfig.localPort) · \(status)"
         return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
-            channelLeading(isInFlight: phase.isInFlight, dotColor: dot, label: l10n.computeChannelSSHLabel, urlText: phase == .connected ? viewModel.localSSHAccessURLString : nil, statusText: status, isErrorText: phase == .failed && !cfActive, errorDetail: phase == .failed ? viewModel.lastSSHErrorDetails : nil)
+            channelLeading(
+                isInFlight: phase.isInFlight,
+                dotColor: dot,
+                label: l10n.computeChannelSSHLabel,
+                urlText: (phase == .connected && !isSSHShownInHero) ? viewModel.localSSHAccessURLString : nil,
+                statusText: isSSHShownInHero ? condensedSSHStatus : status,
+                isErrorText: phase == .failed && !cfActive,
+                errorDetail: phase == .failed ? viewModel.lastSSHErrorDetails : nil
+            )
         } trailing: {
             if phase == .connected {
                 HimalayaIconButton(systemImage: "doc.on.doc", helpText: l10n.computeCopySSHAddressHelp) { viewModel.copySSHAddress() }
@@ -1464,22 +1571,14 @@ private struct ComputeSniperStandbyRow: View {
                 .help(l10n.computeSniperScheduleButtonHelp)
         }
 
-        VStack(alignment: .leading, spacing: 8) {
-            if isCompact {
+        ComputeLeadingTrailingFlowLayout(horizontalSpacing: 10, lineSpacing: 8) {
+            HStack(spacing: 8) {
                 toggleCluster
-                HStack(spacing: 8) {
-                    if viewModel.immediateAutoRetryEnabled { ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark) }
-                    Spacer(minLength: 4)
-                    scheduleTrigger
-                }
-            } else {
-                HStack(alignment: .center, spacing: 10) {
-                    toggleCluster
-                    if viewModel.immediateAutoRetryEnabled { ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark) }
-                    Spacer(minLength: 8)
-                    scheduleTrigger
+                if viewModel.immediateAutoRetryEnabled {
+                    ComputeSniperCadenceMenu(viewModel: viewModel, l10n: l10n, isDark: isDark)
                 }
             }
+            scheduleTrigger
         }
         .padding(.top, 2)
     }
@@ -1665,9 +1764,8 @@ struct ComputeVRAMSpectrumView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var barWidth: CGFloat = 0
 
-    private struct ResolvedSegment: Identifiable, Sendable { let id: String; let width: CGFloat; let color: Color }
+    private struct ResolvedSegment: Identifiable, Sendable { let id: String; let ratio: Double; let color: Color }
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -1701,18 +1799,18 @@ struct ComputeVRAMSpectrumView: View {
                     Text(l10n.computeVRAMIncompatibleLLMGGUFLegend).font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
                 }
             case .estimated(let b):
-                let segments = resolvedSegments(for: b, totalTrackWidth: barWidth, isDark: isDark)
+                let segments = resolvedSegments(for: b, isDark: isDark)
+                let ratios = segments.map(\.ratio)
                 barShape.fill(HimalayaColor.segmentedTrack(isDark))
                     .frame(maxWidth: .infinity).frame(height: 6)
-                    .onGeometryChange(for: CGFloat.self) { @Sendable proxy in proxy.size.width } action: { w in
-                        let clean = (w.isFinite && w > 0) ? w : 0
-                        if abs(barWidth - clean) > 0.5 { barWidth = clean }
-                    }
                     .overlay(alignment: .leading) {
-                        HStack(spacing: 2) {
-                            ForEach(segments) { @Sendable seg in barShape.fill(seg.color).frame(width: seg.width, height: 6) }
+                        ComputeProportionalBarLayout(ratios: ratios, spacing: 2) {
+                            ForEach(segments) { @Sendable seg in
+                                barShape.fill(seg.color)
+                            }
                         }
-                        .frame(maxWidth: max(0, barWidth), alignment: .leading).clipShape(barShape)
+                        .frame(maxWidth: .infinity, minHeight: 6, maxHeight: 6)
+                        .clipShape(barShape)
                         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: b)
                         .allowsHitTesting(false)
                     }
@@ -1721,7 +1819,12 @@ struct ComputeVRAMSpectrumView: View {
                     legendChip(color: theme.accent.opacity(0.55), text: "\(l10n.computeVRAMContext) \(String(format: "%.1f", b.kvCacheGB)) GB", isDark: isDark)
                     legendChip(color: HimalayaColor.textTertiary(isDark).opacity(0.7), text: "\(l10n.computeVRAMSystem) \(String(format: "%.1f", b.systemOverheadGB)) GB", isDark: isDark)
                     if b.fits {
-                        legendChip(color: HimalayaColor.segmentedTrack(isDark), text: "\(l10n.computeVRAMFree) \(String(format: "%.1f", b.freeGB)) GB", isDark: isDark)
+                        legendChip(
+                            color: isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.09),
+                            borderColor: HimalayaColor.borderControl(isDark),
+                            text: "\(l10n.computeVRAMFree) \(String(format: "%.1f", b.freeGB)) GB",
+                            isDark: isDark
+                        )
                     } else {
                         Text("\(l10n.computeVRAMOverflow) \(String(format: "%.1f", b.overflowGB)) GB").font(.system(size: 11.5, weight: .semibold)).monospacedDigit().foregroundStyle(HimalayaColor.statusRed(isDark))
                     }
@@ -1733,7 +1836,7 @@ struct ComputeVRAMSpectrumView: View {
         }
     }
 
-    private func resolvedSegments(for b: ComputeVRAMBreakdown, totalTrackWidth: CGFloat, isDark: Bool) -> [ResolvedSegment] {
+    private func resolvedSegments(for b: ComputeVRAMBreakdown, isDark: Bool) -> [ResolvedSegment] {
         let cap = (b.capacityGB.isFinite && b.capacityGB > 0) ? b.capacityGB : 0
         let req = (b.requiredGB.isFinite && b.requiredGB > 0) ? b.requiredGB : 0
         let denom = max(1.0, max(cap, req))
@@ -1742,18 +1845,60 @@ struct ComputeVRAMSpectrumView: View {
         let kRatio = (b.kvCacheGB.isFinite && b.kvCacheGB > 0) ? (b.kvCacheGB / denom) * scale : 0
         let sRatio = (b.systemOverheadGB.isFinite && b.systemOverheadGB > 0) ? (b.systemOverheadGB / denom) * scale : 0
         let oRatio = (!b.fits && b.overflowGB.isFinite && b.overflowGB > 0) ? (b.overflowGB / denom) : 0
-        var rawEntries: [(String, Double, Color)] = []
-        if wRatio > 0 { rawEntries.append(("weights", wRatio, theme.accent)) }
-        if kRatio > 0 { rawEntries.append(("kv", kRatio, theme.accent.opacity(0.55))) }
-        if sRatio > 0 { rawEntries.append(("system", sRatio, HimalayaColor.textTertiary(isDark).opacity(0.70))) }
-        if oRatio > 0 { rawEntries.append(("overflow", oRatio, HimalayaColor.statusRed(isDark))) }
-        guard !rawEntries.isEmpty, totalTrackWidth.isFinite, totalTrackWidth > 0 else { return [] }
-        let usable = max(0, totalTrackWidth - CGFloat(max(0, rawEntries.count - 1)) * 2)
-        guard usable > 0 else { return [] }
+        var segments: [ResolvedSegment] = []
+        if wRatio > 0 { segments.append(ResolvedSegment(id: "weights", ratio: wRatio, color: theme.accent)) }
+        if kRatio > 0 { segments.append(ResolvedSegment(id: "kv", ratio: kRatio, color: theme.accent.opacity(0.55))) }
+        if sRatio > 0 { segments.append(ResolvedSegment(id: "system", ratio: sRatio, color: HimalayaColor.textTertiary(isDark).opacity(0.70))) }
+        if oRatio > 0 { segments.append(ResolvedSegment(id: "overflow", ratio: oRatio, color: HimalayaColor.statusRed(isDark))) }
+        return segments
+    }
+
+    private func legendChip(color: Color, borderColor: Color? = nil, text: String, isDark: Bool) -> some View {
+        let swatchShape = RoundedRectangle(cornerRadius: 2, style: .continuous)
+        return HStack(spacing: 5) {
+            swatchShape
+                .fill(color)
+                .overlay(
+                    swatchShape
+                        .strokeBorder(borderColor ?? .clear, lineWidth: borderColor == nil ? 0 : 1)
+                        .allowsHitTesting(false)
+                )
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(text).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark))
+        }
+    }
+}
+
+/// DisplayLink-safe single-pass proportional bar layout (zero `@State` width, zero pixel-level geometry callbacks).
+private struct ComputeProportionalBarLayout: Layout, Sendable {
+    let ratios: [Double]
+    let spacing: CGFloat
+
+    nonisolated init(ratios: [Double], spacing: CGFloat = 2) {
+        self.ratios = ratios
+        self.spacing = spacing
+    }
+
+    nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let w = (proposal.width.map { $0.isFinite && $0 >= 0 ? $0 : 0 }) ?? 0
+        let h = (proposal.height.map { $0.isFinite && $0 >= 0 ? $0 : 6 }) ?? 6
+        return CGSize(width: w, height: h)
+    }
+
+    nonisolated func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty, bounds.width.isFinite, bounds.width > 0, bounds.height.isFinite, bounds.height >= 0 else { return }
+        let count = min(subviews.count, ratios.count)
+        guard count > 0 else { return }
+        let usable = max(0, bounds.width - CGFloat(max(0, count - 1)) * spacing)
+        guard usable > 0 else { return }
+
         var widths: [CGFloat] = []
+        widths.reserveCapacity(count)
         var sum: CGFloat = 0
-        for entry in rawEntries {
-            let w = max(min(usable, 3), usable * min(1.0, entry.1))
+        for idx in 0..<count {
+            let r = (ratios[idx].isFinite && ratios[idx] > 0) ? min(1.0, ratios[idx]) : 0
+            let w = r > 0 ? max(min(usable, 3), usable * r) : 0
             widths.append(w)
             sum += w
         }
@@ -1761,19 +1906,80 @@ struct ComputeVRAMSpectrumView: View {
             let scale = usable / sum
             for idx in widths.indices { widths[idx] = max(0, widths[idx] * scale) }
         }
-        var segments: [ResolvedSegment] = []
-        for idx in rawEntries.indices {
-            segments.append(ResolvedSegment(id: rawEntries[idx].0, width: widths[idx], color: rawEntries[idx].2))
+        var cursorX = bounds.minX
+        for idx in 0..<count {
+            let w = widths[idx]
+            subviews[idx].place(
+                at: CGPoint(x: cursorX, y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: w, height: bounds.height)
+            )
+            cursorX += w + spacing
         }
-        return segments
+    }
+}
+
+/// DisplayLink-safe single-line leading/trailing row that only wraps onto a second tight line when subviews actually overflow.
+private struct ComputeLeadingTrailingFlowLayout: Layout, Sendable {
+    let horizontalSpacing: CGFloat
+    let lineSpacing: CGFloat
+
+    nonisolated init(horizontalSpacing: CGFloat = 10, lineSpacing: CGFloat = 8) {
+        self.horizontalSpacing = horizontalSpacing
+        self.lineSpacing = lineSpacing
     }
 
-    private func legendChip(color: Color, text: String, isDark: Bool) -> some View {
-        HStack(spacing: 5) {
-            RoundedRectangle(cornerRadius: 2, style: .continuous).fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(text).font(.system(size: 11.5)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark))
+    nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard !subviews.isEmpty else { return .zero }
+        let sizes = subviews.map { sanitize($0.sizeThatFits(.unspecified)) }
+        let maxW = (proposal.width.map { $0.isFinite && $0 > 0 ? $0 : .greatestFiniteMagnitude }) ?? .greatestFiniteMagnitude
+        if sizes.count == 2 {
+            let singleLineWidth = sizes[0].width + horizontalSpacing + sizes[1].width
+            if singleLineWidth <= maxW {
+                let resolvedW = (proposal.width.map { $0.isFinite && $0 >= 0 ? $0 : singleLineWidth }) ?? singleLineWidth
+                return CGSize(width: resolvedW, height: max(sizes[0].height, sizes[1].height))
+            }
+            let resolvedW = (proposal.width.map { $0.isFinite && $0 >= 0 ? $0 : max(sizes[0].width, sizes[1].width) }) ?? max(sizes[0].width, sizes[1].width)
+            return CGSize(width: resolvedW, height: sizes[0].height + lineSpacing + sizes[1].height)
+        }
+        let totalW = sizes.reduce(0) { $0 + $1.width } + CGFloat(max(0, sizes.count - 1)) * horizontalSpacing
+        let maxH = sizes.map(\.height).max() ?? 0
+        return CGSize(width: min(maxW, totalW), height: maxH)
+    }
+
+    nonisolated func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard !subviews.isEmpty, bounds.width.isFinite, bounds.width >= 0 else { return }
+        let sizes = subviews.map { sanitize($0.sizeThatFits(.unspecified)) }
+        if sizes.count == 2 {
+            let leading = sizes[0], trailing = sizes[1]
+            let fitsSingleLine = (leading.width + horizontalSpacing + trailing.width) <= bounds.width
+            if fitsSingleLine {
+                let rowH = max(leading.height, trailing.height)
+                let leadingY = bounds.minY + floor(max(0, rowH - leading.height) * 0.5)
+                let trailingY = bounds.minY + floor(max(0, rowH - trailing.height) * 0.5)
+                let trailingX = max(bounds.minX + leading.width + horizontalSpacing, bounds.maxX - trailing.width)
+                subviews[0].place(at: CGPoint(x: bounds.minX, y: leadingY), anchor: .topLeading, proposal: ProposedViewSize(leading))
+                subviews[1].place(at: CGPoint(x: trailingX, y: trailingY), anchor: .topLeading, proposal: ProposedViewSize(trailing))
+            } else {
+                subviews[0].place(at: CGPoint(x: bounds.minX, y: bounds.minY), anchor: .topLeading, proposal: ProposedViewSize(width: min(leading.width, bounds.width), height: leading.height))
+                subviews[1].place(at: CGPoint(x: bounds.minX, y: bounds.minY + leading.height + lineSpacing), anchor: .topLeading, proposal: ProposedViewSize(width: min(trailing.width, bounds.width), height: trailing.height))
+            }
+            return
+        }
+        var cursorX = bounds.minX
+        for (idx, size) in sizes.enumerated() {
+            subviews[idx].place(at: CGPoint(x: cursorX, y: bounds.minY), anchor: .topLeading, proposal: ProposedViewSize(size))
+            cursorX += size.width + horizontalSpacing
         }
     }
+
+    private nonisolated func sanitize(_ raw: CGSize) -> CGSize {
+        CGSize(width: (raw.width.isFinite && raw.width > 0) ? raw.width : 0, height: (raw.height.isFinite && raw.height > 0) ? raw.height : 0)
+    }
+}
+
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
 private struct ComputeDiagonalStripesShape: Shape, Sendable {

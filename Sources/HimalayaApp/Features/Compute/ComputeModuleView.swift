@@ -26,7 +26,7 @@ public struct ComputeModuleView: View {
 
     public var body: some View {
         let isConfigRoute = (viewModel.activeRoute == .configCenter)
-        let isCompact = viewModel.stageUXMachine.isCompactLayout
+        let isCompact = viewModel.isCompactLayout
         let showRecentRuns = viewModel.pipelineMachine.state == .idle && viewModel.sniperMachine.state == .idle && !viewModel.recentRuns.isEmpty
 
         HimalayaPageScaffold(
@@ -50,7 +50,11 @@ public struct ComputeModuleView: View {
                     }
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { @Sendable proxy in proxy.size.width } action: { viewModel.updateContentWidth($0) }
+            .onGeometryChange(for: ComputeWidthZone.self) { @Sendable proxy in
+                ComputeWidthZone.classify(Double(proxy.size.width))
+            } action: { zone in
+                viewModel.sendUXEvent(.widthZoneChanged(zone))
+            }
             .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.activeRoute)
             .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: showRecentRuns)
         }
@@ -77,7 +81,7 @@ public struct ComputeModuleView: View {
         .onChange(of: viewModel.activeSheet) { _, next in
             if case .oauth = next { activeSheetWasOAuth = true } else if next != nil { activeSheetWasOAuth = false }
         }
-        .background(commandReturnHook)
+        .background(workspaceShortcutHooks)
         .onKeyPress { handleWorkspaceKeyPress($0) }
         .task { await viewModel.bootstrapIfNeeded() }
         .onDisappear { viewModel.sendUXEvent(.disappear) }
@@ -90,22 +94,21 @@ public struct ComputeModuleView: View {
         let accounts = viewModel.accounts
         let isMultiAccount = accounts.count >= 2
         let slotAccount = viewModel.accountSummary(for: viewModel.selectedSlotID) ?? viewModel.activeAccount
+        let validAccounts = accounts.filter { !$0.isExpired }
         let anyExpired = accounts.contains(where: \.isExpired)
-        let initial: String = if isMultiAccount {
-            viewModel.accountBadge(for: slotAccount?.id) ?? "\(accounts.count)"
-        } else {
-            slotAccount?.email.first.map { String($0).uppercased() } ?? "?"
-        }
+        let managedRate = viewModel.totalActiveRateCUPerHour
+        let externalRate = viewModel.externalTotalCUPerHour
+        let singleInitial: String = slotAccount?.email.first.map { String($0).uppercased() } ?? "?"
+        let hasUsableAccount = isMultiAccount ? !validAccounts.isEmpty : (slotAccount != nil && slotAccount?.isExpired == false)
         let balanceLabel: String = {
             if isMultiAccount {
-                let balances = accounts.compactMap { acct -> Double? in
+                let balances = validAccounts.compactMap { acct -> Double? in
                     viewModel.usageSnapshot(for: acct.id)?.balanceCU ?? acct.lastKnownBalanceCU
                 }
                 if !balances.isEmpty {
                     let sum = balances.reduce(0, +)
-                    let activeRate = viewModel.totalActiveRateCUPerHour
-                    if activeRate > 0 {
-                        return "\(String(format: "%.1f", sum)) CU · \(String(format: "%.1f", activeRate))/h"
+                    if managedRate > 0 {
+                        return "\(String(format: "%.1f", sum)) CU · \(String(format: "%.1f", managedRate))/h"
                     }
                     return "\(String(format: "%.1f", sum)) CU"
                 }
@@ -117,40 +120,71 @@ public struct ComputeModuleView: View {
             }
             return l10n.computeBalanceUnavailable
         }()
+        let tooltipText: String = {
+            var parts: [String] = [
+                isMultiAccount
+                    ? l10n.computeBalanceMultiAccountSummary(validCount: validAccounts.count, totalCount: accounts.count)
+                    : (slotAccount?.email ?? l10n.computeBalanceTooltip)
+            ]
+            if managedRate > 0 {
+                parts.append("\(l10n.computeBalanceManagedBurnLabel): \(String(format: "%.1f", managedRate)) \(l10n.computeCUPerHourUnit)")
+            }
+            if externalRate > 0 {
+                parts.append("\(l10n.computeBalanceExternalBurnLabel): \(String(format: "%.1f", externalRate)) \(l10n.computeCUPerHourUnit)")
+            }
+            return parts.joined(separator: " · ")
+        }()
+        let accessibilitySummary: String = {
+            let scope = isMultiAccount
+                ? l10n.computeBalanceMultiAccountSummary(validCount: validAccounts.count, totalCount: accounts.count)
+                : (slotAccount?.email ?? l10n.computeBalanceUnavailable)
+            return "\(l10n.computeBalanceTooltip), \(scope), \(balanceLabel)"
+        }()
+        let capsuleShape = Capsule(style: .circular)
 
         return Button {
             HimalayaHaptics.tap(); viewModel.openConfigCenter(pane: .account)
         } label: {
             HStack(spacing: 6) {
-                Text(initial).font(.system(size: 9.5, weight: .bold))
-                    .foregroundStyle(slotAccount == nil ? HimalayaColor.textTertiary(isDark) : theme.accent)
-                    .frame(width: 16, height: 16)
-                    .background(slotAccount == nil ? HimalayaColor.segmentedTrack(isDark) : theme.accent.opacity(0.18), in: Circle())
+                Group {
+                    if isMultiAccount {
+                        HimalayaIcon("person.2.fill", size: 9)
+                    } else {
+                        Text(singleInitial).font(.system(size: 9.5, weight: .bold))
+                    }
+                }
+                .foregroundStyle(!hasUsableAccount ? HimalayaColor.textTertiary(isDark) : theme.accent)
+                .frame(width: 16, height: 16)
+                .background(!hasUsableAccount ? HimalayaColor.segmentedTrack(isDark) : theme.accent.opacity(0.18), in: Circle())
+                .accessibilityHidden(true)
+
                 Text(balanceLabel).font(.system(size: 12, weight: .medium)).monospacedDigit()
                     .foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1)
-                if anyExpired {
+                if anyExpired || externalRate > 0 {
                     Circle().fill(HimalayaColor.statusAmber(isDark)).frame(width: 6, height: 6).accessibilityHidden(true)
                 }
             }
             .padding(.leading, 4).padding(.trailing, 9)
             .frame(height: HimalayaControlHeight.badge)
-            .overlay(Capsule(style: .circular).strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
-            .contentShape(Capsule())
+            .overlay(capsuleShape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1).allowsHitTesting(false))
+            .contentShape(capsuleShape)
         }
         .buttonStyle(HimalayaPressButtonStyle())
-        .help(l10n.computeBalanceTooltip)
+        .himalayaKeyboardFocusRing(shape: capsuleShape)
+        .help(tooltipText)
+        .accessibilityLabel(accessibilitySummary)
         .onHover { viewModel.sendUXEvent($0 ? .balancePointerEntered : .balancePointerLeft) }
         .popover(isPresented: $viewModel.isBalancePopoverPresented, arrowEdge: .bottom) {
-            balanceHovercardContent(account: slotAccount, isDark: isDark)
+            balanceHovercardContent(account: slotAccount, managedRate: managedRate, externalRate: externalRate, isDark: isDark)
                 .onHover { viewModel.sendUXEvent($0 ? .balancePointerEntered : .balancePointerLeft) }
         }
     }
 
-    private func balanceHovercardContent(account: ComputeAccountSummary?, isDark: Bool) -> some View {
+    private func balanceHovercardContent(account: ComputeAccountSummary?, managedRate: Double, externalRate: Double, isDark: Bool) -> some View {
         let isMultiAccount = viewModel.accounts.count >= 2
         let accent = theme.accent
         let accountRows: [ComputeBalanceAccountRowModel] = isMultiAccount ? viewModel.accounts.map { acct in
-            let liveCU = viewModel.usageSnapshot(for: acct.id)?.balanceCU ?? acct.lastKnownBalanceCU
+            let liveCU = acct.isExpired ? nil : (viewModel.usageSnapshot(for: acct.id)?.balanceCU ?? acct.lastKnownBalanceCU)
             return ComputeBalanceAccountRowModel(
                 id: acct.id,
                 badge: viewModel.accountBadge(for: acct.id) ?? "?",
@@ -164,7 +198,7 @@ public struct ComputeModuleView: View {
             )
         } : []
 
-        return ComputePopoverContainer(width: isMultiAccount ? 280 : 248, padding: 12, spacing: 8) {
+        return ComputePopoverContainer(width: isMultiAccount ? 288 : 256, padding: 12, spacing: 8) {
             if isMultiAccount {
                 Text(l10n.computeBalanceAllAccountsHeader)
                     .font(.system(size: 12, weight: .semibold))
@@ -177,6 +211,27 @@ public struct ComputeModuleView: View {
             } else {
                 Text(account?.email ?? l10n.computeBalanceUnavailable).font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1)
+            }
+            if managedRate > 0 || externalRate > 0 {
+                HimalayaRowDivider()
+                if managedRate > 0 {
+                    HStack {
+                        Text(l10n.computeBalanceManagedBurnLabel).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        Spacer()
+                        Text("\(String(format: "%.1f", managedRate)) \(l10n.computeCUPerHourUnit)")
+                            .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                    }
+                }
+                if externalRate > 0 {
+                    HStack {
+                        Text(l10n.computeBalanceExternalBurnLabel).font(.system(size: 12)).foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        Spacer()
+                        Text("\(String(format: "%.1f", externalRate)) \(l10n.computeCUPerHourUnit)")
+                            .font(.system(size: 12, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    }
+                }
             }
             HimalayaRowDivider()
             HStack {
@@ -199,10 +254,57 @@ public struct ComputeModuleView: View {
         }
     }
 
-    private var commandReturnHook: some View {
-        Button(l10n.computeStartRun) { _ = viewModel.handleCommandReturn() }
-            .keyboardShortcut(.return, modifiers: .command)
-            .opacity(0).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
+    private var workspaceShortcutHooks: some View {
+        let canUseStageShortcuts = (viewModel.activeRoute == .stage && viewModel.activeSheet == nil)
+        return ZStack {
+            Button(l10n.computeStartRun) { _ = viewModel.handleCommandReturn() }
+                .keyboardShortcut(.return, modifiers: .command)
+            if canUseStageShortcuts {
+                Button(l10n.computeSlotNewAction) {
+                    guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                    HimalayaHaptics.tap()
+                    _ = viewModel.createNewSlotFromSwitcher()
+                }
+                .keyboardShortcut("t", modifiers: .command)
+
+                if viewModel.slots.count > 1 {
+                    Button(l10n.computeSlotCloseHelp) {
+                        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                        if viewModel.closeSelectedSlotIfIdle() { HimalayaHaptics.tap() }
+                    }
+                    .keyboardShortcut("w", modifiers: .command)
+
+                    Button("Next Slot") {
+                        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                        HimalayaHaptics.snap()
+                        viewModel.selectNextSlot()
+                    }
+                    .keyboardShortcut("]", modifiers: [.command, .shift])
+
+                    Button("Previous Slot") {
+                        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                        HimalayaHaptics.snap()
+                        viewModel.selectPreviousSlot()
+                    }
+                    .keyboardShortcut("[", modifiers: [.command, .shift])
+
+                    Button("Cycle Next Slot") {
+                        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                        HimalayaHaptics.snap()
+                        viewModel.selectNextSlot()
+                    }
+                    .keyboardShortcut(.tab, modifiers: .control)
+
+                    Button("Cycle Previous Slot") {
+                        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), !(NSApp?.keyWindow?.firstResponder is NSTextView) else { return }
+                        HimalayaHaptics.snap()
+                        viewModel.selectPreviousSlot()
+                    }
+                    .keyboardShortcut(.tab, modifiers: [.control, .shift])
+                }
+            }
+        }
+        .opacity(0).frame(width: 0, height: 0).allowsHitTesting(false).accessibilityHidden(true)
     }
 
     private func handleSheetDismissed() {
@@ -255,6 +357,7 @@ private struct ComputeConfigHeaderButton: View {
                 .frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
+        .himalayaKeyboardFocusRing(shape: shape)
         .help(helpText).accessibilityLabel(helpText)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
@@ -596,18 +699,18 @@ private struct ComputeSlotTabPillView: View {
                             .background(accent.opacity(isDark ? 0.18 : 0.12), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .help(accountTooltip)
                     }
-                    if tab.isCodingAgentOwner && tab.isRunning && !isCompact {
+                    if tab.isCodingAgentOwner && tab.isRunning {
                         Text(l10n.computeSlotAgentOwnerBadge)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: isCompact ? 9.5 : 10, weight: .semibold))
                             .foregroundStyle(HimalayaColor.statusGreen(isDark))
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, isCompact ? 4 : 5)
                             .padding(.vertical, 1.5)
                             .background(HimalayaColor.statusGreen(isDark).opacity(isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                             .help(l10n.computeSlotAgentOwnerHelp)
                     }
                 }
                 .padding(.leading, isCompact ? 7 : 10)
-                .padding(.trailing, showCloseAffordance ? 2 : (isCompact ? 7 : 10))
+                .padding(.trailing, tab.canCloseDirectly ? 2 : (isCompact ? 7 : 10))
                 .frame(height: 32)
                 .contentShape(Rectangle())
             }
@@ -615,21 +718,26 @@ private struct ComputeSlotTabPillView: View {
             .himalayaKeyboardFocusRing(shape: shape)
             .help(accountTooltip.isEmpty ? "\(tab.displayAlias) · \(shortMeta)" : "\(tab.displayAlias) · \(shortMeta) · \(accountTooltip)")
             .accessibilityLabel("\(tab.displayAlias), \(shortMeta)")
+            .accessibilityAddTraits(tab.isSelected ? .isSelected : [])
 
-            if showCloseAffordance {
+            if tab.canCloseDirectly {
                 let closeShape = RoundedRectangle(cornerRadius: 5, style: .continuous)
                 Button(action: onClose) {
                     HimalayaIcon("xmark", size: 9)
                         .foregroundStyle(isCloseHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
-                        .frame(width: 20, height: 20)
+                        .frame(width: 24, height: 26)
                         .background(isCloseHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: closeShape)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .himalayaKeyboardFocusRing(shape: closeShape)
-                .padding(.trailing, 5)
+                .padding(.trailing, 4)
+                .opacity(showCloseAffordance ? 1 : 0)
+                .allowsHitTesting(showCloseAffordance)
+                .accessibilityHidden(!showCloseAffordance)
                 .help(l10n.computeSlotCloseHelp)
                 .accessibilityLabel(l10n.computeSlotCloseAccessibility(alias: tab.displayAlias))
+                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: showCloseAffordance)
                 .onHover { hovering in
                     isCloseHovered = hovering
                     if hovering {
@@ -696,7 +804,10 @@ private struct ComputeSlotTabPillView: View {
         if tab.isParkedForShuttle {
             return l10n.computeSlotMetaParked(gpu: tab.accelerator.cliFlagValue)
         }
-        if tab.phase == .starting || tab.phase == .stopping {
+        if tab.isStopping {
+            return l10n.computeSlotMetaStopping
+        }
+        if tab.phase == .starting {
             return l10n.computeSlotMetaStarting
         }
         if tab.isSniperActive {

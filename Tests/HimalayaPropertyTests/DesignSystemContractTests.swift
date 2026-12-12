@@ -4,6 +4,7 @@ import SwiftUI
 import Testing
 import HimalayaCore
 import HimalayaDesign
+@testable import HimalayaFeatures
 
 @Suite("Design System Height Ladder, DisplayLink Safety & Visual/Hit-Target Separation Contracts")
 struct DesignSystemContractTests {
@@ -2395,7 +2396,7 @@ struct DesignSystemContractTests {
         #expect(!failedBodyBlock.contains("if sniperState.isActive"), "failedBody must not lump .armed into activeSniperBody via isActive")
 
         let stageFooterBlock = try #require(
-            structBlock(named: "private func stageFooter(isDark: Bool, idleVerdict: ComputeLaunchGateVerdict?) -> some View", in: stageCardSource),
+            structBlock(named: "private func stageFooter(isDark: Bool, idleReadiness: ComputeSlotStageReadiness?) -> some View", in: stageCardSource),
             "Anti-false-green: stageFooter must exist"
         )
         let failedFooterAnchor = try #require(stageFooterBlock.range(of: "case .sessionLost, .failed:"))
@@ -2552,5 +2553,206 @@ struct DesignSystemContractTests {
         let blockingFallbackRange = try #require(removeSheetBlock.range(of: "else if hasBlockingSlots"))
         let sniperWarnRange = try #require(removeSheetBlock.range(of: "else if !armedSnipers.isEmpty"))
         #expect(blockingFallbackRange.upperBound < sniperWarnRange.lowerBound, "P2-2: hasBlockingSlots red callout must precede amber sniper warning")
+    }
+
+    @Test("Wave B2 100x UI/Perf/UX/A11y Contracts: zero stageUXMachine reads in views, zero CGFloat onGeometryChange in Compute, 412 single CTA, kinsoku zero-orphan punctuation, 0pt tabs, honest multi-account capsule, inline default switch, and WCAG AAA dark Alpenglow contrast")
+    func verifyWaveB2UIAndPerfContracts() throws {
+        // 1. Zero `stageUXMachine` reads in ANY SwiftUI view under Sources/HimalayaApp (only ComputeViewModel owns it)
+        let appSwiftFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaApp"))
+            .filter { $0.lastPathComponent != "ComputeViewModel.swift" }
+        #expect(appSwiftFiles.count >= 20, "Anti-vacuous: expected >= 20 Swift files under Sources/HimalayaApp")
+        for file in appSwiftFiles {
+            let src = try String(contentsOf: file, encoding: .utf8)
+            #expect(!src.contains("stageUXMachine"), "\(file.lastPathComponent) must NOT read stageUXMachine (use fine-grained isCompactLayout/activePopoverToken/isBalanceHoverVisible/activeHitstopPhase)")
+        }
+
+        // 2. Zero `onGeometryChange(for: CGFloat.self)` across ALL Compute views + positive enum-typed checks
+        let computeDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute")
+        let computeFiles = try swiftFiles(in: computeDir)
+        #expect(computeFiles.count >= 8, "Anti-vacuous: expected >= 8 Compute Swift files")
+        for file in computeFiles {
+            let src = try String(contentsOf: file, encoding: .utf8)
+            #expect(!src.contains("onGeometryChange(for: CGFloat.self)"), "\(file.lastPathComponent) must NOT subscribe to pixel-level onGeometryChange(for: CGFloat.self)")
+        }
+
+        let moduleSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeModuleView.swift"), encoding: .utf8)
+        let stageSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeStageCardView.swift"), encoding: .utf8)
+        let sentenceSource = try String(contentsOf: computeDir.appendingPathComponent("SentenceFlowLayout.swift"), encoding: .utf8)
+        let sharedSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeSharedPrimitives.swift"), encoding: .utf8)
+        let configSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeConfigCenterView.swift"), encoding: .utf8)
+        let sheetsSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeSheets.swift"), encoding: .utf8)
+        let browserSource = try String(contentsOf: computeDir.appendingPathComponent("ComputeModelBrowserSheet.swift"), encoding: .utf8)
+
+        #expect(moduleSource.contains("viewModel.isCompactLayout"))
+        #expect(moduleSource.contains(".onGeometryChange(for: ComputeWidthZone.self)"))
+        #expect(stageSource.contains("viewModel.activeHitstopPhase.isCopyConfirmed"))
+        #expect(stageSource.contains("viewModel.selectedSlotStageReadiness"))
+        #expect(sentenceSource.contains("viewModel.activeHitstopPhase.isPresetFlashActive"))
+        #expect(sharedSource.contains("viewModel.activePopoverToken == token"))
+        #expect(browserSource.contains(".onGeometryChange(for: ComputeModelBrowserWidthBand.self)"))
+
+        // 3. Honest multi-account balance capsule (no single-account badge on all-account sum, excludes expired accounts, distinguishes managed vs external burn, a11y + focus ring)
+        let balanceCapsuleBlock = try #require(structBlock(named: "private var balanceCapsuleTrigger: some View", in: moduleSource))
+        #expect(balanceCapsuleBlock.contains("accounts.filter { !$0.isExpired }"), "Multi-account total must exclude expired accounts' stale lastKnownBalanceCU")
+        #expect(balanceCapsuleBlock.contains("HimalayaIcon(\"person.2.fill\""), "Multi-account capsule must use aggregate icon instead of single-account badge")
+        #expect(balanceCapsuleBlock.contains(".himalayaKeyboardFocusRing(shape: capsuleShape)"))
+        #expect(balanceCapsuleBlock.contains(".accessibilityLabel(accessibilitySummary)"))
+        #expect(moduleSource.contains("computeBalanceManagedBurnLabel") && moduleSource.contains("computeBalanceExternalBurnLabel"))
+
+        // 4. Zero-shift (0pt) tab bar, distinct .stopping label, safe scoped shortcuts, a11y traits & focus rings
+        let tabPillBlock = try #require(structBlock(named: "private struct ComputeSlotTabPillView: View", in: moduleSource))
+        #expect(tabPillBlock.contains("if tab.canCloseDirectly {"), "Closable tabs must always reserve fixed trailing close slot for 0pt hover shift")
+        #expect(tabPillBlock.contains(".opacity(showCloseAffordance ? 1 : 0)"))
+        #expect(tabPillBlock.contains(".allowsHitTesting(showCloseAffordance)"))
+        #expect(tabPillBlock.contains(".accessibilityAddTraits(tab.isSelected ? .isSelected : [])"))
+        #expect(tabPillBlock.contains("if tab.isStopping {"))
+        #expect(tabPillBlock.contains("l10n.computeSlotMetaStopping"))
+        let configHeaderBtnBlock = try #require(structBlock(named: "private struct ComputeConfigHeaderButton: View", in: moduleSource))
+        #expect(configHeaderBtnBlock.contains(".himalayaKeyboardFocusRing(shape: shape)"))
+        #expect(moduleSource.contains(".keyboardShortcut(\"t\", modifiers: .command)"))
+        #expect(moduleSource.contains(".keyboardShortcut(\"w\", modifiers: .command)"))
+        #expect(moduleSource.contains("viewModel.closeSelectedSlotIfIdle()"))
+        #expect(moduleSource.contains("viewModel.selectNextSlot()"))
+        #expect(moduleSource.contains("viewModel.selectPreviousSlot()"))
+
+        // 5. HTTP 412 single primary CTA, hidden sniper/duplicate error bar, standby busy-account hint, coding agent error feedback, natural sniper flow, VRAM legend border, SSH URL dedup
+        let failedBodyBlock = try #require(structBlock(named: "private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View", in: stageSource))
+        #expect(failedBodyBlock.contains("if let ctx412, is412Concurrency {"))
+        #expect(failedBodyBlock.contains("if reason.supportsAutoRetry && !is412Concurrency"))
+        let stageFooterBlock = try #require(structBlock(named: "private func stageFooter(isDark: Bool, idleReadiness: ComputeSlotStageReadiness?) -> some View", in: stageSource))
+        #expect(stageFooterBlock.contains("let is412Concurrency = (viewModel.concurrencyLimit412Context?.isLikelyConcurrencyLimit == true)"))
+        #expect(stageSource.contains("standbyBusyAccountHintLine(hint:"))
+        #expect(stageSource.contains("viewModel.codingAgentOwnershipErrorSlotID"))
+        #expect(stageSource.contains("ComputeLeadingTrailingFlowLayout"))
+        #expect(stageSource.contains("ComputeProportionalBarLayout"))
+        #expect(stageSource.contains("borderColor: HimalayaColor.borderControl(isDark)"))
+        #expect(stageSource.contains("let isSSHShownInHero = (phase == .connected && !viewModel.isUsingCloudflareAsPrimaryEndpoint)"))
+
+        // 6. Config Center per-account health, Default badge, de-modalized inline default switch + conditional sniper warning in ComputeSwitchAccountSheet
+        #expect(!configSource.contains("account.isActive ? status : nil"), "Non-default accounts must display independent health/expired status")
+        #expect(configSource.contains("viewModel.switchDefaultAccountInline(to:"))
+        #expect(configSource.contains("l10n.computeAccountDefaultBadge"))
+        #expect(configSource.contains("l10n.computeSetDefaultAccountAction"))
+        #expect(sheetsSource.contains("unboundArmedSniperSlotsAffectingDefaultSwitch()"))
+
+        // 7. ComputeModelBrowserSheet virtualization (Section directly inside LazyVStack) + single evaluateModelSwap in body
+        let localSectionBlock = try #require(structBlock(named: "private func localSectionBlock(", in: browserSource))
+        #expect(localSectionBlock.contains("Section {"), "localSectionBlock must emit Section directly inside LazyVStack (no eager VStack wrapper)")
+        let browserBodyBlock = try #require(structBlock(named: "var body: some View", in: browserSource))
+        let evalCountInBody = browserBodyBlock.components(separatedBy: "viewModel.evaluateModelSwap(").count - 1
+        #expect(evalCountInBody == 1, "ComputeModelBrowserSheet.body must invoke evaluateModelSwap at most once (found \(evalCountInBody))")
+
+        // 8. Theme.swift dark Alpenglow increasedContrast WCAG AAA contrast ratio (>= 8.8:1)
+        let normalDarkAlpenglow = HimalayaTheme(palette: .alpenglow, colorScheme: .dark, increasedContrast: false)
+        let highContrastDarkAlpenglow = HimalayaTheme(palette: .alpenglow, colorScheme: .dark, increasedContrast: true)
+        #expect(normalDarkAlpenglow.accentForeground != highContrastDarkAlpenglow.accentForeground)
+        let bgRGB = try #require(NSColor(highContrastDarkAlpenglow.accent).usingColorSpace(.sRGB))
+        let fgRGB = try #require(NSColor(highContrastDarkAlpenglow.accentForeground).usingColorSpace(.sRGB))
+        func relativeLuminance(_ c: NSColor) -> Double {
+            func lin(_ ch: CGFloat) -> Double {
+                let v = Double(ch)
+                return v <= 0.03928 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * lin(c.redComponent) + 0.7152 * lin(c.greenComponent) + 0.0722 * lin(c.blueComponent)
+        }
+        let l1 = max(relativeLuminance(bgRGB), relativeLuminance(fgRGB))
+        let l2 = min(relativeLuminance(bgRGB), relativeLuminance(fgRGB))
+        let contrastRatio = (l1 + 0.05) / (l2 + 0.05)
+        #expect(contrastRatio >= 8.8, "Dark Alpenglow increasedContrast primary foreground contrast must be >= 8.8:1 (got \(String(format: "%.2f", contrastRatio)):1)")
+
+        // 9. 5-locale L10n checks: localized agent owner badge, distinct stopping copy, zero emoji
+        for lang in [AppLanguage.en, .zhHans, .zhHant, .ja, .de] {
+            let l10n = L10n(lang)
+            #expect(l10n.computeSlotAgentOwnerBadge != "Agents", "computeSlotAgentOwnerBadge must be localized for \(lang)")
+            #expect(l10n.computeSlotMetaStopping != l10n.computeSlotMetaStarting, "Stopping label must differ from starting label for \(lang)")
+            let waveB2Strings = [
+                l10n.computeSlotMetaStopping,
+                l10n.computeSlotAgentOwnerBadge,
+                l10n.computeBalanceManagedBurnLabel,
+                l10n.computeBalanceExternalBurnLabel,
+                l10n.computeBalanceMultiAccountSummary(validCount: 2, totalCount: 2),
+                l10n.computeStandbyBusyAccountWarning(badge: "A", activeCount: 1),
+                l10n.computeStandbySwitchAccountPill(badge: "B", balanceCU: 48.6),
+                l10n.computeAccountDefaultBadge,
+                l10n.computeSetDefaultAccountAction,
+                l10n.computeSwitchAccountArmedSnipersWarning(slots: "LLM #2 (:8001)"),
+                l10n.menuBarComputeSlotMetaSniping,
+                l10n.menuBarComputeSlotMetaParked,
+                l10n.menuBarComputeSlotsOverflow(count: 2),
+                l10n.computeAgentsOwnershipFailedFallback
+            ]
+            for text in waveB2Strings {
+                #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                for scalar in text.unicodeScalars {
+                    let isEmoji = scalar.properties.isEmojiPresentation || (scalar.value >= 0x1F300 && scalar.value <= 0x1FAFF)
+                    #expect(!isEmoji, "Unexpected emoji scalar U+\(String(scalar.value, radix: 16)) in Wave B2 L10n (\(lang)): \(text)")
+                }
+            }
+        }
+    }
+
+    @Test("SentenceFlowLayout CJK Kinsoku punctuation gluing guarantees ZERO orphaned leading commas or periods across ZH/EN/JA/DE at narrow and regular widths")
+    func verifySentenceFlowLayoutKinsokuZeroOrphanPunctuation() {
+        let kinsokuStartChars: Set<Character> = ["，", "。", ",", ".", "、", "：", "；", ":", ";"]
+        var multiLineCasesVerified = 0
+
+        for lang in [AppLanguage.zhHans, .en, .ja, .de] {
+            let l10n = L10n(lang)
+            // Build realistic sentence token stream matching ComputeSentenceComposerView (with leading kinsoku split)
+            var tokens: [(text: String, width: CGFloat, gluesToPrevious: Bool)] = []
+            func appendConnector(_ raw: String) {
+                let parts = SentenceFlowLayout.splitLeadingKinsokuPunctuation(raw)
+                if let p = parts.gluedPunctuation {
+                    tokens.append((p, max(8, CGFloat(p.count) * 10), true))
+                }
+                if let r = parts.remainder {
+                    tokens.append((r, max(16, CGFloat(r.count) * 14), false))
+                }
+            }
+            func appendPill(_ label: String) {
+                tokens.append((label, max(54, CGFloat(label.count) * 11 + 28), false))
+            }
+
+            appendConnector(l10n.computeSentenceUse)
+            appendPill("\(l10n.computeAccountBadgeShort("A")) · 92.4 CU")
+            appendConnector(l10n.computeSentenceAccountConnector)
+            appendPill("A100 · 80 GB")
+            appendConnector(l10n.computeSentenceNo40GB)
+            appendConnector(l10n.computeSentenceComma)
+            appendPill(l10n.computeTokenMountDrive)
+            appendConnector(l10n.computeSentenceComma + l10n.computeSentenceRunLLM)
+            appendPill("Qwen3-32B · Q8_0")
+            appendConnector(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix)
+            appendPill(l10n.computeTokenLocalPort(8001))
+            appendConnector(l10n.computeTokenPublicLinkAddon(0))
+            appendConnector(l10n.computeSentenceViaPortSuffix)
+            appendPill(l10n.computeTokenIdleNever)
+            appendConnector(l10n.computeSentenceIdleNeverMid)
+            appendPill(l10n.computeTokenSaveAndStop)
+            appendConnector(l10n.computeSentencePeriod)
+
+            let layoutItems = tokens.map { (size: CGSize(width: $0.width, height: 30), gluesToPrevious: $0.gluesToPrevious) }
+            // Sweep widths across compact 640pt (content ~480-560pt), medium 760pt, wide 980pt, and tight adversarial wrap widths
+            for width in stride(from: CGFloat(240), through: CGFloat(720), by: 11) {
+                let rows = SentenceFlowLayout.computeRowIndices(maxWidth: width, horizontalSpacing: 2, items: layoutItems)
+                #expect(!rows.isEmpty)
+                if rows.count >= 2 { multiLineCasesVerified += 1 }
+                for row in rows {
+                    guard let firstIdx = row.first else { continue }
+                    let firstToken = tokens[firstIdx]
+                    #expect(
+                        !firstToken.gluesToPrevious,
+                        "Kinsoku violation (\(lang) @ \(Int(width))pt): glued token '\(firstToken.text)' orphaned at row start"
+                    )
+                    if let firstChar = firstToken.text.first {
+                        #expect(
+                            !kinsokuStartChars.contains(firstChar),
+                            "Kinsoku violation (\(lang) @ \(Int(width))pt): line starts with prohibited punctuation '\(firstChar)' in '\(firstToken.text)'"
+                        )
+                    }
+                }
+            }
+        }
+        #expect(multiLineCasesVerified >= 80, "Anti-vacuous: expected >= 80 multi-line wrapped layouts verified across all 4 locales")
     }
 }

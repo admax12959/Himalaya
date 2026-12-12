@@ -135,17 +135,21 @@ struct ComputeConfigCenterView: View {
                         viewModel.returnToStageFromConfigCenter()
                     }
                     let onReauth: @MainActor @Sendable (String) -> Void = { [viewModel] in viewModel.beginOAuthAccountFlow(reauthorizingAccountID: $0) }
-                    let onSwitch: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.switchAccount($0)) }
+                    let onSetDefault: @MainActor @Sendable (String) -> Void = { [viewModel] in viewModel.switchDefaultAccountInline(to: $0) }
                     let onRemove: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.removeAccount($0)) }
+                    let isAnyDefaultSwitchInFlight = (viewModel.switchingDefaultAccountID != nil)
                     ForEach(rows) { @Sendable row in
                         ComputeAccountRow(
                             account: row.account, accountBadge: row.accountBadge, liveBalanceCU: row.liveBalanceCU,
                             activeSlotCount: row.activeSlotCount, activeRateCU: row.activeRateCU,
                             showLeadingDivider: row.showLeadingDivider, checkStatus: row.checkStatus,
+                            isSwitchingDefault: row.isSwitchingDefault,
+                            isDefaultSwitchConfirmed: row.isDefaultSwitchConfirmed,
+                            isAnyDefaultSwitchInFlight: isAnyDefaultSwitchInFlight,
                             isCompact: isCompact, l10n: currentL10n, isDark: isDark, accent: accent,
                             onCreateSlot: { onCreateSlot(row.account.id) },
                             onReauth: { onReauth(row.account.id) },
-                            onSwitch: { onSwitch(row.account) },
+                            onSetDefault: { onSetDefault(row.account.id) },
                             onRemove: { onRemove(row.account) }
                         )
                     }
@@ -165,7 +169,19 @@ struct ComputeConfigCenterView: View {
     private func buildAccountRows(status: ComputeCheckStatus) -> [ComputeAccountRowModel] {
         var rows: [ComputeAccountRowModel] = []
         for (idx, account) in viewModel.accounts.enumerated() {
-            let liveCU = viewModel.usageSnapshot(for: account.id)?.balanceCU ?? account.lastKnownBalanceCU
+            let liveCU = account.isExpired ? nil : (viewModel.usageSnapshot(for: account.id)?.balanceCU ?? account.lastKnownBalanceCU)
+            let hasVerifiedSync = (viewModel.usageSnapshot(for: account.id) != nil || account.lastSyncedAt != nil)
+            let rowStatus: ComputeCheckStatus = if account.isExpired {
+                .failed(.expired)
+            } else if account.isActive {
+                status
+            } else if status == .checking {
+                .checking
+            } else if status == .unchecked && !hasVerifiedSync {
+                .unchecked
+            } else {
+                .passed
+            }
             rows.append(ComputeAccountRowModel(
                 account: account,
                 accountBadge: viewModel.accountBadge(for: account.id),
@@ -173,7 +189,9 @@ struct ComputeConfigCenterView: View {
                 activeSlotCount: viewModel.activeSlotCount(forAccount: account.id),
                 activeRateCU: viewModel.totalActiveRateCUPerHour(forAccount: account.id),
                 showLeadingDivider: idx > 0,
-                checkStatus: account.isActive ? status : nil
+                checkStatus: rowStatus,
+                isSwitchingDefault: viewModel.switchingDefaultAccountID == account.id,
+                isDefaultSwitchConfirmed: viewModel.defaultAccountSwitchConfirmedID == account.id
             ))
         }
         return rows
@@ -603,6 +621,8 @@ private struct ComputeAccountRowModel: Identifiable, Sendable {
     let activeRateCU: Double
     let showLeadingDivider: Bool
     let checkStatus: ComputeCheckStatus?
+    let isSwitchingDefault: Bool
+    let isDefaultSwitchConfirmed: Bool
     var id: String { account.id }
 }
 
@@ -670,29 +690,35 @@ private struct ComputeAccountRow: View {
     let activeRateCU: Double
     let showLeadingDivider: Bool
     let checkStatus: ComputeCheckStatus?
+    let isSwitchingDefault: Bool
+    let isDefaultSwitchConfirmed: Bool
+    let isAnyDefaultSwitchInFlight: Bool
     let isCompact: Bool
     let l10n: L10n
     let isDark: Bool
     let accent: Color
     let onCreateSlot: @MainActor @Sendable () -> Void
     let onReauth: @MainActor @Sendable () -> Void
-    let onSwitch: @MainActor @Sendable () -> Void
+    let onSetDefault: @MainActor @Sendable () -> Void
     let onRemove: @MainActor @Sendable () -> Void
 
     nonisolated init(
         account: ComputeAccountSummary, accountBadge: String?, liveBalanceCU: Double?,
         activeSlotCount: Int, activeRateCU: Double, showLeadingDivider: Bool, checkStatus: ComputeCheckStatus?,
+        isSwitchingDefault: Bool, isDefaultSwitchConfirmed: Bool, isAnyDefaultSwitchInFlight: Bool,
         isCompact: Bool, l10n: L10n, isDark: Bool, accent: Color,
         onCreateSlot: @escaping @MainActor @Sendable () -> Void,
         onReauth: @escaping @MainActor @Sendable () -> Void,
-        onSwitch: @escaping @MainActor @Sendable () -> Void,
+        onSetDefault: @escaping @MainActor @Sendable () -> Void,
         onRemove: @escaping @MainActor @Sendable () -> Void
     ) {
         self.account = account; self.accountBadge = accountBadge; self.liveBalanceCU = liveBalanceCU
         self.activeSlotCount = activeSlotCount; self.activeRateCU = activeRateCU
         self.showLeadingDivider = showLeadingDivider; self.checkStatus = checkStatus
+        self.isSwitchingDefault = isSwitchingDefault; self.isDefaultSwitchConfirmed = isDefaultSwitchConfirmed
+        self.isAnyDefaultSwitchInFlight = isAnyDefaultSwitchInFlight
         self.isCompact = isCompact; self.l10n = l10n; self.isDark = isDark; self.accent = accent
-        self.onCreateSlot = onCreateSlot; self.onReauth = onReauth; self.onSwitch = onSwitch; self.onRemove = onRemove
+        self.onCreateSlot = onCreateSlot; self.onReauth = onReauth; self.onSetDefault = onSetDefault; self.onRemove = onRemove
     }
 
     var body: some View {
@@ -708,11 +734,32 @@ private struct ComputeAccountRow: View {
                             .background(accent.opacity(isDark ? 0.18 : 0.12), in: Circle())
                     }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(account.email)
-                            .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
-                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        HStack(spacing: 6) {
+                            Text(account.email)
+                                .font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if account.isActive {
+                                HStack(spacing: 3) {
+                                    if isDefaultSwitchConfirmed {
+                                        HimalayaIcon("checkmark", size: 9)
+                                            .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                                            .accessibilityHidden(true)
+                                    }
+                                    Text(l10n.computeAccountDefaultBadge)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(isDefaultSwitchConfirmed ? HimalayaColor.statusGreen(isDark) : accent)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    (isDefaultSwitchConfirmed ? HimalayaColor.statusGreen(isDark) : accent).opacity(isDark ? 0.16 : 0.11),
+                                    in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                )
+                                .fixedSize()
+                            }
+                        }
                         if activeSlotCount > 0 {
                             Text(l10n.computeAccountActiveSlotsRate(count: activeSlotCount, rateCU: activeRateCU))
                                 .font(.system(size: 11))
@@ -749,7 +796,12 @@ private struct ComputeAccountRow: View {
     private var accountActions: some View {
         HimalayaSecondaryButton(l10n.computeAccountNewSlotAction, systemImage: "plus", isDisabled: account.isExpired, action: onCreateSlot)
         if !account.isActive {
-            HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
+            HimalayaSecondaryButton(
+                l10n.computeSetDefaultAccountAction,
+                isLoading: isSwitchingDefault,
+                isDisabled: isAnyDefaultSwitchInFlight || account.isExpired,
+                action: onSetDefault
+            )
         }
         HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
         HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, action: onRemove)

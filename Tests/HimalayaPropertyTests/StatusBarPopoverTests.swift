@@ -259,6 +259,141 @@ struct StatusBarPopoverTests {
         #expect(viewSource.contains("accessibilityReduceMotion"))
         #expect(viewSource.contains(".help("))
         #expect(viewSource.contains(".accessibilityLabel("))
+
+        // Wave B2 P0-5: Single telemetry-free menuBarSummary read inside buildSnapshot (zero 3Hz rebuild storms, zero liveBilledCostCU in buildSnapshot)
+        let codeLines = viewSource.components(separatedBy: .newlines).filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+        let codeOnly = codeLines.joined(separator: "\n")
+        let menuBarSummaryReads = codeOnly.components(separatedBy: ".menuBarSummary").count - 1
+        #expect(menuBarSummaryReads == 1, "StatusBarPopoverView must read .menuBarSummary AT MOST ONCE per snapshot build (found \(menuBarSummaryReads))")
+        #expect(!codeOnly.contains("targetSlot.telemetry.liveBilledCostCU"), "buildComputeRow must NOT read 1Hz telemetry.liveBilledCostCU directly (isolate in StatusBarComputeLiveCostLeaf)")
+        #expect(viewSource.contains("private struct StatusBarComputeLiveCostLeaf: View"), "Single-slot 1Hz live cost must be isolated in pure leaf StatusBarComputeLiveCostLeaf")
+    }
+
+    @Test("Wave B2 MenuBar Compute slot rows deduplicate GPU names, distinguish .stopping copy, and render +N overflow indicator for >4 slots")
+    @MainActor
+    func waveB2MenuBarGPUDedupStoppingLabelAndOverflow() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-waveb2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 14, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: false,
+            autoStartTasks: false
+        )
+        defer { sentinel.shutdown() }
+        let agVM = AntigravityViewModel(proxyHub: proxyHub, paths: paths, enableIO: false, overrideDiscoveredApps: [])
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "alice@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 120.0, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "bob@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 80.0, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA, acctB], simulatedDelayMs: 2)
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: StatusBarNoopActivityAsserter()
+        )
+        await computeVM.bootstrapIfNeeded()
+
+        // Create 6 active/armed/stopping slots:
+        // Slot 1: Running LLM on A100 (Account A) -> then enter .stopping via stopBarrier
+        let slot1 = computeVM.selectedSlot
+        computeVM.setMountDrive(false, for: slot1.id)
+        computeVM.setCloudflareEnabled(false, for: slot1.id)
+        computeVM.requestStartRun(for: slot1.id)
+        for _ in 0..<100 {
+            if slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(slot1.pipelineMachine.isRunning)
+        let slot1Endpoint = try #require(slot1.pipelineMachine.activeEndpoint)
+        let stopBarrier = AsyncTestBarrier()
+        await backend.setStopBarrier(stopBarrier, forEndpoint: slot1Endpoint)
+        computeVM.stopSlot(slot1.id, token: UserReleaseToken(source: .stopConfirmationSheet, endpoint: slot1Endpoint), reason: .manualStop)
+        for _ in 0..<80 {
+            if slot1.coordinatorPhase == .stopping { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(slot1.coordinatorPhase == .stopping)
+
+        // Slots 2..6: Armed sniper slots (including Notebook T4 to verify GPU dedup)
+        var sniperCfg = computeVM.sniperScheduleConfig
+        sniperCfg.schedule = SniperWindowSchedule(startMinute: 0, endMinute: 60, recurrence: .daily)!
+        computeVM.updateSniperScheduleConfig(sniperCfg)
+        let noon = computeVM.calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        computeVM.clockProvider = { noon }
+
+        let nbSlot = try computeVM.createSlot(recipe: .notebook, accountID: "acct-b", select: true).get()
+        computeVM.selectAccelerator(.t4, for: nbSlot.id)
+        computeVM.startWindowedSniper(for: nbSlot.id)
+        for idx in 0..<4 {
+            let extra = try computeVM.createSlot(recipe: idx.isMultiple(of: 2) ? .comfyui : .llm, accountID: "acct-b", select: true).get()
+            computeVM.startWindowedSniper(for: extra.id)
+        }
+
+        let l10n = L10n(.zhHans)
+        let snap = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark,
+            palette: .alpenglow,
+            l10n: l10n,
+            isDark: true,
+            proxyHub: proxyHub,
+            sentinel: sentinel,
+            antigravity: agVM,
+            usage: usageVM,
+            logs: logsVM,
+            compute: computeVM,
+            isProbeRevealed: false
+        )
+
+        // 1. Overflow cap at 4 visible + "+2" overflow row
+        #expect(snap.computeSlots.count == 4, "Menu bar sub-list must cap at 4 rows and surface +N overflow")
+        #expect(snap.computeSlotsOverflowCount == 2, "6 active slots minus 4 visible must produce overflowCount == 2")
+        #expect(snap.computeSlotsOverflowLabel == l10n.menuBarComputeSlotsOverflow(count: 2))
+
+        // 2. Stopping slot displays distinct stopping label (NEVER starting!)
+        let stoppingRow = try #require(snap.computeSlots.first(where: { $0.slotID == slot1.id }))
+        #expect(stoppingRow.metaText == l10n.computeSlotMetaStopping)
+        #expect(stoppingRow.metaText != l10n.computeSlotMetaStarting)
+
+        // 3. Sniper Notebook T4 row does NOT repeat "T4" in right-side metaText
+        let nbRow = try #require(snap.computeSlots.first(where: { $0.slotID == nbSlot.id }))
+        #expect(nbRow.label.contains("T4"))
+        #expect(nbRow.metaText == l10n.menuBarComputeSlotMetaSniping)
+        #expect(!nbRow.metaText.contains("T4"), "Menu bar slot row must NOT repeat GPU name T4 in metaText")
+
+        // 4. Offscreen render with +2 overflow row succeeds cleanly
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: MenuBarPopoverContentView.popoverWidth, height: 560),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.contentView = nil; window.orderOut(nil) }
+        let rootView = MenuBarPopoverContentView(snapshot: snap, actions: Self.noopActions)
+            .environment(\.himalayaTheme, HimalayaTheme(palette: snap.palette, colorScheme: snap.effectiveScheme))
+            .environment(\.colorScheme, snap.effectiveScheme)
+        let rep = try Self.captureOffscreen(view: rootView, width: MenuBarPopoverContentView.popoverWidth, scale: 1.0, isDark: true, window: window)
+        #expect(rep.pixelsWide == Int(MenuBarPopoverContentView.popoverWidth))
+        #expect(rep.pixelsHigh >= 260 && rep.pixelsHigh <= 640)
+
+        await stopBarrier.open()
+        await computeVM.shutdownLocalSubprocessesOnAppTerminate()
     }
 
     // MARK: - 3. 2x Retina Offscreen Visual Rendering & Direct BitmapData Verification

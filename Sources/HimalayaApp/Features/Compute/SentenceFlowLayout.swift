@@ -2,17 +2,34 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-// MARK: - Native Nonisolated Flow Layout (DisplayLink-Safe, Cached Row Layout — P10)
+// MARK: - Kinsoku Punctuation Gluing Layout Value Key
+
+public struct SentenceFlowGlueToPreviousKey: LayoutValueKey {
+    public static let defaultValue: Bool = false
+}
+
+public extension View {
+    func sentenceFlowGlueToPrevious(_ glued: Bool = true) -> some View {
+        layoutValue(key: SentenceFlowGlueToPreviousKey.self, value: glued)
+    }
+}
+
+// MARK: - Native Nonisolated Flow Layout (DisplayLink-Safe, Cached Row Layout + CJK Kinsoku Gluing — P10)
 
 public struct SentenceFlowLayout: Layout, Sendable {
     public let horizontalSpacing: CGFloat
     public let lineSpacing: CGFloat
 
-    fileprivate struct RowItem: Sendable { let index: Int; let size: CGSize }
+    fileprivate struct RowItem: Sendable {
+        let index: Int
+        let size: CGSize
+        let gluesToPrevious: Bool
+    }
     fileprivate struct Row: Sendable { var items: [RowItem] = []; var width: CGFloat = 0; var height: CGFloat = 0 }
 
     public struct Cache: Sendable {
         var intrinsicSizes: [CGSize] = []
+        var gluedFlags: [Bool] = []
         var lastMaxWidth: CGFloat?
         fileprivate var cachedRows: [Row] = []
     }
@@ -23,11 +40,15 @@ public struct SentenceFlowLayout: Layout, Sendable {
     }
 
     public nonisolated func makeCache(subviews: Subviews) -> Cache {
-        Cache(intrinsicSizes: measureIntrinsicSizes(subviews: subviews))
+        Cache(
+            intrinsicSizes: measureIntrinsicSizes(subviews: subviews),
+            gluedFlags: readGluedFlags(subviews: subviews)
+        )
     }
 
     public nonisolated func updateCache(_ cache: inout Cache, subviews: Subviews) {
         cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+        cache.gluedFlags = readGluedFlags(subviews: subviews)
         cache.lastMaxWidth = nil
         cache.cachedRows = []
     }
@@ -51,55 +72,133 @@ public struct SentenceFlowLayout: Layout, Sendable {
         var cursorY = bounds.minY
         for row in rows {
             var cursorX = bounds.minX
-            for item in row.items {
+            for (pos, item) in row.items.enumerated() {
+                if pos > 0 && !item.gluesToPrevious {
+                    cursorX += horizontalSpacing
+                }
                 let w = min(item.size.width, bounds.width), h = item.size.height
                 let y = cursorY + floor(max(0, row.height - h) * 0.5)
                 guard cursorX.isFinite, y.isFinite, w.isFinite, h.isFinite, w >= 0, h >= 0 else { continue }
                 subviews[item.index].place(at: CGPoint(x: cursorX, y: y), anchor: .topLeading, proposal: ProposedViewSize(width: w, height: h))
-                cursorX += w + horizontalSpacing
+                cursorX += w
             }
             cursorY += row.height + lineSpacing
         }
     }
 
     private nonisolated func resolvedRows(maxWidth: CGFloat, subviews: Subviews, cache: inout Cache) -> [Row] {
-        if cache.intrinsicSizes.count != subviews.count {
+        if cache.intrinsicSizes.count != subviews.count || cache.gluedFlags.count != subviews.count {
             cache.intrinsicSizes = measureIntrinsicSizes(subviews: subviews)
+            cache.gluedFlags = readGluedFlags(subviews: subviews)
             cache.lastMaxWidth = nil
         }
         if let last = cache.lastMaxWidth, last == maxWidth {
             return cache.cachedRows
         }
-        let rows = computeRows(maxWidth: maxWidth, intrinsicSizes: cache.intrinsicSizes)
+        let rows = Self.computeRows(
+            maxWidth: maxWidth,
+            horizontalSpacing: horizontalSpacing,
+            intrinsicSizes: cache.intrinsicSizes,
+            gluedFlags: cache.gluedFlags
+        )
         cache.lastMaxWidth = maxWidth
         cache.cachedRows = rows
         return rows
     }
 
     private nonisolated func measureIntrinsicSizes(subviews: Subviews) -> [CGSize] {
-        subviews.map { sanitizeSize($0.sizeThatFits(.unspecified)) }
+        subviews.map { Self.sanitizeSize($0.sizeThatFits(.unspecified)) }
     }
 
-    private nonisolated func sanitizeSize(_ raw: CGSize) -> CGSize {
+    private nonisolated func readGluedFlags(subviews: Subviews) -> [Bool] {
+        subviews.map { $0[SentenceFlowGlueToPreviousKey.self] }
+    }
+
+    private nonisolated static func sanitizeSize(_ raw: CGSize) -> CGSize {
         CGSize(width: (raw.width.isFinite && raw.width > 0) ? raw.width : 0, height: (raw.height.isFinite && raw.height > 0) ? raw.height : 0)
     }
 
-    private nonisolated func computeRows(maxWidth: CGFloat, intrinsicSizes: [CGSize]) -> [Row] {
+    /// Pure, deterministic row-wrapping index projection used by tests and layout (enforces CJK kinsoku punctuation gluing).
+    public nonisolated static func computeRowIndices(
+        maxWidth: CGFloat,
+        horizontalSpacing: CGFloat,
+        items: [(size: CGSize, gluesToPrevious: Bool)]
+    ) -> [[Int]] {
+        let rows = computeRows(
+            maxWidth: maxWidth,
+            horizontalSpacing: horizontalSpacing,
+            intrinsicSizes: items.map(\.size),
+            gluedFlags: items.map(\.gluesToPrevious)
+        )
+        return rows.map { $0.items.map(\.index) }
+    }
+
+    /// Splits leading line-start-prohibited kinsoku punctuation (`，`, `。`, `,`, `.`, `、`, `：`, `；`) from connector text
+    /// so punctuation glues atomically to its previous sibling while subsequent words wrap cleanly.
+    public nonisolated static func splitLeadingKinsokuPunctuation(_ text: String) -> (gluedPunctuation: String?, remainder: String?) {
+        guard !text.isEmpty else { return (nil, nil) }
+        let kinsokuLeading: Set<Character> = ["，", "。", ",", ".", "、", "：", "；", ":", ";"]
+        var index = text.startIndex
+        while index < text.endIndex && kinsokuLeading.contains(text[index]) {
+            index = text.index(after: index)
+        }
+        guard index > text.startIndex else {
+            return (nil, text)
+        }
+        // Keep a single trailing space attached to ASCII punctuation (e.g., ", ") when followed by more words.
+        var splitIndex = index
+        if splitIndex < text.endIndex && text[splitIndex] == " " {
+            splitIndex = text.index(after: splitIndex)
+        }
+        let punct = String(text[..<splitIndex])
+        let rest = String(text[splitIndex...])
+        return (punct, rest.isEmpty ? nil : rest)
+    }
+
+    private nonisolated static func computeRows(
+        maxWidth: CGFloat,
+        horizontalSpacing: CGFloat,
+        intrinsicSizes: [CGSize],
+        gluedFlags: [Bool]
+    ) -> [Row] {
         guard !intrinsicSizes.isEmpty else { return [] }
         let hasLimit = maxWidth.isFinite && maxWidth > 0 && maxWidth < .greatestFiniteMagnitude
         let limit = hasLimit ? maxWidth : CGFloat.greatestFiniteMagnitude
-        var rows: [Row] = [], current = Row()
+
+        // Partition items into indivisible atomic clusters so glued punctuation wraps together with its predecessor.
+        var groups: [[RowItem]] = []
         for (index, rawSize) in intrinsicSizes.enumerated() {
             let clean = sanitizeSize(rawSize)
             let size = CGSize(width: hasLimit ? min(clean.width, limit) : clean.width, height: clean.height)
-            let proposedWidth = current.items.isEmpty ? size.width : current.width + horizontalSpacing + size.width
+            let glued = (index > 0) && (index < gluedFlags.count ? gluedFlags[index] : false)
+            let item = RowItem(index: index, size: size, gluesToPrevious: glued)
+            if glued, !groups.isEmpty {
+                groups[groups.count - 1].append(item)
+            } else {
+                groups.append([item])
+            }
+        }
+
+        var rows: [Row] = []
+        var current = Row()
+        for group in groups {
+            var groupWidth: CGFloat = 0
+            var groupHeight: CGFloat = 0
+            for (pos, item) in group.enumerated() {
+                if pos > 0 && !item.gluesToPrevious {
+                    groupWidth += horizontalSpacing
+                }
+                groupWidth += item.size.width
+                groupHeight = max(groupHeight, item.size.height)
+            }
+            let proposedWidth = current.items.isEmpty ? groupWidth : current.width + horizontalSpacing + groupWidth
             if !current.items.isEmpty && proposedWidth > limit {
                 rows.append(current)
-                current = Row(items: [RowItem(index: index, size: size)], width: size.width, height: size.height)
+                current = Row(items: group, width: groupWidth, height: groupHeight)
             } else {
-                current.items.append(RowItem(index: index, size: size))
+                current.items.append(contentsOf: group)
                 current.width = proposedWidth
-                current.height = max(current.height, size.height)
+                current.height = max(current.height, groupHeight)
             }
         }
         if !current.items.isEmpty { rows.append(current) }
@@ -138,7 +237,7 @@ struct ComputeSentenceComposerView: View {
         let fontSize: CGFloat = isReceipt ? 15 : (isCompact ? 18 : 20)
         let lineSpacing: CGFloat = isReceipt ? 4 : (isCompact ? 8 : 10)
         let connectorColor = HimalayaColor.textSecondary(isDark)
-        let isFlashActive = viewModel.stageUXMachine.hitstopPhase.isPresetFlashActive
+        let isFlashActive = viewModel.activeHitstopPhase.isPresetFlashActive
 
         let isHotSwappableReceipt = isReceipt && viewModel.canHotSwapModelInCurrentState
         let modelToken: ComputePopoverToken = isHotSwappableReceipt ? .hotSwapModel : .model
@@ -239,8 +338,22 @@ struct ComputeSentenceComposerView: View {
         ComputeSentenceTokenPill(token: token, title: title, helpText: help, visual: visual, fontSize: size, isInvalid: invalid, isFlashing: flashing, viewModel: viewModel, l10n: l10n, onDirectTap: onDirectTap)
     }
 
+    @ViewBuilder
     private func connectorText(_ text: String, size: CGFloat, color: Color) -> some View {
-        Text(text).font(.system(size: size, weight: .regular)).foregroundStyle(color).fixedSize()
+        let parts = SentenceFlowLayout.splitLeadingKinsokuPunctuation(text)
+        if let punct = parts.gluedPunctuation {
+            Text(punct)
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(color)
+                .fixedSize()
+                .sentenceFlowGlueToPrevious(true)
+        }
+        if let remainder = parts.remainder {
+            Text(remainder)
+                .font(.system(size: size, weight: .regular))
+                .foregroundStyle(color)
+                .fixedSize()
+        }
     }
 
     private func tokenVisual(for step: ComputeSentenceStep, skipped: Bool) -> ComputeTokenProgressVisual {

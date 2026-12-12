@@ -53,6 +53,16 @@ private enum ComputeBrowserCandidate: Equatable, Sendable {
     }
 }
 
+private enum ComputeModelBrowserWidthBand: Equatable, Sendable {
+    case narrow, hysteresis, wide
+
+    nonisolated static func classify(_ width: Double) -> Self {
+        if width < 640 { return .narrow }
+        if width > 664 { return .wide }
+        return .hysteresis
+    }
+}
+
 private struct ComputeBrowserLocalRow: Identifiable, Sendable, Equatable {
     enum Kind: Sendable, Equatable {
         case builtIn(ComputeModelSpec)
@@ -118,12 +128,14 @@ struct ComputeModelBrowserSheet: View {
 
         let pendingSwapTarget = resolvedSwapTarget(baseConfig: baseConfig, effectiveQuant: effectiveQuant)
         let pendingKnownGated = selectedCandidate?.knownGated ?? false
-        let hotSwapVerdict = (isHotSwap && pendingSwapTarget != nil)
-            ? viewModel.evaluateModelSwap(pendingSwapTarget!, confirmedUnknownVRAM: confirmedUnknownVRAM, knownGated: pendingKnownGated)
-            : nil
         let rawHotSwapVerdict = (isHotSwap && pendingSwapTarget != nil)
             ? viewModel.evaluateModelSwap(pendingSwapTarget!, confirmedUnknownVRAM: false, knownGated: pendingKnownGated)
             : nil
+        let hotSwapVerdict: ComputeModelSwapVRAMVerdict? = if case .requiresUnknownVRAMConfirmation(let estimate) = rawHotSwapVerdict, confirmedUnknownVRAM {
+            .allowed(estimate)
+        } else {
+            rawHotSwapVerdict
+        }
 
         let draftEval = (!isHotSwap ? evaluateDraftCandidate(baseConfig: baseConfig, effectiveQuant: effectiveQuant) : nil)
         let isPrimaryDisabled: Bool = if isHotSwap {
@@ -253,11 +265,16 @@ struct ComputeModelBrowserSheet: View {
                     }
                 }
             }
-            .onGeometryChange(for: CGFloat.self) { @Sendable proxy in proxy.size.width } action: { width in
-                if width < 640 && !isNarrowLayout {
-                    isNarrowLayout = true
-                } else if width > 664 && isNarrowLayout {
-                    isNarrowLayout = false
+            .onGeometryChange(for: ComputeModelBrowserWidthBand.self) { @Sendable proxy in
+                ComputeModelBrowserWidthBand.classify(Double(proxy.size.width))
+            } action: { band in
+                switch band {
+                case .narrow:
+                    if !isNarrowLayout { isNarrowLayout = true }
+                case .wide:
+                    if isNarrowLayout { isNarrowLayout = false }
+                case .hysteresis:
+                    break
                 }
             }
         }
@@ -612,6 +629,7 @@ struct ComputeModelBrowserSheet: View {
         }
     }
 
+    @ViewBuilder
     private func localSectionBlock(
         title: String,
         rows: [ComputeBrowserLocalRow],
@@ -629,13 +647,7 @@ struct ComputeModelBrowserSheet: View {
         let runningLabel = l10n.computeModelBrowserRunningBadge
         let hotSwapMode = isHotSwap
 
-        return VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .padding(.horizontal, 6)
-                .padding(.top, 2)
-
+        Section {
             ForEach(rows) { @Sendable row in
                 ComputeSelectableRow(
                     isSelected: row.isSelectedCandidate,
@@ -728,6 +740,12 @@ struct ComputeModelBrowserSheet: View {
                 }
                 .disabled(isBusy)
             }
+        } header: {
+            Text(title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .padding(.horizontal, 6)
+                .padding(.top, 4)
         }
     }
 

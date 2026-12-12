@@ -219,6 +219,9 @@ struct ComputeSwitchAccountSheet: View {
     var body: some View {
         let isDark = colorScheme == .dark
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
+        let affectedSnipers = viewModel.unboundArmedSniperSlotsAffectingDefaultSwitch()
+        let sniperLabels = affectedSnipers.map { "\($0.displayAlias) (:\($0.localPort))" }.joined(separator: l10n.computeListSeparator)
+
         HimalayaSheetChrome(
             title: l10n.computeSwitchAccountAction, systemImage: "person.2.fill", iconTone: .accent, size: .standard,
             cancelTitle: l10n.cancel, closeHelpText: l10n.close, onClose: { viewModel.dismissActiveSheet() },
@@ -235,6 +238,20 @@ struct ComputeSwitchAccountSheet: View {
                     .font(.system(size: 12.5))
                     .foregroundStyle(HimalayaColor.textSecondary(isDark))
                     .fixedSize(horizontal: false, vertical: true)
+                if !affectedSnipers.isEmpty {
+                    ComputeTintedCallout(tint: HimalayaColor.statusAmber(isDark), isDark: isDark, verticalPadding: 10, borderOpacity: 0.34) {
+                        HStack(alignment: .top, spacing: 8) {
+                            HimalayaIcon("exclamationmark.triangle.fill", size: 14)
+                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeSwitchAccountArmedSnipersWarning(slots: sniperLabels))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
                 ComputeSheetActionErrorBlock(phase: viewModel.configSheetActionPhase, l10n: l10n)
             }
         }

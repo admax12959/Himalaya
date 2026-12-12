@@ -79,6 +79,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var navigationState: WorkspaceNavigationState
 
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var isFullScreen = false
 
     var body: some View {
@@ -89,7 +90,8 @@ struct MainWorkspaceRootView: View {
         }
         let theme = HimalayaTheme(
             palette: preferencesController.palette,
-            colorScheme: effectiveScheme
+            colorScheme: effectiveScheme,
+            increasedContrast: colorSchemeContrast == .increased
         )
         let l10n = preferencesController.l10n
         let moduleBadges: [WorkspaceModuleID: StatusDotTone] = {

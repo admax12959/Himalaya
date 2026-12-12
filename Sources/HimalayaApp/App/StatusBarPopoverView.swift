@@ -40,7 +40,35 @@ internal struct StatusBarModulePulseItem: Equatable, Sendable, Identifiable {
     let monospaced: Bool
     let isDimmed: Bool
     let inlineAction: StatusBarInlineAction?
+    let liveComputeCostSlotID: ComputeSlotID?
+    let liveComputeCostPrefix: String?
     let isDark: Bool
+
+    init(
+        moduleID: WorkspaceModuleID,
+        title: String,
+        dotTone: StatusBarPulseTone?,
+        summaryText: String,
+        summaryTone: StatusBarPulseTone,
+        monospaced: Bool,
+        isDimmed: Bool,
+        inlineAction: StatusBarInlineAction?,
+        liveComputeCostSlotID: ComputeSlotID? = nil,
+        liveComputeCostPrefix: String? = nil,
+        isDark: Bool
+    ) {
+        self.moduleID = moduleID
+        self.title = title
+        self.dotTone = dotTone
+        self.summaryText = summaryText
+        self.summaryTone = summaryTone
+        self.monospaced = monospaced
+        self.isDimmed = isDimmed
+        self.inlineAction = inlineAction
+        self.liveComputeCostSlotID = liveComputeCostSlotID
+        self.liveComputeCostPrefix = liveComputeCostPrefix
+        self.isDark = isDark
+    }
 
     var id: WorkspaceModuleID { moduleID }
 }
@@ -96,6 +124,8 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
     let alert: StatusBarAlertData?
     let modules: [StatusBarModulePulseItem]
     let computeSlots: [StatusBarComputeSlotItem]
+    let computeSlotsOverflowCount: Int
+    let computeSlotsOverflowLabel: String?
     let activeError: StatusBarErrorData?
     let footer: StatusBarFooterData
 
@@ -106,6 +136,8 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
         alert: StatusBarAlertData?,
         modules: [StatusBarModulePulseItem],
         computeSlots: [StatusBarComputeSlotItem] = [],
+        computeSlotsOverflowCount: Int = 0,
+        computeSlotsOverflowLabel: String? = nil,
         activeError: StatusBarErrorData?,
         footer: StatusBarFooterData
     ) {
@@ -115,6 +147,8 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
         self.alert = alert
         self.modules = modules
         self.computeSlots = computeSlots
+        self.computeSlotsOverflowCount = computeSlotsOverflowCount
+        self.computeSlotsOverflowLabel = computeSlotsOverflowLabel
         self.activeError = activeError
         self.footer = footer
     }
@@ -125,6 +159,7 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
 internal struct StatusBarPopoverActions: Sendable {
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)?
+    let readLiveComputeCostCU: (@MainActor @Sendable (ComputeSlotID) -> Double?)?
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
     let onRetryError: @MainActor @Sendable () -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
@@ -133,6 +168,7 @@ internal struct StatusBarPopoverActions: Sendable {
     init(
         onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void,
         onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)? = nil,
+        readLiveComputeCostCU: (@MainActor @Sendable (ComputeSlotID) -> Double?)? = nil,
         onInlineAction: @escaping @MainActor @Sendable (StatusBarInlineActionKind) -> Void,
         onRetryError: @escaping @MainActor @Sendable () -> Void,
         onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
@@ -140,6 +176,7 @@ internal struct StatusBarPopoverActions: Sendable {
     ) {
         self.onSelectModule = onSelectModule
         self.onSelectComputeSlot = onSelectComputeSlot
+        self.readLiveComputeCostCU = readLiveComputeCostCU
         self.onInlineAction = onInlineAction
         self.onRetryError = onRetryError
         self.onOpenMainWindow = onOpenMainWindow
@@ -161,6 +198,7 @@ internal struct MenuBarPopoverContainerView: View {
     let onOpenMainWindow: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var probeRevealPhase: ProbingRevealPhase = .hidden
 
     var body: some View {
@@ -200,6 +238,9 @@ internal struct MenuBarPopoverContainerView: View {
                 }
                 onSelectModule(.compute)
             },
+            readLiveComputeCostCU: { [computeViewModel] slotID in
+                computeViewModel?.liveBilledCostCU(for: slotID)
+            },
             onInlineAction: { [proxySentinelViewModel, antigravityViewModel, l10n] kind in
                 switch kind {
                 case .probeProxy, .cancelProbeProxy, .probeProxyConfirmed:
@@ -229,7 +270,8 @@ internal struct MenuBarPopoverContainerView: View {
                 \.himalayaTheme,
                 HimalayaTheme(
                     palette: preferencesController.palette,
-                    colorScheme: effectiveScheme
+                    colorScheme: effectiveScheme,
+                    increasedContrast: colorSchemeContrast == .increased
                 )
             )
             .task(id: activeSweepRunID) {
@@ -316,6 +358,9 @@ internal struct MenuBarPopoverContainerView: View {
             )
         }()
 
+        // P0-5: Read telemetry-free `compute.menuBarSummary` AT MOST ONCE per snapshot build.
+        let computeSummary = compute?.menuBarSummary
+
         let modules: [StatusBarModulePulseItem] = WorkspaceModuleRegistry.primaryModules.map { descriptor in
             switch descriptor.id {
             case .proxy:
@@ -353,6 +398,7 @@ internal struct MenuBarPopoverContainerView: View {
                 return buildComputeRow(
                     title: descriptor.title(l10n: l10n),
                     compute: compute,
+                    summary: computeSummary,
                     l10n: l10n,
                     isDark: isDark
                 )
@@ -393,7 +439,7 @@ internal struct MenuBarPopoverContainerView: View {
             isDark: isDark
         )
 
-        let computeSlots = buildComputeSlotItems(compute: compute, l10n: l10n, isDark: isDark)
+        let slotProjection = buildComputeSlotItems(summary: computeSummary, l10n: l10n, isDark: isDark)
 
         return StatusBarPopoverSnapshot(
             effectiveScheme: effectiveScheme,
@@ -401,7 +447,9 @@ internal struct MenuBarPopoverContainerView: View {
             header: header,
             alert: alert,
             modules: modules,
-            computeSlots: computeSlots,
+            computeSlots: slotProjection.items,
+            computeSlotsOverflowCount: slotProjection.overflowCount,
+            computeSlotsOverflowLabel: slotProjection.overflowLabel,
             activeError: activeError,
             footer: footer
         )
@@ -704,10 +752,11 @@ internal struct MenuBarPopoverContainerView: View {
     private static func buildComputeRow(
         title: String,
         compute: ComputeViewModel?,
+        summary: ComputeMenuBarSummary?,
         l10n: L10n,
         isDark: Bool
     ) -> StatusBarModulePulseItem {
-        guard let compute else {
+        guard let compute, let summary else {
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
@@ -720,7 +769,6 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         }
-        let summary = compute.menuBarSummary
         let activeMultiCount = summary.billingSlotCount + summary.sniperActiveSlotCount + summary.parkedSlotCount
         if activeMultiCount >= 2 || summary.activeRunningSlotCount >= 2 {
             let aggregateTone: StatusBarPulseTone = switch summary.sidebarBadgeTone {
@@ -753,16 +801,18 @@ internal struct MenuBarPopoverContainerView: View {
         let gpuLabel = (targetSlot.activeAllocationAccelerator ?? targetSlot.effectiveExecutionConfig.accelerator).cliFlagValue
         switch targetSlot.pipelineMachine.state {
         case .ready:
-            let costStr = String(format: "%.2f CU", targetSlot.telemetry.liveBilledCostCU)
+            let rateStr = "\(String(format: "%.1f", compute.currentRateCUPerHour(for: targetSlot.id))) \(l10n.computeCUPerHourUnit)"
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
                 dotTone: .green,
-                summaryText: "\(gpuLabel) · \(costStr)",
+                summaryText: "\(gpuLabel) · \(rateStr)",
                 summaryTone: .green,
                 monospaced: true,
                 isDimmed: false,
                 inlineAction: nil,
+                liveComputeCostSlotID: targetSlot.id,
+                liveComputeCostPrefix: gpuLabel,
                 isDark: isDark
             )
         case .channelUnavailable:
@@ -974,19 +1024,20 @@ internal struct MenuBarPopoverContainerView: View {
     }
 
     private static func buildComputeSlotItems(
-        compute: ComputeViewModel?,
+        summary: ComputeMenuBarSummary?,
         l10n: L10n,
         isDark: Bool
-    ) -> [StatusBarComputeSlotItem] {
-        guard let compute else { return [] }
-        let summary = compute.menuBarSummary
-        guard summary.totalSlotCount >= 2 else { return [] }
+    ) -> (items: [StatusBarComputeSlotItem], overflowCount: Int, overflowLabel: String?) {
+        guard let summary, summary.totalSlotCount >= 2 else { return ([], 0, nil) }
         let relevantTabs = summary.slotTabs.filter { tab in
-            tab.isBilling || tab.isSniperActive || tab.isParkedForShuttle || tab.phase == .starting || tab.phase == .stopping || tab.statusTone == .red
+            tab.isBilling || tab.isSniperActive || tab.isParkedForShuttle || tab.phase == .starting || tab.isStopping || tab.statusTone == .red
         }
-        guard !relevantTabs.isEmpty else { return [] }
+        guard !relevantTabs.isEmpty else { return ([], 0, nil) }
 
-        return relevantTabs.prefix(4).map { tab in
+        let visibleLimit = 4
+        let overflowCount = max(0, relevantTabs.count - visibleLimit)
+        let overflowLabel = overflowCount > 0 ? l10n.menuBarComputeSlotsOverflow(count: overflowCount) : nil
+        let items = relevantTabs.prefix(visibleLimit).map { tab in
             let tone: StatusBarPulseTone? = switch tab.statusTone {
             case .green: .green
             case .amber: .amber
@@ -994,16 +1045,19 @@ internal struct MenuBarPopoverContainerView: View {
             case .neutral: .accent
             case nil: nil
             }
+            // Deduplicate GPU name: left label already shows `Alias · GPU`, so right meta stays crisp.
             let metaText: String = if tab.isRunning {
                 ":\(tab.localPort)"
+            } else if tab.isStopping {
+                l10n.computeSlotMetaStopping
+            } else if tab.phase == .starting {
+                l10n.computeSlotMetaStarting
             } else if tab.isParkedForShuttle {
-                l10n.computeSlotMetaParked(gpu: tab.accelerator.cliFlagValue)
+                l10n.menuBarComputeSlotMetaParked
             } else if tab.isSniperActive {
-                l10n.computeSlotMetaSniping(gpu: tab.accelerator.cliFlagValue)
+                l10n.menuBarComputeSlotMetaSniping
             } else if tab.has412ConcurrencyHint {
                 l10n.computeSlotMeta412
-            } else if tab.phase == .starting || tab.phase == .stopping {
-                l10n.computeSlotMetaStarting
             } else {
                 ":\(tab.localPort)"
             }
@@ -1017,6 +1071,7 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         }
+        return (items, overflowCount, overflowLabel)
     }
 }
 
@@ -1060,9 +1115,11 @@ internal struct MenuBarPopoverContentView: View, Equatable {
                 StatusBarModulePulseCardView(
                     modules: snapshot.modules,
                     computeSlots: snapshot.computeSlots,
+                    computeSlotsOverflowLabel: snapshot.computeSlotsOverflowLabel,
                     isDark: isDark,
                     onSelectModule: actions.onSelectModule,
                     onSelectComputeSlot: actions.onSelectComputeSlot,
+                    readLiveComputeCostCU: actions.readLiveComputeCostCU,
                     onInlineAction: actions.onInlineAction
                 )
                 .equatable()
@@ -1210,15 +1267,20 @@ private struct StatusBarAlertBannerView: View, Equatable {
 private struct StatusBarModulePulseCardView: View, Equatable {
     let modules: [StatusBarModulePulseItem]
     let computeSlots: [StatusBarComputeSlotItem]
+    let computeSlotsOverflowLabel: String?
     let isDark: Bool
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)?
+    let readLiveComputeCostCU: (@MainActor @Sendable (ComputeSlotID) -> Double?)?
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     nonisolated static func == (lhs: StatusBarModulePulseCardView, rhs: StatusBarModulePulseCardView) -> Bool {
-        lhs.modules == rhs.modules && lhs.computeSlots == rhs.computeSlots && lhs.isDark == rhs.isDark
+        lhs.modules == rhs.modules
+            && lhs.computeSlots == rhs.computeSlots
+            && lhs.computeSlotsOverflowLabel == rhs.computeSlotsOverflowLabel
+            && lhs.isDark == rhs.isDark
     }
 
     var body: some View {
@@ -1227,8 +1289,10 @@ private struct StatusBarModulePulseCardView: View, Equatable {
         let lastID = modules.last?.id
         let selectHandler = onSelectModule
         let selectSlotHandler = onSelectComputeSlot
+        let liveCostReader = readLiveComputeCostCU
         let inlineHandler = onInlineAction
         let slots = computeSlots
+        let overflowLabel = computeSlotsOverflowLabel
 
         VStack(spacing: 0) {
             ForEach(modules) { @Sendable item in
@@ -1236,6 +1300,7 @@ private struct StatusBarModulePulseCardView: View, Equatable {
                 StatusBarModulePulseRowView(
                     item: item,
                     showsBottomDivider: item.id != lastID && !hasSubSlots,
+                    readLiveComputeCostCU: liveCostReader,
                     onSelect: selectHandler,
                     onInlineAction: inlineHandler
                 )
@@ -1244,6 +1309,7 @@ private struct StatusBarModulePulseCardView: View, Equatable {
                 if hasSubSlots {
                     StatusBarComputeSlotsSubListView(
                         slots: slots,
+                        overflowLabel: overflowLabel,
                         showsBottomDivider: item.id != lastID,
                         isDark: isDark,
                         onSelectSlot: { slotID in
@@ -1252,6 +1318,9 @@ private struct StatusBarModulePulseCardView: View, Equatable {
                             } else {
                                 selectHandler(.compute)
                             }
+                        },
+                        onSelectOverflow: {
+                            selectHandler(.compute)
                         }
                     )
                     .equatable()
@@ -1273,32 +1342,50 @@ private struct StatusBarModulePulseCardView: View, Equatable {
 /// DisplayLink-safe per-slot compact sub-list rendered under the Compute pulse row when 2+ slots exist.
 private struct StatusBarComputeSlotsSubListView: View, Equatable {
     let slots: [StatusBarComputeSlotItem]
+    let overflowLabel: String?
     let showsBottomDivider: Bool
     let isDark: Bool
     let onSelectSlot: @MainActor @Sendable (ComputeSlotID) -> Void
+    let onSelectOverflow: @MainActor @Sendable () -> Void
 
     nonisolated init(
         slots: [StatusBarComputeSlotItem],
+        overflowLabel: String?,
         showsBottomDivider: Bool,
         isDark: Bool,
-        onSelectSlot: @escaping @MainActor @Sendable (ComputeSlotID) -> Void
+        onSelectSlot: @escaping @MainActor @Sendable (ComputeSlotID) -> Void,
+        onSelectOverflow: @escaping @MainActor @Sendable () -> Void
     ) {
         self.slots = slots
+        self.overflowLabel = overflowLabel
         self.showsBottomDivider = showsBottomDivider
         self.isDark = isDark
         self.onSelectSlot = onSelectSlot
+        self.onSelectOverflow = onSelectOverflow
     }
 
     nonisolated static func == (lhs: StatusBarComputeSlotsSubListView, rhs: StatusBarComputeSlotsSubListView) -> Bool {
-        lhs.slots == rhs.slots && lhs.showsBottomDivider == rhs.showsBottomDivider && lhs.isDark == rhs.isDark
+        lhs.slots == rhs.slots
+            && lhs.overflowLabel == rhs.overflowLabel
+            && lhs.showsBottomDivider == rhs.showsBottomDivider
+            && lhs.isDark == rhs.isDark
     }
 
     var body: some View {
         let selectHandler = onSelectSlot
+        let overflowHandler = onSelectOverflow
         VStack(spacing: 0) {
             ForEach(slots) { @Sendable slot in
                 StatusBarComputeSlotRowView(slot: slot, onSelect: selectHandler)
                     .equatable()
+            }
+            if let overflowLabel {
+                StatusBarComputeSlotsOverflowRowView(
+                    label: overflowLabel,
+                    isDark: isDark,
+                    onTap: overflowHandler
+                )
+                .equatable()
             }
             if showsBottomDivider {
                 Rectangle()
@@ -1310,6 +1397,55 @@ private struct StatusBarComputeSlotsSubListView: View, Equatable {
             }
         }
         .padding(.bottom, 4)
+    }
+}
+
+private struct StatusBarComputeSlotsOverflowRowView: View, Equatable {
+    let label: String
+    let isDark: Bool
+    let onTap: @MainActor @Sendable () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    nonisolated init(label: String, isDark: Bool, onTap: @escaping @MainActor @Sendable () -> Void) {
+        self.label = label
+        self.isDark = isDark
+        self.onTap = onTap
+    }
+
+    nonisolated static func == (lhs: StatusBarComputeSlotsOverflowRowView, rhs: StatusBarComputeSlotsOverflowRowView) -> Bool {
+        lhs.label == rhs.label && lhs.isDark == rhs.isDark
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        Button {
+            HimalayaHaptics.tap()
+            onTap()
+        } label: {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+                Spacer(minLength: 6)
+                HimalayaIcon("chevron.right", size: 9)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark).opacity(0.75))
+                    .accessibilityHidden(true)
+            }
+            .padding(.leading, 38)
+            .padding(.trailing, 14)
+            .frame(height: 24)
+            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(label)
+        .accessibilityLabel(label)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
     }
 }
 
@@ -1407,6 +1543,7 @@ private struct StatusBarComputeSlotRowView: View, Equatable {
 private struct StatusBarModulePulseRowView: View, Equatable {
     let item: StatusBarModulePulseItem
     let showsBottomDivider: Bool
+    let readLiveComputeCostCU: (@MainActor @Sendable (ComputeSlotID) -> Double?)?
     let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
 
@@ -1419,11 +1556,13 @@ private struct StatusBarModulePulseRowView: View, Equatable {
     nonisolated init(
         item: StatusBarModulePulseItem,
         showsBottomDivider: Bool,
+        readLiveComputeCostCU: (@MainActor @Sendable (ComputeSlotID) -> Double?)? = nil,
         onSelect: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void,
         onInlineAction: @escaping @MainActor @Sendable (StatusBarInlineActionKind) -> Void
     ) {
         self.item = item
         self.showsBottomDivider = showsBottomDivider
+        self.readLiveComputeCostCU = readLiveComputeCostCU
         self.onSelect = onSelect
         self.onInlineAction = onInlineAction
     }
@@ -1470,7 +1609,18 @@ private struct StatusBarModulePulseRowView: View, Equatable {
                                     .accessibilityHidden(true)
                             }
 
-                            if item.monospaced {
+                            if let slotID = item.liveComputeCostSlotID,
+                               let prefix = item.liveComputeCostPrefix,
+                               let readLiveComputeCostCU
+                            {
+                                StatusBarComputeLiveCostLeaf(
+                                    prefix: prefix,
+                                    fallbackText: item.summaryText,
+                                    slotID: slotID,
+                                    readCostCU: readLiveComputeCostCU,
+                                    color: summaryColor
+                                )
+                            } else if item.monospaced {
                                 Text(verbatim: item.summaryText)
                                     .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                                     .monospacedDigit()
@@ -1547,6 +1697,29 @@ private struct StatusBarModulePulseRowView: View, Equatable {
     private func triggerSelect() {
         HimalayaHaptics.tap()
         onSelect(item.moduleID)
+    }
+}
+
+/// Pure 1Hz leaf text isolating single-slot live CU cost observation away from `MenuBarPopoverContainerView`.
+private struct StatusBarComputeLiveCostLeaf: View {
+    let prefix: String
+    let fallbackText: String
+    let slotID: ComputeSlotID
+    let readCostCU: @MainActor @Sendable (ComputeSlotID) -> Double?
+    let color: Color
+
+    var body: some View {
+        let displayText: String = if let costCU = readCostCU(slotID) {
+            "\(prefix) · \(String(format: "%.2f CU", costCU))"
+        } else {
+            fallbackText
+        }
+        Text(verbatim: displayText)
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(color)
+            .lineLimit(1)
+            .truncationMode(.tail)
     }
 }
 

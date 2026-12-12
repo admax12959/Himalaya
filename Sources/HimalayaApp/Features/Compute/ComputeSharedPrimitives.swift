@@ -182,7 +182,7 @@ struct ComputeTokenPopoverTrigger<Label: View>: View {
         self.token = token; self.arrowEdge = arrowEdge; self.viewModel = viewModel; self.l10n = l10n; self.label = label
     }
 
-    private var isActive: Bool { viewModel.stageUXMachine.popoverPhase.activeToken == token }
+    private var isActive: Bool { viewModel.activePopoverToken == token }
 
     var body: some View {
         label(isHovered, isActive) {

@@ -7347,6 +7347,9 @@ extension L10n {
     public var computeSlotMetaStarting: String {
         t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…")
     }
+    public var computeSlotMetaStopping: String {
+        t(en: "Stopping…", zhHans: "停止中…", zhHant: "停止中…", ja: "停止中…", de: "Stoppt…")
+    }
     public func computeSlotMetaParked(gpu: String) -> String {
         t(en: "Parked · \(gpu)", zhHans: "停泊 · \(gpu)", zhHant: "停泊 · \(gpu)", ja: "待機保活 · \(gpu)", de: "Geparkt · \(gpu)")
     }
@@ -7360,7 +7363,7 @@ extension L10n {
         t(en: "Idle · :\(port)", zhHans: "待命 · :\(port)", zhHant: "待命 · :\(port)", ja: "待機 · :\(port)", de: "Bereit · :\(port)")
     }
     public var computeSlotAgentOwnerBadge: String {
-        t(en: "Agents", zhHans: "Agents", zhHant: "Agents", ja: "Agents", de: "Agents")
+        t(en: "Primary", zhHans: "主节点", zhHant: "主節點", ja: "主ノード", de: "Primär")
     }
     public var computeSlotAgentOwnerHelp: String {
         t(
@@ -7654,6 +7657,97 @@ extension L10n {
             zhHant: "切換到機位 \(alias)",
             ja: "スロット \(alias) へ切り替え",
             de: "Zu Slot \(alias) wechseln"
+        )
+    }
+    public var computeBalanceManagedBurnLabel: String {
+        t(en: "Managed slots", zhHans: "本机受管消耗", zhHant: "本機受管消耗", ja: "管理スロット消費", de: "Verwaltete Slots")
+    }
+    public var computeBalanceExternalBurnLabel: String {
+        t(en: "External unmanaged", zhHans: "外部未托管消耗", zhHant: "外部未託管消耗", ja: "外部セッション消費", de: "Externe Sitzungen")
+    }
+    public func computeBalanceMultiAccountSummary(validCount: Int, totalCount: Int) -> String {
+        if validCount < totalCount {
+            return t(
+                en: "\(validCount)/\(totalCount) active accounts",
+                zhHans: "\(validCount)/\(totalCount) 个有效账号",
+                zhHant: "\(validCount)/\(totalCount) 個有效帳號",
+                ja: "\(validCount)/\(totalCount) 件の有効アカウント",
+                de: "\(validCount)/\(totalCount) aktive Konten"
+            )
+        }
+        return t(
+            en: "\(totalCount) signed-in accounts",
+            zhHans: "\(totalCount) 个已登录账号",
+            zhHant: "\(totalCount) 個已登入帳號",
+            ja: "\(totalCount) 件のアカウント",
+            de: "\(totalCount) angemeldete Konten"
+        )
+    }
+    public func computeStandbyBusyAccountWarning(badge: String, activeCount: Int) -> String {
+        t(
+            en: "Acct \(badge) already has \(activeCount) active",
+            zhHans: "账号 \(badge) 已有 \(activeCount) 个活跃实例",
+            zhHant: "帳號 \(badge) 已有 \(activeCount) 個活躍執行個體",
+            ja: "アカウント \(badge) は \(activeCount) 件稼働中",
+            de: "Konto \(badge) hat bereits \(activeCount) aktiv"
+        )
+    }
+    public func computeStandbySwitchAccountPill(badge: String, balanceCU: Double?) -> String {
+        if let balanceCU {
+            let bal = String(format: "%.1f", balanceCU)
+            return t(
+                en: "Switch to \(badge) (\(bal) CU)",
+                zhHans: "切至 \(badge)（\(bal) CU）",
+                zhHant: "切至 \(badge)（\(bal) CU）",
+                ja: "\(badge)（\(bal) CU）へ切替",
+                de: "Zu \(badge) (\(bal) CU)"
+            )
+        }
+        return t(
+            en: "Switch to \(badge)",
+            zhHans: "切至 \(badge)",
+            zhHant: "切至 \(badge)",
+            ja: "\(badge) へ切替",
+            de: "Zu \(badge)"
+        )
+    }
+    public var computeAccountDefaultBadge: String {
+        t(en: "Default", zhHans: "默认", zhHant: "預設", ja: "既定", de: "Standard")
+    }
+    public var computeSetDefaultAccountAction: String {
+        t(en: "Set as Default", zhHans: "设为默认", zhHant: "設為預設", ja: "既定に設定", de: "Als Standard")
+    }
+    public func computeSwitchAccountArmedSnipersWarning(slots: String) -> String {
+        t(
+            en: "Switching the default account will cancel armed sniping schedules on unbound slot(s): \(slots).",
+            zhHans: "切换默认账号将取消以下未绑定账号机位的定时抢卡计划：\(slots)。",
+            zhHant: "切換預設帳號將取消以下未綁定帳號機位的定時搶卡計畫：\(slots)。",
+            ja: "既定アカウントを切り替えると、未指定スロットの待機中スケジュールがキャンセルされます：\(slots)。",
+            de: "Beim Wechsel des Standardkontos werden geplante GPU-Suchen auf ungebundenen Slots abgebrochen: \(slots)."
+        )
+    }
+    public var menuBarComputeSlotMetaSniping: String {
+        t(en: "Sniping", zhHans: "抢卡中", zhHant: "搶卡中", ja: "待機中", de: "Suche")
+    }
+    public var menuBarComputeSlotMetaParked: String {
+        t(en: "Parked", zhHans: "已停泊", zhHant: "已停泊", ja: "待機保活", de: "Geparkt")
+    }
+    public func menuBarComputeSlotsOverflow(count: Int) -> String {
+        t(
+            en: "+\(count) more active",
+            zhHans: "+\(count) 个更多活跃机位",
+            zhHant: "+\(count) 個更多活躍機位",
+            ja: "他 \(count) 件のアクティブスロット",
+            de: "+\(count) weitere aktiv"
+        )
+    }
+    public var computeAgentsOwnershipFailedFallback: String {
+        t(
+            en: "Could not bind local Coding Agents to this slot.",
+            zhHans: "未能将本机 Coding Agents 绑定到此机位。",
+            zhHant: "未能將本機 Coding Agents 綁定至此機位。",
+            ja: "ローカル Coding Agents をこのスロットへバインドできませんでした。",
+            de: "Lokale Coding Agents konnten nicht an diesen Slot gebunden werden."
         )
     }
 }
