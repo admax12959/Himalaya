@@ -424,7 +424,7 @@ public enum ComputeWidthZone: String, Sendable, Equatable, Hashable, Codable, Ca
 
 public enum ComputePopoverToken: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case gpu, model, hotSwapModel, drive, port, cloudflare
-    case idleTimeout, shutdownAction, connectionHealth, codingAgents, sniperSchedule
+    case idleTimeout, shutdownAction, connectionHealth, codingAgents, sniperSchedule, account
 }
 
 public enum ComputePopoverPhase: Sendable, Equatable, Hashable {

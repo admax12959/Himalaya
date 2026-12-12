@@ -2945,7 +2945,7 @@ struct ColabCorePropertyTests {
             for _ in 0..<60 {
                 totalSteps += 1
                 let s = slotPool[rng.nextInt(in: 0...(slotPool.count - 1))]
-                let action = rng.nextInt(in: 0...14)
+                let action = rng.nextInt(in: 0...17)
                 let before = coord
 
                 switch action {
@@ -3024,6 +3024,25 @@ struct ColabCorePropertyTests {
                             if prevOwner != nil { totalNonOwnerStopPreserves += 1 }
                         }
                     }
+                case 14:
+                    let acct = accountPool[rng.nextInt(in: 0...(accountPool.count - 1))]
+                    let sessNames = ["rand-alloc-1", "rand-alloc-2", "rand-alloc-3"]
+                    let sess = sessNames[rng.nextInt(in: 0...(sessNames.count - 1))]
+                    let res = coord.reservePendingAllocation(slotID: s, accountID: acct, sessionName: sess)
+                    if case .failure = res {
+                        #expect(coord == before)
+                    }
+                case 15:
+                    _ = coord.clearPendingAllocation(slotID: s)
+                case 16:
+                    let acct = accountPool[rng.nextInt(in: 0...(accountPool.count - 1))]
+                    let ep = endpointPool[rng.nextInt(in: 0...(endpointPool.count - 1))]
+                    let sess: String? = rng.nextBool() ? "rand-alloc-1" : nil
+                    let allowed = coord.canAutoRecoverSession(sessionName: sess, endpoint: ep, accountID: acct)
+                    let epOwned = coord.ownerSlotID(forEndpoint: ep) != nil
+                    let sessPending = sess.map { coord.isSessionNamePendingAllocation($0) } ?? false
+                    let acctPending = coord.hasPendingAllocation(forAccount: acct)
+                    #expect(allowed == (!epOwned && !sessPending && !acctPending))
                 default:
                     let wasIdle = before.slot(for: s)?.isIdle ?? false
                     let res = coord.closeIdleSlot(s)
@@ -3060,6 +3079,19 @@ struct ColabCorePropertyTests {
 
                 let expectedMode = ComputeMultiSlotCoordinator.aggregateSystemActivityMode(coord.slots.map(\.activityMode))
                 #expect(coord.aggregatedSystemActivityMode == expectedMode)
+                #expect(coord.invariantsHold(), "ComputeMultiSlotCoordinator.invariantsHold() violated")
+
+                // Carbon P1 anti-double-count invariant: every pending reservation aligns with slot.accountID
+                // and sum of pendingOrSnipingSlotCount across accounts equals distinct non-billing starting/sniper/pending slots.
+                for (pendingSlotID, reservation) in coord.pendingAllocationsBySlot {
+                    #expect(coord.slot(for: pendingSlotID)?.accountID == reservation.accountID)
+                }
+                let summedPendingOrSniping = accountPool.reduce(0) { $0 + coord.pendingOrSnipingSlotCount(forAccount: $1) }
+                let expectedPendingOrSniping = coord.slots.filter { rec in
+                    guard let acct = rec.accountID, accountPool.contains(acct), !rec.isBillingRemoteVM else { return false }
+                    return rec.phase == .starting || rec.phase == .sniperActive || coord.pendingAllocation(for: rec.id) != nil
+                }.count
+                #expect(summedPendingOrSniping == expectedPendingOrSniping, "Single slot must never be double-counted across accounts")
             }
         }
 
@@ -3149,5 +3181,388 @@ struct ColabCorePropertyTests {
         let decodedLegacyDesc = try decoder.decode(ComputeSlotPersistedDescriptor.self, from: legacyDescJSON)
         #expect(decodedLegacyDesc.slotID == ComputeSlotID("slot-legacy"))
         #expect(decodedLegacyDesc.accountID == "acct-z")
+    }
+
+    // MARK: - 14. Carbon Wave A: PendingAllocationReservation, Account Load Profile Ranking, .account Popover Mutex & account_sync Protocol
+
+    @Test("PendingAllocationReservation blocks sibling auto-recovery across starting & stopping phases, preserves cross-account isolation, and auto-clears on attach/completeStop")
+    func verifyPendingAllocationReservationBlocksSiblingHijack() throws {
+        var coord = ComputeMultiSlotCoordinator()
+        let idA1 = try #require(ComputeSlotID("slot-a1"))
+        let idA2 = try #require(ComputeSlotID("slot-a2"))
+        let idB1 = try #require(ComputeSlotID("slot-b1"))
+        let s1 = try coord.createSlot(id: idA1, recipe: .llm, accountID: "acct-a").get()
+        let s2 = try coord.createSlot(id: idA2, recipe: .llm, accountID: "acct-a").get()
+        let s3 = try coord.createSlot(id: idB1, recipe: .notebook, accountID: "acct-b").get()
+        #expect(coord.invariantsHold())
+
+        // Fail-closed: cannot reserve while slot is `.idle`, or with invalid/blank tokens
+        #expect(coord.reservePendingAllocation(slotID: s1.id, accountID: "acct-a", sessionName: "himalaya-llm-s1-r1")
+            == .failure(.slotCannotReservePendingAllocation(s1.id, phase: .idle)))
+        #expect(coord.reservePendingAllocation(slotID: s1.id, accountID: "   ", sessionName: "himalaya-llm-s1-r1")
+            == .failure(.invalidPendingAllocation))
+        #expect(coord.reservePendingAllocation(slotID: s1.id, accountID: "acct-a", sessionName: "\n")
+            == .failure(.invalidPendingAllocation))
+        #expect(coord.invariantsHold())
+
+        // Before reservation, unmanaged sessions on acct-a and acct-b can auto-recover
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-llm-s1-r1", endpoint: "ep-new-a", accountID: "acct-a") == true)
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-nb-s3-r1", endpoint: "ep-new-b", accountID: "acct-b") == true)
+        // Fail-closed on blank endpoint or accountID
+        #expect(coord.canAutoRecoverSession(sessionName: nil, endpoint: "  ", accountID: "acct-a") == false)
+        #expect(coord.canAutoRecoverSession(sessionName: nil, endpoint: "ep-new-a", accountID: "") == false)
+
+        // Slot 1 enters `.starting` and reserves pending allocation on `acct-a`
+        try coord.beginStarting(slotID: s1.id, accountID: "acct-a").get()
+        let reservation = try coord.reservePendingAllocation(
+            slotID: s1.id,
+            accountID: "acct-a",
+            sessionName: "himalaya-llm-s1-r1"
+        ).get()
+        #expect(reservation == PendingAllocationReservation(slotID: s1.id, accountID: "acct-a", sessionName: "himalaya-llm-s1-r1"))
+        #expect(coord.invariantsHold())
+        #expect(coord.isSessionNamePendingAllocation("himalaya-llm-s1-r1") == true)
+        #expect(coord.pendingAllocationOwnerSlotID(forSessionName: "himalaya-llm-s1-r1") == s1.id)
+        #expect(coord.hasPendingAllocation(forAccount: "acct-a") == true)
+        #expect(coord.hasPendingAllocation(forAccount: "acct-b") == false)
+        #expect(coord.pendingOrSnipingSlotCount(forAccount: "acct-a") == 1)
+
+        // P0-3 Sibling hijack prevention: idle Slot 2 on `acct-a` MUST NOT auto-recover ANY session on `acct-a`
+        // (matching name, different name, or unnamed `nil`!) while Slot 1 holds a pending allocation!
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-llm-s1-r1", endpoint: "ep-new-a", accountID: "acct-a") == false)
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-other", endpoint: "ep-new-a", accountID: "acct-a") == false)
+        #expect(coord.canAutoRecoverSession(sessionName: nil, endpoint: "ep-new-a", accountID: "acct-a") == false)
+        // Even cross-account, the exact reserved session name is blocked fail-closed!
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-llm-s1-r1", endpoint: "ep-new-b", accountID: "acct-b") == false)
+        // Unrelated session on `acct-b` remains unblocked (cross-account isolation)!
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-nb-s3-r1", endpoint: "ep-new-b", accountID: "acct-b") == true)
+
+        // Pending session is also excluded from unmanaged external orphan views while genuine external VMs remain visible!
+        let scanDuringAlloc = [
+            ColabServerSession(endpoint: "ep-new-a", sessionName: "himalaya-llm-s1-r1", accelerator: .a100, hardwareLabel: "A100", isHighMem: true, origin: .managedByHimalaya, estimatedCUPerHour: 13.1, ageMinutes: 0, accountID: "acct-a"),
+            ColabServerSession(endpoint: "ep-real-ext", sessionName: nil, accelerator: .t4, hardwareLabel: "T4", isHighMem: false, origin: .externalBrowser, estimatedCUPerHour: 1.9, ageMinutes: 15, accountID: "acct-a")
+        ]
+        #expect(coord.filterUnmanagedExternalSessions(scanDuringAlloc).map(\.endpoint) == ["ep-real-ext"])
+
+        // PendingAllocationDisjoint: sibling Slot 2 entering `.starting` CANNOT reserve the same session name!
+        try coord.beginStarting(slotID: s2.id, accountID: "acct-a").get()
+        #expect(coord.reservePendingAllocation(slotID: s2.id, accountID: "acct-a", sessionName: "himalaya-llm-s1-r1")
+            == .failure(.pendingAllocationSessionAlreadyReserved(sessionName: "himalaya-llm-s1-r1", ownerSlotID: s1.id)))
+        // Return s2 to idle via completeStop — MUST NOT disturb s1's pending allocation (StopIsolation)!
+        _ = try coord.completeStop(slotID: s2.id).get()
+        #expect(coord.pendingAllocation(for: s1.id) == reservation)
+        #expect(coord.invariantsHold())
+
+        // User cancels Slot 1 mid-allocation (`beginStop` -> `.stopping`): reservation AND App Nap suppression MUST stay active until `completeStop`!
+        _ = try coord.beginStop(slotID: s1.id).get()
+        #expect(coord.slot(for: s1.id)?.phase == .stopping)
+        #expect(coord.slot(for: s1.id)?.activityMode == .preventAppNap)
+        #expect(coord.aggregatedSystemActivityMode == .preventAppNap)
+        #expect(coord.pendingAllocation(for: s1.id) == reservation)
+        #expect(coord.canAutoRecoverSession(sessionName: nil, endpoint: "ep-new-a", accountID: "acct-a") == false)
+        #expect(coord.invariantsHold())
+
+        // `completeStop` auto-clears Slot 1's pending reservation, releases App Nap, and unblocks `acct-a`
+        _ = try coord.completeStop(slotID: s1.id).get()
+        #expect(coord.pendingAllocation(for: s1.id) == nil)
+        #expect(coord.slot(for: s1.id)?.activityMode == SystemActivityAssertionMode.none)
+        #expect(coord.aggregatedSystemActivityMode == .none)
+        #expect(coord.hasPendingAllocation(forAccount: "acct-a") == false)
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-llm-s1-r1", endpoint: "ep-new-a", accountID: "acct-a") == true)
+        #expect(coord.invariantsHold())
+
+        // Carbon P1 regression: reserving on an unbound (`nil`) slot or switching account during `.starting`
+        // aligns `slot.accountID == reservation.accountID` with ZERO cross-account double-counting!
+        let idUnbound = try #require(ComputeSlotID("slot-unbound"))
+        let sUnbound = try coord.createSlot(id: idUnbound, recipe: .llm, accountID: nil).get()
+        try coord.beginStarting(slotID: sUnbound.id).get()
+        #expect(coord.slot(for: sUnbound.id)?.accountID == nil)
+        _ = try coord.reservePendingAllocation(slotID: sUnbound.id, accountID: "acct-a", sessionName: "himalaya-unbound-r1").get()
+        #expect(coord.slot(for: sUnbound.id)?.accountID == "acct-a")
+        #expect(coord.pendingOrSnipingSlotCount(forAccount: "acct-a") == 1)
+        #expect(coord.pendingOrSnipingSlotCount(forAccount: "acct-b") == 0)
+        #expect(coord.invariantsHold())
+        // Re-reserving the same `.starting` slot on `"acct-b"` realigns `slot.accountID` to `"acct-b"` with 0 load left on `"acct-a"`
+        _ = try coord.reservePendingAllocation(slotID: sUnbound.id, accountID: "acct-b", sessionName: "himalaya-unbound-r2").get()
+        #expect(coord.slot(for: sUnbound.id)?.accountID == "acct-b")
+        #expect(coord.pendingOrSnipingSlotCount(forAccount: "acct-a") == 0)
+        #expect(coord.pendingOrSnipingSlotCount(forAccount: "acct-b") == 1)
+        #expect(coord.hasBusySlot(forAccount: "acct-a") == false)
+        #expect(coord.hasBusySlot(forAccount: "acct-b") == true)
+        #expect(coord.invariantsHold())
+        // Clearing pending reservation during `.stopping` (with nil endpoint) releases App Nap cleanly
+        _ = try coord.beginStop(slotID: sUnbound.id).get()
+        #expect(coord.slot(for: sUnbound.id)?.activityMode == .preventAppNap)
+        #expect(coord.clearPendingAllocation(slotID: sUnbound.id)?.sessionName == "himalaya-unbound-r2")
+        #expect(coord.slot(for: sUnbound.id)?.activityMode == SystemActivityAssertionMode.none)
+        _ = try coord.completeStop(slotID: sUnbound.id).get()
+        try coord.closeIdleSlot(sUnbound.id).get()
+        #expect(coord.invariantsHold())
+
+        // Normal allocation completion: `attachEndpoint` auto-clears pending reservation on s1 while owning `ep-new-a`
+        try coord.beginStarting(slotID: s1.id, accountID: "acct-a").get()
+        _ = try coord.reservePendingAllocation(slotID: s1.id, accountID: "acct-a", sessionName: "himalaya-llm-s1-r2").get()
+        _ = try coord.attachEndpoint("ep-new-a", to: s1.id, phase: .running, accountID: "acct-a").get()
+        #expect(coord.pendingAllocation(for: s1.id) == nil)
+        #expect(coord.isSessionNamePendingAllocation("himalaya-llm-s1-r2") == false)
+        #expect(coord.invariantsHold())
+        // Attached endpoint itself is still blocked by endpoint ownership, while another endpoint on acct-a is unblocked
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-llm-s1-r2", endpoint: "ep-new-a", accountID: "acct-a") == false)
+        #expect(coord.canAutoRecoverSession(sessionName: "himalaya-other", endpoint: "ep-other-a", accountID: "acct-a") == true)
+        // Slot holding an attached endpoint CANNOT reserve a pending allocation
+        #expect(coord.reservePendingAllocation(slotID: s1.id, accountID: "acct-a", sessionName: "himalaya-stale")
+            == .failure(.slotAlreadyOwnsEndpoint(slotID: s1.id, currentEndpoint: "ep-new-a")))
+
+        // Explicit `clearPendingAllocation` is idempotent and closing an idle slot succeeds cleanly
+        try coord.beginStarting(slotID: s3.id, accountID: "acct-b").get()
+        _ = try coord.reservePendingAllocation(slotID: s3.id, accountID: "acct-b", sessionName: "himalaya-nb-s3-r2").get()
+        #expect(coord.clearPendingAllocation(slotID: s3.id)?.sessionName == "himalaya-nb-s3-r2")
+        #expect(coord.clearPendingAllocation(slotID: s3.id) == nil)
+        _ = try coord.completeStop(slotID: s3.id).get()
+        try coord.closeIdleSlot(s3.id).get()
+        #expect(coord.invariantsHold())
+    }
+
+    @Test("ComputeAccountLoadProfile & rankAlternateAccountsForLaunch rank idle funded > busy > unknown > low-balance > expired deterministically")
+    func verifyAccountLoadProfileRanking() {
+        let floor = 5.0
+        let idleHigh = ComputeAccountLoadProfile(
+            accountID: "acct-idle-hi", isExpired: false, balanceCU: 80.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let idleTieA = ComputeAccountLoadProfile(
+            accountID: "acct-idle-a", isExpired: false, balanceCU: 25.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let idleTieB = ComputeAccountLoadProfile(
+            accountID: "acct-idle-b", isExpired: false, balanceCU: 25.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let busyActive1 = ComputeAccountLoadProfile(
+            accountID: "acct-busy-active1", isExpired: false, balanceCU: 95.0, balanceFloorCU: floor,
+            activeBillingSlots: 1, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let busyPending1 = ComputeAccountLoadProfile(
+            accountID: "acct-busy-pending1", isExpired: false, balanceCU: 90.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 1, externalActiveSessions: 0
+        )
+        let busyExternal1 = ComputeAccountLoadProfile(
+            accountID: "acct-busy-ext1", isExpired: false, balanceCU: 85.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 1
+        )
+        let busyTwo = ComputeAccountLoadProfile(
+            accountID: "acct-busy-2", isExpired: false, balanceCU: 200.0, balanceFloorCU: floor,
+            activeBillingSlots: 1, pendingOrSnipingSlots: 0, externalActiveSessions: 1
+        )
+        let unknownIdle = ComputeAccountLoadProfile(
+            accountID: "acct-unknown", isExpired: false, balanceCU: nil, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let atFloorIdle = ComputeAccountLoadProfile(
+            accountID: "acct-at-floor", isExpired: false, balanceCU: 5.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let zeroIdle = ComputeAccountLoadProfile(
+            accountID: "acct-zero", isExpired: false, balanceCU: 0.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let expiredRich = ComputeAccountLoadProfile(
+            accountID: "acct-expired", isExpired: true, balanceCU: 500.0, balanceFloorCU: floor,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+
+        let expectedOrder = [
+            idleHigh,
+            idleTieA,
+            idleTieB,
+            busyActive1,
+            busyPending1,
+            busyExternal1,
+            busyTwo,
+            unknownIdle,
+            atFloorIdle,
+            zeroIdle,
+            expiredRich
+        ]
+
+        // Permutation invariance across 50 deterministic shuffles proves strict weak ordering
+        var rng = SplitMix64(seed: 0xAC01_2026_0001)
+        for _ in 0..<50 {
+            var shuffled = expectedOrder
+            for i in stride(from: shuffled.count - 1, through: 1, by: -1) {
+                let j = rng.nextInt(in: 0...i)
+                shuffled.swapAt(i, j)
+            }
+            let ranked = rankAlternateAccountsForLaunch(shuffled)
+            #expect(ranked.map(\.accountID) == expectedOrder.map(\.accountID))
+        }
+
+        // HTTP 412 alternate filtering: exclude failed account and expired accounts
+        let alternates = rankAlternateAccountsForLaunch(
+            expectedOrder.reversed(),
+            excludingAccountID: "acct-idle-hi",
+            includeExpired: false
+        )
+        #expect(alternates.first?.accountID == "acct-idle-a")
+        #expect(!alternates.contains(where: { $0.accountID == "acct-idle-hi" || $0.isExpired }))
+
+        // Floor disabled (`balanceFloorCU == 0`): `balanceCU > 0` is funded, `balanceCU == 0` is insufficient
+        let floorOffPositive = ComputeAccountLoadProfile(
+            accountID: "acct-pos", isExpired: false, balanceCU: 0.1, balanceFloorCU: 0.0,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        let floorOffZero = ComputeAccountLoadProfile(
+            accountID: "acct-zero-off", isExpired: false, balanceCU: 0.0, balanceFloorCU: 0.0,
+            activeBillingSlots: 0, pendingOrSnipingSlots: 0, externalActiveSessions: 0
+        )
+        #expect(floorOffPositive.isEligibleForLaunch == true)
+        #expect(floorOffZero.isEligibleForLaunch == false)
+        #expect(rankAlternateAccountsForLaunch([floorOffZero, floorOffPositive]).map(\.accountID) == ["acct-pos", "acct-zero-off"])
+
+        // NaN / Infinity / negative inputs sanitize cleanly without crashing
+        let sanitized = ComputeAccountLoadProfile(
+            accountID: "acct-nan", isExpired: false, balanceCU: .nan, balanceFloorCU: -.infinity,
+            activeBillingSlots: -3, pendingOrSnipingSlots: -1, externalActiveSessions: -2
+        )
+        #expect(sanitized.balanceCU == nil)
+        #expect(sanitized.balanceFloorCU == 0.0)
+        #expect(sanitized.totalSessionLoad == 0)
+        #expect(sanitized.fundingTier == .unknownBalance)
+    }
+
+    @Test("ComputePopoverToken.account shares ComputeStageUXMachine single-popover & balance-hovercard mutex")
+    func verifyAccountPopoverTokenMutex() {
+        #expect(ComputePopoverToken.allCases.contains(.account))
+        var ux = ComputeStageUXMachine()
+
+        // 1. Opening `.account` dismisses an active balance hovercard symmetrically
+        _ = ux.transition(.balancePointerEntered)
+        guard case .pendingOpen(let balGen) = ux.balanceHoverPhase else {
+            Issue.record("Expected pendingOpen balance hover")
+            return
+        }
+        _ = ux.transition(.balanceHoverDelayExpired(generation: balGen))
+        #expect(ux.balanceHoverPhase == .visible)
+
+        let openAccountEffs = ux.transition(.openPopover(.account))
+        #expect(openAccountEffs.contains(.cancelBalanceHoverTimer))
+        #expect(ux.balanceHoverPhase == .hidden)
+        #expect(ux.popoverPhase == .open(token: .account))
+
+        // 2. While `.account` is open or lingering, balance hovercard stays strictly suppressed
+        #expect(ux.transition(.balancePointerEntered).isEmpty)
+        #expect(ux.balanceHoverPhase == .hidden)
+        let leaveEffs = ux.transition(.pointerLeftPopoverAndAnchor)
+        guard case .lingering(.account, let lingerGen) = ux.popoverPhase else {
+            Issue.record("Expected lingering .account popover phase")
+            return
+        }
+        #expect(leaveEffs == [.schedulePopoverClose(generation: lingerGen, delayMs: ComputeStageUXMachine.popoverCoyoteMs)])
+        #expect(ux.transition(.balancePointerEntered).isEmpty)
+        #expect(ux.balanceHoverPhase == .hidden)
+
+        // 3. Re-entry cancels coyote close; switching to `.gpu` or `.sniperSchedule` replaces `.account` atomically
+        #expect(ux.transition(.pointerEnteredPopoverOrAnchor(.account)) == [.cancelPopoverTimer])
+        #expect(ux.popoverPhase == .open(token: .account))
+        _ = ux.transition(.openPopover(.sniperSchedule))
+        #expect(ux.popoverPhase == .open(token: .sniperSchedule))
+        _ = ux.transition(.openPopover(.account))
+        #expect(ux.popoverPhase == .open(token: .account))
+        // Toggling `.account` again closes it cleanly
+        _ = ux.transition(.openPopover(.account))
+        #expect(ux.popoverPhase == .closed)
+    }
+
+    @Test("ComputeBackendService default syncAccountUsageAndSessions combines fetchUsage and listServerSessions")
+    func verifyDefaultSyncAccountUsageAndSessions() async throws {
+        struct MinimalSyncBackendStub: ComputeBackendService {
+            let expectedUsage: ComputeUsageSnapshot
+            let expectedSessions: [ColabServerSession]
+
+            func listAccounts() async throws -> [ComputeAccountSummary] { [] }
+            func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary? { nil }
+            func beginAccountAuthorization(reauthorizingAccountID: String?) async throws -> ComputeOAuthBeginResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func completeAccountAuthorization(authorizationCode: String, reauthorizingAccountID: String?) async throws -> ComputeAccountSummary {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func cancelAccountAuthorization() async {}
+            func switchActiveAccount(accountID: String) async throws {}
+            func removeAccount(accountID: String) async throws {}
+            func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot { expectedUsage }
+            func listServerSessions(accountID: String) async throws -> [ColabServerSession] { expectedSessions }
+            func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func adoptExternalSession(accountID: String, endpoint: String) async throws -> String { "" }
+            func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async {}
+            func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool) async throws -> ComputeStopVerificationResult {
+                ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
+            }
+            func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func cancelPendingDriveMount(accountID: String, sessionName: String) async {}
+            func bootstrapWorkload(accountID: String, sessionName: String, config: ComputeDraftConfig, maxRunMinutesOverride: Int?, preserveWatchdogDeadline: Bool, onProgress: @Sendable (ComputeWorkloadProgress) -> Void) async throws {}
+            func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {}
+            func sendKernelHeartbeat(accountID: String, sessionName: String, endpoint: String) async throws -> ComputeKernelHeartbeatResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func syncRemoteArtifacts(request: ComputeArtifactSyncRequest) async throws -> ComputeArtifactSyncResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func openLocalTunnel(accountID: String, sessionName: String?, endpoint: String, localPort: Int, remotePort: Int) async throws -> ComputeTunnelHandle {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func reapStaleRemoteSSHSessions(accountID: String, sessionName: String, endpoint: String, device: ColabDeviceIdentity, expectedEpoch: Int?) async throws -> RemoteSSHReapResult {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func closeLocalTunnel(endpoint: String) async {}
+            func isLocalTunnelAlive(endpoint: String) async -> Bool { false }
+            func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func closeCloudflareExposure(accountID: String, sessionName: String) async {}
+            func shutdownLocalSubprocessesOnly() async {}
+            func loadSecretMetadata() async throws -> [ComputeSecretMetadata] { [] }
+            func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func removeSecret(kind: ComputeSecretKind) async throws {}
+            func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func searchHFModels(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] { [] }
+            func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport {
+                throw ComputeBackendError.backendFailure(code: "unused")
+            }
+            func runCheckItem(_ item: ComputeCheckItemID, accountID: String?, requiresPySocks: Bool) async -> ComputeCheckStatus {
+                .passed
+            }
+        }
+
+        let usage = ComputeUsageSnapshot(balanceCU: 77.5, usageRateCUPerHour: 4.8, activeAssignments: 1, fetchedAt: Date(timeIntervalSince1970: 1_800_200_000))
+        let session = ColabServerSession(
+            endpoint: "m-s-sync1",
+            sessionName: "himalaya-llm-sync",
+            accelerator: .l4,
+            hardwareLabel: "L4",
+            isHighMem: false,
+            origin: .managedByHimalaya,
+            estimatedCUPerHour: 4.8,
+            ageMinutes: 3,
+            accountID: "acct-sync"
+        )
+        let stub = MinimalSyncBackendStub(expectedUsage: usage, expectedSessions: [session])
+        let synced = try await stub.syncAccountUsageAndSessions(accountID: "acct-sync")
+        #expect(synced.usage == usage)
+        #expect(synced.sessions == [session])
     }
 }

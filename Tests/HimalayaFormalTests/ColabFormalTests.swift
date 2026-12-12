@@ -3412,8 +3412,34 @@ struct ColabFormalTests {
         #expect(pfTimeoutWitnesses > 0)
     }
 
-    @Test("BFS 7: ComputeStageUXMachine proves 180ms popover coyote, 350ms balance delay, symmetric popover/balance mutex, 600pt±7pt hysteresis, hitstop timings & exhaustive BFS liveness")
-    func verifyComputeStageUXMachine() {
+    @Test("BFS 7: ComputeStageUXMachine proves 180ms popover coyote, 350ms balance delay, symmetric popover/balance mutex (incl. .account & .sniperSchedule), 600pt±7pt hysteresis, hitstop timings & exhaustive BFS liveness")
+    func verifyComputeStageUXMachine() throws {
+        // Verify specs/HimalayaMachines.tla stays 1:1 synced with ComputeStageUXSpec & PopoverTokens (including "account").
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let tlaSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("specs/HimalayaMachines.tla"),
+            encoding: .utf8
+        )
+        for requiredSymbol in [
+            "PopoverTokens ==",
+            "ComputeStageUXInit ==",
+            "ComputeStageUXNext ==",
+            "ComputeStageUXSpec ==",
+            "PopoverTokenCoupling ==",
+            "PopoverBalanceHoverMutex ==",
+            "WidthHysteresisInvariant ==",
+            "ComputeStageUXSafetyInvariant =="
+        ] {
+            #expect(tlaSource.contains(requiredSymbol), "Missing `\(requiredSymbol)` in specs/HimalayaMachines.tla")
+        }
+        for token in ComputePopoverToken.allCases {
+            #expect(tlaSource.contains("\"\(token.rawValue)\""), "Missing token `\(token.rawValue)` in specs/HimalayaMachines.tla PopoverTokens")
+        }
+        #expect(ComputePopoverToken.allCases.contains(.account))
+
         #expect(ComputeWidthZone.classify(592.9) == .below593)
         #expect(ComputeWidthZone.classify(593.0) == .hysteresisBand)
         #expect(ComputeWidthZone.classify(600.0) == .hysteresisBand)
@@ -3471,6 +3497,14 @@ struct ColabFormalTests {
         let openWithBalEffs = ux.transition(.openPopover(.model))
         #expect(openWithBalEffs.contains(.cancelBalanceHoverTimer))
         #expect(ux.balanceHoverPhase == .hidden)
+        #expect(ux.popoverPhase == .open(token: .model))
+
+        // Unified `.account` popover token shares single-popover mutex & suppresses balance hovercard
+        _ = ux.transition(.openPopover(.account))
+        #expect(ux.popoverPhase == .open(token: .account))
+        #expect(ux.transition(.balancePointerEntered).isEmpty)
+        #expect(ux.balanceHoverPhase == .hidden)
+        _ = ux.transition(.openPopover(.model))
         #expect(ux.popoverPhase == .open(token: .model))
 
         // 220ms load-preset flash + 2000ms receipt hitstops
@@ -3533,8 +3567,10 @@ struct ColabFormalTests {
             .openPopover(.gpu),
             .openPopover(.model),
             .openPopover(.sniperSchedule),
+            .openPopover(.account),
             .pointerEnteredPopoverOrAnchor(.gpu),
             .pointerEnteredPopoverOrAnchor(.sniperSchedule),
+            .pointerEnteredPopoverOrAnchor(.account),
             .pointerLeftPopoverAndAnchor,
             .popoverLingerExpired(generation: 1),
             .popoverLingerExpired(generation: 2),
@@ -3564,6 +3600,9 @@ struct ColabFormalTests {
         var mutexWitnesses = 0
         var hysteresisWitnesses = 0
         var sniperPopoverWitnesses = 0
+        var accountPopoverWitnesses = 0
+        var accountBalanceMutexWitnesses = 0
+        var accountSwitchMutexWitnesses = 0
 
         var cursor = 0
         while cursor < queue.count {
@@ -3578,6 +3617,9 @@ struct ColabFormalTests {
             }
             if current.popoverPhase.activeToken == .sniperSchedule {
                 sniperPopoverWitnesses += 1
+            }
+            if current.popoverPhase.activeToken == .account {
+                accountPopoverWitnesses += 1
             }
 
             for event in uxEvents {
@@ -3594,7 +3636,22 @@ struct ColabFormalTests {
                 }
                 if current.popoverPhase.isVisible, event == .balancePointerEntered {
                     mutexWitnesses += 1
+                    if current.popoverPhase.activeToken == .account {
+                        accountBalanceMutexWitnesses += 1
+                    }
                     if next.balanceHoverPhase != .hidden {
+                        violations += 1
+                    }
+                }
+                if current.balanceHoverPhase != .hidden, event == .openPopover(.account) {
+                    accountBalanceMutexWitnesses += 1
+                    if next.balanceHoverPhase != .hidden || next.popoverPhase != .open(token: .account) {
+                        violations += 1
+                    }
+                }
+                if let prevTok = current.popoverPhase.activeToken, prevTok != .account, event == .openPopover(.account) {
+                    accountSwitchMutexWitnesses += 1
+                    if next.popoverPhase != .open(token: .account) || next.balanceHoverPhase != .hidden {
                         violations += 1
                     }
                 }
@@ -3638,10 +3695,13 @@ struct ColabFormalTests {
         #expect(violations == 0)
         #expect(deadlocks == 0)
         #expect(canReachClean.count == queue.count, "Every reachable ComputeStageUXMachine state must reach clean settled state")
-        #expect(queue.count >= 60)
+        #expect(queue.count >= 400)
         #expect(mutexWitnesses > 0)
         #expect(hysteresisWitnesses > 0)
         #expect(sniperPopoverWitnesses > 0)
+        #expect(accountPopoverWitnesses > 0)
+        #expect(accountBalanceMutexWitnesses > 0)
+        #expect(accountSwitchMutexWitnesses > 0)
     }
 
     @Test("Exhaustive BFS verifies coupled ComputeSniperMachine x ColabPipelineMachine invariants, circuit breakers, window guard, and liveness")
@@ -6141,9 +6201,9 @@ struct ColabFormalTests {
 
     // MARK: - 14. MultiSlotCoordinatorSpec Exhaustive BFS (ComputeMultiSlotCoordinator)
 
-    @Test("BFS 14: MultiSlotCoordinatorSpec proves EndpointDisjoint, LocalPortDisjoint (skipping 8080), CodingAgentSingleOwner, ClosedSlotMustBeIdle, StopIsolation, non-vacuous coverage, and reverse-BFS liveness back to all-idle")
+    @Test("BFS 14: MultiSlotCoordinatorSpec proves EndpointDisjoint, LocalPortDisjoint (skipping 8080), CodingAgentSingleOwner, ClosedSlotMustBeIdle, StopIsolation, PendingAllocationPreventsSiblingHijack, non-vacuous coverage, and reverse-BFS liveness back to all-idle")
     func verifyMultiSlotCoordinatorExhaustiveBFS() throws {
-        // Verify specs/HimalayaMachines.tla stays 1:1 synced with MultiSlotCoordinatorSpec & all 5 invariants.
+        // Verify specs/HimalayaMachines.tla stays 1:1 synced with MultiSlotCoordinatorSpec & all invariants (incl. PendingAllocationReservation).
         let repoRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()
             .deletingLastPathComponent()
@@ -6156,11 +6216,18 @@ struct ColabFormalTests {
             "MultiSlotCoordinatorInit ==",
             "MultiSlotCoordinatorNext ==",
             "MultiSlotCoordinatorSpec ==",
+            "CanAutoRecoverSession(sess, ep, acct) ==",
+            "ReservePendingAllocation(s, sess) ==",
+            "ClearPendingAllocation(s) ==",
+            "AutoRecoverBlockedByPendingAllocation(s, ep, sess) ==",
+            "MultiSlotAutoRecoverSession(s, ep, sess) ==",
             "EndpointDisjoint ==",
             "LocalPortDisjoint ==",
             "CodingAgentSingleOwner ==",
             "ClosedSlotMustBeIdle ==",
             "StopIsolation ==",
+            "PendingAllocationDisjoint ==",
+            "PendingAllocationPreventsSiblingHijack ==",
             "MultiSlotCoordinatorSafetyInvariant =="
         ] {
             #expect(tlaSource.contains(requiredSymbol), "Missing `\(requiredSymbol)` in specs/HimalayaMachines.tla")
@@ -6174,6 +6241,8 @@ struct ColabFormalTests {
         let recipeBySlot: [ComputeSlotID: ComputeRecipe] = [s1: .llm, s2: .llm, s3: .notebook]
         let accountBySlot: [ComputeSlotID: String] = [s1: "acct-a", s2: "acct-a", s3: "acct-b"]
         let endpoints = ["ep1", "ep2"]
+        let pendingSessions = ["alloc1", "alloc2"]
+        let recoverSessions: [String?] = ["alloc1", "alloc2", "other", nil]
         let candidatePorts = [8079, 8080, 8081, 8082]
         let validPorts: Set<Int> = [8079, 8081, 8082]
         let allowedRange = 8079...8082
@@ -6184,6 +6253,8 @@ struct ColabFormalTests {
             let endpoint: String?
             let port: Int
             let activityMode: SystemActivityAssertionMode
+            let pendingSessionName: String?
+            let pendingAccountID: String?
         }
 
         struct CanonicalMultiSlotState: Hashable {
@@ -6195,22 +6266,39 @@ struct ColabFormalTests {
             var isAllIdleOrClosed: Bool {
                 let all = [slot1, slot2, slot3]
                 return codingAgentOwner == nil && all.allSatisfy { s in
-                    !s.exists || (s.phase == .idle && s.endpoint == nil && s.activityMode == .none)
+                    !s.exists || (
+                        s.phase == .idle
+                        && s.endpoint == nil
+                        && s.activityMode == .none
+                        && s.pendingSessionName == nil
+                        && s.pendingAccountID == nil
+                    )
                 }
             }
         }
 
         func snapshot(_ coord: ComputeMultiSlotCoordinator, _ id: ComputeSlotID) -> SlotSnapshot {
+            let pending = coord.pendingAllocation(for: id)
             if let rec = coord.slot(for: id) {
                 return SlotSnapshot(
                     exists: true,
                     phase: rec.phase,
                     endpoint: rec.endpoint,
                     port: rec.localPort,
-                    activityMode: rec.activityMode
+                    activityMode: rec.activityMode,
+                    pendingSessionName: pending?.sessionName,
+                    pendingAccountID: pending?.accountID
                 )
             }
-            return SlotSnapshot(exists: false, phase: nil, endpoint: nil, port: 0, activityMode: .none)
+            return SlotSnapshot(
+                exists: false,
+                phase: nil,
+                endpoint: nil,
+                port: 0,
+                activityMode: .none,
+                pendingSessionName: pending?.sessionName,
+                pendingAccountID: pending?.accountID
+            )
         }
 
         func canonicalize(_ coord: ComputeMultiSlotCoordinator) -> CanonicalMultiSlotState {
@@ -6223,6 +6311,8 @@ struct ColabFormalTests {
         }
 
         func checkInvariants(_ coord: ComputeMultiSlotCoordinator) -> Bool {
+            guard coord.invariantsHold() else { return false }
+
             // 1. EndpointDisjoint + phase-endpoint coupling + external orphan exclusion
             var seenEndpoints = Set<String>()
             var seenPorts = Set<Int>()
@@ -6278,6 +6368,21 @@ struct ColabFormalTests {
             }
             guard coord.aggregatedSystemActivityMode == expectedMaxMode else { return false }
 
+            // 7. PendingAllocationDisjoint + query consistency
+            var seenPendingSessions = Set<String>()
+            for (slotID, res) in coord.pendingAllocationsBySlot {
+                guard res.slotID == slotID,
+                      let rec = coord.slot(for: slotID),
+                      rec.endpoint == nil,
+                      (rec.phase == .starting || rec.phase == .stopping),
+                      res.accountID == accountBySlot[slotID],
+                      seenPendingSessions.insert(res.sessionName).inserted,
+                      coord.isSessionNamePendingAllocation(res.sessionName),
+                      coord.pendingAllocationOwnerSlotID(forSessionName: res.sessionName) == slotID,
+                      coord.hasPendingAllocation(forAccount: res.accountID)
+                else { return false }
+            }
+
             return true
         }
 
@@ -6321,6 +6426,19 @@ struct ColabFormalTests {
         var closeNonIdleSlotRejected = 0
         var twoSameAccountBillingCalibDisabled = 0
         var maxActivityPreventIdleSleepWitness = 0
+        var reservePendingAllocationFired = 0
+        var reservePendingRejectedCollision = 0
+        var reservePendingRejectedHasEndpoint = 0
+        var reservePendingRejectedWrongPhase = 0
+        var clearPendingAllocationFired = 0
+        var autoRecoverBlockedByPendingAllocationWitness = 0
+        var siblingHijackBlockedWitness = 0
+        var cancelingSiblingHijackBlockedWitness = 0
+        var autoRecoverAllowedFired = 0
+        var crossAccountAutoRecoverAllowedWitness = 0
+        var attachAutoClearedPendingWitness = 0
+        var beginStopPreservedPendingWitness = 0
+        var completeStopAutoClearedPendingWitness = 0
 
         func enqueueIfNew(from sourceID: Int, nextCoord: ComputeMultiSlotCoordinator) {
             totalTransitions += 1
@@ -6427,14 +6545,105 @@ struct ColabFormalTests {
                 }
             }
 
+            // 4b. ReservePendingAllocation(s, sess) — exact 1:1 mirror of TLA+ ReservePendingAllocation
+            for s in slotIDs {
+                let acct = accountBySlot[s]!
+                for sess in pendingSessions {
+                    var next = current
+                    let res = next.reservePendingAllocation(slotID: s, accountID: acct, sessionName: sess)
+                    switch res {
+                    case .success:
+                        reservePendingAllocationFired += 1
+                        outgoingCount += 1
+                        enqueueIfNew(from: sourceID, nextCoord: next)
+                    case .failure(let err):
+                        if next != current { violations += 1 }
+                        switch err {
+                        case .pendingAllocationSessionAlreadyReserved:
+                            reservePendingRejectedCollision += 1
+                        case .slotAlreadyOwnsEndpoint:
+                            reservePendingRejectedHasEndpoint += 1
+                        case .slotCannotReservePendingAllocation:
+                            reservePendingRejectedWrongPhase += 1
+                        default:
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 4c. ClearPendingAllocation(s) — exact 1:1 mirror of TLA+ ClearPendingAllocation
+            for s in slotIDs {
+                var next = current
+                if next.clearPendingAllocation(slotID: s) != nil {
+                    clearPendingAllocationFired += 1
+                    outgoingCount += 1
+                    enqueueIfNew(from: sourceID, nextCoord: next)
+                } else if next != current {
+                    violations += 1
+                }
+            }
+
+            // 4d. AutoRecoverBlockedByPendingAllocation & MultiSlotAutoRecoverSession (PendingAllocationPreventsSiblingHijack)
+            for s in slotIDs {
+                guard let rec = current.slot(for: s), rec.phase == .idle, rec.endpoint == nil else { continue }
+                let acct = accountBySlot[s]!
+                for ep in endpoints {
+                    for sess in recoverSessions {
+                        let allowed = current.canAutoRecoverSession(sessionName: sess, endpoint: ep, accountID: acct)
+                        let epOwned = current.ownerSlotID(forEndpoint: ep) != nil
+                        let sessPending = sess.map { current.isSessionNamePendingAllocation($0) } ?? false
+                        let acctPending = current.hasPendingAllocation(forAccount: acct)
+                        if allowed != (!epOwned && !sessPending && !acctPending) {
+                            violations += 1
+                        }
+                        if !allowed {
+                            if sessPending || acctPending {
+                                autoRecoverBlockedByPendingAllocationWitness += 1
+                                if !epOwned && acctPending {
+                                    siblingHijackBlockedWitness += 1
+                                    let hasStoppingSibling = current.pendingAllocationsBySlot.values.contains {
+                                        $0.accountID == acct && current.slot(for: $0.slotID)?.phase == .stopping
+                                    }
+                                    if hasStoppingSibling {
+                                        cancelingSiblingHijackBlockedWitness += 1
+                                    }
+                                }
+                            }
+                        } else {
+                            // PendingAllocationPreventsSiblingHijack: no sibling holds a pending allocation on `acct`!
+                            if current.hasPendingAllocation(forAccount: acct) {
+                                violations += 1
+                            }
+                            var next = current
+                            if case .success = next.attachEndpoint(ep, to: s, phase: .starting, accountID: acct) {
+                                autoRecoverAllowedFired += 1
+                                if current.pendingAllocationsBySlot.values.contains(where: { $0.accountID != acct }) {
+                                    crossAccountAutoRecoverAllowedWitness += 1
+                                }
+                                outgoingCount += 1
+                                enqueueIfNew(from: sourceID, nextCoord: next)
+                            } else {
+                                violations += 1
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5. AttachEndpoint(s, ep, targetPhase) — exact 1:1 mirror of MultiSlotAttachEndpoint(s, ep, ph)
             for s in slotIDs {
                 for ep in endpoints {
                     for targetPhase in [ComputeSlotLifecyclePhase.starting, .running, .parkedForShuttle] {
                         var next = current
+                        let hadPending = current.pendingAllocation(for: s) != nil
                         let res = next.attachEndpoint(ep, to: s, phase: targetPhase)
                         switch res {
                         case .success:
+                            if hadPending {
+                                if next.pendingAllocation(for: s) != nil { violations += 1 }
+                                attachAutoClearedPendingWitness += 1
+                            }
                             attachEndpointFired += 1
                             outgoingCount += 1
                             enqueueIfNew(from: sourceID, nextCoord: next)
@@ -6510,11 +6719,25 @@ struct ColabFormalTests {
                     var next = current
                     let res = isComplete ? next.completeStop(slotID: s) : next.beginStop(slotID: s)
                     if case .success(let outcome) = res {
-                        // StopIsolation: sibling slots MUST be 100% untouched!
+                        // StopIsolation: sibling slots & sibling pending reservations MUST be 100% untouched!
                         for y in slotIDs where y != s {
-                            if current.slot(for: y) != next.slot(for: y) {
+                            if current.slot(for: y) != next.slot(for: y) ||
+                                current.pendingAllocation(for: y) != next.pendingAllocation(for: y) {
                                 violations += 1
                             }
+                        }
+                        if isComplete {
+                            if current.pendingAllocation(for: s) != nil {
+                                if next.pendingAllocation(for: s) != nil { violations += 1 }
+                                completeStopAutoClearedPendingWitness += 1
+                            }
+                        } else if current.slot(for: s)?.phase == .starting, let prevPending = current.pendingAllocation(for: s) {
+                            // beginStop preserves pending allocation & App Nap assertion during `.stopping` teardown!
+                            if next.pendingAllocation(for: s) != prevPending ||
+                                next.slot(for: s)?.activityMode != .preventAppNap {
+                                violations += 1
+                            }
+                            beginStopPreservedPendingWitness += 1
                         }
                         let prevOwner = current.codingAgentOwnerSlotID
                         if prevOwner == s {
@@ -6548,14 +6771,18 @@ struct ColabFormalTests {
                 let res = next.closeIdleSlot(s)
                 switch res {
                 case .success:
-                    // ClosedSlotMustBeIdle: MUST have been `.idle` with nil endpoint!
-                    guard let rec = wasSlot, rec.phase == .idle, rec.endpoint == nil else {
+                    // ClosedSlotMustBeIdle: MUST have been `.idle` with nil endpoint & nil pending allocation!
+                    guard let rec = wasSlot, rec.phase == .idle, rec.endpoint == nil,
+                          current.pendingAllocation(for: s) == nil, next.pendingAllocation(for: s) == nil else {
                         violations += 1
                         continue
                     }
-                    // Sibling slots and Coding Agent ownership MUST be untouched!
+                    // Sibling slots, sibling pending allocations, and Coding Agent ownership MUST be untouched!
                     for y in slotIDs where y != s {
-                        if current.slot(for: y) != next.slot(for: y) { violations += 1 }
+                        if current.slot(for: y) != next.slot(for: y) ||
+                            current.pendingAllocation(for: y) != next.pendingAllocation(for: y) {
+                            violations += 1
+                        }
                     }
                     if current.codingAgentOwnerSlotID != next.codingAgentOwnerSlotID {
                         violations += 1
@@ -6610,8 +6837,8 @@ struct ColabFormalTests {
         #expect(canReachAllIdle.count == coords.count, "Every reachable MultiSlotCoordinator state must reach all-idle")
 
         // Non-vacuous coverage assertions
-        #expect(coords.count >= 5_000, "Expected >= 5,000 explored states (got \(coords.count))")
-        #expect(totalTransitions >= 50_000, "Expected >= 50,000 explored transitions (got \(totalTransitions))")
+        #expect(coords.count >= 30_000, "Expected >= 30,000 explored states (got \(coords.count))")
+        #expect(totalTransitions >= 500_000, "Expected >= 500,000 explored transitions (got \(totalTransitions))")
         #expect(createSlotFired > 0)
         #expect(createSlotSkipped8080 > 0)
         #expect(updateIdlePortFired > 0)
@@ -6638,5 +6865,18 @@ struct ColabFormalTests {
         #expect(closeNonIdleSlotRejected > 0)
         #expect(twoSameAccountBillingCalibDisabled > 0)
         #expect(maxActivityPreventIdleSleepWitness > 0)
+        #expect(reservePendingAllocationFired > 0)
+        #expect(reservePendingRejectedCollision > 0)
+        #expect(reservePendingRejectedHasEndpoint > 0)
+        #expect(reservePendingRejectedWrongPhase > 0)
+        #expect(clearPendingAllocationFired > 0)
+        #expect(autoRecoverBlockedByPendingAllocationWitness > 0)
+        #expect(siblingHijackBlockedWitness > 0)
+        #expect(cancelingSiblingHijackBlockedWitness > 0)
+        #expect(autoRecoverAllowedFired > 0)
+        #expect(crossAccountAutoRecoverAllowedWitness > 0)
+        #expect(attachAutoClearedPendingWitness > 0)
+        #expect(beginStopPreservedPendingWitness > 0)
+        #expect(completeStopAutoClearedPendingWitness > 0)
     }
 }

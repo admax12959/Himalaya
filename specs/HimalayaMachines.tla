@@ -15,7 +15,8 @@ EXTENDS Naturals, Sequences, FiniteSets
     10. ModelSwapSpec (Orthogonal ColabModelSwapMachine coupled with CombinedColabSpec)
     11. PreflightSpec (ComputePreflightCheckMachine parallel fan-out & anti-vacuous readiness FSM)
     12. DualNodeShuttleSpec (Node A x Node B x Remote VM Epoch Fencing)
-    13. MultiSlotCoordinatorSpec (ComputeMultiSlotCoordinator multi-slot disjointness, port mutex, Coding Agent single-owner & stop isolation)
+    13. MultiSlotCoordinatorSpec (ComputeMultiSlotCoordinator multi-slot disjointness, port mutex, Coding Agent single-owner, stop isolation & PendingAllocationReservation anti-hijack)
+    14. ComputeStageUXSpec (ComputeStageUXMachine unified popover mutex incl. account, balance hovercard mutex, width hysteresis & hitstop)
 
   Plus the Combined joint specification coupling LaunchGateMachine and
   NetworkDiagnosticsMachine to prove launch-readiness verdict consistency,
@@ -4884,8 +4885,12 @@ DualNodeShuttleSafetyInvariant ==
 (***************************************************************************)
 MultiSlotIDs == {"s1", "s2", "s3"}
 MultiSlotRecipe(s) == IF s = "s3" THEN "notebook" ELSE "llm"
+MultiSlotAccount(s) == IF s = "s3" THEN "acct-b" ELSE "acct-a"
+MultiSlotAccounts == {"acct-a", "acct-b"}
 MultiSlotPhases == {"closed", "idle", "sniperActive", "starting", "running", "parkedForShuttle", "stopping"}
 MultiSlotEndpoints == {"ep1", "ep2"}
+MultiSlotPendingSessions == {"alloc1", "alloc2"}
+MultiSlotRecoverSessions == {"alloc1", "alloc2", "other", "none"}
 MultiSlotReservedPort == 8080
 MultiSlotCandidatePorts == {8079, 8080, 8081, 8082}
 MultiSlotValidPorts == {8079, 8081, 8082}
@@ -4895,6 +4900,10 @@ MultiSlotActions == {
     "updateIdlePort",
     "armSniper",
     "beginStarting",
+    "reservePendingAllocation",
+    "clearPendingAllocation",
+    "autoRecoverBlockedByPendingAllocation",
+    "autoRecoverSession",
     "attachEndpoint",
     "parkForShuttle",
     "detachEndpoint",
@@ -4910,26 +4919,34 @@ VARIABLES
     msEndpoint,
     msPort,
     msCodingAgentOwner,
+    msPendingSession,
+    msPendingAccount,
     msLastAction,
     msLastTargetSlot,
     msLastClearGlobalCodingAgent,
     msPrevPhase,
     msPrevEndpoint,
     msPrevPort,
-    msPrevCodingAgentOwner
+    msPrevCodingAgentOwner,
+    msPrevPendingSession,
+    msPrevPendingAccount
 
 MultiSlotVars == <<
     msPhase,
     msEndpoint,
     msPort,
     msCodingAgentOwner,
+    msPendingSession,
+    msPendingAccount,
     msLastAction,
     msLastTargetSlot,
     msLastClearGlobalCodingAgent,
     msPrevPhase,
     msPrevEndpoint,
     msPrevPort,
-    msPrevCodingAgentOwner
+    msPrevCodingAgentOwner,
+    msPrevPendingSession,
+    msPrevPendingAccount
 >>
 
 MultiSlotUsedPorts == {msPort[s] : s \in {x \in MultiSlotIDs : msPhase[x] /= "closed"}}
@@ -4941,17 +4958,28 @@ MultiSlotNextFreePort(pref) ==
        THEN CHOOSE p \in up : \A q \in up : p <= q
        ELSE CHOOSE p \in MultiSlotFreeValidPorts : \A q \in MultiSlotFreeValidPorts : p <= q
 
+CanAutoRecoverSession(sess, ep, acct) ==
+    /\ ep \in MultiSlotEndpoints
+    /\ acct \in MultiSlotAccounts
+    /\ \A x \in MultiSlotIDs : msEndpoint[x] /= ep
+    /\ (sess = "none" \/ \A x \in MultiSlotIDs : msPendingSession[x] /= sess)
+    /\ \A x \in MultiSlotIDs : msPendingAccount[x] /= acct
+
 RecordMultiSlotPrev ==
     /\ msPrevPhase' = msPhase
     /\ msPrevEndpoint' = msEndpoint
     /\ msPrevPort' = msPort
     /\ msPrevCodingAgentOwner' = msCodingAgentOwner
+    /\ msPrevPendingSession' = msPendingSession
+    /\ msPrevPendingAccount' = msPendingAccount
 
 MultiSlotCoordinatorInit ==
     /\ msPhase = [s \in MultiSlotIDs |-> "closed"]
     /\ msEndpoint = [s \in MultiSlotIDs |-> "none"]
     /\ msPort = [s \in MultiSlotIDs |-> 0]
     /\ msCodingAgentOwner = "none"
+    /\ msPendingSession = [s \in MultiSlotIDs |-> "none"]
+    /\ msPendingAccount = [s \in MultiSlotIDs |-> "none"]
     /\ msLastAction = "init"
     /\ msLastTargetSlot = "none"
     /\ msLastClearGlobalCodingAgent = FALSE
@@ -4959,6 +4987,8 @@ MultiSlotCoordinatorInit ==
     /\ msPrevEndpoint = [s \in MultiSlotIDs |-> "none"]
     /\ msPrevPort = [s \in MultiSlotIDs |-> 0]
     /\ msPrevCodingAgentOwner = "none"
+    /\ msPrevPendingSession = [s \in MultiSlotIDs |-> "none"]
+    /\ msPrevPendingAccount = [s \in MultiSlotIDs |-> "none"]
 
 MultiSlotCreateSlot(s, prefPort) ==
     /\ s \in MultiSlotIDs
@@ -4970,7 +5000,7 @@ MultiSlotCreateSlot(s, prefPort) ==
           /\ msPhase' = [msPhase EXCEPT ![s] = "idle"]
           /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
           /\ msPort' = [msPort EXCEPT ![s] = allocPort]
-          /\ msCodingAgentOwner' = msCodingAgentOwner
+          /\ UNCHANGED <<msCodingAgentOwner, msPendingSession, msPendingAccount>>
           /\ msLastAction' = "createSlot"
           /\ msLastTargetSlot' = s
           /\ msLastClearGlobalCodingAgent' = FALSE
@@ -4983,7 +5013,7 @@ MultiSlotUpdateIdlePort(s, targetPort) ==
     /\ \A other \in MultiSlotIDs : (other /= s /\ msPhase[other] /= "closed") => msPort[other] /= targetPort
     /\ RecordMultiSlotPrev
     /\ msPort' = [msPort EXCEPT ![s] = targetPort]
-    /\ UNCHANGED <<msPhase, msEndpoint, msCodingAgentOwner>>
+    /\ UNCHANGED <<msPhase, msEndpoint, msCodingAgentOwner, msPendingSession, msPendingAccount>>
     /\ msLastAction' = "updateIdlePort"
     /\ msLastTargetSlot' = s
     /\ msLastClearGlobalCodingAgent' = FALSE
@@ -4994,7 +5024,7 @@ MultiSlotArmSniper(s) ==
     /\ msEndpoint[s] = "none"
     /\ RecordMultiSlotPrev
     /\ msPhase' = [msPhase EXCEPT ![s] = "sniperActive"]
-    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner>>
+    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner, msPendingSession, msPendingAccount>>
     /\ msLastAction' = "armSniper"
     /\ msLastTargetSlot' = s
     /\ msLastClearGlobalCodingAgent' = FALSE
@@ -5004,8 +5034,64 @@ MultiSlotBeginStarting(s) ==
     /\ msPhase[s] \in {"idle", "sniperActive"}
     /\ RecordMultiSlotPrev
     /\ msPhase' = [msPhase EXCEPT ![s] = "starting"]
-    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner>>
+    /\ UNCHANGED <<msEndpoint, msPort, msCodingAgentOwner, msPendingSession, msPendingAccount>>
     /\ msLastAction' = "beginStarting"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+ReservePendingAllocation(s, sess) ==
+    /\ s \in MultiSlotIDs
+    /\ sess \in MultiSlotPendingSessions
+    /\ msPhase[s] = "starting"
+    /\ msEndpoint[s] = "none"
+    /\ \A other \in MultiSlotIDs : other /= s => msPendingSession[other] /= sess
+    /\ RecordMultiSlotPrev
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort, msCodingAgentOwner>>
+    /\ msPendingSession' = [msPendingSession EXCEPT ![s] = sess]
+    /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = MultiSlotAccount(s)]
+    /\ msLastAction' = "reservePendingAllocation"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+ClearPendingAllocation(s) ==
+    /\ s \in MultiSlotIDs
+    /\ msPendingSession[s] /= "none"
+    /\ RecordMultiSlotPrev
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort, msCodingAgentOwner>>
+    /\ msPendingSession' = [msPendingSession EXCEPT ![s] = "none"]
+    /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = "none"]
+    /\ msLastAction' = "clearPendingAllocation"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+AutoRecoverBlockedByPendingAllocation(s, ep, sess) ==
+    /\ s \in MultiSlotIDs
+    /\ ep \in MultiSlotEndpoints
+    /\ sess \in MultiSlotRecoverSessions
+    /\ msPhase[s] = "idle"
+    /\ msEndpoint[s] = "none"
+    /\ ~CanAutoRecoverSession(sess, ep, MultiSlotAccount(s))
+    /\ RecordMultiSlotPrev
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort, msCodingAgentOwner, msPendingSession, msPendingAccount>>
+    /\ msLastAction' = "autoRecoverBlockedByPendingAllocation"
+    /\ msLastTargetSlot' = s
+    /\ msLastClearGlobalCodingAgent' = FALSE
+
+MultiSlotAutoRecoverSession(s, ep, sess) ==
+    /\ s \in MultiSlotIDs
+    /\ ep \in MultiSlotEndpoints
+    /\ sess \in MultiSlotRecoverSessions
+    /\ msPhase[s] = "idle"
+    /\ msEndpoint[s] = "none"
+    /\ CanAutoRecoverSession(sess, ep, MultiSlotAccount(s))
+    /\ RecordMultiSlotPrev
+    /\ msPhase' = [msPhase EXCEPT ![s] = "starting"]
+    /\ msEndpoint' = [msEndpoint EXCEPT ![s] = ep]
+    /\ msPort' = msPort
+    /\ msCodingAgentOwner' = msCodingAgentOwner
+    /\ msPendingSession' = [msPendingSession EXCEPT ![s] = "none"]
+    /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = "none"]
+    /\ msLastAction' = "autoRecoverSession"
     /\ msLastTargetSlot' = s
     /\ msLastClearGlobalCodingAgent' = FALSE
 
@@ -5022,6 +5108,8 @@ MultiSlotAttachEndpoint(s, ep, targetPhase) ==
           /\ msEndpoint' = [msEndpoint EXCEPT ![s] = ep]
           /\ msPort' = msPort
           /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msPendingSession' = [msPendingSession EXCEPT ![s] = "none"]
+          /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = "none"]
           /\ msLastAction' = "attachEndpoint"
           /\ msLastTargetSlot' = s
           /\ msLastClearGlobalCodingAgent' = clearedOwner
@@ -5033,7 +5121,7 @@ MultiSlotParkForShuttle(s) ==
     /\ LET clearedOwner == (msCodingAgentOwner = s)
        IN /\ RecordMultiSlotPrev
           /\ msPhase' = [msPhase EXCEPT ![s] = "parkedForShuttle"]
-          /\ UNCHANGED <<msEndpoint, msPort>>
+          /\ UNCHANGED <<msEndpoint, msPort, msPendingSession, msPendingAccount>>
           /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
           /\ msLastAction' = "parkForShuttle"
           /\ msLastTargetSlot' = s
@@ -5050,6 +5138,8 @@ MultiSlotDetachEndpoint(s) ==
           /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
           /\ msPort' = msPort
           /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msPendingSession' = IF msPhase[s] = "starting" THEN msPendingSession ELSE [msPendingSession EXCEPT ![s] = "none"]
+          /\ msPendingAccount' = IF msPhase[s] = "starting" THEN msPendingAccount ELSE [msPendingAccount EXCEPT ![s] = "none"]
           /\ msLastAction' = "detachEndpoint"
           /\ msLastTargetSlot' = s
           /\ msLastClearGlobalCodingAgent' = clearedOwner
@@ -5060,7 +5150,7 @@ MultiSlotClaimCodingAgent(s) ==
     /\ msPhase[s] = "running"
     /\ msEndpoint[s] \in MultiSlotEndpoints
     /\ RecordMultiSlotPrev
-    /\ UNCHANGED <<msPhase, msEndpoint, msPort>>
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort, msPendingSession, msPendingAccount>>
     /\ msCodingAgentOwner' = s
     /\ msLastAction' = "claimCodingAgent"
     /\ msLastTargetSlot' = s
@@ -5070,7 +5160,7 @@ MultiSlotReleaseCodingAgent(s) ==
     /\ s \in MultiSlotIDs
     /\ msCodingAgentOwner = s
     /\ RecordMultiSlotPrev
-    /\ UNCHANGED <<msPhase, msEndpoint, msPort>>
+    /\ UNCHANGED <<msPhase, msEndpoint, msPort, msPendingSession, msPendingAccount>>
     /\ msCodingAgentOwner' = "none"
     /\ msLastAction' = "releaseCodingAgent"
     /\ msLastTargetSlot' = s
@@ -5083,7 +5173,7 @@ MultiSlotBeginStop(s) ==
            nextPhase == IF msPhase[s] \in {"idle", "sniperActive"} THEN "idle" ELSE "stopping"
        IN /\ RecordMultiSlotPrev
           /\ msPhase' = [msPhase EXCEPT ![s] = nextPhase]
-          /\ UNCHANGED <<msEndpoint, msPort>>
+          /\ UNCHANGED <<msEndpoint, msPort, msPendingSession, msPendingAccount>>
           /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
           /\ msLastAction' = "beginStop"
           /\ msLastTargetSlot' = s
@@ -5098,6 +5188,8 @@ MultiSlotCompleteStop(s) ==
           /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
           /\ msPort' = msPort
           /\ msCodingAgentOwner' = IF clearedOwner THEN "none" ELSE msCodingAgentOwner
+          /\ msPendingSession' = [msPendingSession EXCEPT ![s] = "none"]
+          /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = "none"]
           /\ msLastAction' = "completeStop"
           /\ msLastTargetSlot' = s
           /\ msLastClearGlobalCodingAgent' = clearedOwner
@@ -5106,11 +5198,14 @@ MultiSlotCloseIdleSlot(s) ==
     /\ s \in MultiSlotIDs
     /\ msPhase[s] = "idle"
     /\ msEndpoint[s] = "none"
+    /\ msPendingSession[s] = "none"
     /\ RecordMultiSlotPrev
     /\ msPhase' = [msPhase EXCEPT ![s] = "closed"]
     /\ msEndpoint' = [msEndpoint EXCEPT ![s] = "none"]
     /\ msPort' = [msPort EXCEPT ![s] = 0]
     /\ msCodingAgentOwner' = msCodingAgentOwner
+    /\ msPendingSession' = [msPendingSession EXCEPT ![s] = "none"]
+    /\ msPendingAccount' = [msPendingAccount EXCEPT ![s] = "none"]
     /\ msLastAction' = "closeIdleSlot"
     /\ msLastTargetSlot' = s
     /\ msLastClearGlobalCodingAgent' = FALSE
@@ -5120,6 +5215,12 @@ MultiSlotCoordinatorNext ==
     \/ \E s \in MultiSlotIDs, p \in MultiSlotValidPorts : MultiSlotUpdateIdlePort(s, p)
     \/ \E s \in MultiSlotIDs : MultiSlotArmSniper(s)
     \/ \E s \in MultiSlotIDs : MultiSlotBeginStarting(s)
+    \/ \E s \in MultiSlotIDs, sess \in MultiSlotPendingSessions : ReservePendingAllocation(s, sess)
+    \/ \E s \in MultiSlotIDs : ClearPendingAllocation(s)
+    \/ \E s \in MultiSlotIDs, ep \in MultiSlotEndpoints, sess \in MultiSlotRecoverSessions :
+        AutoRecoverBlockedByPendingAllocation(s, ep, sess)
+    \/ \E s \in MultiSlotIDs, ep \in MultiSlotEndpoints, sess \in MultiSlotRecoverSessions :
+        MultiSlotAutoRecoverSession(s, ep, sess)
     \/ \E s \in MultiSlotIDs, ep \in MultiSlotEndpoints, ph \in {"starting", "running", "parkedForShuttle"} :
         MultiSlotAttachEndpoint(s, ep, ph)
     \/ \E s \in MultiSlotIDs : MultiSlotParkForShuttle(s)
@@ -5173,7 +5274,9 @@ StopIsolation ==
             (y /= msLastTargetSlot) =>
                 (msPhase[y] = msPrevPhase[y]
                  /\ msEndpoint[y] = msPrevEndpoint[y]
-                 /\ msPort[y] = msPrevPort[y])
+                 /\ msPort[y] = msPrevPort[y]
+                 /\ msPendingSession[y] = msPrevPendingSession[y]
+                 /\ msPendingAccount[y] = msPrevPendingAccount[y])
          /\ ((msPrevCodingAgentOwner /= "none" /\ msPrevCodingAgentOwner /= msLastTargetSlot) =>
                 (msCodingAgentOwner = msPrevCodingAgentOwner /\ msLastClearGlobalCodingAgent = FALSE))
          /\ ((msPrevCodingAgentOwner = msLastTargetSlot) =>
@@ -5181,10 +5284,37 @@ StopIsolation ==
          /\ ((msPrevCodingAgentOwner = "none") =>
                 (msCodingAgentOwner = "none" /\ msLastClearGlobalCodingAgent = FALSE)))
 
+PendingAllocationDisjoint ==
+    /\ \A s \in MultiSlotIDs :
+        (msPendingSession[s] = "none") <=> (msPendingAccount[s] = "none")
+    /\ \A s \in MultiSlotIDs :
+        (msPendingSession[s] /= "none") =>
+            (msPhase[s] \in {"starting", "stopping"}
+             /\ msEndpoint[s] = "none"
+             /\ msPendingAccount[s] = MultiSlotAccount(s))
+    /\ \A s1, s2 \in MultiSlotIDs :
+        (s1 /= s2 /\ msPendingSession[s1] /= "none" /\ msPendingSession[s2] /= "none")
+        => (msPendingSession[s1] /= msPendingSession[s2])
+
+PendingAllocationPreventsSiblingHijack ==
+    /\ PendingAllocationDisjoint
+    /\ (msLastAction = "autoRecoverBlockedByPendingAllocation" /\ msLastTargetSlot \in MultiSlotIDs) =>
+        (msPhase = msPrevPhase
+         /\ msEndpoint = msPrevEndpoint
+         /\ msPort = msPrevPort
+         /\ msCodingAgentOwner = msPrevCodingAgentOwner
+         /\ msPendingSession = msPrevPendingSession
+         /\ msPendingAccount = msPrevPendingAccount)
+    /\ (msLastAction = "autoRecoverSession" /\ msLastTargetSlot \in MultiSlotIDs) =>
+        (\A other \in MultiSlotIDs :
+            msPrevPendingAccount[other] /= MultiSlotAccount(msLastTargetSlot))
+
 MultiSlotCoordinatorSafetyInvariant ==
     /\ \A s \in MultiSlotIDs : msPhase[s] \in MultiSlotPhases
     /\ \A s \in MultiSlotIDs : msEndpoint[s] \in (MultiSlotEndpoints \cup {"none"})
     /\ \A s \in MultiSlotIDs : msPort[s] \in (MultiSlotValidPorts \cup {0})
+    /\ \A s \in MultiSlotIDs : msPendingSession[s] \in (MultiSlotPendingSessions \cup {"none"})
+    /\ \A s \in MultiSlotIDs : msPendingAccount[s] \in (MultiSlotAccounts \cup {"none"})
     /\ msLastAction \in MultiSlotActions
     /\ msLastTargetSlot \in (MultiSlotIDs \cup {"none"})
     /\ msLastClearGlobalCodingAgent \in BOOLEAN
@@ -5193,6 +5323,277 @@ MultiSlotCoordinatorSafetyInvariant ==
     /\ CodingAgentSingleOwner
     /\ ClosedSlotMustBeIdle
     /\ StopIsolation
+    /\ PendingAllocationPreventsSiblingHijack
+
+(***************************************************************************)
+(* 14. ComputeStageUXSpec (ComputeStageUXMachine)                          *)
+(***************************************************************************)
+PopoverTokens == {
+    "gpu",
+    "model",
+    "hotSwapModel",
+    "drive",
+    "port",
+    "cloudflare",
+    "idleTimeout",
+    "shutdownAction",
+    "connectionHealth",
+    "codingAgents",
+    "sniperSchedule",
+    "account"
+}
+UXPopoverPhases == {"closed", "open", "lingering"}
+UXBalanceHoverPhases == {"hidden", "pendingOpen", "visible", "lingering"}
+UXHitstopPhases == {"none", "presetLoadedFlash", "receiptHold", "copiedConfirmation"}
+UXWidthZones == {"below593", "hysteresisBand", "above607"}
+UXGenerations == {1, 2}
+
+UXNextGen(g) == IF g = 1 THEN 2 ELSE 1
+
+VARIABLES
+    uxIsCompact,
+    uxPopoverPhase,
+    uxPopoverToken,
+    uxPopoverGen,
+    uxBalancePhase,
+    uxBalanceGen,
+    uxHitstopPhase,
+    uxHitstopGen,
+    uxNextGen,
+    uxLastZone,
+    uxPrevIsCompact
+
+ComputeStageUXVars == <<
+    uxIsCompact,
+    uxPopoverPhase,
+    uxPopoverToken,
+    uxPopoverGen,
+    uxBalancePhase,
+    uxBalanceGen,
+    uxHitstopPhase,
+    uxHitstopGen,
+    uxNextGen,
+    uxLastZone,
+    uxPrevIsCompact
+>>
+
+ComputeStageUXInit ==
+    /\ uxIsCompact = FALSE
+    /\ uxPopoverPhase = "closed"
+    /\ uxPopoverToken = "none"
+    /\ uxPopoverGen = 0
+    /\ uxBalancePhase = "hidden"
+    /\ uxBalanceGen = 0
+    /\ uxHitstopPhase = "none"
+    /\ uxHitstopGen = 0
+    /\ uxNextGen = 1
+    /\ uxLastZone = "init"
+    /\ uxPrevIsCompact = FALSE
+
+UXWidthZoneChanged(z) ==
+    /\ z \in UXWidthZones
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxIsCompact' = IF z = "below593" THEN TRUE ELSE IF z = "above607" THEN FALSE ELSE uxIsCompact
+    /\ uxLastZone' = z
+    /\ UNCHANGED <<uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxBalancePhase, uxBalanceGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXOpenPopover(tok) ==
+    /\ tok \in PopoverTokens
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxBalancePhase' = "hidden"
+    /\ uxBalanceGen' = 0
+    /\ IF uxPopoverToken = tok
+       THEN /\ uxPopoverPhase' = "closed"
+            /\ uxPopoverToken' = "none"
+            /\ uxPopoverGen' = 0
+       ELSE /\ uxPopoverPhase' = "open"
+            /\ uxPopoverToken' = tok
+            /\ uxPopoverGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXPointerEnteredPopover(tok) ==
+    /\ tok \in PopoverTokens
+    /\ uxPopoverPhase = "lingering"
+    /\ uxPopoverToken = tok
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxPopoverPhase' = "open"
+    /\ uxPopoverGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverToken, uxBalancePhase, uxBalanceGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXPointerLeftPopover ==
+    /\ uxPopoverPhase = "open"
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxPopoverPhase' = "lingering"
+    /\ uxPopoverGen' = uxNextGen
+    /\ uxNextGen' = UXNextGen(uxNextGen)
+    /\ UNCHANGED <<uxIsCompact, uxPopoverToken, uxBalancePhase, uxBalanceGen, uxHitstopPhase, uxHitstopGen>>
+
+UXPopoverLingerExpired(g) ==
+    /\ g \in UXGenerations
+    /\ uxPopoverPhase = "lingering"
+    /\ uxPopoverGen = g
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxPopoverPhase' = "closed"
+    /\ uxPopoverToken' = "none"
+    /\ uxPopoverGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxBalancePhase, uxBalanceGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXClosePopover ==
+    /\ uxPopoverPhase /= "closed"
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxPopoverPhase' = "closed"
+    /\ uxPopoverToken' = "none"
+    /\ uxPopoverGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxBalancePhase, uxBalanceGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXBalancePointerEntered ==
+    /\ uxPopoverPhase = "closed"
+    /\ uxBalancePhase \in {"hidden", "lingering"}
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ IF uxBalancePhase = "hidden"
+       THEN /\ uxBalancePhase' = "pendingOpen"
+            /\ uxBalanceGen' = uxNextGen
+            /\ uxNextGen' = UXNextGen(uxNextGen)
+       ELSE /\ uxBalancePhase' = "visible"
+            /\ uxBalanceGen' = 0
+            /\ uxNextGen' = uxNextGen
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxHitstopPhase, uxHitstopGen>>
+
+UXBalanceHoverDelayExpired(g) ==
+    /\ g \in UXGenerations
+    /\ uxBalancePhase = "pendingOpen"
+    /\ uxBalanceGen = g
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ IF uxPopoverPhase /= "closed"
+       THEN /\ uxBalancePhase' = "hidden"
+            /\ uxBalanceGen' = 0
+       ELSE /\ uxBalancePhase' = "visible"
+            /\ uxBalanceGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXBalancePointerLeft ==
+    /\ uxBalancePhase \in {"pendingOpen", "visible"}
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ IF uxBalancePhase = "pendingOpen"
+       THEN /\ uxBalancePhase' = "hidden"
+            /\ uxBalanceGen' = 0
+            /\ uxNextGen' = uxNextGen
+       ELSE /\ uxBalancePhase' = "lingering"
+            /\ uxBalanceGen' = uxNextGen
+            /\ uxNextGen' = UXNextGen(uxNextGen)
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxHitstopPhase, uxHitstopGen>>
+
+UXBalanceLeaveLingerExpired(g) ==
+    /\ g \in UXGenerations
+    /\ uxBalancePhase = "lingering"
+    /\ uxBalanceGen = g
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxBalancePhase' = "hidden"
+    /\ uxBalanceGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXDismissBalanceHover ==
+    /\ uxBalancePhase /= "hidden"
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxBalancePhase' = "hidden"
+    /\ uxBalanceGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxHitstopPhase, uxHitstopGen, uxNextGen>>
+
+UXTriggerHitstop(kind) ==
+    /\ kind \in {"presetLoadedFlash", "receiptHold", "copiedConfirmation"}
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxHitstopPhase' = kind
+    /\ uxHitstopGen' = uxNextGen
+    /\ uxNextGen' = UXNextGen(uxNextGen)
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxBalancePhase, uxBalanceGen>>
+
+UXHitstopExpired(g) ==
+    /\ g \in UXGenerations
+    /\ uxHitstopPhase /= "none"
+    /\ uxHitstopGen = g
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxHitstopPhase' = "none"
+    /\ uxHitstopGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxBalancePhase, uxBalanceGen, uxNextGen>>
+
+UXClearHitstop ==
+    /\ uxHitstopPhase /= "none"
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxHitstopPhase' = "none"
+    /\ uxHitstopGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxPopoverPhase, uxPopoverToken, uxPopoverGen, uxBalancePhase, uxBalanceGen, uxNextGen>>
+
+UXDisappear ==
+    /\ uxPrevIsCompact' = uxIsCompact
+    /\ uxLastZone' = "init"
+    /\ uxPopoverPhase' = "closed"
+    /\ uxPopoverToken' = "none"
+    /\ uxPopoverGen' = 0
+    /\ uxBalancePhase' = "hidden"
+    /\ uxBalanceGen' = 0
+    /\ uxHitstopPhase' = "none"
+    /\ uxHitstopGen' = 0
+    /\ UNCHANGED <<uxIsCompact, uxNextGen>>
+
+ComputeStageUXNext ==
+    \/ \E z \in UXWidthZones : UXWidthZoneChanged(z)
+    \/ \E tok \in PopoverTokens : UXOpenPopover(tok)
+    \/ \E tok \in PopoverTokens : UXPointerEnteredPopover(tok)
+    \/ UXPointerLeftPopover
+    \/ \E g \in UXGenerations : UXPopoverLingerExpired(g)
+    \/ UXClosePopover
+    \/ UXBalancePointerEntered
+    \/ \E g \in UXGenerations : UXBalanceHoverDelayExpired(g)
+    \/ UXBalancePointerLeft
+    \/ \E g \in UXGenerations : UXBalanceLeaveLingerExpired(g)
+    \/ UXDismissBalanceHover
+    \/ \E kind \in {"presetLoadedFlash", "receiptHold", "copiedConfirmation"} : UXTriggerHitstop(kind)
+    \/ \E g \in UXGenerations : UXHitstopExpired(g)
+    \/ UXClearHitstop
+    \/ UXDisappear
+
+ComputeStageUXSpec ==
+    ComputeStageUXInit /\ [][ComputeStageUXNext]_ComputeStageUXVars
+
+PopoverTokenCoupling ==
+    /\ (uxPopoverPhase = "closed") <=> (uxPopoverToken = "none")
+    /\ (uxPopoverPhase = "lingering") <=> (uxPopoverGen \in UXGenerations)
+
+PopoverBalanceHoverMutex ==
+    /\ (uxPopoverPhase /= "closed") => (uxBalancePhase = "hidden")
+    /\ (uxPopoverToken = "account") => (uxPopoverPhase /= "closed" /\ uxBalancePhase = "hidden")
+
+WidthHysteresisInvariant ==
+    (uxLastZone = "hysteresisBand") => (uxIsCompact = uxPrevIsCompact)
+
+ComputeStageUXSafetyInvariant ==
+    /\ uxIsCompact \in BOOLEAN
+    /\ uxPrevIsCompact \in BOOLEAN
+    /\ uxPopoverPhase \in UXPopoverPhases
+    /\ uxPopoverToken \in (PopoverTokens \cup {"none"})
+    /\ uxPopoverGen \in (UXGenerations \cup {0})
+    /\ uxBalancePhase \in UXBalanceHoverPhases
+    /\ uxBalanceGen \in (UXGenerations \cup {0})
+    /\ uxHitstopPhase \in UXHitstopPhases
+    /\ uxHitstopGen \in (UXGenerations \cup {0})
+    /\ uxNextGen \in UXGenerations
+    /\ uxLastZone \in (UXWidthZones \cup {"init"})
+    /\ PopoverTokenCoupling
+    /\ PopoverBalanceHoverMutex
+    /\ WidthHysteresisInvariant
 
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
@@ -5210,5 +5611,6 @@ AllMachinesSafetyInvariant ==
     /\ PreflightSafetyInvariant
     /\ DualNodeShuttleSafetyInvariant
     /\ MultiSlotCoordinatorSafetyInvariant
+    /\ ComputeStageUXSafetyInvariant
 
 =============================================================================

@@ -22,6 +22,7 @@ struct ComputeTokenPopoverRouter: View {
         case .connectionHealth: ComputeConnectionHealthPopoverView(viewModel: viewModel, l10n: l10n)
         case .codingAgents: ComputeCodingAgentsPopoverView(viewModel: viewModel, l10n: l10n)
         case .sniperSchedule: ComputeSniperSchedulePopover(viewModel: viewModel, l10n: l10n)
+        case .account: EmptyView()
         }
     }
 }

@@ -2864,6 +2864,7 @@ public protocol ComputeBackendService: Sendable {
 
     func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot
     func listServerSessions(accountID: String) async throws -> [ColabServerSession]
+    func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession])
 
     func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
     func adoptExternalSession(accountID: String, endpoint: String) async throws -> String
@@ -2947,6 +2948,12 @@ public extension ComputeBackendService {
         try await removeAccount(accountID: accountID)
     }
     func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async {}
+
+    func syncAccountUsageAndSessions(accountID: String) async throws -> (usage: ComputeUsageSnapshot, sessions: [ColabServerSession]) {
+        let usage = try await fetchUsage(accountID: accountID)
+        let sessions = try await listServerSessions(accountID: accountID)
+        return (usage: usage, sessions: sessions)
+    }
 
     func stopAndVerifySession(accountID: String, endpoint: String, sessionName: String?, saveToDrive: Bool, releaseToken: UserReleaseToken) async throws -> ComputeStopVerificationResult {
         guard !isAppTerminating else {

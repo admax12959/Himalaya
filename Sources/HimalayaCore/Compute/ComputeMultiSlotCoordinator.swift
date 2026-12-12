@@ -121,6 +121,144 @@ public enum ComputeMultiSlotError: Error, Sendable, Equatable, Hashable {
     case invalidStateTransition(slotID: ComputeSlotID, from: ComputeSlotLifecyclePhase, to: ComputeSlotLifecyclePhase)
     case codingAgentRequiresLLMSlot(ComputeSlotID, actualRecipe: ComputeRecipe)
     case codingAgentRequiresRunningSlot(ComputeSlotID, actualPhase: ComputeSlotLifecyclePhase)
+    case invalidPendingAllocation
+    case slotAlreadyOwnsEndpoint(slotID: ComputeSlotID, currentEndpoint: String)
+    case pendingAllocationSessionAlreadyReserved(sessionName: String, ownerSlotID: ComputeSlotID)
+    case slotCannotReservePendingAllocation(ComputeSlotID, phase: ComputeSlotLifecyclePhase)
+}
+
+/// Pure reservation record held by a slot while `allocateSession` (or its cancellation teardown) is in flight,
+/// before any remote endpoint is attached. Prevents concurrent account session scans from auto-recovering the
+/// newly allocated VM onto an idle sibling slot (`PendingAllocationPreventsSiblingHijack`).
+public struct PendingAllocationReservation: Sendable, Equatable, Hashable {
+    public let slotID: ComputeSlotID
+    public let accountID: String
+    public let sessionName: String
+
+    public init(slotID: ComputeSlotID, accountID: String, sessionName: String) {
+        self.slotID = slotID
+        self.accountID = accountID
+        self.sessionName = sessionName
+    }
+}
+
+/// Ordered launch-eligibility funding tier for `ComputeAccountLoadProfile` ranking.
+public enum ComputeAccountLaunchFundingTier: Int, Sendable, Equatable, Hashable, Comparable {
+    /// Non-expired and verified above `balanceFloorCU` (or `balanceCU > 0` when floor is disabled).
+    case funded = 0
+    /// Non-expired with unsynced (`nil`) balance.
+    case unknownBalance = 1
+    /// Non-expired with known balance equal to 0 or at/below `balanceFloorCU`.
+    case insufficientBalance = 2
+    /// Account OAuth credentials are expired.
+    case expired = 3
+
+    public static func < (lhs: Self, rhs: Self) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+}
+
+/// Pure, deterministic account-load and funding profile used to rank Google accounts for
+/// `+ New Slot` smart default selection and HTTP 412 best-alternate-account CTA recommendations.
+public struct ComputeAccountLoadProfile: Sendable, Equatable, Hashable, Identifiable {
+    public let accountID: String
+    public let isExpired: Bool
+    public let balanceCU: Double?
+    public let balanceFloorCU: Double
+    public let activeBillingSlots: Int
+    public let pendingOrSnipingSlots: Int
+    public let externalActiveSessions: Int
+
+    public var id: String { accountID }
+
+    public init(
+        accountID: String,
+        isExpired: Bool,
+        balanceCU: Double?,
+        balanceFloorCU: Double,
+        activeBillingSlots: Int,
+        pendingOrSnipingSlots: Int,
+        externalActiveSessions: Int
+    ) {
+        self.accountID = accountID
+        self.isExpired = isExpired
+        self.balanceCU = balanceCU.flatMap { $0.isFinite ? max(0.0, $0) : nil }
+        self.balanceFloorCU = nonNegativeFiniteDouble(balanceFloorCU)
+        self.activeBillingSlots = max(0, activeBillingSlots)
+        self.pendingOrSnipingSlots = max(0, pendingOrSnipingSlots)
+        self.externalActiveSessions = max(0, externalActiveSessions)
+    }
+
+    /// Total concurrent sessions/load attributed to this account (local billing + pending/sniping + external).
+    public var totalSessionLoad: Int {
+        activeBillingSlots + pendingOrSnipingSlots + externalActiveSessions
+    }
+
+    /// True iff this account has zero local billing, pending/sniping, or external sessions.
+    public var isTrulyIdle: Bool {
+        totalSessionLoad == 0
+    }
+
+    /// True iff the account has known balance strictly above `balanceFloorCU` (or `> 0` when floor is disabled).
+    public var isAboveBalanceFloor: Bool {
+        guard let balanceCU else { return false }
+        return balanceFloorCU > 0.0 ? (balanceCU > balanceFloorCU) : (balanceCU > 0.0)
+    }
+
+    /// Funding and authorization tier used as the primary deterministic ranking key.
+    public var fundingTier: ComputeAccountLaunchFundingTier {
+        if isExpired { return .expired }
+        guard balanceCU != nil else { return .unknownBalance }
+        return isAboveBalanceFloor ? .funded : .insufficientBalance
+    }
+
+    /// True iff non-expired and verified above balance floor (or `balanceCU > 0` when floor disabled).
+    public var isEligibleForLaunch: Bool {
+        fundingTier == .funded
+    }
+
+    /// Strict weak ordering ranking candidate launch accounts deterministically:
+    /// 1. Non-expired & above balance floor (or `balanceCU > 0` when floor disabled),
+    /// 2. Zero active/pending/external sessions (truly idle accounts first),
+    /// 3. Fewest total sessions/load,
+    /// 4. Highest balance CU descending,
+    /// 5. Deterministic tie-break (`accountID` ascending).
+    public static func ranksBefore(_ lhs: ComputeAccountLoadProfile, _ rhs: ComputeAccountLoadProfile) -> Bool {
+        if lhs.fundingTier != rhs.fundingTier {
+            return lhs.fundingTier < rhs.fundingTier
+        }
+        if lhs.isTrulyIdle != rhs.isTrulyIdle {
+            return lhs.isTrulyIdle && !rhs.isTrulyIdle
+        }
+        if lhs.totalSessionLoad != rhs.totalSessionLoad {
+            return lhs.totalSessionLoad < rhs.totalSessionLoad
+        }
+        let lhsBalance = lhs.balanceCU ?? -1.0
+        let rhsBalance = rhs.balanceCU ?? -1.0
+        if lhsBalance != rhsBalance {
+            return lhsBalance > rhsBalance
+        }
+        return lhs.accountID < rhs.accountID
+    }
+}
+
+/// Deterministically ranks candidate account load profiles for `+ New Slot` smart selection
+/// and HTTP 412 best-alternate-account recommendations.
+public func rankAlternateAccountsForLaunch(
+    _ profiles: [ComputeAccountLoadProfile],
+    excludingAccountID: String? = nil,
+    includeExpired: Bool = true
+) -> [ComputeAccountLoadProfile] {
+    let filtered = profiles.filter { profile in
+        if let excludingAccountID, profile.accountID == excludingAccountID {
+            return false
+        }
+        if !includeExpired && profile.isExpired {
+            return false
+        }
+        return true
+    }
+    return filtered.sorted(by: ComputeAccountLoadProfile.ranksBefore)
 }
 
 /// Outcome of claiming, transferring, or releasing single-owner global Coding Agent ownership.
@@ -238,13 +376,14 @@ public struct ComputeSlotRestoreReport: Sendable, Equatable, Hashable {
 
 // MARK: - ComputeMultiSlotCoordinator
 
-/// Pure, deterministic, `Sendable` coordinator enforcing all 6 multi-slot invariants:
+/// Pure, deterministic, `Sendable` coordinator enforcing all 7 multi-slot invariants:
 /// 1. 1-to-1 endpoint ownership disjointness and managed-endpoint exclusion for external orphan views.
 /// 2. Local port mutual exclusion across all active/pending/armed slots with deterministic auto-increment skipping reserved ports (`8080`).
 /// 3. Single-owner global Coding Agent binding (at most 1 running LLM slot; non-owner stop never clears global config).
 /// 4. Per-account billing aggregation and fail-closed single-card burn-rate calibration gating.
 /// 5. Max-level `SystemActivityAssertionMode` aggregation across slots.
 /// 6. Scoped slot lifecycle, deduplicated aliases, fail-closed idle-only close, and strict stop/cancel sibling isolation.
+/// 7. `PendingAllocationDisjoint` & `PendingAllocationPreventsSiblingHijack` (fail-closed auto-recovery guard while allocations are in flight).
 public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
     /// Himalaya reserved compute ports that must never be allocated to any slot.
     public static let reservedPorts: Set<Int> = [ComputeDraftConfig.forbiddenColabRuntimePort]
@@ -256,6 +395,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
     public private(set) var slots: [ComputeSlotRecord]
     public private(set) var codingAgentOwnerSlotID: ComputeSlotID?
     public private(set) var selectedSlotID: ComputeSlotID?
+    public private(set) var pendingAllocationsBySlot: [ComputeSlotID: PendingAllocationReservation]
 
     public init(allowedPortRange: ClosedRange<Int> = ComputeMultiSlotCoordinator.defaultAllowedPortRange) {
         let lower = max(ComputeDraftConfig.minAllowedPort, min(ComputeDraftConfig.maxAllowedPort, allowedPortRange.lowerBound))
@@ -264,6 +404,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         self.slots = []
         self.codingAgentOwnerSlotID = nil
         self.selectedSlotID = nil
+        self.pendingAllocationsBySlot = [:]
     }
 
     // MARK: - Queries
@@ -315,18 +456,190 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         return result
     }
 
-    /// Excludes every `ColabServerSession` whose endpoint is currently managed by any slot.
+    /// Excludes every `ColabServerSession` whose endpoint is currently managed by any slot
+    /// or whose `sessionName` is reserved by an active `PendingAllocationReservation`.
     public func filterUnmanagedExternalSessions(_ sessions: [ColabServerSession]) -> [ColabServerSession] {
         let managed = managedEndpoints
         return sessions.filter { session in
-            guard let normalized = normalizedSlotToken(session.endpoint) else { return false }
-            return !managed.contains(normalized)
+            guard let normalized = normalizedSlotToken(session.endpoint),
+                  !managed.contains(normalized)
+            else { return false }
+            if let sessionName = session.sessionName,
+               isSessionNamePendingAllocation(sessionName) {
+                return false
+            }
+            return true
         }
     }
 
     public func canCloseSlot(_ slotID: ComputeSlotID, preserveAtLeastOne: Bool = false) -> Bool {
-        guard let slot = slot(for: slotID), slot.isIdle else { return false }
+        guard let slot = slot(for: slotID), slot.isIdle, pendingAllocationsBySlot[slotID] == nil else { return false }
         if preserveAtLeastOne && slots.count <= 1 { return false }
+        return true
+    }
+
+    // MARK: - Pending Allocation Reservation Queries & Mutations
+
+    public func pendingAllocation(for slotID: ComputeSlotID) -> PendingAllocationReservation? {
+        pendingAllocationsBySlot[slotID]
+    }
+
+    public func pendingAllocationOwnerSlotID(forSessionName sessionName: String) -> ComputeSlotID? {
+        guard let normalized = normalizedSlotToken(sessionName) else { return nil }
+        return pendingAllocationsBySlot.values.first(where: { $0.sessionName == normalized })?.slotID
+    }
+
+    public func isSessionNamePendingAllocation(_ sessionName: String) -> Bool {
+        pendingAllocationOwnerSlotID(forSessionName: sessionName) != nil
+    }
+
+    public func hasPendingAllocation(forAccount accountID: String) -> Bool {
+        guard let normalized = normalizedSlotToken(accountID) else { return false }
+        return pendingAllocationsBySlot.values.contains { $0.accountID == normalized }
+    }
+
+    /// Fail-closed gate deciding whether an unmanaged Himalaya-owned server session discovered during
+    /// account refresh may be auto-recovered onto an idle slot.
+    /// Returns `false` whenever `endpoint`/`accountID` is blank, `endpoint` is already owned by any slot,
+    /// `sessionName` is reserved by a pending allocation, or any slot currently holds a pending allocation
+    /// on `accountID`.
+    public func canAutoRecoverSession(
+        sessionName: String?,
+        endpoint: String,
+        accountID: String
+    ) -> Bool {
+        guard let normalizedEndpoint = normalizedSlotToken(endpoint),
+              let normalizedAccount = normalizedSlotToken(accountID)
+        else {
+            return false
+        }
+        if ownerSlotID(forEndpoint: normalizedEndpoint) != nil {
+            return false
+        }
+        if let rawSessionName = sessionName,
+           let normalizedSession = normalizedSlotToken(rawSessionName),
+           isSessionNamePendingAllocation(normalizedSession) {
+            return false
+        }
+        if hasPendingAllocation(forAccount: normalizedAccount) {
+            return false
+        }
+        return true
+    }
+
+    /// Reserves a pending allocation for `slotID` while `allocateSession` is in flight before endpoint attachment.
+    /// Fail-closed: rejects unknown slots, non-`.starting` slots, slots already holding an endpoint, invalid tokens,
+    /// or session names already reserved by another slot (`PendingAllocationDisjoint`).
+    @discardableResult
+    public mutating func reservePendingAllocation(
+        slotID: ComputeSlotID,
+        accountID: String,
+        sessionName: String
+    ) -> Result<PendingAllocationReservation, ComputeMultiSlotError> {
+        guard let normalizedAccount = normalizedSlotToken(accountID),
+              let normalizedSession = normalizedSlotToken(sessionName)
+        else {
+            return .failure(.invalidPendingAllocation)
+        }
+        guard let idx = slots.firstIndex(where: { $0.id == slotID }) else {
+            return .failure(.slotNotFound(slotID))
+        }
+        if let currentEndpoint = slots[idx].endpoint {
+            return .failure(.slotAlreadyOwnsEndpoint(slotID: slotID, currentEndpoint: currentEndpoint))
+        }
+        guard slots[idx].phase == .starting else {
+            return .failure(.slotCannotReservePendingAllocation(slotID, phase: slots[idx].phase))
+        }
+        if let existingOwner = pendingAllocationOwnerSlotID(forSessionName: normalizedSession),
+           existingOwner != slotID {
+            return .failure(.pendingAllocationSessionAlreadyReserved(
+                sessionName: normalizedSession,
+                ownerSlotID: existingOwner
+            ))
+        }
+        slots[idx].accountID = normalizedAccount
+        let reservation = PendingAllocationReservation(
+            slotID: slotID,
+            accountID: normalizedAccount,
+            sessionName: normalizedSession
+        )
+        pendingAllocationsBySlot[slotID] = reservation
+        return .success(reservation)
+    }
+
+    /// Clears any pending-allocation reservation held by `slotID`. Idempotent and isolated to `slotID`.
+    /// If `slotID` is in `.stopping` with no attached endpoint, releases its App Nap assertion once cleared.
+    @discardableResult
+    public mutating func clearPendingAllocation(slotID: ComputeSlotID) -> PendingAllocationReservation? {
+        let removed = pendingAllocationsBySlot.removeValue(forKey: slotID)
+        if removed != nil,
+           let idx = slots.firstIndex(where: { $0.id == slotID }),
+           slots[idx].phase == .stopping,
+           slots[idx].endpoint == nil {
+            slots[idx].activityMode = .none
+        }
+        return removed
+    }
+
+    /// Verifies all multi-slot coordinator structural invariants, including `EndpointDisjoint`,
+    /// `LocalPortDisjoint` (skipping reserved port `8080`), `CodingAgentSingleOwner`, `selectedSlotID`
+    /// consistency, `PendingAllocationDisjoint` (disjoint session names and zero stale reservations on
+    /// endpoint-bearing/closed/idle/sniper/running/parked slots), and max-level activity mode aggregation.
+    public func invariantsHold() -> Bool {
+        var seenSlotIDs = Set<ComputeSlotID>()
+        var seenEndpoints = Set<String>()
+        var seenPorts = Set<Int>()
+        for rec in slots {
+            guard seenSlotIDs.insert(rec.id).inserted else { return false }
+            if let ep = rec.endpoint {
+                guard normalizedSlotToken(ep) == ep,
+                      seenEndpoints.insert(ep).inserted
+                else { return false }
+            }
+            if rec.phase.forbidsEndpoint && rec.endpoint != nil { return false }
+            if rec.phase.requiresEndpoint && rec.endpoint == nil { return false }
+            guard allowedPortRange.contains(rec.localPort),
+                  !Self.reservedPorts.contains(rec.localPort),
+                  ComputeDraftConfig.validatePort(rec.localPort) == nil,
+                  seenPorts.insert(rec.localPort).inserted
+            else { return false }
+            if rec.isIdle && rec.activityMode != .none { return false }
+        }
+
+        if let ownerID = codingAgentOwnerSlotID {
+            guard let owner = slot(for: ownerID),
+                  owner.recipe == .llm,
+                  owner.phase == .running,
+                  owner.endpoint != nil
+            else { return false }
+        }
+
+        if let sel = selectedSlotID {
+            guard slot(for: sel) != nil else { return false }
+        } else if !slots.isEmpty {
+            return false
+        }
+
+        // PendingAllocationDisjoint:
+        // - Every reservation belongs to an existing slot in `.starting` or `.stopping` with NO attached endpoint,
+        //   aligned with that slot's `accountID`.
+        // - No two slots reserve the same session name.
+        var seenPendingSessionNames = Set<String>()
+        for (keySlotID, reservation) in pendingAllocationsBySlot {
+            guard reservation.slotID == keySlotID,
+                  normalizedSlotToken(reservation.accountID) == reservation.accountID,
+                  normalizedSlotToken(reservation.sessionName) == reservation.sessionName,
+                  let rec = slot(for: keySlotID),
+                  rec.endpoint == nil,
+                  rec.accountID == reservation.accountID,
+                  (rec.phase == .starting || rec.phase == .stopping),
+                  seenPendingSessionNames.insert(reservation.sessionName).inserted
+            else { return false }
+        }
+
+        let expectedMaxMode = Self.aggregateSystemActivityMode(slots.map(\.activityMode))
+        guard aggregatedSystemActivityMode == expectedMaxMode else { return false }
+
         return true
     }
 
@@ -617,6 +930,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         let previousPhase = slots[idx].phase
         slots[idx].endpoint = normalized
         slots[idx].phase = targetPhase
+        pendingAllocationsBySlot.removeValue(forKey: slotID)
         switch targetPhase {
         case .starting, .running:
             slots[idx].activityMode = .preventAppNap
@@ -694,6 +1008,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         if previousPhase != .starting {
             slots[idx].phase = .idle
             slots[idx].activityMode = .none
+            pendingAllocationsBySlot.removeValue(forKey: slotID)
         }
 
         let wasOwner = codingAgentOwnerSlotID == slotID
@@ -767,6 +1082,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
 
         switch previousPhase {
         case .idle:
+            pendingAllocationsBySlot.removeValue(forKey: slotID)
             return .success(ComputeSlotStopOutcome(
                 slotID: slotID,
                 previousPhase: .idle,
@@ -778,6 +1094,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         case .sniperActive:
             slots[idx].phase = .idle
             slots[idx].activityMode = .none
+            pendingAllocationsBySlot.removeValue(forKey: slotID)
             return .success(ComputeSlotStopOutcome(
                 slotID: slotID,
                 previousPhase: .sniperActive,
@@ -788,7 +1105,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
             ))
         case .starting, .running, .parkedForShuttle, .stopping:
             slots[idx].phase = .stopping
-            slots[idx].activityMode = slots[idx].endpoint != nil ? .preventAppNap : .none
+            slots[idx].activityMode = (slots[idx].endpoint != nil || pendingAllocationsBySlot[slotID] != nil) ? .preventAppNap : .none
             return .success(ComputeSlotStopOutcome(
                 slotID: slotID,
                 previousPhase: previousPhase,
@@ -812,6 +1129,7 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         slots[idx].endpoint = nil
         slots[idx].phase = .idle
         slots[idx].activityMode = .none
+        pendingAllocationsBySlot.removeValue(forKey: slotID)
 
         let wasOwner = codingAgentOwnerSlotID == slotID
         if wasOwner {
@@ -836,13 +1154,14 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         guard let idx = slots.firstIndex(where: { $0.id == slotID }) else {
             return .failure(.slotNotFound(slotID))
         }
-        guard slots[idx].isIdle else {
+        guard slots[idx].isIdle, pendingAllocationsBySlot[slotID] == nil else {
             return .failure(.cannotCloseNonIdleSlot(slotID, phase: slots[idx].phase))
         }
         if preserveAtLeastOne && slots.count <= 1 {
             return .failure(.cannotCloseLastSlot(slotID))
         }
         slots.remove(at: idx)
+        pendingAllocationsBySlot.removeValue(forKey: slotID)
         if selectedSlotID == slotID {
             if slots.isEmpty {
                 selectedSlotID = nil
@@ -870,10 +1189,28 @@ public struct ComputeMultiSlotCoordinator: Sendable, Equatable, Hashable {
         activeBillingSlotCount(forAccount: accountID) > 0
     }
 
-    /// Returns `true` iff any slot bound to `accountID` is busy (starting, running, parked, stopping, or sniper-active).
+    /// Returns `true` iff any slot bound to `accountID` is busy (starting, running, parked, stopping, or sniper-active)
+    /// or currently holds a pending allocation reservation on `accountID`.
     public func hasBusySlot(forAccount accountID: String) -> Bool {
         guard let normalized = normalizedSlotToken(accountID) else { return false }
         return slots.contains { $0.accountID == normalized && $0.isBusy }
+            || hasPendingAllocation(forAccount: normalized)
+    }
+
+    /// Count of distinct non-billing slots on `accountID` currently starting/allocating (including pending
+    /// reservations) or actively sniping.
+    public func pendingOrSnipingSlotCount(forAccount accountID: String) -> Int {
+        guard let normalized = normalizedSlotToken(accountID) else { return 0 }
+        var counted = Set<ComputeSlotID>()
+        for slot in slots where slot.accountID == normalized && !slot.isBillingRemoteVM {
+            if slot.phase == .starting || slot.phase == .sniperActive {
+                counted.insert(slot.id)
+            }
+        }
+        for (slotID, reservation) in pendingAllocationsBySlot where reservation.accountID == normalized {
+            counted.insert(slotID)
+        }
+        return counted.count
     }
 
     /// Single-card burn-rate calibration is permitted ONLY when exactly 1 active running slot is billing
