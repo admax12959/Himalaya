@@ -103,11 +103,24 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     public func listAccounts() async throws -> [ComputeAccountSummary] { try await slotCoordinator.listAccounts() }
     public func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary? { try await slotCoordinator.adoptActiveKeyringAccount() }
     public func beginAccountAuthorization(reauthorizingAccountID: String?) async throws -> ComputeOAuthBeginResult { try await slotCoordinator.beginAccountAuthorization(reauthorizingAccountID: reauthorizingAccountID) }
-    public func completeAccountAuthorization(authorizationCode: String, reauthorizingAccountID: String?) async throws -> ComputeAccountSummary { try await slotCoordinator.completeAccountAuthorization(authorizationCode: authorizationCode, reauthorizingAccountID: reauthorizingAccountID) }
+    public func completeAccountAuthorization(authorizationCode: String, reauthorizingAccountID: String?) async throws -> ComputeAccountSummary {
+        let summary = try await slotCoordinator.completeAccountAuthorization(authorizationCode: authorizationCode, reauthorizingAccountID: reauthorizingAccountID)
+        await cliRunner.invalidateWorkers(forAccountID: summary.id)
+        if let reauthID = reauthorizingAccountID, reauthID != summary.id {
+            await cliRunner.invalidateWorkers(forAccountID: reauthID)
+        }
+        return summary
+    }
     public func cancelAccountAuthorization() async { await slotCoordinator.cancelAccountAuthorization() }
     public func switchActiveAccount(accountID: String) async throws { try await slotCoordinator.switchActiveAccount(accountID: accountID) }
-    public func removeAccount(accountID: String) async throws { try await slotCoordinator.removeAccount(accountID: accountID) }
-    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws { try await slotCoordinator.removeAccount(accountID: accountID, activeLease: activeLease) }
+    public func removeAccount(accountID: String) async throws {
+        try await slotCoordinator.removeAccount(accountID: accountID)
+        await cliRunner.invalidateWorkers(forAccountID: accountID)
+    }
+    public func removeAccount(accountID: String, activeLease: ActiveRunLease?) async throws {
+        try await slotCoordinator.removeAccount(accountID: accountID, activeLease: activeLease)
+        await cliRunner.invalidateWorkers(forAccountID: accountID)
+    }
     public func setActiveLeaseChecker(_ checker: (@Sendable (String) async -> Bool)?) async { await slotCoordinator.setActiveLeaseChecker(checker) }
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot { try await withToolchainInvalidation { try await cliRunner.fetchUsage(accountID: accountID) } }
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] { try await withToolchainInvalidation { try await cliRunner.listServerSessions(accountID: accountID) } }
@@ -372,6 +385,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     public func purgeAllAccountsAndKeychain() async throws {
+        await cliRunner.resetAssignWorkerPool()
         try await slotCoordinator.purgeAllAccountsAndKeychain()
         await invalidateToolchainCache()
     }

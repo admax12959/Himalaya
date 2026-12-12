@@ -3856,6 +3856,25 @@ struct ColabInfraContractTests {
                         json.dump(data, fh, indent=2)
 
                 def add(self, state):
+                    hook_path = os.environ.get("MOCK_STATE_ADD_HOOK_PATH")
+                    if hook_path and os.path.exists(hook_path):
+                        with open(hook_path, "r", encoding="utf-8") as fh:
+                            hook = json.load(fh)
+                        mode = hook.get("mode")
+                        marker = hook.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        if mode == "crash_once":
+                            try: os.remove(hook_path)
+                            except OSError: pass
+                            os._exit(98)
+                        if mode == "gate_wait":
+                            release = hook.get("release_path")
+                            cap = float(hook.get("timeout", 10.0))
+                            dl = time.monotonic() + cap
+                            while (not release or not os.path.exists(release)) and time.monotonic() < dl:
+                                time.sleep(0.02)
                     sessions = self._load()
                     sessions[state.name] = state
                     self._save(sessions)
@@ -7342,5 +7361,1572 @@ struct ColabInfraContractTests {
 
         let afterRaw = String(decoding: try AtomicFileStore.readData(at: authoritativeStateURL), as: UTF8.self)
         #expect(afterRaw.contains("m-s-keep-99"), "Authoritative colab-state.json MUST remain untouched by colab sessions CLI fallback!")
+    }
+
+    // MARK: - 35-38. Phase 1 Multi-Account Dual-Lane Worker Pool & Concurrency Decoupling
+
+    private func installMultiAccountMockColabCLIPackage(in siteDir: URL, serverStatePath: URL, workerLogPath: URL) throws {
+        let colabPkg = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        let googleAuth = siteDir.appendingPathComponent("google/oauth2", isDirectory: true)
+        let googleTransport = siteDir.appendingPathComponent("google/auth/transport", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkg, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleAuth, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleTransport, withIntermediateDirectories: true)
+
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteDir.appendingPathComponent("google/auth/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleAuth.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleTransport.appendingPathComponent("__init__.py"), permissions: 0o600)
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json
+
+            class Credentials:
+                def __init__(self, info):
+                    self.token = info.get("token", "tok")
+                    self.refresh_token = info.get("refresh_token", "rt")
+                    self.client_id = info.get("client_id", "cid")
+                    self.expired = bool(info.get("expired", False))
+                    self._info = dict(info)
+
+                @classmethod
+                def from_authorized_user_info(cls, info, scopes=None):
+                    return cls(info)
+
+                def refresh(self, _req):
+                    self.expired = False
+                    self.token = "refreshed-" + self.token
+
+                def to_json(self):
+                    d = dict(self._info)
+                    d["token"] = self.token
+                    d["expired"] = self.expired
+                    return json.dumps(d)
+            """.utf8),
+            to: googleAuth.appendingPathComponent("credentials.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Request:
+                pass
+
+            class AuthorizedSession:
+                def __init__(self, creds):
+                    self.credentials = creds
+            """.utf8),
+            to: googleTransport.appendingPathComponent("requests.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            def get_status_code(exc):
+                resp = getattr(exc, "response", None)
+                return getattr(resp, "status_code", None)
+            """.utf8),
+            to: colabPkg.appendingPathComponent("utils.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import fcntl, json, os, time
+
+            class SessionState:
+                def __init__(
+                    self,
+                    name,
+                    token,
+                    url,
+                    endpoint,
+                    token_expires_at=None,
+                    variant="DEFAULT",
+                    accelerator="NONE",
+                    machine_shape="STANDARD",
+                    kernel_id=None,
+                    session_id=None,
+                ):
+                    self.name = name
+                    self.token = token
+                    self.url = url
+                    self.endpoint = endpoint
+                    self.token_expires_at = token_expires_at
+                    self.variant = variant
+                    self.accelerator = accelerator
+                    self.machine_shape = machine_shape
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
+
+                def to_dict(self):
+                    exp = self.token_expires_at.isoformat() if hasattr(self.token_expires_at, "isoformat") else self.token_expires_at
+                    return {
+                        "name": self.name,
+                        "token": self.token,
+                        "url": self.url,
+                        "endpoint": self.endpoint,
+                        "token_expires_at": exp,
+                        "variant": self.variant,
+                        "accelerator": self.accelerator,
+                        "machine_shape": self.machine_shape,
+                        "kernel_id": self.kernel_id,
+                        "session_id": self.session_id,
+                    }
+
+            class StateStore:
+                def __init__(self, path=None):
+                    self.path = path or os.path.expanduser("~/.config/colab-cli/sessions.json")
+                    os.makedirs(os.path.dirname(self.path), exist_ok=True)
+
+                def _load(self):
+                    if not os.path.exists(self.path):
+                        return {}
+                    with open(self.path, "r", encoding="utf-8") as fh:
+                        txt = fh.read().strip()
+                    if not txt:
+                        return {}
+                    raw = json.loads(txt)
+                    return {k: SessionState(**v) for k, v in raw.items()}
+
+                def _save(self, sessions):
+                    data = {k: v.to_dict() for k, v in sessions.items()}
+                    tmp = f"{self.path}.tmp.{os.getpid()}"
+                    with open(tmp, "w", encoding="utf-8") as fh:
+                        json.dump(data, fh, indent=2)
+                    os.replace(tmp, self.path)
+
+                def add(self, state):
+                    hook_path = os.environ.get("MOCK_STATE_ADD_HOOK_PATH")
+                    if hook_path and os.path.exists(hook_path):
+                        with open(hook_path, "r", encoding="utf-8") as fh:
+                            hook = json.load(fh)
+                        mode = hook.get("mode")
+                        marker = hook.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        if mode == "crash_once":
+                            try: os.remove(hook_path)
+                            except OSError: pass
+                            os._exit(98)
+                        if mode == "gate_wait":
+                            release = hook.get("release_path")
+                            cap = float(hook.get("timeout", 10.0))
+                            dl = time.monotonic() + cap
+                            while (not release or not os.path.exists(release)) and time.monotonic() < dl:
+                                time.sleep(0.02)
+                    sessions = self._load()
+                    sessions[state.name] = state
+                    self._save(sessions)
+
+                def get(self, name):
+                    return self._load().get(name)
+
+                def remove(self, name):
+                    sessions = self._load()
+                    if name in sessions:
+                        del sessions[name]
+                        self._save(sessions)
+
+                def list(self):
+                    return self._load()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("state.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import fcntl, json, os, time
+            from datetime import datetime, timedelta, timezone
+            from enum import Enum
+
+            class Accelerator(str, Enum):
+                NONE = "NONE"
+                G4 = "G4"
+                T4 = "T4"
+                L4 = "L4"
+                A100 = "A100"
+                H100 = "H100"
+
+            class Variant(str, Enum):
+                DEFAULT = "DEFAULT"
+                GPU = "GPU"
+                TPU = "TPU"
+
+            class AssignmentVariant(int, Enum):
+                DEFAULT = 0
+                GPU = 1
+                TPU = 2
+
+            class Shape(int, Enum):
+                STANDARD = 0
+                HIGH_RAM = 1
+
+            HIGH_MEM_ONLY_ACCELERATORS = frozenset({Accelerator.L4})
+
+            def resolve_assign_shape(accelerator, *, high_mem=False):
+                if not high_mem or accelerator in HIGH_MEM_ONLY_ACCELERATORS:
+                    return None
+                return Shape.HIGH_RAM
+
+            class Prod:
+                domain = "https://colab.research.google.com"
+                api = "https://colab.pa.googleapis.com"
+
+            class RuntimeProxyInfo:
+                def __init__(self, token="rt-tok", url="https://rt.example", ttl=3600, expires_at_iso=None):
+                    self.token = token
+                    self.url = url
+                    self.token_expires_in_seconds = ttl
+                    self._expires_at_iso = expires_at_iso
+
+                def expires_at(self):
+                    if self._expires_at_iso:
+                        return datetime.fromisoformat(self._expires_at_iso)
+                    return datetime.now(timezone.utc) + timedelta(seconds=self.token_expires_in_seconds)
+
+            class ListedAssignment:
+                def __init__(self, endpoint, accelerator, variant=AssignmentVariant.GPU, machine_shape=Shape.STANDARD, token="rt-tok", url="https://rt.example", expires_at_iso=None):
+                    self.endpoint = endpoint
+                    self.accelerator = Accelerator(accelerator)
+                    self.variant = variant
+                    self.machine_shape = machine_shape
+                    self.runtime_proxy_info = RuntimeProxyInfo(token=token, url=url, expires_at_iso=expires_at_iso)
+
+            class PostAssignmentResponse:
+                def __init__(self, endpoint, accelerator, variant=AssignmentVariant.GPU, token="rt-tok", url="https://rt.example"):
+                    self.endpoint = endpoint
+                    self.accelerator = Accelerator(accelerator)
+                    self.variant = variant
+                    self.runtime_proxy_info = RuntimeProxyInfo(token=token, url=url)
+
+            class Assignment:
+                def __init__(self, endpoint, token="rt-tok", url="https://rt.example"):
+                    self.endpoint = endpoint
+                    self.runtime_proxy_info = RuntimeProxyInfo(token=token, url=url)
+
+            class GetAssignmentResponse:
+                def __init__(self, nbh, token="xsrf-tok"):
+                    self.acc = "NONE"
+                    self.nbh = str(nbh)
+                    self.token = token
+                    self.variant = Variant.GPU
+
+            class ConsumptionUserInfo:
+                def __init__(self, balance, burn_rate, count):
+                    self.paid_compute_units_balance = balance
+                    self.consumption_rate_hourly = burn_rate
+                    self.assignments_count = count
+
+            class _Resp:
+                def __init__(self, status_code, headers=None, text=""):
+                    self.status_code = status_code
+                    self.headers = headers or {}
+                    self.text = text
+
+            class ReadTimeout(Exception):
+                pass
+
+            class ColabRequestError(Exception):
+                def __init__(self, message, request=None, response=None, response_body=None):
+                    super().__init__(message)
+                    self.request = request
+                    self.response = response
+                    self.response_body = response_body
+
+            class TooManyAssignmentsError(Exception):
+                pass
+
+            class Client:
+                def __init__(self, env, session, logger=None):
+                    self.env = env
+                    self.session = session
+                    self.state_path = "\(serverStatePath.path)"
+                    self.lock_path = self.state_path + ".lock"
+                    self.log_path = "\(workerLogPath.path)"
+                    self.log_lock_path = self.log_path + ".lock"
+                    init_hook = os.environ.get("MOCK_CLIENT_INIT_HOOK_PATH")
+                    if init_hook and os.path.exists(init_hook):
+                        with open(init_hook, "r", encoding="utf-8") as fh:
+                            hook = json.load(fh)
+                        target_acct = hook.get("target_acct")
+                        if not target_acct or target_acct == self._acct_key():
+                            marker = hook.get("marker_path")
+                            if marker:
+                                with open(marker, "w", encoding="utf-8") as fh:
+                                    fh.write(str(os.getpid()))
+                            release = hook.get("release_path")
+                            cap = float(hook.get("timeout", 10.0))
+                            dl = time.monotonic() + cap
+                            while (not release or not os.path.exists(release)) and time.monotonic() < dl:
+                                time.sleep(0.02)
+                    self._log({"event": "client_init", "pid": os.getpid(), "acct": self._acct_key()})
+
+                def _acct_key(self):
+                    creds = getattr(self.session, "credentials", None)
+                    return getattr(creds, "token", None) or "default"
+
+                def _log(self, row):
+                    with open(self.log_lock_path, "a+") as lf:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                        try:
+                            with open(self.log_path, "a", encoding="utf-8") as fh:
+                                fh.write(json.dumps(row) + "\\n")
+                                fh.flush()
+                        finally:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+                def _with_state(self, mutator):
+                    with open(self.lock_path, "a+") as lf:
+                        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+                        try:
+                            if os.path.exists(self.state_path):
+                                with open(self.state_path, "r", encoding="utf-8") as fh:
+                                    st = json.load(fh)
+                            else:
+                                st = {"accounts": {}}
+                            acct = st.setdefault("accounts", {}).setdefault(
+                                self._acct_key(),
+                                {"queue": [], "assignments": [], "balance_cu": 100.0, "burn_rate": 0.0, "nbh_map": {}}
+                            )
+                            res, dirty = mutator(st, acct)
+                            if dirty:
+                                tmp = f"{self.state_path}.tmp.{os.getpid()}"
+                                with open(tmp, "w", encoding="utf-8") as fh:
+                                    json.dump(st, fh)
+                                os.replace(tmp, self.state_path)
+                            return res
+                        finally:
+                            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+                def get_consumption_user_info(self):
+                    def _read(_st, acct):
+                        hook = acct.pop("usage_gate_once", None)
+                        return (acct.get("balance_cu", 100.0), acct.get("burn_rate", 0.0), len(acct.get("assignments", [])), hook), (hook is not None)
+                    bal, rate, cnt, hook = self._with_state(_read)
+                    if hook:
+                        marker = hook.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        release = hook.get("release_path")
+                        cap = float(hook.get("timeout", 10.0))
+                        dl = time.monotonic() + cap
+                        while (not release or not os.path.exists(release)) and time.monotonic() < dl:
+                            time.sleep(0.02)
+                    self._log({"event": "usage", "pid": os.getpid(), "acct": self._acct_key()})
+                    return ConsumptionUserInfo(bal, rate, cnt)
+
+                def list_assignments(self):
+                    def _read(_st, acct):
+                        return list(acct.get("assignments", [])), False
+                    rows = self._with_state(_read)
+                    self._log({"event": "list_assignments", "pid": os.getpid(), "acct": self._acct_key()})
+                    out = []
+                    for row in rows:
+                        shape = Shape.HIGH_RAM if row.get("high_mem") else Shape.STANDARD
+                        out.append(ListedAssignment(
+                            row["endpoint"],
+                            row.get("accelerator", "A100"),
+                            machine_shape=shape,
+                            token=row.get("token", "rt-tok"),
+                            url=row.get("url", "https://rt.example"),
+                            expires_at_iso=row.get("expires_at_iso"),
+                        ))
+                    return out
+
+                def unassign(self, endpoint):
+                    def _del(_st, acct):
+                        acct["assignments"] = [a for a in acct.get("assignments", []) if a.get("endpoint") != endpoint]
+                        return None, True
+                    self._with_state(_del)
+                    self._log({"event": "unassign", "pid": os.getpid(), "acct": self._acct_key(), "endpoint": endpoint})
+
+                def _get_assignment(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                    def _lookup(_st, acct):
+                        poison = acct.get("poison_get_assignment_endpoint")
+                        if poison:
+                            return poison, False
+                        return acct.get("nbh_map", {}).get(str(notebook_hash)), False
+                    ep = self._with_state(_lookup)
+                    self._log({"event": "get_assignment", "pid": os.getpid(), "acct": self._acct_key(), "nbh": str(notebook_hash), "matched": ep})
+                    if ep:
+                        return Assignment(ep)
+                    return GetAssignmentResponse(notebook_hash)
+
+                def assign(self, notebook_hash, variant=None, accelerator=None, shape=None):
+                    def _pop(_st, acct):
+                        q = acct.get("queue", [])
+                        act = q.pop(0) if q else {"type": "ok"}
+                        return act, True
+                    action = self._with_state(_pop)
+                    self._log({"event": "assign_start", "pid": os.getpid(), "acct": self._acct_key(), "kind": action.get("type", "ok"), "accel": accelerator.value if accelerator else "NONE"})
+                    kind = action.get("type", "ok")
+
+                    if kind == "crash_exit":
+                        marker = action.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        self._log({"event": "assign_crash", "pid": os.getpid(), "acct": self._acct_key()})
+                        os._exit(99)
+
+                    if kind == "gate_ok":
+                        marker = action.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        release = action.get("release_path")
+                        cap = float(action.get("timeout", 10.0))
+                        dl = time.monotonic() + cap
+                        while release and not os.path.exists(release) and time.monotonic() < dl:
+                            time.sleep(0.02)
+                        ep = action.get("endpoint") or f"m-s-{self._acct_key()}-gated"
+                        def _add(_st, acct):
+                            acct.setdefault("assignments", []).append({
+                                "endpoint": ep,
+                                "accelerator": accelerator.value if accelerator else "A100",
+                                "high_mem": shape == Shape.HIGH_RAM,
+                                "token": action.get("token", "tok-gated"),
+                                "url": action.get("url", "https://rt-gated.example"),
+                            })
+                            acct.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                            return None, True
+                        self._with_state(_add)
+                        self._log({"event": "assign_done", "pid": os.getpid(), "acct": self._acct_key(), "endpoint": ep})
+                        return PostAssignmentResponse(ep, accelerator.value if accelerator else "A100", token=action.get("token", "tok-gated"), url=action.get("url", "https://rt-gated.example"))
+
+                    if kind == "gate_cancel_no_ghost":
+                        if action.get("extra_sibling"):
+                            def _add_sib(_st, acct):
+                                acct.setdefault("assignments", []).append(action["extra_sibling"])
+                                return None, True
+                            self._with_state(_add_sib)
+                        marker = action.get("marker_path")
+                        if marker:
+                            with open(marker, "w", encoding="utf-8") as fh:
+                                fh.write(str(os.getpid()))
+                        release = action.get("release_path")
+                        cap = float(action.get("timeout", 10.0))
+                        dl = time.monotonic() + cap
+                        while (not release or not os.path.exists(release)) and time.monotonic() < dl:
+                            time.sleep(0.02)
+                        raise ReadTimeout("cancel gate elapsed")
+
+                    if kind == "ghost_read_timeout_match":
+                        ep = action["endpoint"]
+                        def _add_ghost(_st, acct):
+                            acct.setdefault("assignments", []).append({
+                                "endpoint": ep,
+                                "accelerator": accelerator.value if accelerator else "A100",
+                                "high_mem": shape == Shape.HIGH_RAM,
+                                "token": action.get("token", "tok-reconcile-fresh"),
+                                "url": action.get("url", "https://rt-reconcile.example"),
+                            })
+                            acct.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                            return None, True
+                        self._with_state(_add_ghost)
+                        raise ReadTimeout("simulated read timeout after ghost assign")
+
+                    if kind == "ghost_read_timeout_no_match":
+                        if action.get("extra_sibling"):
+                            def _add_sib(_st, acct):
+                                acct.setdefault("assignments", []).append(action["extra_sibling"])
+                                return None, True
+                            self._with_state(_add_sib)
+                        raise ReadTimeout("simulated read timeout without match")
+
+                    if kind == "ok":
+                        ep = action.get("endpoint") or f"m-s-{self._acct_key()}-ok"
+                        def _add(_st, acct):
+                            acct.setdefault("assignments", []).append({
+                                "endpoint": ep,
+                                "accelerator": accelerator.value if accelerator else "A100",
+                                "high_mem": shape == Shape.HIGH_RAM,
+                                "token": action.get("token", "tok-ok"),
+                                "url": action.get("url", "https://rt-ok.example"),
+                            })
+                            acct.setdefault("nbh_map", {})[str(notebook_hash)] = ep
+                            return None, True
+                        self._with_state(_add)
+                        self._log({"event": "assign_done", "pid": os.getpid(), "acct": self._acct_key(), "endpoint": ep})
+                        return PostAssignmentResponse(ep, accelerator.value if accelerator else "A100", token=action.get("token", "tok-ok"), url=action.get("url", "https://rt-ok.example"))
+
+                    raise RuntimeError(f"unknown_mock_action:{kind}")
+            """.utf8),
+            to: colabPkg.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+    }
+
+    private func readJSONLEvents(at url: URL) -> [[String: Any]] {
+        guard let data = try? AtomicFileStore.readData(at: url) else { return [] }
+        let text = String(decoding: data, as: UTF8.self)
+        return text.components(separatedBy: .newlines).compactMap { line in
+            guard !line.isEmpty, let d = line.data(using: .utf8) else { return nil }
+            return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
+        }
+    }
+
+    @Test("35. Phase 1 Multi-Account: cross-account parallel assign never waits or evicts sibling worker, and warm-worker paths make zero global prepareAccountSlot/switch-slot calls")
+    func phase1CrossAccountParallelAssignAndZeroGlobalSlotThrashing() async throws {
+        let dir = try makeTempDir("p1-cross-acct")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("multi-server.json")
+        let workerLogPath = dir.appendingPathComponent("multi-worker.jsonl")
+        let startedAMarker = dir.appendingPathComponent("started-a.marker")
+        let releaseAFlag = dir.appendingPathComponent("release-a.flag")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(2)\n", at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false},{"id":"acct-B","email":"b@example.com","isActive":false,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let seedState: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 250.0,
+                    "burn_rate": 2.0,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "gate_ok", "endpoint": "m-s-acct-a-slow", "marker_path": startedAMarker.path, "release_path": releaseAFlag.path, "timeout": 10.0]
+                    ]
+                ],
+                "acc-B": [
+                    "balance_cu": 512.5,
+                    "burn_rate": 1.25,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "ok", "endpoint": "m-s-acct-b-fast"]
+                    ]
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seedState), to: serverStatePath, permissions: 0o600)
+
+        let keyringBridgeCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            processRunner: { executable, arguments, environment, timeout in
+                if arguments.contains("switch-slot") || arguments.contains("status") {
+                    keyringBridgeCalls.withLock { $0.append(arguments.joined(separator: " ")) }
+                }
+                return await AsyncProcessRunner.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+            },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            stopVerificationTimeout: .seconds(4),
+            stopVerificationPollInterval: .milliseconds(50),
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // Start Account A in a slow gated assign; wait deterministically until Account A is inside client.assign().
+        let taskA = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-a", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        let pidAString = try await waitForFile(startedAMarker).trimmingCharacters(in: .whitespacesAndNewlines)
+        let pidA = try #require(pid_t(pidAString))
+
+        // While Account A is blocked inside assign, Account B completes allocate + usage + sessions + stop CONCURRENTLY!
+        let allocB = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: "acct-B", sessionName: "slot-b", accelerator: .l4, requestHighMem: false, require80GB: false)
+        )
+        #expect(allocB.endpoint == "m-s-acct-b-fast")
+        #expect(!FileManager.default.fileExists(atPath: releaseAFlag.path), "Account B assign MUST finish before Account A is released")
+
+        let usageB = try await runner.fetchUsage(accountID: "acct-B")
+        #expect(abs(usageB.balanceCU - 512.5) < 0.01)
+        #expect(usageB.activeAssignments == 1)
+
+        let sessionsB = try await runner.listServerSessions(accountID: "acct-B")
+        #expect(sessionsB.map(\.endpoint) == ["m-s-acct-b-fast"])
+
+        let stopB = try await runner.stopAndVerifySession(accountID: "acct-B", endpoint: "m-s-acct-b-fast", sessionName: "slot-b", saveToDrive: false)
+        #expect(stopB.verifiedStopped == true)
+
+        // Account A's assign worker MUST still be alive and unevicted while Account B ran all operations!
+        #expect(kill(pidA, 0) == 0, "Account B operations MUST NOT evict Account A's active assignWorker")
+
+        // Release Account A and verify clean completion.
+        try AtomicFileStore.writeAtomically(Data("go".utf8), to: releaseAFlag, permissions: 0o600)
+        let allocA = try await taskA.value
+        #expect(allocA.endpoint == "m-s-acct-a-slow")
+
+        // Anti-vacuous proof of ZERO global Keychain slot contention on warm-worker paths:
+        let bridgeCalls = keyringBridgeCalls.withLock { $0 }
+        #expect(bridgeCalls.isEmpty, "Warm-worker paths MUST make ZERO global prepareAccountSlot/switch-slot calls, got: \(bridgeCalls)")
+        let keyringAfter = try JSONDecoder().decode([String: String].self, from: try AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringAfter["google-colab-cli::oauth_token"] == tokenA, "Global Keychain active slot MUST remain untouched")
+        let accountsAfter = try await coordinator.listAccounts()
+        #expect(accountsAfter.first(where: { $0.id == "acct-A" })?.isActive == true)
+        #expect(accountsAfter.first(where: { $0.id == "acct-B" })?.isActive == false)
+
+        await runner.shutdownLocalSubprocessesOnly()
+        #expect(await waitUntilPIDDead(pidA))
+    }
+
+    @Test("36. Phase 1 Multi-Account: same-account control plane (usage, sessions with non-pruning proxy token refresh, stopAndVerifySession) stays non-blocking while assign worker is busy")
+    func phase1SameAccountNonBlockingControlPlaneAndProxyTokenRefresh() async throws {
+        let dir = try makeTempDir("p1-same-acct-ctrl")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("multi-server.json")
+        let workerLogPath = dir.appendingPathComponent("multi-worker.jsonl")
+        let startedAMarker = dir.appendingPathComponent("started-a.marker")
+        let releaseAFlag = dir.appendingPathComponent("release-a.flag")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(2)\n", at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let freshExpiry = "2026-12-12T08:00:00+00:00"
+        let seedState: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 420.5,
+                    "burn_rate": 1.8,
+                    "assignments": [
+                        ["endpoint": "m-s-a-live-1", "accelerator": "A100", "high_mem": true, "token": "fresh-tok-v2", "url": "https://fresh-rt.example", "expires_at_iso": freshExpiry],
+                        ["endpoint": "m-s-a-stop-me", "accelerator": "T4", "high_mem": false, "token": "tok-stop", "url": "https://stop-rt.example"]
+                    ],
+                    "queue": [
+                        ["type": "gate_ok", "endpoint": "m-s-a-new-slot", "marker_path": startedAMarker.path, "release_path": releaseAFlag.path, "timeout": 10.0]
+                    ]
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seedState), to: serverStatePath, permissions: 0o600)
+
+        let keyringBridgeCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            processRunner: { executable, arguments, environment, timeout in
+                if arguments.contains("switch-slot") {
+                    keyringBridgeCalls.withLock { $0.append(arguments.joined(separator: " ")) }
+                }
+                return await AsyncProcessRunner.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+            },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            stopVerificationTimeout: .seconds(4),
+            stopVerificationPollInterval: .milliseconds(50),
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // Seed colab-state.json with:
+        // 1. `slot-live-1` with a stale 1h token + precious kernel_id/session_id (MUST refresh token & preserve IDs)
+        // 2. `slot-transient-missing` absent from list_assignments (MUST NEVER be pruned!)
+        // 3. `slot-stop-me` to be unassigned while assignWorker is blocked
+        let stateURL = try await coordinator.accountStateFileURL(for: "acct-A")
+        let initialState: [String: Any] = [
+            "slot-live-1": [
+                "name": "slot-live-1", "endpoint": "m-s-a-live-1",
+                "token": "stale-1h-tok", "url": "https://old-rt.example",
+                "token_expires_at": "2026-12-12T05:00:00+00:00",
+                "variant": "GPU", "accelerator": "A100", "machine_shape": "HIGH_RAM",
+                "kernel_id": "kern-keep-1", "session_id": "sess-keep-1"
+            ],
+            "slot-transient-missing": [
+                "name": "slot-transient-missing", "endpoint": "m-s-a-transient-2",
+                "token": "tok-transient", "url": "https://transient-rt.example",
+                "kernel_id": "kern-keep-2"
+            ],
+            "slot-stop-me": [
+                "name": "slot-stop-me", "endpoint": "m-s-a-stop-me",
+                "token": "tok-stop", "url": "https://stop-rt.example"
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: initialState), to: stateURL, permissions: 0o600)
+
+        // Block Account A's assignWorker inside slow client.assign().
+        let assignTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-new", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        let assignPID = try #require(pid_t(try await waitForFile(startedAMarker).trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        // While assignWorker is blocked on acct-A, controlWorker on the SAME acct-A completes usage, sessions, and stop immediately!
+        let usage = try await runner.fetchUsage(accountID: "acct-A")
+        #expect(abs(usage.balanceCU - 420.5) < 0.01)
+        #expect(abs(usage.usageRateCUPerHour - 1.8) < 0.01)
+        #expect(usage.activeAssignments == 2)
+
+        let sessions = try await runner.listServerSessions(accountID: "acct-A")
+        #expect(Set(sessions.map(\.endpoint)) == Set(["m-s-a-live-1", "m-s-a-stop-me"]))
+
+        // Verify local proxy token refresh updated stale 1h token & preserved kernel_id/session_id AND never pruned transient-missing!
+        let stateAfterSessions = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        let refreshedLive = try #require(stateAfterSessions["slot-live-1"] as? [String: Any])
+        #expect((refreshedLive["token"] as? String) == "fresh-tok-v2", "listServerSessions MUST refresh stale 1h runtime proxy token")
+        #expect((refreshedLive["url"] as? String) == "https://fresh-rt.example")
+        #expect((refreshedLive["token_expires_at"] as? String) == freshExpiry)
+        #expect((refreshedLive["kernel_id"] as? String) == "kern-keep-1", "Proxy token refresh MUST preserve kernel_id")
+        #expect((refreshedLive["session_id"] as? String) == "sess-keep-1", "Proxy token refresh MUST preserve session_id")
+        let transientPreserved = try #require(stateAfterSessions["slot-transient-missing"] as? [String: Any])
+        #expect((transientPreserved["endpoint"] as? String) == "m-s-a-transient-2", "listServerSessions MUST NEVER prune missing local entries")
+
+        let stopRes = try await runner.stopAndVerifySession(accountID: "acct-A", endpoint: "m-s-a-stop-me", sessionName: "slot-stop-me", saveToDrive: false)
+        #expect(stopRes.verifiedStopped == true)
+        #expect(!FileManager.default.fileExists(atPath: releaseAFlag.path), "All same-account control RPCs MUST finish while assignWorker is still blocked")
+
+        // Verify distinct controlWorker PID vs assignWorker PID.
+        let events = readJSONLEvents(at: workerLogPath)
+        let usagePID = try #require(events.first(where: { ($0["event"] as? String) == "usage" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(usagePID != assignPID, "Control lane and assign lane MUST run in distinct worker processes")
+        #expect(kill(assignPID, 0) == 0)
+        #expect(kill(usagePID, 0) == 0)
+
+        // Release slow assign and verify completion + zero global switch-slot calls.
+        try AtomicFileStore.writeAtomically(Data("go".utf8), to: releaseAFlag, permissions: 0o600)
+        let allocated = try await assignTask.value
+        #expect(allocated.endpoint == "m-s-a-new-slot")
+        #expect(keyringBridgeCalls.withLock { $0 }.isEmpty)
+
+        await runner.shutdownLocalSubprocessesOnly()
+        #expect(await waitUntilPIDDead(assignPID))
+        #expect(await waitUntilPIDDead(usagePID))
+    }
+
+    @Test("37. Phase 1 Multi-Account: same-account assign serializes cleanly, queued cancel preserves live assign worker, strictNBHOnly protects sibling VMs, and concurrent tunnels isolate ControlPath & local ports")
+    func phase1SameAccountAssignSerializationStrictNBHAndTunnelIsolation() async throws {
+        let dir = try makeTempDir("p1-same-acct-serial")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("multi-server.json")
+        let workerLogPath = dir.appendingPathComponent("multi-worker.jsonl")
+        let startedSlotAMarker = dir.appendingPathComponent("started-slot-a.marker")
+        let releaseSlotAFlag = dir.appendingPathComponent("release-slot-a.flag")
+        let startedSlotB2Marker = dir.appendingPathComponent("started-slot-b2.marker")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(2)\n", at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        // Fake SSH that binds the requested `-L 127.0.0.1:<localPort>:...` loopback port and stays alive until SIGTERM (FD-3 guard closes stdin).
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import signal, socket, sys, time
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            args = sys.argv[1:]
+            port = None
+            for i, a in enumerate(args):
+                if a == "-L" and i + 1 < len(args):
+                    parts = args[i + 1].split(":")
+                    port = int(parts[1]) if len(parts) >= 3 else int(parts[0])
+                    break
+            if port is None:
+                sys.exit(2)
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", port))
+            srv.listen(4)
+            def _stop(_sig, _frame):
+                try:
+                    srv.close()
+                except Exception:
+                    pass
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, _stop)
+            while True:
+                time.sleep(0.05)
+            """,
+            at: fakeSSH
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let seedState: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 300.0,
+                    "burn_rate": 0.0,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "gate_ok", "endpoint": "m-s-slot-a-live", "marker_path": startedSlotAMarker.path, "release_path": releaseSlotAFlag.path, "timeout": 10.0],
+                        [
+                            "type": "gate_cancel_no_ghost",
+                            "marker_path": startedSlotB2Marker.path,
+                            "timeout": 10.0,
+                            "extra_sibling": ["endpoint": "m-s-sibling-a100-new", "accelerator": "A100", "high_mem": false]
+                        ],
+                        ["type": "ghost_read_timeout_no_match"]
+                    ]
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seedState), to: serverStatePath, permissions: 0o600)
+
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .seconds(4),
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // 1. Start Slot A blocked in assign; enqueue Slot B on the SAME account, then cancel Slot B while queued.
+        let slotATask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-a", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        let assignPID = try #require(pid_t(try await waitForFile(startedSlotAMarker).trimmingCharacters(in: .whitespacesAndNewlines)))
+
+        let slotBQueuedTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-b", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        let startsBeforeCancel = readJSONLEvents(at: workerLogPath).filter { ($0["event"] as? String) == "assign_start" }
+        #expect(startsBeforeCancel.count == 1, "Same-account concurrent assign MUST serialize behind Slot A")
+
+        // Cancelling queued Slot B MUST return .cancelled immediately WITHOUT killing Slot A's assignWorker!
+        slotBQueuedTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await slotBQueuedTask.value
+        }
+        #expect(kill(assignPID, 0) == 0, "Cancelling queued Slot B MUST NOT terminate Slot A's active assignWorker")
+
+        try AtomicFileStore.writeAtomically(Data("go".utf8), to: releaseSlotAFlag, permissions: 0o600)
+        let slotARes = try await slotATask.value
+        #expect(slotARes.endpoint == "m-s-slot-a-live")
+
+        // 2. Adversarial cancel on Slot B2: server injects a concurrent same-accelerator sibling A100 AND poisons `_get_assignment`
+        //    to return pre-existing `m-s-slot-a-live`. `strictNBHOnly` + `knownEndpoints` MUST protect BOTH `m-s-slot-a-live` and `m-s-sibling-a100-new`!
+        var poisonedState = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        var acctsDict = try #require(poisonedState["accounts"] as? [String: Any])
+        var acctADict = try #require(acctsDict["acc-A"] as? [String: Any])
+        acctADict["poison_get_assignment_endpoint"] = "m-s-slot-a-live"
+        acctsDict["acc-A"] = acctADict
+        poisonedState["accounts"] = acctsDict
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: poisonedState), to: serverStatePath, permissions: 0o600)
+
+        let slotB2Task = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-b2", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        _ = try await waitForFile(startedSlotB2Marker)
+        slotB2Task.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await slotB2Task.value
+        }
+
+        // 3. Adversarial ReadTimeout reconcile on Slot B3 MUST NEVER claim `m-s-slot-a-live` (known) or `m-s-sibling-a100-new` (strictNBHOnly)!
+        await #expect(throws: ComputeBackendError.allocationCapacity503) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "slot-b3", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+
+        // Assert ZERO unassigns happened and BOTH sibling endpoints are still live on server, with colab-state.json untouched for slot-b2/slot-b3!
+        let unassignEvents = readJSONLEvents(at: workerLogPath).filter { ($0["event"] as? String) == "unassign" }
+        #expect(unassignEvents.isEmpty, "Slot B cancel/reconcile MUST NEVER unassign sibling endpoints: \(unassignEvents)")
+        let finalSrv = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let finalAcctA = try #require((finalSrv["accounts"] as? [String: Any])?["acc-A"] as? [String: Any])
+        let liveEndpoints = ((finalAcctA["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(liveEndpoints.contains("m-s-slot-a-live"))
+        #expect(liveEndpoints.contains("m-s-sibling-a100-new"))
+        let stateURL = try await coordinator.accountStateFileURL(for: "acct-A")
+        let stateObj = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURL)) as? [String: Any])
+        #expect((stateObj["slot-a"] as? [String: Any])?["endpoint"] as? String == "m-s-slot-a-live")
+        #expect(stateObj["slot-b2"] == nil)
+        #expect(stateObj["slot-b3"] == nil)
+
+        // 3b. P1-2 Exact session-name matching (no prefix match): cancelling `"slot-a"` MUST NOT match or unassign sibling `"slot-a-1"`!
+        let prefixCheck = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import json, os, subprocess, sys, tempfile
+                worker_src = sys.argv[1]
+                with tempfile.TemporaryDirectory() as td:
+                    site = os.path.join(td, "site")
+                    pkg = os.path.join(site, "colab_cli")
+                    os.makedirs(pkg, exist_ok=True)
+                    open(os.path.join(pkg, "__init__.py"), "w").close()
+                    with open(os.path.join(pkg, "state.py"), "w") as fh:
+                        fh.write('''
+                class SessionState:
+                    def __init__(self, name, endpoint, **kw): self.name, self.endpoint = name, endpoint
+                class StateStore:
+                    def __init__(self, path): self.path = path
+                    def list(self):
+                        return {"slot-a-1": SessionState("slot-a-1", "m-s-sibling-prefix"), "slot-a": SessionState("slot-a", "m-s-exact-match")}
+                ''')
+                    with open(os.path.join(pkg, "client.py"), "w") as fh:
+                        fh.write('''
+                from enum import Enum
+                class Accelerator(str, Enum):
+                    NONE = "NONE"; A100 = "A100"
+                class Variant(str, Enum):
+                    GPU = "GPU"
+                class Shape(int, Enum):
+                    STANDARD = 0; HIGH_RAM = 1
+                def resolve_assign_shape(a, high_mem=False): return Shape.STANDARD
+                class PostAssignmentResponse: pass
+                class Prod: pass
+                class _A:
+                    def __init__(self, ep): self.endpoint, self.accelerator, self.variant, self.machine_shape, self.runtime_proxy_info = ep, Accelerator.A100, Variant.GPU, Shape.STANDARD, None
+                class Client:
+                    def __init__(self, *_a, **_kw): pass
+                    def list_assignments(self): return [_A("m-s-sibling-prefix"), _A("m-s-exact-match")]
+                ''')
+                    with open(os.path.join(pkg, "common.py"), "w") as fh:
+                        fh.write('''
+                from colab_cli.client import Client
+                class _St:
+                    config_path = ""
+                    client = Client()
+                state = _St()
+                ''')
+                    env = dict(os.environ); env["PYTHONPATH"] = site
+                    proc = subprocess.Popen([sys.executable, "-u", "-c", worker_src, "--config", os.path.join(td, "st.json")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+                    ready = json.loads(proc.stdout.readline())
+                    assert ready["ok"] and ready["supports_nbh_reconcile"] is False, ready
+                    req = {"id": "r1", "cmd": "reconcile", "known_endpoints": [], "expected_accelerator": "A100", "expected_high_mem": False, "expected_variant": "GPU", "pending_session_prefix": "slot-a", "persist": False}
+                    proc.stdin.write(json.dumps(req) + "\\n"); proc.stdin.flush()
+                    resp = json.loads(proc.stdout.readline())
+                    proc.stdin.write(json.dumps({"id": "q", "cmd": "quit"}) + "\\n"); proc.stdin.flush()
+                    proc.wait(timeout=5)
+                    assert resp["ok"], resp
+                    matched = resp["new_matching_endpoints"]
+                    assert "m-s-sibling-prefix" not in matched, f"Prefix sibling slot-a-1 MUST NOT match slot-a: {matched}"
+                    assert matched == ["m-s-exact-match"], f"Expected exact match only, got {matched}"
+                    print("EXACT_SESSION_NAME_ONLY_OK")
+                """,
+                ColabPythonBridgeScripts.colabAssignWorker
+            ],
+            timeout: .seconds(15)
+        )
+        #expect(prefixCheck.exitCode == 0, "Exact session-name reconcile check failed: \(prefixCheck.stderr)")
+        #expect(prefixCheck.stdout.contains("EXACT_SESSION_NAME_ONLY_OK"))
+
+        // 4. Concurrent SSH tunnel isolation: distinct ControlPath sockets + independent activeTunnels + fail-closed localPort conflict
+        let sockBase = URL(fileURLWithPath: "/tmp/hm-p1-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: sockBase, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: sockBase) }
+        let cpA = try #require(ColabCLIRunner.makeControlSocketPath(homeDirectory: fakeHome, endpoint: "m-s-slot-a-live", baseDirectory: sockBase.path))
+        let cpB = try #require(ColabCLIRunner.makeControlSocketPath(homeDirectory: fakeHome, endpoint: "m-s-sibling-a100-new", baseDirectory: sockBase.path))
+        #expect(cpA != cpB, "Distinct endpoints MUST produce distinct ControlMaster socket paths")
+
+        let portA = try reserveFreeLoopbackPort()
+        var portB = try reserveFreeLoopbackPort()
+        if portB == portA { portB = try reserveFreeLoopbackPort() }
+        #expect(portA != portB)
+
+        async let tunA = runner.openLocalTunnel(accountID: "acct-A", sessionName: "slot-a", endpoint: "m-s-slot-a-live", localPort: portA, remotePort: 8000)
+        async let tunB = runner.openLocalTunnel(accountID: "acct-A", sessionName: nil, endpoint: "m-s-sibling-a100-new", localPort: portB, remotePort: 8888)
+        let (handleA, handleB) = try await (tunA, tunB)
+        #expect(handleA.localPort == portA)
+        #expect(handleB.localPort == portB)
+        #expect(handleA.tunnelPID != handleB.tunnelPID)
+        #expect(await runner.activeTunnelRecord(for: "m-s-slot-a-live")?.localPort == portA)
+        #expect(await runner.activeTunnelRecord(for: "m-s-sibling-a100-new")?.localPort == portB)
+
+        // Attempting to open a third endpoint on portA MUST fail closed with .localPortInUse without clobbering m-s-slot-a-live!
+        await #expect(throws: ComputeBackendError.localPortInUse(portA)) {
+            _ = try await runner.openLocalTunnel(accountID: "acct-A", sessionName: nil, endpoint: "m-s-slot-c-conflict", localPort: portA, remotePort: 8000)
+        }
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-slot-a-live") == true)
+
+        // Closing m-s-sibling-a100-new MUST leave m-s-slot-a-live completely alive!
+        await runner.closeLocalTunnel(endpoint: "m-s-sibling-a100-new")
+        #expect(await runner.activeTunnelRecord(for: "m-s-sibling-a100-new") == nil)
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-slot-a-live") == true)
+        await runner.shutdownLocalSubprocessesOnly()
+    }
+
+    @Test("38. Phase 1 Multi-Account: worker crash recovery, per-account invalidation, and full shutdown isolate lanes and accounts with zero leaked processes")
+    func phase1WorkerCrashIsolationAndPerAccountInvalidation() async throws {
+        let dir = try makeTempDir("p1-crash-isolation")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("multi-server.json")
+        let workerLogPath = dir.appendingPathComponent("multi-worker.jsonl")
+        let crashMarker = dir.appendingPathComponent("crash-a.marker")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(2)\n", at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false},{"id":"acct-B","email":"b@example.com","isActive":false,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let seedState: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 111.0,
+                    "burn_rate": 0.5,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "ok", "endpoint": "m-s-a-warm-1"],
+                        ["type": "crash_exit", "marker_path": crashMarker.path],
+                        ["type": "ok", "endpoint": "m-s-a-recovered-2"]
+                    ]
+                ],
+                "acc-B": [
+                    "balance_cu": 222.0,
+                    "burn_rate": 0.5,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "ok", "endpoint": "m-s-b-warm-1"],
+                        ["type": "ok", "endpoint": "m-s-b-still-warm-2"]
+                    ]
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seedState), to: serverStatePath, permissions: 0o600)
+
+        let baseEnv: [String: String] = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path, "FAKE_KEYRING_PATH": keyringFile.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // 1. Warm up all 4 distinct workers: (acct-A, control), (acct-A, assign), (acct-B, control), (acct-B, assign)
+        _ = try await runner.fetchUsage(accountID: "acct-A")
+        _ = try await runner.fetchUsage(accountID: "acct-B")
+        let warmA = try await runner.allocateSession(request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "a-1", accelerator: .t4, requestHighMem: false, require80GB: false))
+        let warmB = try await runner.allocateSession(request: ComputeAllocationRequest(accountID: "acct-B", sessionName: "b-1", accelerator: .t4, requestHighMem: false, require80GB: false))
+        #expect(warmA.endpoint == "m-s-a-warm-1")
+        #expect(warmB.endpoint == "m-s-b-warm-1")
+
+        let eventsWarm = readJSONLEvents(at: workerLogPath)
+        let ctrlPIDA = try #require(eventsWarm.first(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let ctrlPIDB = try #require(eventsWarm.first(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-B" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let assignPIDA1 = try #require(eventsWarm.first(where: { ($0["event"] as? String) == "assign_start" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let assignPIDB = try #require(eventsWarm.first(where: { ($0["event"] as? String) == "assign_start" && ($0["acct"] as? String) == "acc-B" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(Set([ctrlPIDA, ctrlPIDB, assignPIDA1, assignPIDB]).count == 4, "All 4 (account, lane) workers MUST be distinct live processes")
+
+        // 2. Crash ONLY Account A's assignWorker via os._exit(99)
+        do {
+            _ = try await runner.allocateSession(request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "a-crash", accelerator: .t4, requestHighMem: false, require80GB: false))
+            Issue.record("Expected crashed assignWorker to throw backendFailure")
+        } catch let err as ComputeBackendError {
+            if case .backendFailure(let code) = err {
+                #expect(code.hasPrefix("assign_worker_"))
+            } else {
+                Issue.record("Unexpected error after assignWorker crash: \(err)")
+            }
+        }
+        #expect(await waitUntilPIDDead(assignPIDA1), "Crashed assignWorker MUST be reaped cleanly")
+
+        // All 3 sibling workers MUST stay alive with exact original PIDs!
+        #expect(kill(ctrlPIDA, 0) == 0)
+        #expect(kill(ctrlPIDB, 0) == 0)
+        #expect(kill(assignPIDB, 0) == 0)
+
+        // 3. Account A's next assign automatically respawns a fresh assignWorker while all 3 sibling workers reuse their exact PIDs!
+        let recoveredA = try await runner.allocateSession(request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "a-2", accelerator: .t4, requestHighMem: false, require80GB: false))
+        #expect(recoveredA.endpoint == "m-s-a-recovered-2")
+        _ = try await runner.fetchUsage(accountID: "acct-A")
+        _ = try await runner.fetchUsage(accountID: "acct-B")
+        let warmB2 = try await runner.allocateSession(request: ComputeAllocationRequest(accountID: "acct-B", sessionName: "b-2", accelerator: .t4, requestHighMem: false, require80GB: false))
+        #expect(warmB2.endpoint == "m-s-b-still-warm-2")
+
+        let eventsAfterRecover = readJSONLEvents(at: workerLogPath)
+        let assignPIDA2 = try #require(eventsAfterRecover.last(where: { ($0["event"] as? String) == "assign_done" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(assignPIDA2 != assignPIDA1, "Recovered Account A assignWorker MUST have a fresh PID")
+        let lastCtrlPIDA = try #require(eventsAfterRecover.last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let lastCtrlPIDB = try #require(eventsAfterRecover.last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-B" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let lastAssignPIDB = try #require(eventsAfterRecover.last(where: { ($0["event"] as? String) == "assign_done" && ($0["acct"] as? String) == "acc-B" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(lastCtrlPIDA == ctrlPIDA, "Account A controlWorker MUST NOT be disrupted by assignWorker crash")
+        #expect(lastCtrlPIDB == ctrlPIDB, "Account B controlWorker MUST NOT be disrupted by Account A crash")
+        #expect(lastAssignPIDB == assignPIDB, "Account B assignWorker MUST NOT be disrupted by Account A crash")
+
+        // 4. Per-account invalidation (`invalidateWorkers(forAccountID: "acct-A")`) shuts down ONLY Account A's two lanes!
+        await runner.invalidateWorkers(forAccountID: "acct-A")
+        #expect(await waitUntilPIDDead(ctrlPIDA))
+        #expect(await waitUntilPIDDead(assignPIDA2))
+        #expect(kill(ctrlPIDB, 0) == 0, "Invalidating acct-A MUST leave acct-B controlWorker alive")
+        #expect(kill(assignPIDB, 0) == 0, "Invalidating acct-A MUST leave acct-B assignWorker alive")
+
+        // 5. Full shutdown reaps all remaining workers cleanly.
+        await runner.shutdownLocalSubprocessesOnly()
+        #expect(await waitUntilPIDDead(ctrlPIDB))
+        #expect(await waitUntilPIDDead(assignPIDB))
+    }
+
+    @Test("39. Phase 1 Carbon Audit Regressions: reconcile cancel unassigns or persists under termination, persistSession crash invalidates worker, cancelled control RPC reaps worker, cold-start OAuth invalidates sibling lane & marks expired, and startup displacement avoids global prepareAccountSlot")
+    func phase1CarbonAuditRegressions() async throws {
+        let dir = try makeTempDir("p1-carbon-regs")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let serverStatePath = dir.appendingPathComponent("multi-server.json")
+        let workerLogPath = dir.appendingPathComponent("multi-worker.jsonl")
+        let stateAddHookPath = dir.appendingPathComponent("state-add-hook.json")
+        let clientInitHookPath = dir.appendingPathComponent("client-init-hook.json")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+        try installMultiAccountMockColabCLIPackage(in: siteDir, serverStatePath: serverStatePath, workerLogPath: workerLogPath)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!\(py.path)\nimport sys\nsys.exit(2)\n", at: fakeColab)
+        try installFakeColabCLIBridge(in: siteDir, delegatingTo: fakeColab, overwriteClient: false)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"a@example.com","isActive":true,"isExpired":false},{"id":"acct-B","email":"b@example.com","isActive":false,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let keyringBridgeCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path,
+            "MOCK_STATE_ADD_HOOK_PATH": stateAddHookPath.path,
+            "MOCK_CLIENT_INIT_HOOK_PATH": clientInitHookPath.path
+        ]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            processRunner: { executable, arguments, environment, timeout in
+                if arguments.contains("switch-slot") || arguments.contains("status") {
+                    keyringBridgeCalls.withLock { $0.append(arguments.joined(separator: " ")) }
+                }
+                return await AsyncProcessRunner.run(executable: executable, arguments: arguments, environment: environment, timeout: timeout)
+            },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runner.shutdownLocalSubprocessesOnly() } }
+
+        // --- Part 1 (P0): Cancellation during reconcileWithWorker's `.persistSession` (!isAppTerminating) MUST NOT swallow cancel and MUST unassign ghost ---
+        let persistMarker1 = dir.appendingPathComponent("persist-cancel-1.marker")
+        let persistRelease1 = dir.appendingPathComponent("persist-cancel-1.release")
+        let seed1: [String: Any] = [
+            "accounts": [
+                "acc-A": [
+                    "balance_cu": 200.0,
+                    "burn_rate": 0.0,
+                    "assignments": [],
+                    "queue": [
+                        ["type": "ghost_read_timeout_match", "endpoint": "m-s-rec-cancel-1", "token": "tok-rc1"],
+                        ["type": "ghost_read_timeout_match", "endpoint": "m-s-rec-crash-2", "token": "tok-rc2"],
+                        ["type": "ok", "endpoint": "m-s-rec-after-crash-3"]
+                    ]
+                ],
+                "acc-B": [
+                    "balance_cu": 300.0,
+                    "burn_rate": 0.0,
+                    "assignments": [],
+                    "queue": []
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: seed1), to: serverStatePath, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: ["mode": "gate_wait", "marker_path": persistMarker1.path, "release_path": persistRelease1.path, "timeout": 10.0]),
+            to: stateAddHookPath,
+            permissions: 0o600
+        )
+
+        let cancelRecTask = Task {
+            try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "rec-cancel", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        _ = try await waitForFile(persistMarker1)
+        cancelRecTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await cancelRecTask.value
+        }
+        try? FileManager.default.removeItem(at: stateAddHookPath)
+
+        let srvAfterRecCancel = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let acctAAfterRecCancel = try #require((srvAfterRecCancel["accounts"] as? [String: Any])?["acc-A"] as? [String: Any])
+        let epsAfterRecCancel = ((acctAAfterRecCancel["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(!epsAfterRecCancel.contains("m-s-rec-cancel-1"), "Cancelled reconcile persist MUST unassign claimed ghost endpoint (zero zombie billing)")
+
+        // --- Part 2 (P0): `.persistSession` crash inside reconcileWithWorker MUST invalidate dead assignWorker AND persist directly ---
+        let crashMarker2 = dir.appendingPathComponent("persist-crash-2.marker")
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: ["mode": "crash_once", "marker_path": crashMarker2.path]),
+            to: stateAddHookPath,
+            permissions: 0o600
+        )
+        let recCrashClaim = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "rec-crash", accelerator: .a100, requestHighMem: false, require80GB: false)
+        )
+        #expect(recCrashClaim.endpoint == "m-s-rec-crash-2")
+        let crashedAssignPID = try #require(pid_t(try await waitForFile(crashMarker2).trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(await waitUntilPIDDead(crashedAssignPID), "Crashed assignWorker during reconcile persist MUST be invalidated and reaped")
+        let stateURLA = try await coordinator.accountStateFileURL(for: "acct-A")
+        let stateAfterCrashPersist = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURLA)) as? [String: Any])
+        let recCrashEntry = try #require(stateAfterCrashPersist["rec-crash"] as? [String: Any])
+        #expect((recCrashEntry["endpoint"] as? String) == "m-s-rec-crash-2")
+        #expect((recCrashEntry["token"] as? String) == "tok-rc2")
+
+        // Follow-up assign seamlessly respawns a fresh assignWorker with a new PID.
+        let afterCrash = try await runner.allocateSession(
+            request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "rec-after", accelerator: .a100, requestHighMem: false, require80GB: false)
+        )
+        #expect(afterCrash.endpoint == "m-s-rec-after-crash-3")
+        let liveAssignPIDA = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "assign_done" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(liveAssignPIDA != crashedAssignPID)
+
+        // --- Part 3 (P1-3a): Cancelled sendWarmWorkerControlRPC MUST invalidate & reap doomed controlWorker immediately (zero stale-worker reuse / CLI fallback) ---
+        _ = try await runner.fetchUsage(accountID: "acct-A")
+        let ctrlPIDA1 = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        let usageGateMarker = dir.appendingPathComponent("usage-gate.marker")
+        let usageGateRelease = dir.appendingPathComponent("usage-gate.release")
+        var srvForUsageGate = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        var acctsForUsageGate = try #require(srvForUsageGate["accounts"] as? [String: Any])
+        var acctAForUsageGate = try #require(acctsForUsageGate["acc-A"] as? [String: Any])
+        acctAForUsageGate["usage_gate_once"] = ["marker_path": usageGateMarker.path, "release_path": usageGateRelease.path, "timeout": 10.0]
+        acctsForUsageGate["acc-A"] = acctAForUsageGate
+        srvForUsageGate["accounts"] = acctsForUsageGate
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: srvForUsageGate), to: serverStatePath, permissions: 0o600)
+
+        let cancelUsageTask = Task { try await runner.fetchUsage(accountID: "acct-A") }
+        _ = try await waitForFile(usageGateMarker)
+        cancelUsageTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await cancelUsageTask.value
+        }
+        #expect(await waitUntilPIDDead(ctrlPIDA1), "Cancelled control RPC MUST reap doomed controlWorker synchronously")
+        let freshUsage = try await runner.fetchUsage(accountID: "acct-A")
+        #expect(abs(freshUsage.balanceCU - 200.0) < 0.01)
+        let ctrlPIDA2 = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "usage" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(ctrlPIDA2 != ctrlPIDA1, "Follow-up control RPC MUST spawn a fresh controlWorker cleanly")
+
+        // --- Part 4 (P2-4): Invalidating an in-flight worker startup MUST throw .cancelled and NEVER spuriously call global prepareAccountSlot ---
+        let initMarkerB = dir.appendingPathComponent("init-b.marker")
+        let initReleaseB = dir.appendingPathComponent("init-b.release")
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: ["target_acct": "acc-B", "marker_path": initMarkerB.path, "release_path": initReleaseB.path, "timeout": 10.0]),
+            to: clientInitHookPath,
+            permissions: 0o600
+        )
+        let blockedUsageBTask = Task { try await runner.fetchUsage(accountID: "acct-B") }
+        _ = try await waitForFile(initMarkerB)
+        await runner.invalidateWorkers(forAccountID: "acct-B")
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await blockedUsageBTask.value
+        }
+        try? FileManager.default.removeItem(at: clientInitHookPath)
+        #expect(keyringBridgeCalls.withLock { $0 }.isEmpty, "Startup invalidation MUST NOT fall back to bare CLI prepareAccountSlot")
+        let keyringMid = try JSONDecoder().decode([String: String].self, from: try AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringMid["google-colab-cli::oauth_token"] == tokenA)
+
+        // --- Part 5 (P1-3b): Cold-start ensureWorker OAuth failure MUST invalidate sibling lane & mark account isExpired == true ---
+        // Invalidate acct-A controlWorker ONLY (by crashing/removing slot token AFTER keeping assignWorker alive -> verify cold-start control OAuth kills liveAssignPIDA).
+        // First shut down acct-A's controlWorker cleanly by cycling, or simply keep assignWorker alive on a fresh runner for deterministic cold-start control OAuth:
+        let runnerOAuth = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runnerOAuth.shutdownLocalSubprocessesOnly() } }
+        var srvForOAuth = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        var acctsForOAuth = try #require(srvForOAuth["accounts"] as? [String: Any])
+        var acctAForOAuth = try #require(acctsForOAuth["acc-A"] as? [String: Any])
+        acctAForOAuth["queue"] = [["type": "ok", "endpoint": "m-s-oauth-warm"]]
+        acctsForOAuth["acc-A"] = acctAForOAuth
+        srvForOAuth["accounts"] = acctsForOAuth
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: srvForOAuth), to: serverStatePath, permissions: 0o600)
+
+        _ = try await runnerOAuth.allocateSession(
+            request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "oauth-warm", accelerator: .t4, requestHighMem: false, require80GB: false)
+        )
+        let siblingAssignPID = try #require(readJSONLEvents(at: workerLogPath).last(where: { ($0["event"] as? String) == "assign_done" && ($0["acct"] as? String) == "acc-A" }).flatMap { ($0["pid"] as? NSNumber)?.int32Value })
+        #expect(kill(siblingAssignPID, 0) == 0)
+
+        // Remove acct-A isolated Keychain slot so cold-starting controlWorker throws .oauthAuthorizationRequired inside ensureWorker!
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+        await #expect(throws: ComputeBackendError.oauthAuthorizationRequired) {
+            _ = try await runnerOAuth.fetchUsage(accountID: "acct-A")
+        }
+        #expect(await waitUntilPIDDead(siblingAssignPID), "Cold-start control OAuth failure MUST invalidate sibling assignWorker lane")
+        let acctAAfterOAuth = try #require(try await coordinator.listAccounts().first(where: { $0.id == "acct-A" }))
+        #expect(acctAAfterOAuth.isExpired == true, "Cold-start control OAuth failure MUST mark account isExpired == true")
+
+        // Restore tokenA and verify Part 6 (P0): persistSessionRecordDirectly under cancelled Task + isAppTerminating == true ACTUALLY writes colab-state.json!
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA,
+                "dev.himalaya.colab.slot::acct-B": tokenB
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+        let runnerTerm = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        defer { Task { await runnerTerm.shutdownLocalSubprocessesOnly() } }
+        let persistMarkerTerm = dir.appendingPathComponent("persist-term.marker")
+        let persistReleaseTerm = dir.appendingPathComponent("persist-term.release")
+        var srvTerm = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        var acctsTerm = try #require(srvTerm["accounts"] as? [String: Any])
+        var acctATerm = try #require(acctsTerm["acc-A"] as? [String: Any])
+        acctATerm["queue"] = [["type": "ghost_read_timeout_match", "endpoint": "m-s-term-persist-1", "token": "tok-term-real"]]
+        acctsTerm["acc-A"] = acctATerm
+        srvTerm["accounts"] = acctsTerm
+        try AtomicFileStore.writeAtomically(try JSONSerialization.data(withJSONObject: srvTerm), to: serverStatePath, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: ["mode": "gate_wait", "marker_path": persistMarkerTerm.path, "release_path": persistReleaseTerm.path, "timeout": 10.0]),
+            to: stateAddHookPath,
+            permissions: 0o600
+        )
+
+        let termRecTask = Task {
+            try await runnerTerm.allocateSession(
+                request: ComputeAllocationRequest(accountID: "acct-A", sessionName: "term-rec-persist", accelerator: .a100, requestHighMem: false, require80GB: false)
+            )
+        }
+        _ = try await waitForFile(persistMarkerTerm)
+        runnerTerm.markAppTerminating()
+        termRecTask.cancel()
+        await #expect(throws: ComputeBackendError.cancelled) {
+            _ = try await termRecTask.value
+        }
+        try? FileManager.default.removeItem(at: stateAddHookPath)
+
+        // Verify uncancelled persistSessionRecordDirectly ACTUALLY persisted endpoint + token into colab-state.json AND zero unassign occurred!
+        let stateAfterTerm = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: stateURLA)) as? [String: Any])
+        let termEntry = try #require(stateAfterTerm["term-rec-persist"] as? [String: Any])
+        #expect((termEntry["endpoint"] as? String) == "m-s-term-persist-1")
+        #expect((termEntry["token"] as? String) == "tok-term-real")
+        let srvAfterTerm = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: serverStatePath)) as? [String: Any])
+        let acctAAfterTerm = try #require((srvAfterTerm["accounts"] as? [String: Any])?["acc-A"] as? [String: Any])
+        let epsAfterTerm = ((acctAAfterTerm["assignments"] as? [[String: Any]]) ?? []).compactMap { $0["endpoint"] as? String }
+        #expect(epsAfterTerm.contains("m-s-term-persist-1"), "App termination during reconcile persist MUST preserve VM with zero unassign")
+
+        #expect(keyringBridgeCalls.withLock { $0 }.isEmpty, "Zero global prepareAccountSlot calls across all Carbon regression checks")
     }
 }

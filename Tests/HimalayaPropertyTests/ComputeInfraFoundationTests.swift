@@ -1979,6 +1979,40 @@ struct ComputeInfraFoundationTests {
                 p3 = ns["_err_pl"]("r3", "sessions", e3)
                 assert p3.get("error_code") == "oauth_authorization_required", f"Expected oauth_authorization_required, got {p3}"
                 assert p3.get("status_code") == 401
+
+                # colabAssignWorker seals State.prune_session to no-op and serializes proxy token + expiry when requested
+                import types
+                pruned = []
+                class _FakeState:
+                    def prune_session(self, name):
+                        pruned.append(name)
+                fake_common = types.ModuleType("colab_cli.common")
+                fake_common.State = _FakeState
+                fake_common.state = _FakeState()
+                sys.modules["colab_cli.common"] = fake_common
+                ns["_seal_prune_session"]()
+                fake_common.state.prune_session("live-gpu")
+                _FakeState().prune_session("live-gpu-2")
+                assert pruned == [], f"colabAssignWorker failed to seal prune_session: {pruned}"
+
+                from datetime import datetime, timezone
+                class _RPI:
+                    token = "fresh-proxy-tok"
+                    url = "https://rt-us.example"
+                    def expires_at(self):
+                        return datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
+                class _Assign:
+                    endpoint = "m-s-tok-1"
+                    accelerator = "A100"
+                    variant = "GPU"
+                    machine_shape = "HIGH_RAM"
+                    runtime_proxy_info = _RPI()
+                class _Shape:
+                    class STANDARD:
+                        name = "STANDARD"
+                ser = ns["_ser_assign"](_Assign(), _Shape, include_token=True)
+                assert ser["runtime_proxy_token"] == "fresh-proxy-tok", f"Expected token in _ser_assign: {ser}"
+                assert ser["token_expires_at_iso"] == "2026-12-12T12:00:00+00:00", f"Expected expiry ISO: {ser}"
                 print("WORKER_REFRESH_CLASSIFICATION_OK")
                 """,
                 ColabPythonBridgeScripts.colabAssignWorker

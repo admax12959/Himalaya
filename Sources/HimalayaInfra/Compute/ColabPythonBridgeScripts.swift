@@ -545,7 +545,7 @@ if __name__ == "__main__": main()
 
     // MARK: - 4. Unassign Endpoint Bridge (One-Shot Fallback)
 
-    public static let unassignEndpointBridge: String = commonPrelude + "\n" + slotClientBuilderSnippet + "\n" + #"""
+    public static let unassignEndpointBridge: String = commonPrelude + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
 import argparse
 
 def main():
@@ -558,6 +558,7 @@ def main():
     if not _is_valid_endpoint(args.endpoint): _emit({"ok": False, "error_code": "invalid_endpoint", "error_type": "ValueError", "http_status": None}, 2)
     try:
         import colab_cli.common as common
+        _seal_prune_session()
         common.state.config_path = args.config
         client, _ = _build_slot_client_and_creds(args.account_id, args.timeout, args.config)
         ag, pr, va, att = _unassign_and_verify_endpoint(client, None if args.skip_state_remove else common.state.store, args.endpoint, args.skip_unassign, not args.skip_verify, args.verify_timeout, args.verify_poll_interval)
@@ -1129,7 +1130,7 @@ if __name__ == "__main__": sys.exit(main())
 
     // MARK: - 6. Persistent Warm Control-Plane Worker (`assign`, `reconcile`, `usage`, `sessions`, `unassign_and_verify`)
 
-    public static let colabAssignWorker: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + slotClientBuilderSnippet + "\n" + #"""
+    public static let colabAssignWorker: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + #"""
 import argparse, email.utils, math, uuid
 
 _MARKERS = (
@@ -1237,11 +1238,34 @@ def _err_pl(rid, cmd, exc):
     if ec is not None: pl["error_code"] = ec
     return pl
 
-def _ser_assign(a, Shape):
+def _rpi_fields(rpi):
+    if rpi is None: return "", "", None
+    tok = (getattr(rpi, "token", "") or "")
+    url = (getattr(rpi, "url", "") or "")
+    exp_iso = None
+    exp_fn = getattr(rpi, "expires_at", None)
+    if callable(exp_fn):
+        try:
+            dt = exp_fn()
+            if dt is not None and callable(getattr(dt, "isoformat", None)): exp_iso = dt.isoformat()
+        except Exception: pass
+    if exp_iso is None:
+        ttl = getattr(rpi, "token_expires_in_seconds", None)
+        if isinstance(ttl, (int, float)) and math.isfinite(ttl) and ttl > 0:
+            from datetime import datetime, timedelta, timezone
+            exp_iso = (datetime.now(timezone.utc) + timedelta(seconds=float(ttl))).isoformat()
+    return tok, url, exp_iso
+
+def _ser_assign(a, Shape, include_token=False):
     ep = getattr(a, "endpoint", None)
     if not ep: return None
     rpi = getattr(a, "runtime_proxy_info", None)
-    return {"endpoint": ep, "accelerator": (_enum_str(getattr(a, "accelerator", None)) or "NONE").upper(), "variant": (_enum_str(getattr(a, "variant", None), True) or "GPU").upper(), "machine_shape": (_enum_str(getattr(a, "machine_shape", None), True) or Shape.STANDARD.name), "runtime_proxy_url": getattr(rpi, "url", "") if rpi is not None else ""}
+    tok, url, exp_iso = _rpi_fields(rpi)
+    out = {"endpoint": ep, "accelerator": (_enum_str(getattr(a, "accelerator", None)) or "NONE").upper(), "variant": (_enum_str(getattr(a, "variant", None), True) or "GPU").upper(), "machine_shape": (_enum_str(getattr(a, "machine_shape", None), True) or Shape.STANDARD.name), "runtime_proxy_url": url}
+    if include_token:
+        out["runtime_proxy_token"] = tok
+        if exp_iso is not None: out["token_expires_at_iso"] = exp_iso
+    return out
 
 def main():
     p = argparse.ArgumentParser(add_help=False)
@@ -1254,6 +1278,7 @@ def main():
         from colab_cli.client import Accelerator, PostAssignmentResponse, Shape, Variant, resolve_assign_shape
         from colab_cli.state import SessionState, StateStore
     except Exception as exc: _emit({"event": "ready", "ok": False, "error_code": "worker_import_error", "error_type": type(exc).__name__}); return 0
+    _seal_prune_session()
     try:
         if args.account_id: _install_slot_keyring_shim(args.account_id, timeout_sec=args.timeout)
         store = StateStore(args.config)
@@ -1305,12 +1330,14 @@ def main():
             if cmd == "sessions":
                 assigns = client.list_assignments() or []; _sync_creds(args.account_id, creds, tok_box, args.timeout)
                 lbe = {}
-                for sn, so in (store.list() or {}).items():
-                    sep = getattr(so, "endpoint", None)
-                    if sep and sep not in lbe: lbe[sep] = sn
+                try:
+                    for sn, so in (store.list() or {}).items():
+                        sep = getattr(so, "endpoint", None)
+                        if sep and sep not in lbe: lbe[sep] = sn
+                except Exception: pass
                 out = []
                 for a in assigns:
-                    it = _ser_assign(a, Shape)
+                    it = _ser_assign(a, Shape, include_token=True)
                     if it is not None: it["name"] = lbe.get(it["endpoint"]); out.append(it)
                 _emit({"id": rid, "ok": True, "cmd": "sessions", "sessions": out}); continue
 
@@ -1354,7 +1381,7 @@ def main():
                     pa, pv = (Accelerator(eacc) if eacc else Accelerator.NONE), Variant(evar)
                     pr = gfn(uuid.UUID(str(rnbh)), variant=pv, accelerator=pa, shape=resolve_assign_shape(pa, high_mem=ehm))
                     pep = getattr(pr, "endpoint", None)
-                    if pep: nbh_ep, nbh_rpi = pep, getattr(pr, "runtime_proxy_info", None)
+                    if pep and pep not in keps: nbh_ep, nbh_rpi = pep, getattr(pr, "runtime_proxy_info", None)
                     else: nbh_none = True
                 assigns = client.list_assignments() or []; _sync_creds(args.account_id, creds, tok_box, args.timeout)
                 ccu_cnt = None
@@ -1365,6 +1392,7 @@ def main():
                     except Exception: pass
                 strict_nbh = bool(req.get("strict_nbh_only", False))
                 pending_prefix = str(req.get("pending_session_prefix") or "").strip()
+                persist = bool(req.get("persist", True))
                 local_name_by_ep = {}
                 try:
                     for sn_k, so_v in (store.list() or {}).items():
@@ -1377,22 +1405,26 @@ def main():
                     if it is None: continue
                     pls.append(it); ep = it["endpoint"]; rpi = getattr(a, "runtime_proxy_info", None)
                     if nbh_ep is not None:
-                        if ep == nbh_ep: new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi or nbh_rpi)); matched_list = True
+                        if ep == nbh_ep and ep not in keps: new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi or nbh_rpi)); matched_list = True
                     elif not nbh_none and not strict_nbh and ep not in keps:
                         if pending_prefix:
                             sname = local_name_by_ep.get(ep) or ""
-                            if sname == pending_prefix or sname.startswith(pending_prefix):
+                            if sname == pending_prefix:
                                 new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi))
                         elif eacc is None or it["accelerator"] == eacc:
                             new_m.append((ep, it["accelerator"], it["variant"], it["machine_shape"], rpi))
-                if nbh_ep is not None and not matched_list: new_m.append((nbh_ep, eacc or "NONE", evar, Shape.HIGH_RAM.name if ehm else Shape.STANDARD.name, nbh_rpi))
+                if nbh_ep is not None and not matched_list and nbh_ep not in keps: new_m.append((nbh_ep, eacc or "NONE", evar, Shape.HIGH_RAM.name if ehm else Shape.STANDARD.name, nbh_rpi))
                 claimed = None
                 if csn and new_m:
                     mep, aacc, avar, ash, rpi = new_m[0]
-                    tok, u = (getattr(rpi, "token", "") if rpi else ""), (getattr(rpi, "url", "") if rpi else "")
-                    exp = rpi.expires_at() if (rpi and callable(getattr(rpi, "expires_at", None))) else None
-                    _persist_session(store, SessionState, Shape, csn, mep, tok, u, exp, avar, aacc, ash)
-                    claimed = {"session_name": csn, "endpoint": mep, "accelerator": aacc, "variant": avar, "machine_shape": ash, "runtime_proxy_url": u, "state_persisted": True}
+                    tok, u, exp_iso = _rpi_fields(rpi)
+                    exp = None
+                    if exp_iso:
+                        try:
+                            from datetime import datetime; exp = datetime.fromisoformat(exp_iso)
+                        except Exception: pass
+                    if persist: _persist_session(store, SessionState, Shape, csn, mep, tok, u, exp, avar, aacc, ash)
+                    claimed = {"session_name": csn, "endpoint": mep, "accelerator": aacc, "variant": avar, "machine_shape": ash, "runtime_proxy_url": u, "runtime_proxy_token": tok, "token_expires_at_iso": exp_iso, "state_persisted": persist}
                 _emit({"id": rid, "ok": True, "cmd": "reconcile", "active_assignments": ccu_cnt if ccu_cnt is not None else len(pls), "assignments": pls, "new_matching_endpoints": [x[0] for x in new_m], "claimed_session": claimed})
                 continue
 

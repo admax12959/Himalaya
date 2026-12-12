@@ -34,6 +34,7 @@ public protocol ColabCLIRunning: Sendable {
     func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult
     func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession?
     func resetAssignWorkerPool() async
+    func invalidateWorkers(forAccountID accountID: String) async
     func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
     func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
     func cancelPendingDriveMount(accountID: String, sessionName: String) async
@@ -99,6 +100,7 @@ public extension ColabCLIRunning {
     func verifyEndpointAbsentTwice(accountID: String, endpoint: String) async -> ComputeEndpointPresenceResult { .inconclusive(reason: "unsupported") }
     func recoverManagedSession(for lease: ActiveRunLease) async throws -> ColabServerSession? { nil }
     func resetAssignWorkerPool() async {}
+    func invalidateWorkers(forAccountID accountID: String) async {}
     func reconcileRemoteWorkload(accountID: String, endpoint: String, sessionName: String) async throws -> RemoteWorkloadSnapshot? { nil }
     func requestCancelRemoteSwap(accountID: String, endpoint: String, sessionName: String) async throws {}
     func consumeTunnelInvalidationSignal(endpoint: String) async -> Bool { false }
@@ -202,9 +204,48 @@ private final class TunnelLifecycleCollector: @unchecked Sendable {
 
 // MARK: - Persistent Warm Control-Plane Worker
 
+private enum WorkerLane: String, Hashable, Sendable, CaseIterable {
+    case control
+    case assign
+}
+
+private struct WorkerSlotID: Hashable, Sendable {
+    let accountID: String
+    let lane: WorkerLane
+}
+
 private struct AssignWorkerKey: Equatable, Hashable, Sendable { let accountID: String; let proxyConfigFingerprint: String; let colabExecutablePath: String; let cliPythonPath: String }
 private struct AssignWorkerSessionPayload: Sendable { let sessionName: String; let endpoint: String; let accelerator: String; let variant: String; let machineShape: String; let runtimeProxyURL: String; let runtimeProxyToken: String; let tokenExpiresAtISO: String? }
-private struct AssignWorkerListedSession: Sendable { let name: String?; let endpoint: String; let accelerator: String; let machineShape: String; let runtimeProxyURL: String? }
+private struct AssignWorkerListedSession: Sendable { let name: String?; let endpoint: String; let accelerator: String; let machineShape: String; let runtimeProxyURL: String?; let runtimeProxyToken: String?; let tokenExpiresAtISO: String? }
+
+private final class WorkerStartWaiter: @unchecked Sendable {
+    let id = UUID()
+    private struct State {
+        var continuation: CheckedContinuation<AssignWorkerProcess?, any Error>?
+        var settled: Result<AssignWorkerProcess?, any Error>?
+    }
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func install(_ continuation: CheckedContinuation<AssignWorkerProcess?, any Error>) {
+        let immediate: Result<AssignWorkerProcess?, any Error>? = state.withLock { st in
+            if let settled = st.settled { return settled }
+            st.continuation = continuation
+            return nil
+        }
+        if let immediate { continuation.resume(with: immediate) }
+    }
+
+    func settle(_ result: Result<AssignWorkerProcess?, any Error>) {
+        let cont: CheckedContinuation<AssignWorkerProcess?, any Error>? = state.withLock { st in
+            guard st.settled == nil else { return nil }
+            st.settled = result
+            let c = st.continuation
+            st.continuation = nil
+            return c
+        }
+        cont?.resume(with: result)
+    }
+}
 
 private struct AssignWorkerResponse: Sendable {
     let id: String?; let event: String?; let ok: Bool; let cmd: String?
@@ -224,18 +265,22 @@ private struct AssignWorkerResponse: Sendable {
         if cmd == "assign", ok, let ep = obj["endpoint"] as? String, !ep.isEmpty {
             sess = AssignWorkerSessionPayload(sessionName: (obj["session_name"] as? String) ?? "", endpoint: ep, accelerator: (obj["accelerator"] as? String) ?? "NONE", variant: (obj["variant"] as? String) ?? "GPU", machineShape: (obj["machine_shape"] as? String) ?? "STANDARD", runtimeProxyURL: (obj["runtime_proxy_url"] as? String) ?? "", runtimeProxyToken: (obj["runtime_proxy_token"] as? String) ?? "", tokenExpiresAtISO: obj["token_expires_at_iso"] as? String)
         } else if cmd == "reconcile", ok, let c = obj["claimed_session"] as? [String: Any], let ep = c["endpoint"] as? String, !ep.isEmpty {
-            sess = AssignWorkerSessionPayload(sessionName: (c["session_name"] as? String) ?? "", endpoint: ep, accelerator: (c["accelerator"] as? String) ?? "NONE", variant: (c["variant"] as? String) ?? "GPU", machineShape: (c["machine_shape"] as? String) ?? "STANDARD", runtimeProxyURL: (c["runtime_proxy_url"] as? String) ?? "", runtimeProxyToken: "", tokenExpiresAtISO: nil)
+            sess = AssignWorkerSessionPayload(sessionName: (c["session_name"] as? String) ?? "", endpoint: ep, accelerator: (c["accelerator"] as? String) ?? "NONE", variant: (c["variant"] as? String) ?? "GPU", machineShape: (c["machine_shape"] as? String) ?? "STANDARD", runtimeProxyURL: (c["runtime_proxy_url"] as? String) ?? "", runtimeProxyToken: (c["runtime_proxy_token"] as? String) ?? "", tokenExpiresAtISO: c["token_expires_at_iso"] as? String)
         }
         let listed: [AssignWorkerListedSession] = (obj["sessions"] as? [[String: Any]])?.compactMap { row in
             guard let ep = row["endpoint"] as? String, !ep.isEmpty else { return nil }
             let rn = (row["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let proxyURL = (row["runtime_proxy_url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let proxyToken = (row["runtime_proxy_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tokenExp = (row["token_expires_at_iso"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             return AssignWorkerListedSession(
                 name: (rn?.isEmpty == false && rn != "[?]" && rn != "?") ? rn : nil,
                 endpoint: ep,
                 accelerator: (row["accelerator"] as? String) ?? "GPU",
                 machineShape: (row["machine_shape"] as? String) ?? "STANDARD",
-                runtimeProxyURL: (proxyURL?.isEmpty == false) ? proxyURL : nil
+                runtimeProxyURL: (proxyURL?.isEmpty == false) ? proxyURL : nil,
+                runtimeProxyToken: (proxyToken?.isEmpty == false) ? proxyToken : nil,
+                tokenExpiresAtISO: (tokenExp?.isEmpty == false) ? tokenExp : nil
             )
         } ?? []
         return AssignWorkerResponse(
@@ -256,7 +301,7 @@ private enum AssignWorkerCommand: Sendable {
     case usage, sessions
     case assign(sessionName: String, accelerator: String, variant: String, highMem: Bool, requestTimeoutSeconds: Int, notebookHash: String)
     case persistSession(AssignWorkerSessionPayload)
-    case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?, strictNBHOnly: Bool = false, pendingSessionPrefix: String? = nil)
+    case reconcile(claimSessionName: String?, knownEndpoints: [String], expectedAccelerator: String?, expectedHighMem: Bool, notebookHash: String?, strictNBHOnly: Bool = false, pendingSessionPrefix: String? = nil, persist: Bool = true)
     case unassign(endpoint: String)
     case unassignAndVerify(endpoint: String, skipUnassign: Bool, skipVerify: Bool, verifyTimeoutSeconds: Double, verifyPollIntervalSeconds: Double)
 
@@ -270,8 +315,8 @@ private enum AssignWorkerCommand: Sendable {
         case .persistSession(let p):
             obj["cmd"] = "persist_session"; obj["session_name"] = p.sessionName; obj["endpoint"] = p.endpoint; obj["accelerator"] = p.accelerator; obj["variant"] = p.variant; obj["machine_shape"] = p.machineShape; obj["runtime_proxy_url"] = p.runtimeProxyURL; obj["runtime_proxy_token"] = p.runtimeProxyToken
             if let exp = p.tokenExpiresAtISO { obj["token_expires_at_iso"] = exp }
-        case .reconcile(let claim, let known, let acc, let hm, let nbh, let strictNBH, let pendingPrefix):
-            obj["cmd"] = "reconcile"; obj["known_endpoints"] = known; obj["expected_high_mem"] = hm; obj["expected_variant"] = "GPU"
+        case .reconcile(let claim, let known, let acc, let hm, let nbh, let strictNBH, let pendingPrefix, let persist):
+            obj["cmd"] = "reconcile"; obj["known_endpoints"] = known; obj["expected_high_mem"] = hm; obj["expected_variant"] = "GPU"; obj["persist"] = persist
             if let claim { obj["claim_session_name"] = claim }
             if let acc { obj["expected_accelerator"] = acc }
             if let nbh { obj["notebook_hash"] = nbh }
@@ -470,6 +515,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private struct ActiveTunnelEntry { let record: ActiveColabTunnelRecord; let session: StreamingProcessSession; let lifecycleCollector: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let controlSocketPath: String?; var controlMasterInvalidated: Bool = false }
     private struct PendingDriveMountEntry { let session: StreamingProcessSession; let collector: DriveMountEventCollector; let stderrTail: TunnelLifecycleCollector; let drainTask: Task<Void, Never>; let completedImmediately: Bool; let driveCheck: ComputeDriveMountResult? }
     private struct ProxyGuardDiskCache { let url: URL; let dev: dev_t; let ino: ino_t; let size: off_t; let mtimeSec: Int; let mtimeNsec: Int }
+    private struct WorkerPoolEntry: Sendable { let key: AssignWorkerKey; let worker: AssignWorkerProcess }
+    private struct InFlightWorkerStart { let key: AssignWorkerKey; let generation: UInt64; let epoch: UInt64; let task: Task<AssignWorkerProcess, any Error>; var waiters: [UUID: WorkerStartWaiter] }
 
     public nonisolated let paths: AppSupportPaths
     public nonisolated let homeDirectoryURL: URL
@@ -494,8 +541,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
+    /// Lock ordering DAG (strictly acyclic):
+    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `worker.commandLock`
+    /// and `accountAssignLocks[acct]` -> `slotCoordinator.slotLock` (CLI fallback only) -> `slotCoordinator.registryLock`.
+    private let accountAssignLocks = KeyedAsyncMutex<String>()
     private let accountStateLocks = KeyedAsyncMutex<String>()
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
+    private var inFlightTunnelPortsByEndpoint: [String: Int] = [:]
     private var invalidatedTunnelEndpoints: Set<String> = []
     private var activeArtifactSyncSessions: [UUID: (endpoint: String, session: StreamingProcessSession)] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
@@ -505,9 +557,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var tunnelOpenGenerationByEndpoint: [String: UInt64] = [:]
     private var measuredVRAMGBBySession: [String: Double] = [:]
     private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
-    private var activeAssignWorker: (key: AssignWorkerKey, worker: AssignWorkerProcess)?
-    private var inFlightAssignWorkerStart: (key: AssignWorkerKey, task: Task<AssignWorkerProcess, any Error>)?
-    private var assignWorkerGeneration: UInt64 = 0
+    private var controlWorkers: [String: WorkerPoolEntry] = [:]
+    private var assignWorkers: [String: WorkerPoolEntry] = [:]
+    private var inFlightWorkerStarts: [WorkerSlotID: InFlightWorkerStart] = [:]
+    private var workerGenerationBySlot: [WorkerSlotID: UInt64] = [:]
+    private var globalWorkerPoolEpoch: UInt64 = 0
     private var assignWorkerImportUnsupportedKeys: Set<AssignWorkerKey> = []
     private var knownServerEndpointsByAccount: [String: Set<String>] = [:]
     private var cachedProxyGuard: ProxyGuardDiskCache?
@@ -547,6 +601,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public static func buildSubprocessEnvironment(proxyConfig: ProxyConfig, baseEnvironment: [String: String], homeDirectory: URL, certifiBundlePath: String? = nil, extraEnvironment: [String: String] = [:]) throws -> [String: String] {
         try ComputeInfraHelpers.buildSanitizedEnvironment(proxyConfig: proxyConfig, baseEnvironment: baseEnvironment, homeDirectoryURL: homeDirectory.standardizedFileURL, certifiBundlePath: certifiBundlePath, extraEnv: extraEnvironment)
+    }
+
+    private static func vramSessionKey(accountID: String, sessionName: String) -> String { "\(accountID)::\(sessionName)" }
+
+    private func withAccountAssignLock<T: Sendable>(accountID: String, _ op: () async throws -> T) async throws -> T {
+        do { return try await accountAssignLocks.withLock(for: accountID, op) }
+        catch is CancellationError { throw ComputeBackendError.cancelled }
     }
 
     private func withAccountStateLock<T: Sendable>(accountID: String, _ op: @Sendable () async throws -> T) async throws -> T {
@@ -596,18 +657,100 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return nil
     }
 
-    /// Explicitly shuts down any resident `AssignWorkerProcess` so network/proxy transitions never reuse stale connections.
+    /// Explicitly shuts down all resident dual-lane workers across all accounts so network/proxy transitions never reuse stale connections.
     public func resetAssignWorkerPool() async {
-        assignWorkerGeneration &+= 1
-        if let inflight = inFlightAssignWorkerStart {
-            inFlightAssignWorkerStart = nil
+        await shutdownAllWorkers()
+    }
+
+    /// Shuts down and clears ONLY the workers (`control` and `assign` lanes) belonging to `accountID`,
+    /// leaving all other accounts' warm workers completely untouched.
+    public func invalidateWorkers(forAccountID accountID: String) async {
+        assignWorkerImportUnsupportedKeys = assignWorkerImportUnsupportedKeys.filter { $0.accountID != accountID }
+        var workersToShutdown: [AssignWorkerProcess] = []
+        var tasksToDrain: [Task<AssignWorkerProcess, any Error>] = []
+        for lane in WorkerLane.allCases {
+            let slot = WorkerSlotID(accountID: accountID, lane: lane)
+            workerGenerationBySlot[slot, default: 0] &+= 1
+            if let inflight = inFlightWorkerStarts.removeValue(forKey: slot) {
+                for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
+                inflight.task.cancel()
+                tasksToDrain.append(inflight.task)
+            }
+            if let active = removeWorkerEntry(for: slot) {
+                workersToShutdown.append(active.worker)
+            }
+        }
+        await Self.drainAndShutdownWorkers(activeWorkers: workersToShutdown, cancelledStartTasks: tasksToDrain)
+    }
+
+    private func shutdownAllWorkers() async {
+        globalWorkerPoolEpoch &+= 1
+        assignWorkerImportUnsupportedKeys.removeAll()
+        let inflights = Array(inFlightWorkerStarts.values)
+        inFlightWorkerStarts.removeAll()
+        var tasksToDrain: [Task<AssignWorkerProcess, any Error>] = []
+        tasksToDrain.reserveCapacity(inflights.count)
+        for inflight in inflights {
+            for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
             inflight.task.cancel()
-            if let w = try? await inflight.task.value { await w.shutdown() }
+            tasksToDrain.append(inflight.task)
         }
-        if let active = activeAssignWorker {
-            activeAssignWorker = nil
-            await active.worker.shutdown()
+        var workersToShutdown: [AssignWorkerProcess] = []
+        workersToShutdown.reserveCapacity(controlWorkers.count + assignWorkers.count)
+        for entry in controlWorkers.values { workersToShutdown.append(entry.worker) }
+        for entry in assignWorkers.values { workersToShutdown.append(entry.worker) }
+        controlWorkers.removeAll()
+        assignWorkers.removeAll()
+        await Self.drainAndShutdownWorkers(activeWorkers: workersToShutdown, cancelledStartTasks: tasksToDrain)
+    }
+
+    private static func drainAndShutdownWorkers(
+        activeWorkers: [AssignWorkerProcess],
+        cancelledStartTasks: [Task<AssignWorkerProcess, any Error>]
+    ) async {
+        guard !activeWorkers.isEmpty || !cancelledStartTasks.isEmpty else { return }
+        await withTaskGroup(of: Void.self) { group in
+            for worker in activeWorkers {
+                group.addTask { await worker.shutdown() }
+            }
+            for task in cancelledStartTasks {
+                group.addTask {
+                    if let worker = try? await task.value {
+                        await worker.shutdown()
+                    }
+                }
+            }
         }
+    }
+
+    private func workerEntry(for slot: WorkerSlotID) -> WorkerPoolEntry? {
+        switch slot.lane {
+        case .control: return controlWorkers[slot.accountID]
+        case .assign: return assignWorkers[slot.accountID]
+        }
+    }
+
+    private func setWorkerEntry(_ entry: WorkerPoolEntry?, for slot: WorkerSlotID) {
+        switch slot.lane {
+        case .control: controlWorkers[slot.accountID] = entry
+        case .assign: assignWorkers[slot.accountID] = entry
+        }
+    }
+
+    @discardableResult
+    private func removeWorkerEntry(for slot: WorkerSlotID) -> WorkerPoolEntry? {
+        switch slot.lane {
+        case .control: return controlWorkers.removeValue(forKey: slot.accountID)
+        case .assign: return assignWorkers.removeValue(forKey: slot.accountID)
+        }
+    }
+
+    private func invalidateAndTerminateWorker(slot: WorkerSlotID, expected: AssignWorkerProcess) async {
+        if workerEntry(for: slot)?.worker === expected {
+            setWorkerEntry(nil, for: slot)
+            workerGenerationBySlot[slot, default: 0] &+= 1
+        }
+        await expected.terminateNow()
     }
 
     /// Authoritative double-check confirming whether `endpoint` is truly absent from Colab's control plane.
@@ -723,11 +866,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return result
     }
 
-    // MARK: - Usage & Server Sessions (Warm Worker Fast Path + CLI Fallback)
+    // MARK: - Usage & Server Sessions (Warm Control-Plane Lane + CLI Fallback)
 
     private func sendWarmWorkerControlRPC(accountID: String, proxyConfig: ProxyConfig, certifi: String?, colabURL: URL, cliPythonURL: URL, stateFileURL: URL, env: [String: String], cmd: AssignWorkerCommand, ignoreAttributeError: Bool = false) async throws -> AssignWorkerResponse? {
         let key = makeWorkerKey(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL)
-        guard let worker = try await ensureAssignWorkerIfSupported(key: key, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env) else { return nil }
+        let slot = WorkerSlotID(accountID: accountID, lane: .control)
+        let worker: AssignWorkerProcess?
+        do {
+            worker = try await ensureWorker(lane: .control, key: key, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
+        } catch let err as ComputeBackendError {
+            if err == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
+                await invalidateWorkers(forAccountID: accountID)
+                _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
+            }
+            throw err
+        }
+        guard let worker else { return nil }
         do {
             let resp = try await worker.send(cmd, timeout: .seconds(20))
             if resp.ok { return resp }
@@ -735,20 +890,34 @@ public actor ColabCLIRunner: ColabCLIRunning {
             let mapped = AssignWorkerProcess.mapErrorResponse(resp)
             if mapped == .oauthAuthorizationRequired {
                 await slotCoordinator.invalidateActiveSlotVerification()
+                await invalidateWorkers(forAccountID: accountID)
                 _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: true)
             }
             throw mapped
         } catch let err as ComputeBackendError {
-            if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") { return nil }
+            if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
+                await invalidateAndTerminateWorker(slot: slot, expected: worker)
+                return nil
+            }
+            if err == .cancelled {
+                await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            }
             throw err
-        } catch is AssignWorkerTimeoutError { return nil }
+        } catch is CancellationError {
+            await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            throw ComputeBackendError.cancelled
+        } catch is AssignWorkerTimeoutError {
+            await invalidateAndTerminateWorker(slot: slot, expected: worker)
+            return nil
+        }
     }
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        // Warm control worker authenticates via isolated Keychain slot (`--account-id`); zero global slot contention.
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
         if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .usage, ignoreAttributeError: true),
            let bal = resp.balanceCU
@@ -757,7 +926,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
             _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
             return snap
         }
-        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", stateFileURL.path, "usage"], environment: env, commandLabel: "colab usage", markAccountExpiredOnOAuth: true)
+        // Bare CLI fallback only: requires global active Keychain slot.
+        let fallbackStateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", fallbackStateFileURL.path, "usage"], environment: env, commandLabel: "colab usage", markAccountExpiredOnOAuth: true)
         let snap = Self.parseUsageSnapshot(stdout: result.stdout, now: Date())
         _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
         return snap
@@ -767,11 +938,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let proxyConfig = proxyConfigProvider()
         let (colabURL, cliPythonURL, certifi) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifi)
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        // Warm control worker authenticates via isolated Keychain slot (`--account-id`); zero global slot contention.
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
         if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .sessions) {
             let (localManaged, localProxyURLs) = try await withAccountStateLock(accountID: accountID) {
-                (Self.readLocalManagedSessionMap(stateFileURL: stateFileURL), Self.readLocalProxyURLMap(stateFileURL: stateFileURL))
+                Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
             }
             let sessions = resp.listedSessions.map { row -> ColabServerSession in
                 let accel = ColabAccelerator.parseCLIHardware(row.accelerator), managed = localManaged[row.endpoint]
@@ -782,22 +954,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
             knownServerEndpointsByAccount[accountID] = Set(sessions.map(\.endpoint))
             return sessions
         }
+        // Bare CLI fallback only: requires global active Keychain slot.
         // Snapshot `localManaged` and pass an isolated disposable copy of `colab-state.json` to `colab sessions`
         // so `colab_cli`'s `state.sync_sessions()` -> `prune_session()` can NEVER prune or mutate authoritative state.
+        let fallbackStateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
         let readonlyStateURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("himalaya-ro-sessions-\(UUID().uuidString).json")
         defer { try? FileManager.default.removeItem(at: readonlyStateURL) }
         let (localManaged, localProxyURLs) = try await withAccountStateLock(accountID: accountID) {
-            if FileManager.default.fileExists(atPath: stateFileURL.path),
-               let raw = try? AtomicFileStore.readData(at: stateFileURL)
+            if FileManager.default.fileExists(atPath: fallbackStateFileURL.path),
+               let raw = try? AtomicFileStore.readData(at: fallbackStateFileURL)
             {
                 try? AtomicFileStore.writeAtomically(raw, to: readonlyStateURL, permissions: 0o600)
             }
-            return (Self.readLocalManagedSessionMap(stateFileURL: stateFileURL), Self.readLocalProxyURLMap(stateFileURL: stateFileURL))
+            return (Self.readLocalManagedSessionMap(stateFileURL: fallbackStateFileURL), Self.readLocalProxyURLMap(stateFileURL: fallbackStateFileURL))
         }
         let configPathForReadOnlyCLI = FileManager.default.fileExists(atPath: readonlyStateURL.path)
             ? readonlyStateURL.path
-            : stateFileURL.path
+            : fallbackStateFileURL.path
         let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", configPathForReadOnlyCLI, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
         let parsed = Self.parseServerSessions(stdout: result.stdout, accountID: accountID, localManagedByEndpoint: localManaged, localProxyURLByEndpoint: localProxyURLs)
         knownServerEndpointsByAccount[accountID] = Set(parsed.map(\.endpoint))
@@ -817,56 +991,69 @@ public actor ColabCLIRunner: ColabCLIRunning {
         if existingReqTimeout.isEmpty { allocateExtraEnv["COLAB_CLI_REQUEST_TIMEOUT"] = "\(requestTimeoutSeconds)" }
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath, extraEnvironment: allocateExtraEnv)
 
-        let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: request.accountID)
-        let uniqueSessionName = try await withAccountStateLock(accountID: request.accountID) {
-            try await self.reserveSessionNameUnlocked(accountID: request.accountID, requested: request.sessionName, stateFileURL: stateFileURL)
-        }
-        defer {
-            var set = inFlightAllocatedSessionNames[request.accountID] ?? []
-            set.remove(uniqueSessionName)
-            inFlightAllocatedSessionNames[request.accountID] = set.isEmpty ? nil : set
-        }
-
-        let localEndpoints = try await withAccountStateLock(accountID: request.accountID) {
-            Set(Self.readRawStateJSON(at: stateFileURL).values.compactMap { ($0 as? [String: Any])?["endpoint"] as? String }.filter { !$0.isEmpty })
-        }
-        var preAssignKnown = localEndpoints.union(knownServerEndpointsByAccount[request.accountID] ?? [])
-        let notebookHash = UUID().uuidString
+        // Warm assign worker authenticates via isolated Keychain slot (`--account-id`); zero global slot contention.
+        let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: request.accountID)
         let workerKey = makeWorkerKey(accountID: request.accountID, proxyConfig: proxyConfig, certifi: certifiBundlePath, colabURL: colabURL, cliPythonURL: cliPythonURL)
 
-        let endpoint: String
-        let allocatedProxyURL: String?
-        if let worker = try await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env) {
-            if await !worker.supportsNBHReconcile,
-               let snap = try? await worker.send(.reconcile(claimSessionName: nil, knownEndpoints: Array(preAssignKnown), expectedAccelerator: nil, expectedHighMem: false, notebookHash: nil), timeout: .seconds(10)),
-               snap.ok
-            {
-                let serverSet = Set(snap.allEndpoints)
-                preAssignKnown.formUnion(serverSet)
-                knownServerEndpointsByAccount[request.accountID] = serverSet
+        // Serialize `assign` / `reconcile` per accountID while remaining completely parallel across distinct accounts
+        // and completely non-blocking for same-account control-plane RPCs (`usage`, `sessions`, `unassign`).
+        let allocatedInfo: (endpoint: String, sessionName: String, runtimeProxyURL: String?) = try await withAccountAssignLock(accountID: request.accountID) {
+            let uniqueSessionName = try await self.withAccountStateLock(accountID: request.accountID) {
+                try await self.reserveSessionNameUnlocked(accountID: request.accountID, requested: request.sessionName, stateFileURL: stateFileURL)
             }
-            let allocated = try await allocateViaPersistentWorker(
-                worker: worker, workerKey: workerKey, request: request, uniqueSessionName: uniqueSessionName,
-                effectiveHighMem: effectiveHighMem, requestTimeoutSeconds: requestTimeoutSeconds,
-                notebookHash: notebookHash, preAssignKnownEndpoints: preAssignKnown,
-                cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env
-            )
-            endpoint = allocated.endpoint
-            allocatedProxyURL = allocated.runtimeProxyURL
-        } else {
-            if let existingSessions = try? await listServerSessions(accountID: request.accountID) {
-                preAssignKnown.formUnion(existingSessions.map(\.endpoint))
+            defer {
+                var set = self.inFlightAllocatedSessionNames[request.accountID] ?? []
+                set.remove(uniqueSessionName)
+                self.inFlightAllocatedSessionNames[request.accountID] = set.isEmpty ? nil : set
             }
-            let allocated = try await allocateViaCLIFallback(
-                request: request, uniqueSessionName: uniqueSessionName, effectiveHighMem: effectiveHighMem,
-                preAssignKnownEndpoints: preAssignKnown, colabURL: colabURL, cliPythonURL: cliPythonURL,
-                stateFileURL: stateFileURL, environment: env
-            )
-            endpoint = allocated.endpoint
-            allocatedProxyURL = allocated.runtimeProxyURL
+
+            let localEndpoints = try await self.withAccountStateLock(accountID: request.accountID) {
+                Set(Self.readRawStateJSON(at: stateFileURL).values.compactMap { ($0 as? [String: Any])?["endpoint"] as? String }.filter { !$0.isEmpty })
+            }
+            var preAssignKnown = localEndpoints.union(self.knownServerEndpointsByAccount[request.accountID] ?? [])
+            let notebookHash = UUID().uuidString
+
+            let endpoint: String
+            let allocatedProxyURL: String?
+            if let worker = try await self.ensureWorker(lane: .assign, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env) {
+                if await !worker.supportsNBHReconcile,
+                   let snap = try? await worker.send(.reconcile(claimSessionName: nil, knownEndpoints: Array(preAssignKnown), expectedAccelerator: nil, expectedHighMem: false, notebookHash: nil, strictNBHOnly: true, persist: false), timeout: .seconds(10)),
+                   snap.ok
+                {
+                    let serverSet = Set(snap.allEndpoints)
+                    preAssignKnown.formUnion(serverSet)
+                    self.knownServerEndpointsByAccount[request.accountID] = serverSet
+                }
+                let allocated = try await self.allocateViaPersistentWorker(
+                    worker: worker, workerKey: workerKey, request: request, uniqueSessionName: uniqueSessionName,
+                    effectiveHighMem: effectiveHighMem, requestTimeoutSeconds: requestTimeoutSeconds,
+                    notebookHash: notebookHash, preAssignKnownEndpoints: preAssignKnown,
+                    cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env
+                )
+                endpoint = allocated.endpoint
+                allocatedProxyURL = allocated.runtimeProxyURL
+            } else {
+                // Bare CLI fallback only: requires global active Keychain slot.
+                let fallbackStateFileURL = try await self.slotCoordinator.prepareAccountSlot(accountID: request.accountID)
+                if let existingSessions = try? await self.listServerSessions(accountID: request.accountID) {
+                    preAssignKnown.formUnion(existingSessions.map(\.endpoint))
+                }
+                let allocated = try await self.allocateViaCLIFallback(
+                    workerKey: workerKey, request: request, uniqueSessionName: uniqueSessionName, effectiveHighMem: effectiveHighMem,
+                    preAssignKnownEndpoints: preAssignKnown, colabURL: colabURL, cliPythonURL: cliPythonURL,
+                    stateFileURL: fallbackStateFileURL, environment: env
+                )
+                endpoint = allocated.endpoint
+                allocatedProxyURL = allocated.runtimeProxyURL
+            }
+
+            self.knownServerEndpointsByAccount[request.accountID, default: []].insert(endpoint)
+            return (endpoint, uniqueSessionName, allocatedProxyURL)
         }
 
-        knownServerEndpointsByAccount[request.accountID, default: []].insert(endpoint)
+        let endpoint = allocatedInfo.endpoint
+        let uniqueSessionName = allocatedInfo.sessionName
+        let allocatedProxyURL = allocatedInfo.runtimeProxyURL
 
         let measuredGB: Double
         if request.requiresBlockingVRAMProbe {
@@ -921,7 +1108,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         lockedShutdownEndpoints.remove(endpoint)
-        measuredVRAMGBBySession[uniqueSessionName] = measuredGB
+        measuredVRAMGBBySession[Self.vramSessionKey(accountID: request.accountID, sessionName: uniqueSessionName)] = measuredGB
         let runtimeRegion = ColabRuntimeRegion.parse(runtimeProxyURL: allocatedProxyURL)
         logInfo("Allocated Colab session \(uniqueSessionName) (\(request.accelerator.cliFlagValue), \(measuredGB) GiB)")
         return ComputeAllocationResult(endpoint: endpoint, sessionName: uniqueSessionName, accelerator: request.accelerator, measuredVRAMGB: measuredGB, isHighMem: effectiveHighMem, runtimeRegion: runtimeRegion)
@@ -938,80 +1125,160 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return AssignWorkerKey(accountID: accountID, proxyConfigFingerprint: fp, colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
     }
 
-    private func ensureAssignWorkerIfSupported(key: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async throws -> AssignWorkerProcess? {
-        if let existing = activeAssignWorker, existing.key != key {
-            activeAssignWorker = nil
-            assignWorkerGeneration &+= 1
-            await existing.worker.shutdown()
-        }
-        if let inflight = inFlightAssignWorkerStart, inflight.key != key {
-            inFlightAssignWorkerStart = nil
-            assignWorkerGeneration &+= 1
-            inflight.task.cancel()
-        }
-        if assignWorkerImportUnsupportedKeys.contains(key) { return nil }
-        if let existing = activeAssignWorker, existing.key == key, await existing.worker.isAlive {
-            if activeAssignWorker?.key == key, activeAssignWorker?.worker === existing.worker { return existing.worker }
-        }
-        if activeAssignWorker?.key == key { activeAssignWorker = nil }
+    private func ensureWorker(lane: WorkerLane, key: AssignWorkerKey, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]) async throws -> AssignWorkerProcess? {
+        let slot = WorkerSlotID(accountID: key.accountID, lane: lane)
+        while true {
+            if Task.isCancelled { throw ComputeBackendError.cancelled }
 
-        let startGen: UInt64
-        let startTask: Task<AssignWorkerProcess, any Error>
-        let isCreator: Bool
-        if let inflight = inFlightAssignWorkerStart, inflight.key == key {
-            startGen = assignWorkerGeneration
-            startTask = inflight.task
-            isCreator = false
-        } else {
-            assignWorkerGeneration &+= 1
-            startGen = assignWorkerGeneration
-            let task = Task<AssignWorkerProcess, any Error> {
-                let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
-                do {
-                    switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
-                    case .ready: return worker
-                    case .importUnavailable:
-                        await worker.terminateNow()
-                        throw AssignWorkerImportUnavailableError()
+            if let existing = workerEntry(for: slot), existing.key != key {
+                setWorkerEntry(nil, for: slot)
+                workerGenerationBySlot[slot, default: 0] &+= 1
+                if let inflight = inFlightWorkerStarts[slot], inflight.key != key {
+                    inFlightWorkerStarts.removeValue(forKey: slot)
+                    for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
+                    inflight.task.cancel()
+                }
+                await existing.worker.shutdown()
+                continue
+            }
+            if let inflight = inFlightWorkerStarts[slot], inflight.key != key {
+                inFlightWorkerStarts.removeValue(forKey: slot)
+                workerGenerationBySlot[slot, default: 0] &+= 1
+                for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
+                inflight.task.cancel()
+            }
+            if assignWorkerImportUnsupportedKeys.contains(key) { return nil }
+
+            if let existing = workerEntry(for: slot), existing.key == key {
+                if await existing.worker.isAlive {
+                    if let current = workerEntry(for: slot), current.key == key, current.worker === existing.worker {
+                        return existing.worker
                     }
-                } catch {
-                    await worker.terminateNow()
-                    throw error
+                    continue
+                }
+                if workerEntry(for: slot)?.worker === existing.worker {
+                    setWorkerEntry(nil, for: slot)
+                }
+                await existing.worker.terminateNow()
+                continue
+            }
+
+            let waiter = WorkerStartWaiter()
+            let startGen: UInt64
+            let startEpoch: UInt64
+            if var inflight = inFlightWorkerStarts[slot], inflight.key == key {
+                startGen = inflight.generation
+                startEpoch = inflight.epoch
+                inflight.waiters[waiter.id] = waiter
+                inFlightWorkerStarts[slot] = inflight
+            } else {
+                workerGenerationBySlot[slot, default: 0] &+= 1
+                startGen = workerGenerationBySlot[slot] ?? 1
+                startEpoch = globalWorkerPoolEpoch
+                let task = Task<AssignWorkerProcess, any Error> {
+                    let worker = try AssignWorkerProcess(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, accountID: key.accountID, environment: environment)
+                    do {
+                        switch try await worker.startAndWaitReady(timeout: .seconds(10)) {
+                        case .ready:
+                            if Task.isCancelled {
+                                await worker.terminateNow()
+                                throw CancellationError()
+                            }
+                            return worker
+                        case .importUnavailable:
+                            await worker.terminateNow()
+                            throw AssignWorkerImportUnavailableError()
+                        }
+                    } catch {
+                        await worker.terminateNow()
+                        throw error
+                    }
+                }
+                inFlightWorkerStarts[slot] = InFlightWorkerStart(key: key, generation: startGen, epoch: startEpoch, task: task, waiters: [waiter.id: waiter])
+                Task { [weak self] in
+                    let result = await task.result
+                    if let self {
+                        await self.completeInFlightWorkerStart(slot: slot, key: key, generation: startGen, epoch: startEpoch, result: result)
+                    } else if case .success(let worker) = result {
+                        await worker.shutdown()
+                    }
                 }
             }
-            inFlightAssignWorkerStart = (key, task)
-            startTask = task
-            isCreator = true
-        }
 
-        do {
-            let worker = try await startTask.value
-            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
-            guard assignWorkerGeneration == startGen else {
-                if isCreator { await worker.shutdown() }
-                return nil
+            do {
+                return try await withTaskCancellationHandler {
+                    try await withCheckedThrowingContinuation { cont in
+                        waiter.install(cont)
+                    }
+                } onCancel: {
+                    waiter.settle(.failure(ComputeBackendError.cancelled))
+                    Task {
+                        await self.pruneCancelledWorkerStartWaiter(slot: slot, generation: startGen, epoch: startEpoch, waiterID: waiter.id)
+                    }
+                }
+            } catch is CancellationError {
+                throw ComputeBackendError.cancelled
+            } catch let err as ComputeBackendError {
+                if err == .oauthAuthorizationRequired {
+                    await slotCoordinator.invalidateActiveSlotVerification()
+                    await invalidateWorkers(forAccountID: key.accountID)
+                }
+                throw err
             }
-            if let existing = activeAssignWorker, existing.worker !== worker {
-                if isCreator { activeAssignWorker = (key, worker); await existing.worker.shutdown() }
-                else { return existing.worker }
+        }
+    }
+
+    private func pruneCancelledWorkerStartWaiter(slot: WorkerSlotID, generation: UInt64, epoch: UInt64, waiterID: UUID) {
+        guard var inflight = inFlightWorkerStarts[slot], inflight.generation == generation, inflight.epoch == epoch else { return }
+        inflight.waiters.removeValue(forKey: waiterID)
+        if inflight.waiters.isEmpty {
+            inFlightWorkerStarts.removeValue(forKey: slot)
+            workerGenerationBySlot[slot, default: 0] &+= 1
+            inflight.task.cancel()
+        } else {
+            inFlightWorkerStarts[slot] = inflight
+        }
+    }
+
+    private func completeInFlightWorkerStart(
+        slot: WorkerSlotID,
+        key: AssignWorkerKey,
+        generation: UInt64,
+        epoch: UInt64,
+        result: Result<AssignWorkerProcess, any Error>
+    ) async {
+        guard let inflight = inFlightWorkerStarts[slot], inflight.generation == generation, inflight.epoch == epoch else {
+            if case .success(let worker) = result { await worker.shutdown() }
+            return
+        }
+        inFlightWorkerStarts.removeValue(forKey: slot)
+        switch result {
+        case .success(let worker):
+            guard globalWorkerPoolEpoch == epoch,
+                  workerGenerationBySlot[slot] == generation,
+                  !inflight.waiters.isEmpty
+            else {
+                for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
+                await worker.shutdown()
+                return
+            }
+            let displaced = workerEntry(for: slot)
+            setWorkerEntry(WorkerPoolEntry(key: key, worker: worker), for: slot)
+            for waiter in inflight.waiters.values { waiter.settle(.success(worker)) }
+            if let displaced, displaced.worker !== worker {
+                await displaced.worker.shutdown()
+            }
+        case .failure(let error):
+            if error is AssignWorkerImportUnavailableError {
+                assignWorkerImportUnsupportedKeys.insert(key)
+                for waiter in inflight.waiters.values { waiter.settle(.success(nil)) }
+            } else if error is AssignWorkerTimeoutError {
+                for waiter in inflight.waiters.values { waiter.settle(.success(nil)) }
+            } else if error is CancellationError {
+                for waiter in inflight.waiters.values { waiter.settle(.failure(ComputeBackendError.cancelled)) }
             } else {
-                activeAssignWorker = (key, worker)
+                for waiter in inflight.waiters.values { waiter.settle(.failure(error)) }
             }
-            return worker
-        } catch is AssignWorkerImportUnavailableError {
-            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
-            assignWorkerImportUnsupportedKeys.insert(key)
-            return nil
-        } catch is AssignWorkerTimeoutError {
-            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
-            return nil
-        } catch let err as ComputeBackendError {
-            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
-            if err == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
-            throw err
-        } catch {
-            if isCreator && assignWorkerGeneration == startGen { inFlightAssignWorkerStart = nil }
-            throw error
         }
     }
 
@@ -1021,6 +1288,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         notebookHash: String, preAssignKnownEndpoints: Set<String>,
         cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> (endpoint: String, runtimeProxyURL: String?) {
+        let assignSlot = WorkerSlotID(accountID: request.accountID, lane: .assign)
         let cmdTimeout = Duration.seconds(Int64(max(20, requestTimeoutSeconds + 15)))
         let hmFlag = effectiveHighMem && request.accelerator.supportsHighMem
         let cmd = AssignWorkerCommand.assign(
@@ -1039,15 +1307,39 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     await unassignGhostEndpointsBounded(endpoints: [payload.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
                     throw ComputeBackendError.cancelled
                 }
-                try await withAccountStateLock(accountID: request.accountID) {
-                    let p = try await worker.send(.persistSession(payload), timeout: .seconds(10))
-                    if !p.ok { throw AssignWorkerProcess.mapErrorResponse(p) }
+                do {
+                    try await withAccountStateLock(accountID: request.accountID) {
+                        let p = try await worker.send(.persistSession(payload), timeout: .seconds(10))
+                        if !p.ok { throw AssignWorkerProcess.mapErrorResponse(p) }
+                    }
+                } catch let e where (e is CancellationError || (e as? ComputeBackendError) == .cancelled || Task.isCancelled) {
+                    await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                    if isAppTerminating {
+                        await persistSessionRecordDirectly(accountID: request.accountID, payload: payload, stateFileURL: stateFileURL)
+                        logInfo("App terminating during GPU persist for \(payload.endpoint); persisted session \(payload.sessionName) for restart reattach (zero unassign)")
+                    } else {
+                        await unassignGhostEndpointsBounded(endpoints: [payload.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+                    }
+                    throw ComputeBackendError.cancelled
+                } catch let err as ComputeBackendError where {
+                    if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") { return true }
+                    return false
+                }() {
+                    await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                    await persistSessionRecordDirectly(accountID: request.accountID, payload: payload, stateFileURL: stateFileURL)
+                } catch is AssignWorkerTimeoutError {
+                    await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                    await persistSessionRecordDirectly(accountID: request.accountID, payload: payload, stateFileURL: stateFileURL)
                 }
                 let url = payload.runtimeProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 return (payload.endpoint, url.isEmpty ? nil : url)
             }
             let mapped = AssignWorkerProcess.mapErrorResponse(resp)
-            if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mapped }
+            if mapped == .oauthAuthorizationRequired {
+                await slotCoordinator.invalidateActiveSlotVerification()
+                await invalidateWorkers(forAccountID: request.accountID)
+                throw mapped
+            }
             let is412: Bool = { if case .precondition412 = mapped { return true }; return false }()
             guard resp.isReadTimeout || resp.statusCode == 502 || resp.statusCode == 504 || mapped == .gatewayTimeout502_504 || is412 || Task.isCancelled else {
                 throw mapped
@@ -1057,64 +1349,129 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 throw ComputeBackendError.cancelled
             }
             if let rec = try await reconcileWithWorker(
-                worker: worker, accountID: request.accountID,
+                worker: worker, workerKey: workerKey, accountID: request.accountID,
                 claimSessionName: is412 ? nil : uniqueSessionName, knownEndpoints: preAssignKnownEndpoints,
-                expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: is412 ? nil : notebookHash
+                expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: is412 ? nil : notebookHash,
+                cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment
             ) {
                 if !is412, let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
                 if is412 { throw ComputeBackendError.precondition412(activeAssignments: rec.activeAssignments) }
             }
             throw mapped
         } catch let e where (e is CancellationError || (e as? ComputeBackendError) == .cancelled || Task.isCancelled) {
-            if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
-            await worker.terminateNow()
+            await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
             await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         } catch is AssignWorkerTimeoutError {
-            if activeAssignWorker?.key == workerKey { activeAssignWorker = nil }
-            await worker.terminateNow()
-            if let fresh = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
-               let rec = try? await reconcileWithWorker(worker: fresh, accountID: request.accountID, claimSessionName: uniqueSessionName, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash),
+            await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+            if let fresh = try? await ensureWorker(lane: .assign, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
+               let rec = try? await reconcileWithWorker(worker: fresh, workerKey: workerKey, accountID: request.accountID, claimSessionName: uniqueSessionName, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
                let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
+            if Task.isCancelled { throw ComputeBackendError.cancelled }
             throw ComputeBackendError.allocationCapacity503
+        } catch let err as ComputeBackendError {
+            if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
+                await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+            }
+            throw err
         }
     }
 
     private func reconcileWithWorker(
-        worker: AssignWorkerProcess, accountID: String, claimSessionName: String?, knownEndpoints: Set<String>,
-        expectedAccelerator: ColabAccelerator, expectedHighMem: Bool, notebookHash: String?
+        worker: AssignWorkerProcess, workerKey: AssignWorkerKey, accountID: String, claimSessionName: String?, knownEndpoints: Set<String>,
+        expectedAccelerator: ColabAccelerator, expectedHighMem: Bool, notebookHash: String?,
+        cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> (claimedEndpoint: String?, runtimeProxyURL: String?, activeAssignments: Int?)? {
-        let resp = try await withAccountStateLock(accountID: accountID) {
-            try await worker.send(.reconcile(claimSessionName: claimSessionName, knownEndpoints: Array(knownEndpoints), expectedAccelerator: expectedAccelerator.cliFlagValue, expectedHighMem: expectedHighMem, notebookHash: notebookHash), timeout: .seconds(15))
-        }
+        let assignSlot = WorkerSlotID(accountID: accountID, lane: .assign)
+        let supportsNBH = await worker.supportsNBHReconcile
+        // Fail-closed strictNBHOnly whenever worker supports `_get_assignment` (with a notebookHash)
+        // or when doing a read-only count check (e.g. HTTP 412), so sibling VMs on the same account can never be hijacked.
+        let strictNBH = (claimSessionName == nil && notebookHash == nil) || (supportsNBH && notebookHash != nil)
+        let resp = try await worker.send(
+            .reconcile(
+                claimSessionName: claimSessionName,
+                knownEndpoints: Array(knownEndpoints),
+                expectedAccelerator: expectedAccelerator.cliFlagValue,
+                expectedHighMem: expectedHighMem,
+                notebookHash: notebookHash,
+                strictNBHOnly: strictNBH,
+                persist: false
+            ),
+            timeout: .seconds(15)
+        )
         guard resp.ok else {
             if resp.errorCode == "oauth_authorization_required" || resp.statusCode == 401 {
                 await slotCoordinator.invalidateActiveSlotVerification()
+                await invalidateWorkers(forAccountID: accountID)
                 throw ComputeBackendError.oauthAuthorizationRequired
             }
             return nil
         }
         if !resp.allEndpoints.isEmpty { knownServerEndpointsByAccount[accountID] = Set(resp.allEndpoints) }
-        let proxyURL = resp.session?.runtimeProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (resp.session?.endpoint, (proxyURL?.isEmpty == false) ? proxyURL : nil, resp.activeAssignments)
+        if let claimed = resp.session, claimSessionName != nil {
+            guard !knownEndpoints.contains(claimed.endpoint) else {
+                return (nil, nil, resp.activeAssignments)
+            }
+            if Task.isCancelled {
+                if isAppTerminating {
+                    await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+                    logInfo("App terminating after reconcile claim \(claimed.endpoint); persisted session \(claimed.sessionName) for restart reattach (zero unassign)")
+                } else {
+                    await unassignGhostEndpointsBounded(endpoints: [claimed.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+                }
+                throw ComputeBackendError.cancelled
+            }
+            do {
+                try await withAccountStateLock(accountID: accountID) {
+                    let p = try await worker.send(.persistSession(claimed), timeout: .seconds(10))
+                    if !p.ok { throw AssignWorkerProcess.mapErrorResponse(p) }
+                }
+            } catch let e where (e is CancellationError || (e as? ComputeBackendError) == .cancelled || Task.isCancelled) {
+                await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                if isAppTerminating {
+                    await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+                    logInfo("App terminating during reconcile persist for \(claimed.endpoint); persisted session \(claimed.sessionName) for restart reattach (zero unassign)")
+                } else {
+                    await unassignGhostEndpointsBounded(endpoints: [claimed.endpoint], workerKey: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+                }
+                throw ComputeBackendError.cancelled
+            } catch let err as ComputeBackendError where {
+                if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") { return true }
+                return false
+            }() {
+                await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+            } catch is AssignWorkerTimeoutError {
+                await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
+                await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+            } catch {
+                await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
+            }
+            let proxyURL = claimed.runtimeProxyURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (claimed.endpoint, proxyURL.isEmpty ? nil : proxyURL, resp.activeAssignments)
+        }
+        return (nil, nil, resp.activeAssignments)
     }
 
     private func persistSessionRecordDirectly(accountID: String, payload: AssignWorkerSessionPayload, stateFileURL: URL) async {
-        _ = try? await withAccountStateLock(accountID: accountID) {
-            var rootObj = Self.readRawStateJSON(at: stateFileURL)
-            var entry: [String: Any] = [
-                "name": payload.sessionName,
-                "endpoint": payload.endpoint,
-                "token": payload.runtimeProxyToken,
-                "url": payload.runtimeProxyURL,
-                "variant": payload.variant,
-                "accelerator": payload.accelerator,
-                "machine_shape": payload.machineShape
-            ]
-            if let exp = payload.tokenExpiresAtISO { entry["token_expires_at"] = exp }
-            rootObj[payload.sessionName] = entry
-            try Self.writeRawStateJSON(rootObj, to: stateFileURL)
-        }
+        // Run inside an uncancelled Task so app-termination and cancellation-fallback writes are never dropped by CancellableAsyncMutex.
+        await Task {
+            _ = try? await self.withAccountStateLock(accountID: accountID) {
+                var rootObj = Self.readRawStateJSON(at: stateFileURL)
+                var entry: [String: Any] = [
+                    "name": payload.sessionName,
+                    "endpoint": payload.endpoint,
+                    "token": payload.runtimeProxyToken,
+                    "url": payload.runtimeProxyURL,
+                    "variant": payload.variant,
+                    "accelerator": payload.accelerator,
+                    "machine_shape": payload.machineShape
+                ]
+                if let exp = payload.tokenExpiresAtISO { entry["token_expires_at"] = exp }
+                rootObj[payload.sessionName] = entry
+                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            }
+        }.value
     }
 
     private func reconcileAndUnassignOnCancel(
@@ -1146,7 +1503,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // Instead, claim/persist the endpoint into `colab-state.json` so the restarted app automatically reattaches.
         if isAppTerminating {
             if !assignWorkerImportUnsupportedKeys.contains(workerKey),
-               let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+               let worker = try? await ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             {
                 let supportsNBH = await worker.supportsNBHReconcile
                 if let resp = try? await worker.send(
@@ -1157,10 +1514,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         expectedHighMem: expectedHighMem,
                         notebookHash: notebookHash,
                         strictNBHOnly: supportsNBH && notebookHash != nil,
-                        pendingSessionPrefix: pendingSessionName
+                        pendingSessionPrefix: pendingSessionName,
+                        persist: false
                     ),
                     timeout: .seconds(4)
-                ), resp.ok, let claimed = resp.session {
+                ), resp.ok, let claimed = resp.session, !knownEndpoints.contains(claimed.endpoint) {
                     await persistSessionRecordDirectly(accountID: accountID, payload: claimed, stateFileURL: stateFileURL)
                     logInfo("App terminating during allocation cancel: persisted endpoint \(claimed.endpoint) as \(pendingSessionName) for restart reattach (zero unassign)")
                 }
@@ -1169,7 +1527,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         if !assignWorkerImportUnsupportedKeys.contains(workerKey),
-           let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+           let worker = try? await ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
         {
             let supportsNBH = await worker.supportsNBHReconcile
             if let resp = try? await worker.send(
@@ -1180,11 +1538,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     expectedHighMem: expectedHighMem,
                     notebookHash: notebookHash,
                     strictNBHOnly: supportsNBH && notebookHash != nil,
-                    pendingSessionPrefix: pendingSessionName
+                    pendingSessionPrefix: pendingSessionName,
+                    persist: false
                 ),
                 timeout: .seconds(8)
             ), resp.ok {
-                for ep in resp.newMatchingEndpoints {
+                for ep in resp.newMatchingEndpoints where !knownEndpoints.contains(ep) {
                     guard !isAppTerminating else { return }
                     _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
                     knownServerEndpointsByAccount[accountID]?.remove(ep)
@@ -1192,13 +1551,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 return
             }
         }
-        // Narrowed fallback: ONLY match sessions explicitly matching `pendingSessionName` (or its prefix).
-        // NEVER blind-match unnamed/browser sessions purely by accelerator type.
+        // Narrowed fallback: ONLY match sessions whose name equals the exact reserved `pendingSessionName`.
+        // NEVER prefix-match sibling slots (e.g. `"slot-a"` vs `"slot-a-1"`) or blind-match unnamed sessions by accelerator.
         guard !isAppTerminating else { return }
         if let sessions = try? await listServerSessions(accountID: accountID) {
             for s in sessions where !knownEndpoints.contains(s.endpoint) {
                 guard !isAppTerminating else { return }
-                guard let name = s.sessionName, name == pendingSessionName || name.hasPrefix(pendingSessionName) else { continue }
+                guard let name = s.sessionName, name == pendingSessionName else { continue }
                 _ = try? await runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: s.endpoint, accountID: accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
                 knownServerEndpointsByAccount[accountID]?.remove(s.endpoint)
             }
@@ -1213,8 +1572,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         await Task {
             for ep in endpoints where Self.isValidEndpoint(ep) {
                 guard !self.isAppTerminating else { return }
-                if let active = self.activeAssignWorker, active.key == workerKey {
-                    _ = try? await active.worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
+                if let worker = try? await self.ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment) {
+                    _ = try? await worker.send(.unassign(endpoint: ep), timeout: .seconds(6))
                 } else {
                     _ = try? await self.runUnassignEndpointBridge(cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, endpoint: ep, accountID: workerKey.accountID, environment: environment, skipUnassign: false, skipVerify: true, verifyTimeout: .seconds(0), verifyPollInterval: .milliseconds(200))
                 }
@@ -1224,7 +1583,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private func allocateViaCLIFallback(
-        request: ComputeAllocationRequest, uniqueSessionName: String, effectiveHighMem: Bool,
+        workerKey: AssignWorkerKey, request: ComputeAllocationRequest, uniqueSessionName: String, effectiveHighMem: Bool,
         preAssignKnownEndpoints: Set<String>, colabURL: URL, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> (endpoint: String, runtimeProxyURL: String?) {
         var args = ["--config", stateFileURL.path, "new", "--gpu", request.accelerator.cliFlagValue]
@@ -1234,8 +1593,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let newResult = try await Self.runStreamingCommand(executable: colabURL, arguments: args, environment: environment, timeout: .seconds(60), abortOnNonInteractiveOAuthPrompt: true)
         if newResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if newResult.exit.cancelled || Task.isCancelled {
-            let key = AssignWorkerKey(accountID: request.accountID, proxyConfigFingerprint: "", colabExecutablePath: colabURL.standardizedFileURL.path, cliPythonPath: cliPythonURL.standardizedFileURL.path)
-            await reconcileAndUnassignOnCancel(workerKey: key, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
+            await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         }
         if newResult.exit.timedOut {
@@ -1373,7 +1731,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         await lockTunnelForShutdown(endpoint: endpoint)
         knownServerEndpointsByAccount[accountID]?.remove(endpoint)
         if let sessionName {
-            measuredVRAMGBBySession.removeValue(forKey: sessionName)
+            measuredVRAMGBBySession.removeValue(forKey: Self.vramSessionKey(accountID: accountID, sessionName: sessionName))
             await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
         }
         guard !isAppTerminating else {
@@ -1389,7 +1747,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let isOAuthPending = await slotCoordinator.isOAuthInProgress
         let useDirectBridge = (sessionName == nil) || isCrossAccount || isOAuthPending
 
-        if saveToDrive, let sessionName, !isCrossAccount, !isOAuthPending, !isAppTerminating,
+        if saveToDrive, let sessionName, !isOAuthPending, !isAppTerminating,
            let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
         {
             _ = try? await runGuardedColabExec(
@@ -1402,32 +1760,50 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
         }
 
-        // Fast path: reuse warm persistent worker for single-process unassign + verification when available.
+        // Fast path: reuse per-account warm control-plane worker (never blocked by assign lane, never touches global Keychain slot).
         let verifySec = Self.durationSeconds(stopVerificationTimeout)
         let pollSec = max(0.05, Self.durationSeconds(stopVerificationPollInterval))
         if !isOAuthPending {
             let workerKey = makeWorkerKey(accountID: accountID, proxyConfig: proxyConfig, certifi: certifiBundlePath, colabURL: colabURL, cliPythonURL: cliPythonURL)
-            let canUseWorker = (!isCrossAccount) || (activeAssignWorker?.key == workerKey)
-            if canUseWorker,
-               let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID),
-               let worker = try? await ensureAssignWorkerIfSupported(key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
+            let controlSlot = WorkerSlotID(accountID: accountID, lane: .control)
+            if let stateFileURL = try? await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID),
+               let worker = try? await ensureWorker(lane: .control, key: workerKey, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: env)
             {
                 let cmdTimeout = Duration.seconds(Int64(max(25.0, ceil(verifySec) + 15.0)))
                 guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
-                if let resp = try? await worker.send(.unassignAndVerify(endpoint: endpoint, skipUnassign: false, skipVerify: false, verifyTimeoutSeconds: verifySec, verifyPollIntervalSeconds: pollSec), timeout: cmdTimeout) {
+                do {
+                    let resp = try await worker.send(.unassignAndVerify(endpoint: endpoint, skipUnassign: false, skipVerify: false, verifyTimeoutSeconds: verifySec, verifyPollIntervalSeconds: pollSec), timeout: cmdTimeout)
                     if resp.ok {
                         await pruneLocalStateEntriesForEndpoint(accountID: accountID, endpoint: endpoint, stateFileURL: stateFileURL, adoptedOnly: false)
                         if resp.verifiedAbsent { logInfo("Verified remote endpoint stopped via persistent control-plane worker") }
                         return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: resp.verifiedAbsent)
                     }
                     let mapped = AssignWorkerProcess.mapErrorResponse(resp)
-                    if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification(); throw mapped }
+                    if mapped == .oauthAuthorizationRequired {
+                        await slotCoordinator.invalidateActiveSlotVerification()
+                        await invalidateWorkers(forAccountID: accountID)
+                        throw mapped
+                    }
                     if case .keyringUnavailable = mapped { throw mapped }
+                } catch let err as ComputeBackendError {
+                    if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
+                        await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                    } else if err == .cancelled {
+                        await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                        throw err
+                    } else if err == .oauthAuthorizationRequired || err == .keyringUnavailable {
+                        throw err
+                    }
+                } catch is AssignWorkerTimeoutError {
+                    await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+                } catch {
+                    // Fall through cleanly to isolated direct bridge / CLI fallback
                 }
             }
         }
 
         guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
+        if Task.isCancelled { throw ComputeBackendError.cancelled }
         if useDirectBridge {
             let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
             let bridgeResult = try await runUnassignEndpointBridge(
@@ -1683,9 +2059,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // `<= 0` means "no max-run limit" (ComputeGuardsConfig.unlimitedMaxRunMinutes); finite values keep the 15 min floor.
         let maxRunMinutes = maxRunMinutesOverride.map { $0 <= 0 ? ComputeGuardsConfig.unlimitedMaxRunMinutes : max(15, min($0, ComputeGuardsConfig.maxRunMinutesLimit)) }
             ?? min(Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL), ComputeGuardsConfig.maxRunMinutesLimit)
+        let vramKey = Self.vramSessionKey(accountID: accountID, sessionName: sessionName)
         let swapdScript = Self.buildRemoteWorkloadScript(
             prelude: "_himalaya_env = {}", config: config, maxRunMinutes: maxRunMinutes,
-            measuredVRAMGB: measuredVRAMGBBySession[sessionName], preserveWatchdogDeadline: preserveWatchdogDeadline
+            measuredVRAMGB: measuredVRAMGBBySession[vramKey], preserveWatchdogDeadline: preserveWatchdogDeadline
         )
         let launcherScript = Self.buildDetachedSwapLauncherScript(prelude: prelude, swapdScript: swapdScript, extraLlamaArgs: extraLlamaArgs)
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
@@ -1729,7 +2106,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         var sawOldServerStopped = false
         await withTaskCancellationHandler {
             for await update in progressStream {
-                if let vram = update.measuredVRAMGB { measuredVRAMGBBySession[sessionName] = vram }
+                if let vram = update.measuredVRAMGB { measuredVRAMGBBySession[vramKey] = vram }
                 if update.oldServerStopped { sawOldServerStopped = true }
                 onProgress((sawOldServerStopped && !update.oldServerStopped)
                     ? ComputeWorkloadProgress(stage: update.stage, fractionCompleted: update.fractionCompleted, downloadedGB: update.downloadedGB, totalGB: update.totalGB, measuredVRAMGB: update.measuredVRAMGB, oldServerStopped: true)
@@ -1777,7 +2154,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
                 if let snap = snapshot {
                     if let vram = snap.measuredVRAMGB ?? snap.serving?.measuredVRAMGB {
-                        measuredVRAMGBBySession[sessionName] = vram
+                        measuredVRAMGBBySession[vramKey] = vram
                     }
                     if snap.oldServerStopped { sawOldServerStopped = true }
                     if snap.epoch > launchedEpoch {
@@ -2518,8 +2895,18 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         guard ComputeDraftConfig.validatePort(localPort) == nil else { throw ComputeBackendError.localPortInUse(localPort) }
         guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
+        let hasPortConflict = activeTunnels.contains(where: { $0.key != endpoint && $0.value.record.localPort == localPort })
+            || inFlightTunnelPortsByEndpoint.contains(where: { $0.key != endpoint && $0.value == localPort })
+        guard !hasPortConflict else { throw ComputeBackendError.localPortInUse(localPort) }
+
         tunnelOpenGenerationByEndpoint[endpoint, default: 0] &+= 1
         let openGen = tunnelOpenGenerationByEndpoint[endpoint] ?? 1
+        inFlightTunnelPortsByEndpoint[endpoint] = localPort
+        defer {
+            if tunnelOpenGenerationByEndpoint[endpoint] == openGen {
+                inFlightTunnelPortsByEndpoint.removeValue(forKey: endpoint)
+            }
+        }
         await closeLocalTunnel(endpoint: endpoint)
         if Task.isCancelled || tunnelOpenGenerationByEndpoint[endpoint] != openGen || lockedShutdownEndpoints.contains(endpoint) { throw ComputeBackendError.cancelled }
         guard Self.isLoopbackPortAvailable(localPort) else { throw ComputeBackendError.localPortInUse(localPort) }
@@ -2589,7 +2976,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                         lc?.warning(category: cat, source: "ComputeTunnel", "SSH tunnel stderr: \(summary)")
                     }
                 case .exited(let result):
-                    if let cp = controlSocketPath { _ = Darwin.unlink(cp) }
+                    if !lifecycleCollector.isIntentionalClose(), let cp = controlSocketPath { _ = Darwin.unlink(cp) }
                     lifecycleCollector.markExited(result)
                     if !result.cancelled && !lifecycleCollector.isIntentionalClose() && result.exitCode != 0 {
                         let s = Self.sanitizeDiagnosticDetail(lifecycleCollector.joinedStderr(), homeDirectory: home, maxCharacters: 1_024) ?? ""
@@ -2988,13 +3375,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             entry.collector.cancelPendingWaiter(with: .cancelled, markTaskCancelled: true)
             await Self.gracefulCancelDriveSession(entry.session, drainTask: entry.drainTask, graceDuration: .milliseconds(500))
         }
-        assignWorkerGeneration &+= 1
-        if let inflight = inFlightAssignWorkerStart {
-            inFlightAssignWorkerStart = nil
-            inflight.task.cancel()
-            if let w = try? await inflight.task.value { await w.shutdown() }
-        }
-        if let active = activeAssignWorker { activeAssignWorker = nil; await active.worker.shutdown() }
+        await shutdownAllWorkers()
         await slotCoordinator.shutdownLocalSubprocessesOnly()
     }
 
@@ -3360,8 +3741,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     }
 
     private static func readLocalManagedSessionMap(stateFileURL: URL) -> [String: String] {
+        extractLocalManagedSessionMap(from: readRawStateJSON(at: stateFileURL))
+    }
+
+    private static func extractLocalManagedSessionMap(from rawMap: [String: Any]) -> [String: String] {
         var byEp: [String: String] = [:]
-        let rawMap = readRawStateJSON(at: stateFileURL)
         // First pass: native managed session names; second pass: include `himalaya-adopt-` entries so restart recovery preserves adopted instances.
         for (name, raw) in rawMap where !name.hasPrefix(adoptedExternalSessionPrefix) {
             if let d = raw as? [String: Any], let ep = d["endpoint"] as? String, !ep.isEmpty { byEp[ep] = name }
@@ -3375,8 +3759,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     }
 
     private static func readLocalProxyURLMap(stateFileURL: URL) -> [String: String] {
+        extractLocalProxyURLMap(from: readRawStateJSON(at: stateFileURL))
+    }
+
+    private static func extractLocalProxyURLMap(from rawMap: [String: Any]) -> [String: String] {
         var byEp: [String: String] = [:]
-        for (_, raw) in readRawStateJSON(at: stateFileURL) {
+        for (_, raw) in rawMap {
             guard let d = raw as? [String: Any],
                   let ep = d["endpoint"] as? String, !ep.isEmpty,
                   let rawURL = (d["url"] as? String) ?? (d["runtime_proxy_url"] as? String)
@@ -3385,6 +3773,46 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             if !trimmed.isEmpty { byEp[ep] = trimmed }
         }
         return byEp
+    }
+
+    /// Atomically refreshes `token`, `url`, and `token_expires_at` for existing local sessions matching live
+    /// `list_assignments()` endpoints (preventing 1-hour runtime proxy token expiry zombie billing), while
+    /// preserving `kernel_id`/`session_id` and NEVER pruning missing entries.
+    private static func refreshLocalProxyTokensAndReadMaps(
+        stateFileURL: URL,
+        listedSessions: [AssignWorkerListedSession]
+    ) -> (managed: [String: String], proxyURLs: [String: String]) {
+        var rootObj = readRawStateJSON(at: stateFileURL)
+        if !rootObj.isEmpty && !listedSessions.isEmpty {
+            var freshByEndpoint: [String: AssignWorkerListedSession] = [:]
+            for row in listedSessions where !row.endpoint.isEmpty {
+                freshByEndpoint[row.endpoint] = row
+            }
+            var changed = false
+            for (name, rawEntry) in rootObj {
+                guard var entry = rawEntry as? [String: Any],
+                      let ep = entry["endpoint"] as? String,
+                      let fresh = freshByEndpoint[ep]
+                else { continue }
+                if let tok = fresh.runtimeProxyToken, !tok.isEmpty, (entry["token"] as? String) != tok {
+                    entry["token"] = tok
+                    changed = true
+                }
+                if let url = fresh.runtimeProxyURL, !url.isEmpty, (entry["url"] as? String) != url {
+                    entry["url"] = url
+                    changed = true
+                }
+                if let exp = fresh.tokenExpiresAtISO, !exp.isEmpty, (entry["token_expires_at"] as? String) != exp {
+                    entry["token_expires_at"] = exp
+                    changed = true
+                }
+                rootObj[name] = entry
+            }
+            if changed {
+                try? writeRawStateJSON(rootObj, to: stateFileURL)
+            }
+        }
+        return (extractLocalManagedSessionMap(from: rootObj), extractLocalProxyURLMap(from: rootObj))
     }
 
     private static func resolveCollisionFreeSessionName(requested: String, stateFileURL: URL, additionalReservedNames: Set<String> = []) throws -> String {
