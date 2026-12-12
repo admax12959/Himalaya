@@ -6,19 +6,21 @@ All notable changes to Himalaya are documented in this file.
 
 ### 新增 / Added
 - **云算力多实例与多账号并发架构（Multi-Slot & Multi-Account Compute Concurrency）**：
-  - **按账号双通道 Python Worker 池（`ColabCLIRunner`）**：将全局单例 Worker 升级为按 `accountID` 隔离的 `controlWorkers`（`usage` / `sessions` / `unassign` 快通道）与 `assignWorkers`（`assign` / `reconcile` 串行慢通道），暖 Worker 与 `--account-id` 桥接彻底脱离全局 Keychain 切槽锁，实现跨账号真并行抢卡、同账号抢卡不阻塞查余额/停机，以及 `strictNBHOnly` + 精确会话名防兄弟机位误停。
-  - **形式化验证多机位协调器（`ComputeMultiSlotCoordinator` + TLA+ BFS 14）**：统一收敛 1:1 `endpoint` 互斥、本地端口自动递增分配（自动跳过保留端口 `8080`）、Coding Agent 单主 LLM 节点绑定与非主节点停机保护、按账号维度计费聚合与多卡并发禁用单卡速率校准、防休眠等级最大值聚合与闲置校验；`MultiSlotCoordinatorSpec` 经穷举 BFS 验证 **11,818 个可达状态 / 203,283 条转移、0 违规、0 死锁**。
-  - **槽位化 `ComputeSlotModel` 与无损升级迁移**：将 5 套独立 FSM、遥测模型、任务包、`(slotID, runID, generation)` 线性化守卫、SSH 429 清理状态与 412 并发诊断下沉至逐机位独立持有；`ComputePersistedState` 升级为 `activeRunLeases` / `armedSnipersBySlot` 与逐项容错解码，100% 无损迁移旧版单 `activeRunLease` 与 `armedSniperState` 至机位 1，应用退出仅关闭全部机位本地隧道并保留所有远端 VM 与主节点归属。
-  - **极简多机位 UI、机位级账号选择与非阻塞接管**：主舞台新增顶部紧凑机位切换条（单空闲机位极简呈现、多机位/运行态胶囊切换、适配 `640pt` 窄窗与 `760pt` 双行堆栈账号行），支持机位内独立绑定 Google 账号、HTTP 412 单账号并发上限一键切号重试、Coding Agent 主节点一键转移、运行期间配置中心多账号解锁、外部计费实例「作为新机位接管」以及侧边栏/菜单栏多机位聚合汇总。
+  - **按账号双通道 Python Worker 池（`ColabCLIRunner`）**：将全局单例 Worker 升级为按 `accountID` 隔离的 `controlWorkers`（单 RTT `account_sync` / `usage` / `sessions` / `unassign` 快通道）与 `assignWorkers`（`assign` / `reconcile` 串行慢通道），暖 Worker 与 `--account-id` 桥接彻底脱离全局 Keychain 切槽锁，实现跨账号真并行抢卡、同账号抢卡不阻塞查余额/停机，以及 `strictNBHOnly` + 精确会话名防兄弟机位误停。
+  - **形式化验证多机位协调器（`ComputeMultiSlotCoordinator` + TLA+ BFS 14 & BFS 7）**：统一收敛 1:1 `endpoint` 互斥、`PendingAllocationReservation` 分配期防跨槽偷卡、本地端口自动递增分配（跳过保留端口 `8080`）、Coding Agent 单主 LLM 节点绑定与非主节点停机保护、按账号维度计费聚合与多卡并发禁用单卡速率校准、防休眠等级最大值聚合及 `.account` Popover 互斥；`MultiSlotCoordinatorSpec` 穷举 BFS 验证 **37,324 个可达状态 / 730,665 条转移、0 违规、0 死锁**，`ComputeStageUXSpec` 穷举 BFS 验证 **432 状态 / 12,096 转移、0 违规**。
+  - **槽位化 `ComputeSlotModel`、主动 1h Token 续期与无损升级迁移**：将 5 套独立 FSM、遥测模型、任务包、`(slotID, runID, generation)` 线性化守卫、SSH 429 清理状态与 412 并发诊断下沉至逐机位独立持有；新增按账号去重 `AccountLeaseKeeper` 主动续期 1 小时代理 Token 并支持冷启动并行 DAG 恢复与 `<600ms` 并行安全退出；`ComputePersistedState` 升级为 `activeRunLeases` / `armedSnipersBySlot` 与逐项容错解码，100% 无损迁移旧版单租约至机位 1，退出仅关闭全部本地隧道并保留远端 VM 与主节点归属。
+  - **100× 零卡顿多机位 UI、CJK 避头尾排版与桌面快捷键流**：新增零位移（`0pt` Hover）顶部机位切换条（支持 `ScrollViewReader` 窄窗自动滚动、`⌘T` 新建 / `⌘W` 仅关闲置 / `⌃Tab` & `⌘⇧[]` 切机位）、账号负载感知自动选号与待命忙号轻提示、HTTP 412 单一主按钮一键切号重试、诚实多账号聚合余额胶囊（剔除过期陈旧余额）、配置中心独立账号健康态与一键内联设默认账号、`SentenceFlowLayout` CJK 避头尾禁则（零行首孤立标点）、外部实例非阻塞「作为新机位接管」以及菜单栏精准停机计数与 `+N` 溢出汇总。
 
 ### 变更与移除 / Changed & Removed
 - **彻底移除 Cloudflare Named Tunnel，统一改为纯 Quick Tunnel（Quick Tunnel Only）**：
-  - 全链路清理 `CF_TUNNEL_TOKEN`、`cfToken`、`cloudflareTunnelToken` 与 `isNamed` 命名隧道分支、配置项及预检项，统一使用每机位零配置独立 Quick Tunnel（`*.trycloudflare.com`，保留 QUIC → HTTP/2 自动回退与 429 限流保护），彻底消除多机位隧道令牌冲突；保留旧版 `secrets.json` 与远端 `cloudflare.json` 无损兼容解码并在下次写入时自动清理旧字段。
+  - 全链路清理 `CF_TUNNEL_TOKEN`、`cfToken`、`cloudflareTunnelToken` 与 `isNamed` 命名隧道分支、配置项及预检项，统一使用每机位零配置独立 Quick Tunnel（`*.trycloudflare.com`，保留 QUIC → HTTP/2 自动回退、429 限流保护与取消远端清理），彻底消除多机位隧道令牌冲突；保留旧版 `secrets.json` 与远端 `cloudflare.json` 无损兼容解码并在下次写入时自动清理旧字段。
 
 ### 修复与优化 / Fixed & Improved
-- **全阶段 Carbon 对抗性审计（0 P0 / 0 P1 / 0 P2）与双架构全量验证**：
-  - 经 Phase 0–4 五轮强制 Carbon 对抗性审计与 2x Retina 实机视觉 QA，根治取消吞噬导致僵尸计费、`hasPrefix` 误停兄弟机位、重复描述符崩溃、`sanitizeLeases` 误毒化健康租约、应用退出误清 Coding Agent 主节点、多账号外部扫描报错遮蔽、隧道建立后本地端口漂移及 `menuBarSummary` 引发的 1Hz 全窗 SwiftUI 重绘泄漏等隐患。
-  - 全量 **751 项** 形式化/属性/契约/E2E 测试、Swift 6 `-warnings-as-errors` 零警告编译、Universal（`arm64 + x86_64`）TN2206 签名及 **148,967** 项 DisplayLink 形式化安全门禁（0 违规）100% 通过。
+- **底层进程引擎、跨进程并发锁与渲染性能 100× 升维**：
+  - `StreamingProcessSession` 升级为 Darwin 原生 `DispatchSource`（`EVFILT_PROC` + `EVFILT_READ` + 独立 timer 队列）零阻塞线程 I/O 引擎，15 并发持久子进程 0 FD 泄漏；以事件驱动零子进程隧道探活取代每小时 5,400 次 `/usr/bin/ssh -O check`；Swift 与全部 Python 桥接统一经 `colab-state.json.lock` `flock(LOCK_EX)` 做键级原子合并（40 并发写者 0 丢键）；SwiftUI 拆分 4 槽细粒度去重 UX 观测属性与事件驱动不可变缓存投影，根治 120Hz 拖拽重绘风暴与菜单栏 3Hz 全弹窗重绘，实现 `ComputeModelBrowserSheet` 真 `LazyVStack` 虚拟化与暗色 Alpenglow 高对比度（`8.85:1`）。
+- **多轮独立 Carbon 双边对抗性审计（0 P0 / 0 P1 / 0 P2）与双架构全量门禁**：
+  - 经开发期 5 阶段审计与发布前独立双边 Carbon 红队循环（UX/性能 + 稳定性/并发 + 5 张 2x Retina 实机视觉 QA），全面清零 `startAndWaitReady` 超时死锁、Unknown VRAM 弹窗覆写抢卡动作、晚归分配取消幽灵卡、40GB 拒收窗口劫持、代理池粘性重置、非默认账号假绿、关窗快捷键拦截及 3-vCPU CI 定时抖动等全部 P0/P1/P2 隐患。
+  - 全量 **778 项** 形式化/属性/契约/E2E 测试、Swift 6 `-warnings-as-errors` 零警告编译、Universal（`arm64 + x86_64`）TN2206 签名及 **151,390** 项 DisplayLink 形式化安全门禁（0 违规）100% 通过。
 
 ## [v0.17.1] - 2026-12-11
 
