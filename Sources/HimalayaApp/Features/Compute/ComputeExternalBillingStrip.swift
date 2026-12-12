@@ -14,10 +14,9 @@ struct ComputeExternalBillingStrip: View {
         let phase = viewModel.orphanBannerMachine.bannerPhase
         let sessions = viewModel.externalSessionsOrdered
         let anyAttaching = viewModel.orphanBannerMachine.isAnyRowAttaching
-        let pipelineBusy = viewModel.pipelineMachine.isBusy
         let rowModels = buildRowModels(sessions: sessions)
         let currentL10n = l10n
-        let onTakeover: @MainActor @Sendable (String) -> Void = { [viewModel] ep in viewModel.requestTakeoverExternalSession(endpoint: ep) }
+        let onTakeover: @MainActor @Sendable (String) -> Void = { [viewModel] ep in viewModel.takeoverExternalSessionAsNewSlot(endpoint: ep) }
         let onStop: @MainActor @Sendable (String) -> Void = { [viewModel] ep in viewModel.handleExternalStopButton(endpoint: ep) }
 
         if phase != .hidden {
@@ -29,8 +28,8 @@ struct ComputeExternalBillingStrip: View {
                         ForEach(rowModels) { @Sendable model in
                             ComputeExternalInstanceRow(
                                 session: model.session, rowPhase: model.rowPhase, isAnyAttaching: anyAttaching,
-                                isPipelineBusy: pipelineBusy, isCompact: isCompact, originLabel: model.originLabel,
-                                l10n: currentL10n, isDark: isDark,
+                                isCompact: isCompact, originLabel: model.originLabel,
+                                accountLabel: model.accountLabel, l10n: currentL10n, isDark: isDark,
                                 onTakeover: { onTakeover(model.session.endpoint) }, onStopTap: { onStop(model.session.endpoint) }
                             )
                         }
@@ -53,9 +52,20 @@ struct ComputeExternalBillingStrip: View {
     }
 
     private func buildRowModels(sessions: [ColabServerSession]) -> [ComputeExternalRowModel] {
+        let multiAccount = viewModel.accounts.count >= 2
         var rowModels: [ComputeExternalRowModel] = []
         for s in sessions {
-            rowModels.append(ComputeExternalRowModel(session: s, rowPhase: viewModel.orphanBannerMachine.rowPhase(for: s.endpoint) ?? .idle, originLabel: originText(for: s.origin)))
+            let accountLabel: String? = if multiAccount, let badge = viewModel.accountBadge(for: s.accountID) {
+                l10n.computeAccountBadgeShort(badge)
+            } else {
+                nil
+            }
+            rowModels.append(ComputeExternalRowModel(
+                session: s,
+                rowPhase: viewModel.orphanBannerMachine.rowPhase(for: s.endpoint) ?? .idle,
+                originLabel: originText(for: s.origin),
+                accountLabel: accountLabel
+            ))
         }
         return rowModels
     }
@@ -97,27 +107,28 @@ struct ComputeExternalBillingStrip: View {
 }
 
 private struct ComputeExternalRowModel: Identifiable, Sendable {
-    let session: ColabServerSession; let rowPhase: OrphanRowPhase; let originLabel: String
+    let session: ColabServerSession; let rowPhase: OrphanRowPhase; let originLabel: String; let accountLabel: String?
     var id: String { session.endpoint }
 }
 
 private struct ComputeExternalInstanceRow: View {
     let session: ColabServerSession; let rowPhase: OrphanRowPhase; let isAnyAttaching: Bool
-    let isPipelineBusy: Bool; let isCompact: Bool; let originLabel: String; let l10n: L10n; let isDark: Bool
+    let isCompact: Bool; let originLabel: String; let accountLabel: String?; let l10n: L10n; let isDark: Bool
     let onTakeover: @MainActor @Sendable () -> Void; let onStopTap: @MainActor @Sendable () -> Void
 
     nonisolated init(
-        session: ColabServerSession, rowPhase: OrphanRowPhase, isAnyAttaching: Bool, isPipelineBusy: Bool,
-        isCompact: Bool, originLabel: String, l10n: L10n, isDark: Bool,
+        session: ColabServerSession, rowPhase: OrphanRowPhase, isAnyAttaching: Bool,
+        isCompact: Bool, originLabel: String, accountLabel: String?, l10n: L10n, isDark: Bool,
         onTakeover: @escaping @MainActor @Sendable () -> Void, onStopTap: @escaping @MainActor @Sendable () -> Void
     ) {
         self.session = session; self.rowPhase = rowPhase; self.isAnyAttaching = isAnyAttaching
-        self.isPipelineBusy = isPipelineBusy; self.isCompact = isCompact; self.originLabel = originLabel
+        self.isCompact = isCompact; self.originLabel = originLabel; self.accountLabel = accountLabel
         self.l10n = l10n; self.isDark = isDark; self.onTakeover = onTakeover; self.onStopTap = onStopTap
     }
 
     var body: some View {
-        let titleText = "\(session.hardwareLabel) · \(originLabel) · \(String(format: "%.1f", session.estimatedCUPerHour)) \(l10n.computeCUPerHourUnit)"
+        let acctSegment = accountLabel.map { " · \($0)" } ?? ""
+        let titleText = "\(session.hardwareLabel) · \(originLabel)\(acctSegment) · \(String(format: "%.1f", session.estimatedCUPerHour)) \(l10n.computeCUPerHourUnit)"
         VStack(spacing: 0) {
             ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
                 Text(titleText).font(.system(size: 13)).monospacedDigit().foregroundStyle(HimalayaColor.textPrimary(isDark))
@@ -150,8 +161,8 @@ private struct ComputeExternalInstanceRow: View {
         case .idle, .confirmingStop:
             let confirming = rowPhase.isConfirmingStop
             HStack(spacing: 8) {
-                HimalayaSecondaryButton(l10n.computeExternalTakeover, isDisabled: isPipelineBusy || isAnyAttaching, action: onTakeover)
-                    .help(l10n.computeExternalTakeoverHelp)
+                HimalayaSecondaryButton(l10n.computeExternalTakeoverAsNewSlot, isDisabled: isAnyAttaching, action: onTakeover)
+                    .help(l10n.computeExternalTakeoverAsNewSlotHelp)
                 HimalayaDestructiveButton(confirming ? l10n.computeExternalConfirmStop : l10n.computeExternalStop, prominence: confirming ? .solid : .subtle, isDisabled: isAnyAttaching, action: onStopTap)
             }
         }

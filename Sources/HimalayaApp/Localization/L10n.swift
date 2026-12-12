@@ -7308,4 +7308,352 @@ extension L10n {
             de: "Dieses Repository ist geschützt und erfordert ein HF-Token."
         )
     }
+
+    // MARK: - Multi-Slot Cloud Compute (Phase 4)
+
+    public var computeSlotNewAction: String {
+        t(en: "New Slot", zhHans: "新建机位", zhHant: "新增機位", ja: "新規スロット", de: "Neuer Slot")
+    }
+    public var computeSlotNewHelp: String {
+        t(
+            en: "Create an independent slot without interrupting running instances",
+            zhHans: "新建独立并发机位，不影响任何已运行的实例",
+            zhHant: "新增獨立並發機位，不影響任何已執行的執行個體",
+            ja: "稼働中のインスタンスに影響せず独立したスロットを作成",
+            de: "Erstellt einen unabhängigen Slot ohne laufende Instanzen zu unterbrechen"
+        )
+    }
+    public var computeSlotCloseHelp: String {
+        t(en: "Close idle slot", zhHans: "关闭此闲置机位", zhHant: "關閉此閒置機位", ja: "待機スロットを閉じる", de: "Inaktiven Slot schließen")
+    }
+    public func computeSlotCloseAccessibility(alias: String) -> String {
+        t(
+            en: "Close idle slot \(alias)",
+            zhHans: "关闭闲置机位 \(alias)",
+            zhHant: "關閉閒置機位 \(alias)",
+            ja: "待機スロット \(alias) を閉じる",
+            de: "Inaktiven Slot \(alias) schließen"
+        )
+    }
+    public var computeSlotStopMenuAction: String {
+        t(en: "Stop & Release This Slot…", zhHans: "停止并释放此机位…", zhHant: "停止並釋放此機位…", ja: "このスロットを停止して解放…", de: "Diesen Slot stoppen & freigeben…")
+    }
+    public var computeSlotCancelSniperMenuAction: String {
+        t(en: "Cancel Sniping on This Slot", zhHans: "取消此机位抢卡", zhHant: "取消此機位搶卡", ja: "このスロットの自動再試行を停止", de: "GPU-Suche für diesen Slot abbrechen")
+    }
+    public var computeSlotCancelLaunchMenuAction: String {
+        t(en: "Cancel Launch", zhHans: "取消启动", zhHant: "取消啟動", ja: "起動をキャンセル", de: "Start abbrechen")
+    }
+    public var computeSlotMetaStarting: String {
+        t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…")
+    }
+    public func computeSlotMetaParked(gpu: String) -> String {
+        t(en: "Parked · \(gpu)", zhHans: "停泊 · \(gpu)", zhHant: "停泊 · \(gpu)", ja: "待機保活 · \(gpu)", de: "Geparkt · \(gpu)")
+    }
+    public func computeSlotMetaSniping(gpu: String) -> String {
+        t(en: "Sniping \(gpu)", zhHans: "抢卡 \(gpu)", zhHant: "搶卡 \(gpu)", ja: "待機 \(gpu)", de: "Suche \(gpu)")
+    }
+    public var computeSlotMeta412: String {
+        t(en: "412 cap", zhHans: "412 上限", zhHant: "412 上限", ja: "412 上限", de: "412-Limit")
+    }
+    public func computeSlotMetaIdle(port: Int) -> String {
+        t(en: "Idle · :\(port)", zhHans: "待命 · :\(port)", zhHant: "待命 · :\(port)", ja: "待機 · :\(port)", de: "Bereit · :\(port)")
+    }
+    public var computeSlotAgentOwnerBadge: String {
+        t(en: "Agents", zhHans: "Agents", zhHant: "Agents", ja: "Agents", de: "Agents")
+    }
+    public var computeSlotAgentOwnerHelp: String {
+        t(
+            en: "Active primary node for local Coding Agents",
+            zhHans: "当前本机 Coding Agents 主绑定机位",
+            zhHant: "目前本機 Coding Agents 主綁定機位",
+            ja: "ローカル Coding Agents の現在のプライマリノード",
+            de: "Aktiver Primärknoten für lokale Coding Agents"
+        )
+    }
+    public func computeSlotPortAutoAdjustedToast(port: Int, from: Int) -> String {
+        t(
+            en: "Created new slot on port :\(port) (:\(from) is already in use)",
+            zhHans: "已新建机位，端口已自动避碰分配为 :\(port)（原 :\(from) 已被占用）",
+            zhHant: "已新增機位，連接埠已自動避碰分配為 :\(port)（原 :\(from) 已被佔用）",
+            ja: "新しいスロットをポート :\(port) に作成しました（:\(from) は使用中）",
+            de: "Neuer Slot auf Port :\(port) erstellt (:\(from) bereits belegt)"
+        )
+    }
+    public func computeSlotPortAutoAdjustedHint(port: Int, from: Int) -> String {
+        t(
+            en: "Port auto-assigned to :\(port) (default :\(from) is used by another slot)",
+            zhHans: "端口已自动避碰为 :\(port)（默认 :\(from) 正被其他机位使用）",
+            zhHant: "連接埠已自動避碰為 :\(port)（預設 :\(from) 正被其他機位使用）",
+            ja: "ポートを :\(port) へ自動調整しました（既定 :\(from) は他スロットが使用中）",
+            de: "Port automatisch auf :\(port) gelegt (Standard :\(from) durch anderen Slot belegt)"
+        )
+    }
+    public func computeSlotPortConflictMessage(port: Int, ownerAlias: String) -> String {
+        t(
+            en: "Port :\(port) is in use by \(ownerAlias); choose another port",
+            zhHans: "端口 :\(port) 已被「\(ownerAlias)」占用，请更换端口",
+            zhHant: "連接埠 :\(port) 已被「\(ownerAlias)」佔用，請更換連接埠",
+            ja: "ポート :\(port) は「\(ownerAlias)」が使用中です。別のポートを指定してください",
+            de: "Port :\(port) wird von \(ownerAlias) verwendet; anderen Port wählen"
+        )
+    }
+    public var computeSlotAutoPickFreePortAction: String {
+        t(en: "Auto-Pick Free Port", zhHans: "自动分配空闲端口", zhHant: "自動分配空閒連接埠", ja: "空きポートを自動選択", de: "Freien Port wählen")
+    }
+    public var computeSentenceAccountConnector: String {
+        t(en: "·", zhHans: "的", zhHant: "的", ja: "の", de: "·")
+    }
+    public func computeAccountBadgeShort(_ badge: String) -> String {
+        t(en: "Acct \(badge)", zhHans: "账号 \(badge)", zhHant: "帳號 \(badge)", ja: "アカウント \(badge)", de: "Konto \(badge)")
+    }
+    public var computeHelpAccount: String {
+        t(
+            en: "Select the Google account for this slot (supports multi-account concurrency)",
+            zhHans: "选择此机位归属的 Google 账号（支持跨账号并发）",
+            zhHant: "選擇此機位歸屬的 Google 帳號（支援跨帳號並發）",
+            ja: "このスロットで使用する Google アカウントを選択（複数アカウント並列対応）",
+            de: "Google-Konto für diesen Slot wählen (Multi-Konto-Parallelbetrieb)"
+        )
+    }
+    public var computePopAccountTitle: String {
+        t(en: "Google Account for This Slot", zhHans: "此机位归属账号", zhHant: "此機位歸屬帳號", ja: "このスロットの Google アカウント", de: "Google-Konto für diesen Slot")
+    }
+    public func computeAccountActiveSlotsBadge(_ count: Int) -> String {
+        t(en: "\(count) active", zhHans: "\(count) 运行中", zhHant: "\(count) 執行中", ja: "\(count) 稼働中", de: "\(count) aktiv")
+    }
+    public var computeRecipeLockedSlotHelp: String {
+        t(
+            en: "Locked while this slot is active; click New Slot or switch tabs for another recipe",
+            zhHans: "此机位运行或抢卡中；如需其他配方请点击顶部「新建机位」或切换机位",
+            zhHant: "此機位執行或搶卡中；如需其他配方請點擊頂部「新增機位」或切換機位",
+            ja: "このスロット稼働中は変更できません。別レシピは「新規スロット」から作成してください",
+            de: "Während dieses aktiven Slots gesperrt; für ein anderes Rezept neuen Slot erstellen"
+        )
+    }
+    public var computeRecipeSwitchHelp: String {
+        t(
+            en: "Choose a workload recipe for this idle slot",
+            zhHans: "为当前待命机位选择运行配方",
+            zhHant: "為目前待命機位選擇執行配方",
+            ja: "この待機スロットのレシピを選択",
+            de: "Workload-Rezept für diesen Slot wählen"
+        )
+    }
+    public var compute412ConcurrencyTitle: String {
+        t(
+            en: "Account Concurrency Limit (HTTP 412)",
+            zhHans: "单账号并发上限（HTTP 412）",
+            zhHant: "單帳號並發上限（HTTP 412）",
+            ja: "アカウント同時実行上限（HTTP 412）",
+            de: "Konto-Parallelitätslimit (HTTP 412)"
+        )
+    }
+    public func compute412ConcurrencyBody(email: String, activeCount: Int) -> String {
+        t(
+            en: "\(email) already has \(activeCount) active runtime(s) on Google Colab. Your other running slots remain completely untouched.",
+            zhHans: "\(email) 当前已有 \(activeCount) 个活跃实例，已触发 Google Colab 单账号并发配额上限。已运行的其他机位完好无损，未受任何影响。",
+            zhHant: "\(email) 目前已有 \(activeCount) 個活躍執行個體，已觸發 Google Colab 單帳號並發配額上限。已執行的其他機位完好無損，未受任何影響。",
+            ja: "\(email) ではすでに \(activeCount) 件のランタイムが稼働中で同時上限に達しました。他の稼働中スロットは影響を受けていません。",
+            de: "\(email) hat bereits \(activeCount) aktive Sitzung(en) erreicht. Alle anderen laufenden Slots bleiben unberührt."
+        )
+    }
+    public func compute412SwitchAndRetryAction(email: String, balanceCU: Double?) -> String {
+        if let balanceCU {
+            let bal = String(format: "%.1f", balanceCU)
+            return t(
+                en: "Switch to \(email) (\(bal) CU) & Retry",
+                zhHans: "切换至 \(email)（\(bal) CU）并重试",
+                zhHant: "切換至 \(email)（\(bal) CU）並重試",
+                ja: "\(email)（\(bal) CU）へ切替て再試行",
+                de: "Zu \(email) (\(bal) CU) wechseln & neu starten"
+            )
+        }
+        return t(
+            en: "Switch to \(email) & Retry",
+            zhHans: "切换至 \(email) 并重试",
+            zhHant: "切換至 \(email) 並重試",
+            ja: "\(email) へ切替て再試行",
+            de: "Zu \(email) wechseln & neu starten"
+        )
+    }
+    public var compute412AddAlternateHint: String {
+        t(
+            en: "Sign in with another Google account to launch concurrently without disturbing active slots.",
+            zhHans: "可添加另一个 Google 账号并发启动此机位，已运行的其他机位不受任何影响。",
+            zhHant: "可新增另一個 Google 帳號並發啟動此機位，已執行的其他機位不受任何影響。",
+            ja: "別の Google アカウントを追加すると、稼働中スロットに影響せず並列起動できます。",
+            de: "Melden Sie ein weiteres Google-Konto an, um parallel zu starten, ohne aktive Slots zu stören."
+        )
+    }
+    public var computeAgentsPrimaryOwnerBadge: String {
+        t(en: "Primary", zhHans: "主节点", zhHant: "主節點", ja: "プライマリ", de: "Primär")
+    }
+    public func computeAgentsOtherOwnerSummary(alias: String) -> String {
+        t(
+            en: "Coding Agents currently bound to \(alias)",
+            zhHans: "当前由「\(alias)」持有 Coding Agents 主绑定",
+            zhHant: "目前由「\(alias)」持有 Coding Agents 主綁定",
+            ja: "現在「\(alias)」が Coding Agents のプライマリです",
+            de: "Coding Agents sind derzeit an \(alias) gebunden"
+        )
+    }
+    public var computeAgentsUnownedSummary: String {
+        t(
+            en: "Not assigned as Coding Agents primary node",
+            zhHans: "尚未设为本机 Coding Agents 主节点",
+            zhHant: "尚未設為本機 Coding Agents 主節點",
+            ja: "Coding Agents プライマリ未設定",
+            de: "Nicht als Coding-Agents-Primärknoten zugewiesen"
+        )
+    }
+    public var computeAgentsSetPrimaryOwnerAction: String {
+        t(
+            en: "Set as Coding Agents Primary",
+            zhHans: "设为 Coding Agents 主节点",
+            zhHant: "設為 Coding Agents 主節點",
+            ja: "Coding Agents プライマリに設定",
+            de: "Als Coding-Agents-Primärknoten setzen"
+        )
+    }
+    public var computeAgentsPrimaryOwnerConfirmed: String {
+        t(en: "Set as Primary", zhHans: "已设为主节点", zhHant: "已設為主節點", ja: "プライマリに設定済み", de: "Als Primär gesetzt")
+    }
+    public var computeExternalTakeoverAsNewSlot: String {
+        t(en: "Take Over as New Slot", zhHans: "作为新机位接管", zhHant: "作為新機位接管", ja: "新規スロットとして引き継ぐ", de: "Als neuen Slot übernehmen")
+    }
+    public var computeExternalTakeoverAsNewSlotHelp: String {
+        t(
+            en: "Adopt this external instance into a dedicated new slot without interrupting running slots",
+            zhHans: "在独立新机位中接管此外部实例，绝不中断已运行的机位",
+            zhHant: "在獨立新機位中接管此外部執行個體，絕不中斷已執行的機位",
+            ja: "稼働中スロットを中断せず新しい専用スロットへ引き継ぎます",
+            de: "Übernimmt diese externe Instanz in einen neuen Slot ohne laufende Slots zu unterbrechen"
+        )
+    }
+    public var computeAccountNewSlotAction: String {
+        t(en: "New Slot", zhHans: "用此账号新建机位", zhHant: "用此帳號新增機位", ja: "このアカウントで新規スロット", de: "Neuer Slot")
+    }
+    public func computeAccountActiveSlotsRate(count: Int, rateCU: Double) -> String {
+        let rate = String(format: "%.1f", rateCU)
+        return t(
+            en: "\(count) active · \(rate) CU/hr",
+            zhHans: "\(count) 个机位运行中 · \(rate) CU/h",
+            zhHant: "\(count) 個機位執行中 · \(rate) CU/h",
+            ja: "\(count) スロット稼働中 · \(rate) CU/時",
+            de: "\(count) aktiv · \(rate) CU/Std."
+        )
+    }
+    public var computeConfigQuickTunnelNote: String {
+        t(
+            en: "Public exposure uses isolated zero-config Cloudflare Quick Tunnels (trycloudflare.com) per slot with no tunnel token required.",
+            zhHans: "公网访问已统一为每机位独立零配置 Cloudflare Quick Tunnel（trycloudflare.com），无需配置任何固定域名 Token。",
+            zhHant: "公網存取已統一為每機位獨立零設定 Cloudflare Quick Tunnel（trycloudflare.com），無需設定任何固定網域 Token。",
+            ja: "公開アクセスはスロットごとに独立したゼロ設定 Cloudflare Quick Tunnel（trycloudflare.com）を使用し、トークン設定は不要です。",
+            de: "Öffentlicher Zugriff nutzt pro Slot einen isolierten Zero-Config Cloudflare Quick Tunnel (trycloudflare.com) ohne Tunnel-Token."
+        )
+    }
+    public var computeSwitchAccountMultiSlotNote: String {
+        t(
+            en: "Sets the default Google account for newly created or unbound slots without interrupting any running slots.",
+            zhHans: "切换默认账号仅作用于新建或未指定账号的机位，不会中断当前已运行的任何机位。",
+            zhHant: "切換預設帳號僅作用於新增或未指定帳號的機位，不會中斷目前正在執行的任何機位。",
+            ja: "新規または未指定スロットの既定アカウントを変更します。稼働中のスロットは中断されません。",
+            de: "Legt das Standardkonto für neue oder ungebundene Slots fest, ohne laufende Slots zu unterbrechen."
+        )
+    }
+    public func computeRemoveAccountActiveSlotsBlocked(slots: String) -> String {
+        t(
+            en: "Currently in use by active slot(s): \(slots). Stop and release them before removing this account.",
+            zhHans: "此账号正被以下活跃机位使用：\(slots)。请先停止并释放这些机位后再移除账号。",
+            zhHant: "此帳號正被以下活躍機位使用：\(slots)。請先停止並釋放這些機位後再移除帳號。",
+            ja: "次のアクティブスロットで使用中です：\(slots)。削除前にこれらを停止してください。",
+            de: "Derzeit aktiv genutzt von Slot(s): \(slots). Bitte zuerst stoppen, bevor dieses Konto entfernt wird."
+        )
+    }
+    public func computeRemoveAccountArmedSnipersWarning(slots: String) -> String {
+        t(
+            en: "Removing this account will also cancel armed sniping schedules on: \(slots).",
+            zhHans: "移除此账号将同时取消以下机位已布防的定时抢卡计划：\(slots)。",
+            zhHant: "移除此帳號將同時取消以下機位已佈防的定時搶卡計畫：\(slots)。",
+            ja: "このアカウントを削除すると、次のスロットの待機中スケジュールもキャンセルされます：\(slots)。",
+            de: "Durch das Entfernen werden auch geplante GPU-Suchen auf diesen Slots abgebrochen: \(slots)."
+        )
+    }
+    public func computeStopSheetSlotTarget(alias: String, gpu: String, port: Int) -> String {
+        t(
+            en: "Target slot: \(alias) · \(gpu) · :\(port)",
+            zhHans: "目标机位：\(alias) · \(gpu) · :\(port)",
+            zhHant: "目標機位：\(alias) · \(gpu) · :\(port)",
+            ja: "対象スロット：\(alias) · \(gpu) · :\(port)",
+            de: "Ziel-Slot: \(alias) · \(gpu) · :\(port)"
+        )
+    }
+    public func computeStopSheetOtherSlotsUnaffected(count: Int) -> String {
+        t(
+            en: "\(count) other running slot(s) will remain online and unaffected.",
+            zhHans: "其他 \(count) 个运行中的机位将继续保持在线，不受任何影响。",
+            zhHant: "其他 \(count) 個執行中的機位將繼續保持在線，不受任何影響。",
+            ja: "他の稼働中スロット（\(count) 件）は影響を受けず稼働を続けます。",
+            de: "\(count) weitere(r) laufende(r) Slot(s) bleiben online und unberührt."
+        )
+    }
+    public var computeBalanceAllAccountsHeader: String {
+        t(en: "Signed-In Accounts", zhHans: "已登录账号余额", zhHant: "已登入帳號餘額", ja: "ログイン中のアカウント", de: "Angemeldete Konten")
+    }
+    public func menuBarComputeMultiSlotSummary(running: Int, sniper: Int, parked: Int, totalRateCU: Double) -> String {
+        let rate = String(format: "%.1f", totalRateCU)
+        if running > 0 && sniper > 0 {
+            return t(
+                en: "\(running) running · \(sniper) sniping",
+                zhHans: "\(running) 运行 · \(sniper) 抢卡",
+                zhHant: "\(running) 執行 · \(sniper) 搶卡",
+                ja: "\(running) 稼働 · \(sniper) 待機",
+                de: "\(running) aktiv · \(sniper) sucht"
+            )
+        }
+        if running > 0 {
+            return t(
+                en: "\(running) running · \(rate) CU/hr",
+                zhHans: "\(running) 运行 · \(rate) CU/h",
+                zhHant: "\(running) 執行 · \(rate) CU/h",
+                ja: "\(running) 稼働 · \(rate) CU/時",
+                de: "\(running) aktiv · \(rate) CU/Std."
+            )
+        }
+        if sniper > 0 && parked > 0 {
+            return t(
+                en: "\(sniper) sniping · \(parked) parked",
+                zhHans: "\(sniper) 抢卡 · \(parked) 停泊",
+                zhHant: "\(sniper) 搶卡 · \(parked) 停泊",
+                ja: "\(sniper) 待機 · \(parked) 保活",
+                de: "\(sniper) sucht · \(parked) geparkt"
+            )
+        }
+        if sniper > 0 {
+            return t(
+                en: "\(sniper) sniping",
+                zhHans: "\(sniper) 抢卡中",
+                zhHant: "\(sniper) 搶卡中",
+                ja: "\(sniper) 件自動再試行中",
+                de: "\(sniper) suchen GPU"
+            )
+        }
+        return t(
+            en: "\(parked) parked",
+            zhHans: "\(parked) 停泊中",
+            zhHant: "\(parked) 停泊中",
+            ja: "\(parked) 件待機保活",
+            de: "\(parked) geparkt"
+        )
+    }
+    public func menuBarComputeSlotSelectHelp(alias: String) -> String {
+        t(
+            en: "Switch to slot \(alias)",
+            zhHans: "切换到机位 \(alias)",
+            zhHant: "切換到機位 \(alias)",
+            ja: "スロット \(alias) へ切り替え",
+            de: "Zu Slot \(alias) wechseln"
+        )
+    }
 }

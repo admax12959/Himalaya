@@ -92,7 +92,7 @@ private final class ComputeGlobalTaskBag {
         case diagnosticCopyHitstop, hfSearch, modelBrowser, popoverTimer, balanceHoverTimer
         case hitstopTimer, secretRemoveTimer, oauth, configSheetAction, proxyRefresh, manualUsageRefresh
         case persistDebounce, activeBootstrap, orphanBulkTimer, orphanSettledTimer
-        case codingAgent, codingAgentAutoSync, codexCopyHitstop, networkPathDebounce, wakeGraceDebounce
+        case codingAgent, codingAgentAutoSync, codexCopyHitstop, codingAgentOwnershipHitstop, networkPathDebounce, wakeGraceDebounce
         case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
         case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
     }
@@ -243,6 +243,14 @@ public final class ComputeViewModel {
     public private(set) var selectedSlotID: ComputeSlotID
     @ObservationIgnored public private(set) var coordinator: ComputeMultiSlotCoordinator
     public private(set) var codingAgentOwnerSlotID: ComputeSlotID?
+    public private(set) var codingAgentOwnershipConfirmedSlotID: ComputeSlotID?
+    public var isAccountPopoverPresented: Bool = false {
+        didSet {
+            if isAccountPopoverPresented && stageUXMachine.popoverPhase.isVisible {
+                sendUXEvent(.closePopover)
+            }
+        }
+    }
     public private(set) var usageSnapshotByAccount: [String: ComputeUsageSnapshot] = [:]
     public private(set) var serverSessionsByAccount: [String: [ColabServerSession]] = [:]
 
@@ -814,12 +822,137 @@ public final class ComputeViewModel {
             slots.append(newSlot)
             if select {
                 selectedSlotID = newSlot.id
+                isAccountPopoverPresented = false
                 sendUXEvent(.closePopover)
             }
             prefetchMissingCustomModelMetadata(for: record.recipe)
             schedulePersistState()
             return .success(newSlot)
         }
+    }
+
+    /// Creates a new isolated idle slot from the switcher bar / Config Center using smart unused-recipe defaults.
+    /// Auto-allocates a collision-free port (skipping 8080) and NEVER disturbs running sibling slots.
+    @discardableResult
+    public func createNewSlotFromSwitcher(accountID: String? = nil) -> Result<ComputeSlotModel, ComputeMultiSlotError> {
+        let existingRecipes = Set(slots.map { $0.effectiveExecutionConfig.recipe })
+        let preferredRecipe: ComputeRecipe = if !existingRecipes.contains(.llm) {
+            .llm
+        } else if !existingRecipes.contains(.comfyui) {
+            .comfyui
+        } else if !existingRecipes.contains(.notebook) {
+            .notebook
+        } else {
+            .llm
+        }
+        let result = createSlot(recipe: preferredRecipe, accountID: accountID, select: true)
+        if case .success(let created) = result, let adjustedFrom = created.portAutoAdjustedFrom {
+            let activeL10n = l10nProvider()
+            HimalayaToastCenter.shared.show(
+                activeL10n.computeSlotPortAutoAdjustedToast(port: created.draftConfig.localPort, from: adjustedFrom),
+                tone: .info,
+                deduplicationKey: "compute.slot.port.adjusted"
+            )
+        }
+        return result
+    }
+
+    /// Telemetry-free active slot count for `MainWorkspaceRootView` sidebar badge (NEVER observes 1Hz `slot.telemetry`).
+    public var sidebarActiveSlotCount: Int {
+        slots.reduce(0) { acc, slot in
+            acc + ((slot.pipelineMachine.isBilling || slot.sniperMachine.state.isActive) ? 1 : 0)
+        }
+    }
+
+    /// Telemetry-free aggregate burn rate across all active billing slots (NEVER observes 1Hz `slot.telemetry`).
+    public var totalActiveRateCUPerHour: Double {
+        slots.reduce(0.0) { acc, slot in
+            acc + (slot.pipelineMachine.isBilling ? currentRateCUPerHour(for: slot) : 0.0)
+        }
+    }
+
+    /// Automatically picks the next collision-free local port (skipping 8080) for the selected idle slot.
+    public func autoPickFreePortForSelectedSlot() {
+        let target = selectedSlot
+        guard !target.pipelineMachine.isBusy else { return }
+        let preferred = target.draftConfig.recipe.defaultLocalPort
+        let excluded = runtimeExtraOccupiedPorts(excluding: target.id)
+        if let freePort = coordinator.allocateLocalPort(preferred: preferred, excluding: excluded, ignoringSlotID: target.id) {
+            updatePortInputDraft(String(freePort))
+            commitPortDraft()
+            target.portAutoAdjustedFrom = (freePort != preferred) ? preferred : nil
+            HimalayaHaptics.snap()
+        }
+    }
+
+    /// Resolves the display alias of a sibling slot occupying the currently drafted port, if any.
+    public func conflictingPortSlotAlias(for slotID: ComputeSlotID) -> String? {
+        guard case .conflictWithSlot(let otherID) = slotPortValidationError(for: slotID) else { return nil }
+        return slot(for: otherID)?.displayAlias
+    }
+
+    /// Consistent short badge ("A", "B", ...) when 2+ Google accounts are signed in.
+    public func accountBadge(for accountID: String?) -> String? {
+        guard accounts.count >= 2, let accountID else { return nil }
+        let alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        guard let index = accounts.firstIndex(where: { $0.id == accountID }) else { return nil }
+        return index < alphabet.count ? String(alphabet[index]) : "\(index + 1)"
+    }
+
+    /// Authoritative target slot for the Stop Confirmation sheet (supports stopping non-selected slots via context menu).
+    public var stopConfirmationTargetSlot: ComputeSlotModel {
+        pendingStopConfirmationSlotID.flatMap { slot(for: $0) } ?? selectedSlot
+    }
+
+    /// Number of OTHER active billing slots besides the slot currently targeted by Stop Confirmation.
+    public var otherActiveBillingSlotCountExcludingStopTarget: Int {
+        let targetID = stopConfirmationTargetSlot.id
+        return slots.filter { $0.id != targetID && $0.pipelineMachine.isBilling }.count
+    }
+
+    /// Active/running/starting/parked/stopping/leased slots currently using `accountID` (block account removal fail-closed).
+    public func activeBlockingSlotTabs(forAccount accountID: String) -> [ComputeSlotTabSnapshot] {
+        let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let tabsByID = Dictionary(uniqueKeysWithValues: slotTabs.map { ($0.id, $0) })
+        return slots.compactMap { slot in
+            let matchesAccount = (slot.activeRunLease?.isValid == true && slot.activeRunLease?.accountID == trimmed)
+                || (effectiveAccountID(for: slot) == trimmed)
+            guard matchesAccount else { return nil }
+            let isBlocking = slot.pipelineMachine.isBusy
+                || slot.pipelineMachine.isBilling
+                || slot.pipelineMachine.isParkedForShuttle
+                || (slot.activeRunLease?.isValid == true)
+            guard isBlocking else { return nil }
+            return tabsByID[slot.id]
+        }
+    }
+
+    /// Idle/failed slots with an armed/active sniper bound to `accountID` (warned before account removal).
+    public func armedSniperSlotTabs(forAccount accountID: String) -> [ComputeSlotTabSnapshot] {
+        let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        let tabsByID = Dictionary(uniqueKeysWithValues: slotTabs.map { ($0.id, $0) })
+        return slots.compactMap { slot in
+            guard !slot.pipelineMachine.isBusy, slot._sniperMachine.state.isActive else { return nil }
+            let usesAccount = (slot.boundAccountID == trimmed) || (slot.boundAccountID == nil && effectiveAccountID(for: slot) == trimmed)
+            guard usesAccount else { return nil }
+            return tabsByID[slot.id]
+        }
+    }
+
+    public func activeSlotCount(forAccount accountID: String) -> Int {
+        let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0 }
+        return slots.filter { $0.pipelineMachine.isBilling && effectiveAccountID(for: $0) == trimmed }.count
+    }
+
+    public func totalActiveRateCUPerHour(forAccount accountID: String) -> Double {
+        let trimmed = accountID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return 0.0 }
+        return slots
+            .filter { $0.pipelineMachine.isBilling && effectiveAccountID(for: $0) == trimmed }
+            .reduce(0.0) { $0 + currentRateCUPerHour(for: $1) }
     }
 
     /// Pure view-focus switch between slots. NEVER pauses, restarts, or interrupts any slot.
@@ -831,6 +964,7 @@ public final class ComputeViewModel {
         case .success:
             if selectedSlotID != slotID {
                 selectedSlotID = slotID
+                isAccountPopoverPresented = false
                 sendUXEvent(.closePopover)
                 schedulePersistState()
             }
@@ -887,6 +1021,7 @@ public final class ComputeViewModel {
             return .failure(err)
         case .success(let updated):
             target.boundAccountID = updated.accountID
+            target.activeRunAccountID = nil
             target.concurrencyLimit412Context = nil
             target.footerNotice = .none
             if case .failed = target.pipelineMachine.state {
@@ -1009,6 +1144,7 @@ public final class ComputeViewModel {
         return slots.map { slot in
             let acctID = effectiveAccountID(for: slot)
             let acct = acctID.flatMap { id in accounts.first(where: { $0.id == id }) }
+            let liveBalance = acctID.flatMap { usageSnapshotByAccount[$0]?.balanceCU } ?? acct?.lastKnownBalanceCU
             return ComputeSlotTabSnapshot(
                 id: slot.id,
                 displayAlias: slot.displayAlias,
@@ -1019,12 +1155,14 @@ public final class ComputeViewModel {
                 accountID: acctID,
                 accountEmail: acct?.email,
                 accountBadge: multiAccount ? (acctID.flatMap { badgeByAccountID[$0] }) : nil,
+                accountBalanceCU: liveBalance,
                 phase: slot.coordinatorPhase,
                 statusTone: slot.statusTone,
                 isSelected: slot.id == selectedSlotID,
                 isCodingAgentOwner: slot.id == codingAgentOwnerSlotID,
                 canClose: canCloseSlot(slot.id),
-                isSniperActive: slot._sniperMachine.state.isActive,
+                canCancelWithoutStopConfirmation: slot.canCancelWithoutStopConfirmation,
+                isSniperActive: slot.sniperMachine.state.isActive,
                 isBilling: slot.pipelineMachine.isBilling,
                 isRunning: slot.pipelineMachine.isRunning,
                 isParkedForShuttle: slot.pipelineMachine.isParkedForShuttle,
@@ -2986,7 +3124,7 @@ public final class ComputeViewModel {
             slot.activeRunOriginatesFromSniper = false
             slot.wasAcquiredBySniper = false
         }
-        let resolvedAcctID = effectiveAccountID(for: slot)
+        let resolvedAcctID = slot.boundAccountID ?? activeAccount?.id
         slot.activeRunAccountID = resolvedAcctID
         slot.activeRemoteServingPort = nil
         slot.slotOperationEpoch &+= 1
@@ -3031,6 +3169,7 @@ public final class ComputeViewModel {
             resetSlotFromTerminalState(slotID)
         }
         guard case .success = setSlotAccount(slotID, accountID: toAccountID) else { return }
+        HimalayaHaptics.tap()
         if startImmediately {
             requestStartRun(for: slotID)
         }
@@ -4031,11 +4170,9 @@ public final class ComputeViewModel {
     }
 
     public func confirmSwitchAccount(_ account: ComputeAccountSummary) {
-        guard !selectedSlot.pipelineMachine.isBusy else {
-            configSheetActionPhase = .failed(summary: l10nProvider().computeAccountSwitchBusyError, details: nil)
-            logCompute(.warning, "Rejected global default account switch while selected compute slot is busy"); return
-        }
-        for slot in slots where slot.boundAccountID == nil || slot.id == selectedSlotID {
+        // Multi-slot unlock: warm workers use isolated per-account `--account-id` slots, so switching the
+        // global default account NEVER interrupts running slots or explicitly-bound slots' armed snipers.
+        for slot in slots where !slot.pipelineMachine.isBusy && slot.boundAccountID == nil {
             if slot._sniperMachine.state.isActive || slot.id == selectedSlotID {
                 invalidateSniperOnDraftChange(for: slot, resetUnknownVRAMConfirmation: false)
             }
@@ -4054,12 +4191,14 @@ public final class ComputeViewModel {
     }
 
     public func confirmRemoveAccount(_ account: ComputeAccountSummary) {
-        let hasLeaseForAccount = hasActiveLeaseOrBillingSlot(forAccount: account.id) || coordinator.hasBusySlot(forAccount: account.id)
-        guard !selectedSlot.pipelineMachine.isBusy, !hasLeaseForAccount else {
+        let hasBlockingSlot = hasActiveLeaseOrBillingSlot(forAccount: account.id) || !activeBlockingSlotTabs(forAccount: account.id).isEmpty
+        guard !hasBlockingSlot else {
             configSheetActionPhase = .failed(summary: l10nProvider().computeAccountRemoveBusyError, details: nil)
-            logCompute(.warning, "Rejected account removal while compute slot is busy or active lease exists for account \(account.id)"); return
+            logCompute(.warning, "Rejected account removal while active slot or lease exists for account \(account.id)"); return
         }
-        for slot in slots where slot.id == selectedSlotID || slot.boundAccountID == account.id || (slot.boundAccountID == nil && effectiveAccountID(for: slot) == account.id) {
+        for slot in slots where !slot.pipelineMachine.isBusy
+            && (slot.boundAccountID == account.id || (slot.boundAccountID == nil && (effectiveAccountID(for: slot) == account.id || slot.id == selectedSlotID)))
+        {
             if slot._sniperMachine.state.isActive {
                 invalidateSniperOnDraftChange(for: slot, resetUnknownVRAMConfirmation: false)
             }
@@ -4075,9 +4214,29 @@ public final class ComputeViewModel {
             self.serverSessionsByAccount.removeValue(forKey: account.id)
             self.completedInitialSessionScanAccounts.remove(account.id)
             self.failedSessionScanAccounts.remove(account.id)
-            for s in self.slots where s.boundAccountID == account.id && s.coordinatorPhase == .idle {
-                s.boundAccountID = nil
-                _ = self.coordinator.updateIdleSlotConfiguration(slotID: s.id, accountID: .some(nil), excludingPorts: self.runtimeExtraOccupiedPorts(excluding: s.id))
+            for s in self.slots {
+                if s.coordinatorPhase == .idle {
+                    if s.boundAccountID == account.id {
+                        s.boundAccountID = nil
+                        _ = self.coordinator.updateIdleSlotConfiguration(slotID: s.id, accountID: .some(nil), excludingPorts: self.runtimeExtraOccupiedPorts(excluding: s.id))
+                    }
+                    if s.activeRunAccountID == account.id {
+                        s.activeRunAccountID = nil
+                    }
+                }
+                if let ctx = s.concurrencyLimit412Context {
+                    if ctx.accountID == account.id {
+                        s.concurrencyLimit412Context = nil
+                    } else if ctx.suggestedAlternateAccounts.contains(where: { $0.id == account.id }) {
+                        s.concurrencyLimit412Context = ComputeSlot412DiagnosticContext(
+                            accountID: ctx.accountID,
+                            observedActiveAssignments: ctx.observedActiveAssignments,
+                            localActiveSlotCountOnAccount: ctx.localActiveSlotCountOnAccount,
+                            isLikelyConcurrencyLimit: ctx.isLikelyConcurrencyLimit,
+                            suggestedAlternateAccounts: ctx.suggestedAlternateAccounts.filter { $0.id != account.id }
+                        )
+                    }
+                }
             }
             self.invalidateCheckItem(.account)
             if !self.accounts.isEmpty {
@@ -4291,7 +4450,17 @@ public final class ComputeViewModel {
     /// Explicitly transfers global Coding Agent ownership to another running `.llm` slot.
     @discardableResult
     public func transferCodingAgentOwnership(to slotID: ComputeSlotID) -> Result<ComputeCodingAgentOwnershipChange, ComputeMultiSlotError> {
-        claimCodingAgentOwnership(for: slotID)
+        let result = claimCodingAgentOwnership(for: slotID)
+        if case .success = result {
+            HimalayaHaptics.success()
+            codingAgentOwnershipConfirmedSlotID = slotID
+            tasks.after(.codingAgentOwnershipHitstop, ms: 1200) { [weak self] in
+                if self?.codingAgentOwnershipConfirmedSlotID == slotID {
+                    self?.codingAgentOwnershipConfirmedSlotID = nil
+                }
+            }
+        }
+        return result
     }
 
     /// Releases global Coding Agent ownership ONLY if `slotID` currently holds it.
@@ -4541,6 +4710,7 @@ public final class ComputeViewModel {
             if case .oauth = activeSheet { cancelOAuthFlow() } else { dismissActiveSheet() }
             return true
         }
+        if isAccountPopoverPresented { isAccountPopoverPresented = false; return true }
         if stageUXMachine.popoverPhase.isVisible { sendUXEvent(.closePopover); return true }
         if activeRoute == .configCenter { returnToStageFromConfigCenter(); return true }
         let slot = selectedSlot
@@ -4560,7 +4730,15 @@ public final class ComputeViewModel {
     }
 
     public func updateContentWidth(_ width: CGFloat) { sendUXEvent(.widthZoneChanged(ComputeWidthZone.classify(Double(width)))) }
-    public func sendUXEvent(_ event: ComputeStageUXMachine.Event) { applyUXEffects(stageUXMachine.transition(event)) }
+    public func sendUXEvent(_ event: ComputeStageUXMachine.Event) {
+        switch event {
+        case .openPopover, .closePopover, .disappear:
+            if isAccountPopoverPresented { isAccountPopoverPresented = false }
+        default:
+            break
+        }
+        applyUXEffects(stageUXMachine.transition(event))
+    }
 
     // MARK: - Host App Termination (Red Line 5 + Phase 0/3: ALL Slots Local-Only, Zero Remote Unassign / CF Close / Lease Wipe)
 

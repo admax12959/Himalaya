@@ -16,6 +16,7 @@ struct SidebarNavItem: View {
     let isSelected: Bool
     let isCollapsed: Bool
     let badgeTone: StatusDotTone?
+    let badgeCount: Int?
     let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -33,6 +34,7 @@ struct SidebarNavItem: View {
         isSelected: Bool,
         isCollapsed: Bool,
         badgeTone: StatusDotTone?,
+        badgeCount: Int? = nil,
         onSelect: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
     ) {
         self.module = module
@@ -40,6 +42,7 @@ struct SidebarNavItem: View {
         self.isSelected = isSelected
         self.isCollapsed = isCollapsed
         self.badgeTone = badgeTone
+        self.badgeCount = badgeCount
         self.onSelect = onSelect
     }
 
@@ -118,10 +121,19 @@ struct SidebarNavItem: View {
                 Spacer(minLength: 6)
 
                 if let badgeTone {
-                    Circle()
-                        .fill(badgeTone.color(isDark: isDark))
-                        .frame(width: 7, height: 7)
-                        .opacity(expandedLabelOpacity)
+                    HStack(spacing: 4) {
+                        if let badgeCount, badgeCount >= 2 {
+                            Text("\(badgeCount)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .lineLimit(1)
+                        }
+                        Circle()
+                            .fill(badgeTone.color(isDark: isDark))
+                            .frame(width: 7, height: 7)
+                    }
+                    .opacity(expandedLabelOpacity)
                 }
             }
             .padding(.horizontal, AppShellMetrics.navItemHorizontalPadding)
@@ -156,7 +168,7 @@ struct SidebarNavItem: View {
             layoutProbe?.report(.navButton(module.id), frame: frame)
         }
         .padding(.horizontal, AppShellMetrics.railOuterPadding)
-        .accessibilityLabel(title)
+        .accessibilityLabel(badgeCount.flatMap { $0 >= 2 ? "\(title) (\($0))" : nil } ?? title)
         .accessibilityIdentifier("sidebar.nav.\(module.id.rawValue)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(title)

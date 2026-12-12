@@ -76,11 +76,13 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
     public let accountID: String?
     public let accountEmail: String?
     public let accountBadge: String?
+    public let accountBalanceCU: Double?
     public let phase: ComputeSlotLifecyclePhase
     public let statusTone: StatusDotTone?
     public let isSelected: Bool
     public let isCodingAgentOwner: Bool
     public let canClose: Bool
+    public let canCancelWithoutStopConfirmation: Bool
     public let isSniperActive: Bool
     public let isBilling: Bool
     public let isRunning: Bool
@@ -90,6 +92,8 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
     public let isSSHConnected: Bool
     public let isCloudflareActive: Bool
     public let has412ConcurrencyHint: Bool
+
+    public var canCloseDirectly: Bool { canClose }
 
     public init(
         id: ComputeSlotID,
@@ -101,11 +105,13 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
         accountID: String?,
         accountEmail: String?,
         accountBadge: String?,
+        accountBalanceCU: Double? = nil,
         phase: ComputeSlotLifecyclePhase,
         statusTone: StatusDotTone?,
         isSelected: Bool,
         isCodingAgentOwner: Bool,
         canClose: Bool,
+        canCancelWithoutStopConfirmation: Bool = false,
         isSniperActive: Bool,
         isBilling: Bool,
         isRunning: Bool,
@@ -125,11 +131,13 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
         self.accountID = accountID
         self.accountEmail = accountEmail
         self.accountBadge = accountBadge
+        self.accountBalanceCU = accountBalanceCU
         self.phase = phase
         self.statusTone = statusTone
         self.isSelected = isSelected
         self.isCodingAgentOwner = isCodingAgentOwner
         self.canClose = canClose
+        self.canCancelWithoutStopConfirmation = canCancelWithoutStopConfirmation
         self.isSniperActive = isSniperActive
         self.isBilling = isBilling
         self.isRunning = isRunning

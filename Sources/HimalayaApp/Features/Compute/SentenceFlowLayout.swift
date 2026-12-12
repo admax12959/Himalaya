@@ -146,54 +146,89 @@ struct ComputeSentenceComposerView: View {
         let modelTitle = resolvedModelDisplayTitle(config: config, isHotSwappableReceipt: isHotSwappableReceipt)
         let modelHelp = isHotSwappableReceipt ? l10n.computeHotSwapHelpText : modelHelpText(config: config)
         let shutdownLabel = resolvedShutdownLabel(config: config)
+        let showAccountToken = viewModel.accounts.count >= 2
+        let slotAccount = showAccountToken ? viewModel.accountSummary(for: viewModel.selectedSlotID) : nil
+        let slotAccountBadge = showAccountToken ? (viewModel.accountBadge(for: slotAccount?.id) ?? "?") : nil
+        let slotAccountBalanceCU = slotAccount.flatMap { viewModel.usageSnapshot(for: $0.id)?.balanceCU ?? $0.lastKnownBalanceCU }
+        let isPortInvalid = !config.isPortValid || (mode == .editable && viewModel.slotPortValidationError(for: viewModel.selectedSlotID) != nil)
+        let portAutoAdjustedFrom = (mode == .editable) ? viewModel.selectedSlot.portAutoAdjustedFrom : nil
 
-        SentenceFlowLayout(horizontalSpacing: isReceipt ? 1 : 2, lineSpacing: lineSpacing) {
-            connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor)
-            pill(.gpu, title: formattedGPULabel(config: config), help: l10n.computeHelpGPU, visual: tokenVisual(for: .gpu, skipped: false), size: fontSize, flashing: isFlashActive)
+        VStack(alignment: .leading, spacing: 6) {
+            SentenceFlowLayout(horizontalSpacing: isReceipt ? 1 : 2, lineSpacing: lineSpacing) {
+                connectorText(l10n.computeSentenceUse, size: fontSize, color: connectorColor)
+                if showAccountToken, let badge = slotAccountBadge {
+                    let badgeShort = l10n.computeAccountBadgeShort(badge)
+                    let editableTitle: String = if let cu = slotAccountBalanceCU {
+                        "\(badgeShort) · \(String(format: "%.1f", cu)) CU"
+                    } else {
+                        badgeShort
+                    }
+                    let accountTitle = (mode == .editable) ? editableTitle : badgeShort
+                    let accountHelp = slotAccount.map { "\($0.email) · \(l10n.computeHelpAccount)" } ?? l10n.computeHelpAccount
+                    ComputeSentenceAccountTokenPill(
+                        title: accountTitle,
+                        helpText: accountHelp,
+                        isEditable: mode == .editable,
+                        fontSize: fontSize,
+                        isFlashing: isFlashActive,
+                        viewModel: viewModel,
+                        l10n: l10n
+                    )
+                    connectorText(l10n.computeSentenceAccountConnector, size: fontSize, color: connectorColor)
+                }
+                pill(.gpu, title: formattedGPULabel(config: config), help: l10n.computeHelpGPU, visual: tokenVisual(for: .gpu, skipped: false), size: fontSize, flashing: isFlashActive)
 
-            if config.effectiveRequire80GB { connectorText(l10n.computeSentenceNo40GB, size: fontSize, color: connectorColor) }
-            connectorText(l10n.computeSentenceComma, size: fontSize, color: connectorColor)
-            pill(.drive, title: config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive, help: l10n.computeHelpDrive, visual: tokenVisual(for: .drive, skipped: !config.mountDrive), size: fontSize, flashing: isFlashActive)
+                if config.effectiveRequire80GB { connectorText(l10n.computeSentenceNo40GB, size: fontSize, color: connectorColor) }
+                connectorText(l10n.computeSentenceComma, size: fontSize, color: connectorColor)
+                pill(.drive, title: config.mountDrive ? l10n.computeTokenMountDrive : l10n.computeTokenNoDrive, help: l10n.computeHelpDrive, visual: tokenVisual(for: .drive, skipped: !config.mountDrive), size: fontSize, flashing: isFlashActive)
 
-            connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor)
-            let modelDirectTap: (@MainActor @Sendable () -> Void)? = (config.recipe != .notebook)
-                ? { @MainActor @Sendable [viewModel] in viewModel.openModelBrowser(isHotSwap: isHotSwappableReceipt) }
-                : nil
-            pill(
-                modelToken,
-                title: modelTitle,
-                help: modelHelp,
-                visual: modelVisual,
-                size: fontSize,
-                flashing: isFlashActive,
-                onDirectTap: modelDirectTap
-            )
+                connectorText(l10n.computeSentenceComma + recipeVerb(for: config.recipe), size: fontSize, color: connectorColor)
+                let modelDirectTap: (@MainActor @Sendable () -> Void)? = (config.recipe != .notebook)
+                    ? { @MainActor @Sendable [viewModel] in viewModel.openModelBrowser(isHotSwap: isHotSwappableReceipt) }
+                    : nil
+                pill(
+                    modelToken,
+                    title: modelTitle,
+                    help: modelHelp,
+                    visual: modelVisual,
+                    size: fontSize,
+                    flashing: isFlashActive,
+                    onDirectTap: modelDirectTap
+                )
 
-            connectorText(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix, size: fontSize, color: connectorColor)
-            pill(.port, title: l10n.computeTokenLocalPort(config.localPort), help: l10n.computeHelpPort, visual: tokenVisual(for: .port, skipped: false), size: fontSize, invalid: !config.isPortValid, flashing: isFlashActive)
+                connectorText(l10n.computeSentenceComma + l10n.computeSentenceViaPortPrefix, size: fontSize, color: connectorColor)
+                pill(.port, title: l10n.computeTokenLocalPort(config.localPort), help: l10n.computeHelpPort, visual: tokenVisual(for: .port, skipped: false), size: fontSize, invalid: isPortInvalid, flashing: isFlashActive)
 
-            if config.enableCloudflareTunnel {
-                connectorText(l10n.computeTokenPublicLinkAddon(config.cloudflareExposureMinutes), size: fontSize, color: HimalayaColor.textTertiary(isDark))
+                if config.enableCloudflareTunnel {
+                    connectorText(l10n.computeTokenPublicLinkAddon(config.cloudflareExposureMinutes), size: fontSize, color: HimalayaColor.textTertiary(isDark))
+                }
+                connectorText(l10n.computeSentenceViaPortSuffix, size: fontSize, color: connectorColor)
+
+                if !isReceipt {
+                    if config.idleShutdownMinutes <= 0 {
+                        pill(.idleTimeout, title: l10n.computeTokenIdleNever, help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                        connectorText(l10n.computeSentenceIdleNeverMid, size: fontSize, color: connectorColor)
+                    } else {
+                        connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor)
+                        pill(.idleTimeout, title: l10n.computeTokenIdleMinutes(config.idleShutdownMinutes), help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                        connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor)
+                    }
+
+                    if config.mountDrive {
+                        pill(.shutdownAction, title: shutdownLabel, help: l10n.computeHelpShutdown, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
+                    } else {
+                        Text(shutdownLabel).font(.system(size: fontSize, weight: .semibold))
+                            .foregroundStyle(mode == .editable ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark)).fixedSize()
+                    }
+                    connectorText(l10n.computeSentencePeriod, size: fontSize, color: connectorColor)
+                }
             }
-            connectorText(l10n.computeSentenceViaPortSuffix, size: fontSize, color: connectorColor)
-
-            if !isReceipt {
-                if config.idleShutdownMinutes <= 0 {
-                    pill(.idleTimeout, title: l10n.computeTokenIdleNever, help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
-                    connectorText(l10n.computeSentenceIdleNeverMid, size: fontSize, color: connectorColor)
-                } else {
-                    connectorText(l10n.computeSentenceIdlePrefix, size: fontSize, color: connectorColor)
-                    pill(.idleTimeout, title: l10n.computeTokenIdleMinutes(config.idleShutdownMinutes), help: l10n.computeHelpIdle, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
-                    connectorText(l10n.computeSentenceIdleMid, size: fontSize, color: connectorColor)
-                }
-
-                if config.mountDrive {
-                    pill(.shutdownAction, title: shutdownLabel, help: l10n.computeHelpShutdown, visual: mode == .editable ? .editable : .pending, size: fontSize, flashing: isFlashActive)
-                } else {
-                    Text(shutdownLabel).font(.system(size: fontSize, weight: .semibold))
-                        .foregroundStyle(mode == .editable ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark)).fixedSize()
-                }
-                connectorText(l10n.computeSentencePeriod, size: fontSize, color: connectorColor)
+            if let adjustedFrom = portAutoAdjustedFrom, adjustedFrom != config.localPort {
+                Text(l10n.computeSlotPortAutoAdjustedHint(port: config.localPort, from: adjustedFrom))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -384,5 +419,70 @@ private struct ComputeSentenceTokenPill: View {
         .himalayaKeyboardFocusRing(shape: shape)
         .help(helpText)
         .accessibilityLabel("\(title), \(helpText)")
+    }
+}
+
+// MARK: - Per-Slot Google Account Inline Token Pill
+
+private struct ComputeSentenceAccountTokenPill: View {
+    let title: String
+    let helpText: String
+    let isEditable: Bool
+    let fontSize: CGFloat
+    let isFlashing: Bool
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accent = theme.accent
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+        if isEditable {
+            let active = isHovered || viewModel.isAccountPopoverPresented
+            let bg = accent.opacity(isFlashing ? 0.24 : (active ? (isDark ? 0.20 : 0.16) : (isDark ? 0.14 : 0.10)))
+            Button {
+                HimalayaHaptics.tap()
+                viewModel.isAccountPopoverPresented.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Text(title)
+                        .font(.system(size: fontSize, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(accent)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    HimalayaIcon("chevron.down", size: 9)
+                        .foregroundStyle(accent.opacity(active ? 0.90 : 0.42))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 30)
+                .background(bg, in: shape)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(HimalayaPressButtonStyle())
+            .himalayaKeyboardFocusRing(shape: shape)
+            .help(helpText)
+            .accessibilityLabel("\(title), \(helpText)")
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: active)
+            .onHover { isHovered = $0 }
+            .popover(isPresented: $viewModel.isAccountPopoverPresented, arrowEdge: .bottom) {
+                ComputeAccountPopoverView(viewModel: viewModel, l10n: l10n)
+            }
+        } else {
+            Text(title)
+                .font(.system(size: fontSize, weight: .medium))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 2)
+                .help(helpText)
+        }
     }
 }

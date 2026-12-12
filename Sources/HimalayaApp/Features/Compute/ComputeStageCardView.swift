@@ -66,6 +66,7 @@ struct ComputeStageCardView: View {
         return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 10, regularSpacing: 12, spacerMinLength: 12) {
             HimalayaSegmentedControl(options: recipeOptions, selection: $viewModel.selectedRecipe)
                 .disabled(isRecipeLocked)
+                .help(isRecipeLocked ? l10n.computeRecipeLockedSlotHelp : l10n.computeRecipeSwitchHelp)
         } trailing: {
             if let billingTruth {
                 HStack(spacing: 7) {
@@ -437,38 +438,92 @@ struct ComputeStageCardView: View {
         }
     }
 
+    @ViewBuilder
     private func codingAgentsRunningRow(isRecovering: Bool, isDark: Bool) -> some View {
+        let isOwner = (viewModel.codingAgentOwnerSlotID == viewModel.selectedSlotID)
+        let isOwnershipConfirmed = (viewModel.codingAgentOwnershipConfirmedSlotID == viewModel.selectedSlotID)
+        let otherOwnerAlias = !isOwner ? viewModel.codingAgentOwnerSlot?.displayAlias : nil
         let imported = viewModel.importedCodingAgents, hasImported = !imported.isEmpty
         let hasFailure = viewModel.codingAgentStatuses.values.contains { $0.phase == .failed }
         let isBusy = viewModel.codingAgentActionPhase == .importing || viewModel.codingAgentActionPhase == .cleaning
-        let dotColor = hasImported ? HimalayaColor.statusGreen(isDark) : (hasFailure ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark).opacity(0.6))
-        let summary = hasImported
-            ? l10n.computeAgentsImportedSummary(names: imported.map(\.displayName).joined(separator: l10n.computeListSeparator), count: imported.count)
-            : l10n.computeAgentsNoneImportedSummary
 
-        return ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
-            ComputeTokenPopoverTrigger(token: .codingAgents, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { hovered, active, open in
-                Button(action: open) {
-                    HStack(spacing: 7) {
-                        Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
-                        Text(summary).font(.system(size: 12.5, weight: hasImported ? .medium : .regular))
-                            .foregroundStyle(hasImported ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
-                            .lineLimit(1).truncationMode(.tail)
-                        HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
-                    }
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(HimalayaColor.segmentedTrack(isDark).opacity((hovered || active) ? 0.90 : 0.60), in: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous))
-                    .contentShape(Rectangle())
+        if !isOwner {
+            let nonOwnerSummary = otherOwnerAlias.map { l10n.computeAgentsOtherOwnerSummary(alias: $0) } ?? l10n.computeAgentsUnownedSummary
+            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(HimalayaColor.textTertiary(isDark).opacity(0.55))
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(nonOwnerSummary)
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(isCompact ? 2 : 1)
+                        .truncationMode(.tail)
                 }
-                .buttonStyle(HimalayaPressButtonStyle())
-                .help(l10n.computeAgentsManageAction)
-                .accessibilityLabel("\(summary), \(l10n.computeAgentsManageAction)")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+            } trailing: {
+                HimalayaSecondaryButton(
+                    l10n.computeAgentsSetPrimaryOwnerAction,
+                    systemImage: "arrow.left.arrow.right",
+                    isDisabled: isBusy || isRecovering,
+                    fullWidth: isCompact
+                ) {
+                    _ = viewModel.transferCodingAgentOwnership(to: viewModel.selectedSlotID)
+                }
             }
-        } trailing: {
-            if hasImported {
-                HimalayaSecondaryButton(l10n.computeAgentsCleanupAction, isDisabled: isBusy) { viewModel.cleanupCodingAgents(agents: nil) }
-            } else {
-                HimalayaSecondaryButton(l10n.computeAgentsImportAction, isDisabled: isBusy || isRecovering || viewModel.installedCodingAgents.isEmpty) { viewModel.importSelectedCodingAgents() }
+        } else {
+            let dotColor = hasImported ? HimalayaColor.statusGreen(isDark) : (hasFailure ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textTertiary(isDark).opacity(0.6))
+            let summary = hasImported
+                ? l10n.computeAgentsImportedSummary(names: imported.map(\.displayName).joined(separator: l10n.computeListSeparator), count: imported.count)
+                : l10n.computeAgentsNoneImportedSummary
+
+            ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10, spacerMinLength: 6) {
+                HStack(spacing: 6) {
+                    ComputeTokenPopoverTrigger(token: .codingAgents, arrowEdge: .bottom, viewModel: viewModel, l10n: l10n) { hovered, active, open in
+                        Button(action: open) {
+                            HStack(spacing: 7) {
+                                if isOwnershipConfirmed {
+                                    LeadingIndicatorSlot(
+                                        idleContent: .none,
+                                        isLoading: false,
+                                        isConfirmed: true,
+                                        checkmarkSize: 11,
+                                        checkmarkColor: HimalayaColor.statusGreen(isDark)
+                                    )
+                                } else {
+                                    Circle().fill(dotColor).frame(width: 7, height: 7).accessibilityHidden(true)
+                                }
+                                Text(isOwnershipConfirmed ? l10n.computeAgentsPrimaryOwnerConfirmed : summary)
+                                    .font(.system(size: 12.5, weight: (hasImported || isOwnershipConfirmed) ? .medium : .regular))
+                                    .foregroundStyle(isOwnershipConfirmed ? HimalayaColor.statusGreen(isDark) : (hasImported ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)))
+                                    .lineLimit(1).truncationMode(.tail)
+                                if !isCompact && viewModel.slots.count > 1 {
+                                    Text(l10n.computeAgentsPrimaryOwnerBadge)
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1.5)
+                                        .background(HimalayaColor.statusGreen(isDark).opacity(isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                HimalayaIcon("chevron.down", size: 9).foregroundStyle(HimalayaColor.textTertiary(isDark)).accessibilityHidden(true)
+                            }
+                            .padding(.horizontal, 8).padding(.vertical, 5)
+                            .background(HimalayaColor.segmentedTrack(isDark).opacity((hovered || active) ? 0.90 : 0.60), in: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(HimalayaPressButtonStyle())
+                        .help(l10n.computeAgentsManageAction)
+                        .accessibilityLabel("\(summary), \(l10n.computeAgentsManageAction)")
+                    }
+                }
+            } trailing: {
+                if hasImported {
+                    HimalayaSecondaryButton(l10n.computeAgentsCleanupAction, isDisabled: isBusy) { viewModel.cleanupCodingAgents(agents: nil) }
+                } else {
+                    HimalayaSecondaryButton(l10n.computeAgentsImportAction, isDisabled: isBusy || isRecovering || viewModel.installedCodingAgents.isEmpty) { viewModel.importSelectedCodingAgents() }
+                }
             }
         }
     }
@@ -574,6 +629,9 @@ struct ComputeStageCardView: View {
             VStack(alignment: .leading, spacing: 14) {
                 Text(stoppedReason.map(resolvedSniperStoppedHeading) ?? l10n.computeFailedTitle)
                     .font(.system(size: 20, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                if let ctx412 = viewModel.concurrencyLimit412Context, ctx412.isLikelyConcurrencyLimit {
+                    concurrencyLimit412Callout(context: ctx412, isDark: isDark)
+                }
                 HimalayaErrorCardView(summary: presentation.summary, details: presentation.details, showDetailsLabel: l10n.showDetails, hideDetailsLabel: l10n.hideDetails, copyHelpText: l10n.copyError)
                 HStack { ComputeDiagnosticCopyButton(viewModel: viewModel, l10n: l10n); Spacer(minLength: 0) }
                 if let sr = stoppedReason {
@@ -593,6 +651,70 @@ struct ComputeStageCardView: View {
                     } trailing: {
                         HimalayaSecondaryButton(l10n.computeAutoRetryStartButton(cadenceLabel), systemImage: "clock.arrow.circlepath", fullWidth: isCompact) {
                             viewModel.startImmediateSniper()
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func concurrencyLimit412Callout(context: ComputeSlot412DiagnosticContext, isDark: Bool) -> some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        let failedEmail = viewModel.accounts.first(where: { $0.id == context.accountID })?.email ?? context.accountID
+        let activeCount = max(1, max(context.observedActiveAssignments ?? 0, context.localActiveSlotCountOnAccount))
+        let primaryAlt = context.primarySuggestedAlternateAccount
+        let secondaryAlts: [ComputeAlternateAccountActionModel] = context.suggestedAlternateAccounts.dropFirst().map { alt in
+            let bal = viewModel.usageSnapshot(for: alt.id)?.balanceCU ?? alt.lastKnownBalanceCU
+            return ComputeAlternateAccountActionModel(
+                id: alt.id,
+                title: l10n.compute412SwitchAndRetryAction(email: alt.email, balanceCU: bal)
+            )
+        }
+        let onSwitchAndRetry: @MainActor @Sendable (String) -> Void = { [viewModel] accountID in
+            viewModel.switchSlotAccountAndRetryAfter412(slotID: viewModel.selectedSlotID, toAccountID: accountID, startImmediately: true)
+        }
+
+        return ComputeTintedCallout(tint: amber, isDark: isDark, verticalPadding: 12, borderOpacity: 0.34) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    HimalayaIcon("exclamationmark.triangle.fill", size: 14)
+                        .foregroundStyle(amber)
+                        .padding(.top, 2)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(l10n.compute412ConcurrencyTitle)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        Text(l10n.compute412ConcurrencyBody(email: failedEmail, activeCount: activeCount))
+                            .font(.system(size: 12.5))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                if let primaryAlt {
+                    let primaryBal = viewModel.usageSnapshot(for: primaryAlt.id)?.balanceCU ?? primaryAlt.lastKnownBalanceCU
+                    SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
+                        HimalayaPrimaryButton(
+                            l10n.compute412SwitchAndRetryAction(email: primaryAlt.email, balanceCU: primaryBal),
+                            systemImage: "arrow.triangle.2.circlepath",
+                            fullWidth: isCompact
+                        ) {
+                            onSwitchAndRetry(primaryAlt.id)
+                        }
+                        ForEach(secondaryAlts) { @Sendable alt in
+                            Compute412AlternateAccountButton(title: alt.title) {
+                                onSwitchAndRetry(alt.id)
+                            }
+                        }
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.compute412AddAlternateHint)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                        HimalayaSecondaryButton(l10n.computeAddAccountAction, systemImage: "plus") {
+                            viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
                         }
                     }
                 }
@@ -848,20 +970,25 @@ struct ComputeStageCardView: View {
 
     private func blockReasonText(_ reason: ComputeBlockReason) -> String {
         switch reason {
-        case .networkOffline: l10n.computeBlockOffline
-        case .toolchainBusy: l10n.toolchainStagePreparing
-        case .socks5MissingPySocks: l10n.computeBlockPySocks
-        case .cliToolchainUnavailable: l10n.computeBlockCLIMissing
-        case .keyringLocked: l10n.computeBlockKeyringLocked
-        case .noActiveAccount: l10n.computeBlockNoAccount
-        case .accountExpired: l10n.computeBlockAccountExpired
-        case .sshKeyUnsupported: l10n.computeBlockSSHKey
-        case .missingHFToken(let name): l10n.computeBlockMissingHFToken(name)
-        case .invalidPort(let err): err == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange
-        case .balanceUnknown(let floor): l10n.computeBlockBalanceUnknown(floor: floor)
-        case .balanceBelowFloor(let bal, let floor): l10n.computeBlockBalanceFloor(balance: bal, floor: floor)
-        case .insufficientVRAM(let req, let cap, _, _, _): l10n.computeBlockVRAMInsufficient(required: req, capacity: cap)
-        case .incompatibleModelFormat: l10n.computeBlockIncompatibleLLMFormat
+        case .networkOffline: return l10n.computeBlockOffline
+        case .toolchainBusy: return l10n.toolchainStagePreparing
+        case .socks5MissingPySocks: return l10n.computeBlockPySocks
+        case .cliToolchainUnavailable: return l10n.computeBlockCLIMissing
+        case .keyringLocked: return l10n.computeBlockKeyringLocked
+        case .noActiveAccount: return l10n.computeBlockNoAccount
+        case .accountExpired: return l10n.computeBlockAccountExpired
+        case .sshKeyUnsupported: return l10n.computeBlockSSHKey
+        case .missingHFToken(let name): return l10n.computeBlockMissingHFToken(name)
+        case .invalidPort(let err):
+            if let conflictingAlias = viewModel.conflictingPortSlotAlias(for: viewModel.selectedSlotID) {
+                let portNum = Int(viewModel.draftPortInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? viewModel.draftConfig.localPort
+                return l10n.computeSlotPortConflictMessage(port: portNum, ownerAlias: conflictingAlias)
+            }
+            return err == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange
+        case .balanceUnknown(let floor): return l10n.computeBlockBalanceUnknown(floor: floor)
+        case .balanceBelowFloor(let bal, let floor): return l10n.computeBlockBalanceFloor(balance: bal, floor: floor)
+        case .insufficientVRAM(let req, let cap, _, _, _): return l10n.computeBlockVRAMInsufficient(required: req, capacity: cap)
+        case .incompatibleModelFormat: return l10n.computeBlockIncompatibleLLMFormat
         }
     }
 
@@ -879,16 +1006,21 @@ struct ComputeStageCardView: View {
             case .noActiveAccount:
                 HimalayaSecondaryButton(l10n.computeFixSignIn) { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil) }
             case .accountExpired:
-                HimalayaSecondaryButton(l10n.computeReauthAccountAction) { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: viewModel.activeAccount?.id) }
+                let targetAccountID = viewModel.accountSummary(for: viewModel.selectedSlotID)?.id ?? viewModel.activeAccount?.id
+                HimalayaSecondaryButton(l10n.computeReauthAccountAction) { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: targetAccountID) }
             case .sshKeyUnsupported:
                 HimalayaSecondaryButton(l10n.computeFixGenerateKey) { viewModel.ensureEd25519SSHKey(regenerate: false) }
             case .missingHFToken:
                 HimalayaSecondaryButton(l10n.computeFixAddToken) { viewModel.presentSheet(.secretEditor(.huggingFace)) }
             case .invalidPort:
+                if viewModel.conflictingPortSlotAlias(for: viewModel.selectedSlotID) != nil {
+                    HimalayaSecondaryButton(l10n.computeSlotAutoPickFreePortAction) { viewModel.autoPickFreePortForSelectedSlot() }
+                }
                 HimalayaSecondaryButton(l10n.computePopPortTitle) { viewModel.sendUXEvent(.openPopover(.port)) }
             case .balanceUnknown:
                 let refreshing = (viewModel.usageRefreshPhase == .refreshing)
-                HimalayaSecondaryButton(l10n.computeFixRefreshBalance, systemImage: "arrow.clockwise", isLoading: refreshing, isDisabled: refreshing || viewModel.activeAccount == nil) { viewModel.refreshUsageAndSessions() }
+                let slotAccount = viewModel.accountSummary(for: viewModel.selectedSlotID)
+                HimalayaSecondaryButton(l10n.computeFixRefreshBalance, systemImage: "arrow.clockwise", isLoading: refreshing, isDisabled: refreshing || slotAccount == nil) { viewModel.refreshUsageAndSessions() }
                 HimalayaSecondaryButton(l10n.computeFixOpenConfig) { viewModel.openConfigCenter(pane: .costGuards) }
             case .balanceBelowFloor:
                 HimalayaSecondaryButton(l10n.computeFixOpenConfig) { viewModel.openConfigCenter(pane: .costGuards) }
@@ -1829,5 +1961,24 @@ private struct ComputeModelSwapProgressLeaf: View {
             ComputeProgressTrack(fraction: fraction, fillColor: accent, isDark: isDark, height: 3, reduceMotion: reduceMotion).equatable()
             Text(subtitle).font(.system(size: 12)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+private struct ComputeAlternateAccountActionModel: Identifiable, Sendable, Equatable {
+    let id: String
+    let title: String
+}
+
+private struct Compute412AlternateAccountButton: View {
+    let title: String
+    let action: @MainActor @Sendable () -> Void
+
+    nonisolated init(title: String, action: @escaping @MainActor @Sendable () -> Void) {
+        self.title = title
+        self.action = action
+    }
+
+    var body: some View {
+        HimalayaSecondaryButton(title, systemImage: "arrow.triangle.2.circlepath", action: action)
     }
 }

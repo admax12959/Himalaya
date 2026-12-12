@@ -7,6 +7,10 @@ import HimalayaDesign
 import HimalayaInfra
 @testable import HimalayaFeatures
 
+private final class StatusBarNoopActivityAsserter: SystemActivityAsserting {
+    @MainActor func updateActivity(mode: SystemActivityAssertionMode, reason: String) {}
+}
+
 @Suite("StatusBar Modular Workbench Pulse Popover Behavior, Contract & 2x Retina Offscreen Verification", .serialized)
 struct StatusBarPopoverTests {
 
@@ -108,6 +112,113 @@ struct StatusBarPopoverTests {
         )
         #expect(revealedSnap.modules.first?.inlineAction?.kind == .cancelProbeProxy)
         #expect(revealedSnap.isDark)
+    }
+
+    @Test("Multi-slot Compute projects aggregate summary + clickable per-slot rows into StatusBarPopoverSnapshot and renders cleanly offscreen")
+    @MainActor
+    func multiSlotComputeMenuBarProjectionAndOffscreenRender() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-multislot-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 18, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: false,
+            autoStartTasks: false
+        )
+        defer { sentinel.shutdown() }
+        let agVM = AntigravityViewModel(proxyHub: proxyHub, paths: paths, enableIO: false, overrideDiscoveredApps: [])
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "alice@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 92.4, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "bob@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 48.6, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA, acctB], simulatedDelayMs: 2)
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: StatusBarNoopActivityAsserter()
+        )
+        await computeVM.bootstrapIfNeeded()
+
+        // Slot 1 running LLM on Account A
+        let slot1 = computeVM.selectedSlot
+        computeVM.setMountDrive(false, for: slot1.id)
+        computeVM.setCloudflareEnabled(false, for: slot1.id)
+        computeVM.requestStartRun(for: slot1.id)
+        for _ in 0..<100 {
+            if slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(slot1.pipelineMachine.isRunning)
+
+        // Slot 2 armed sniper Notebook on Account B
+        let slot2 = try computeVM.createSlot(recipe: .notebook, accountID: "acct-b", select: true).get()
+        var sniperCfg = computeVM.sniperScheduleConfig
+        sniperCfg.schedule = SniperWindowSchedule(startMinute: 0, endMinute: 60, recurrence: .daily)!
+        computeVM.updateSniperScheduleConfig(sniperCfg)
+        let noon = computeVM.calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        computeVM.clockProvider = { noon }
+        computeVM.startWindowedSniper(for: slot2.id)
+        #expect(slot2.sniperMachine.state.isArmed)
+
+        // Slot 3 idle (selected) -> menu bar MUST still report aggregate running + sniping (never false "Idle"!)
+        _ = try computeVM.createSlot(recipe: .comfyui, accountID: "acct-b", select: true).get()
+        let snap = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark,
+            palette: .glacier,
+            l10n: L10n(.zhHans),
+            isDark: true,
+            proxyHub: proxyHub,
+            sentinel: sentinel,
+            antigravity: agVM,
+            usage: usageVM,
+            logs: logsVM,
+            compute: computeVM,
+            isProbeRevealed: false
+        )
+
+        let computeRow = try #require(snap.modules.first(where: { $0.moduleID == .compute }))
+        #expect(computeRow.dotTone == .green)
+        #expect(computeRow.summaryText.contains("1"))
+        #expect(snap.computeSlots.count == 2, "Expected 2 active/armed per-slot rows in menu bar popover")
+        let hasSlot1 = snap.computeSlots.contains { $0.slotID == slot1.id && $0.accountBadge == "A" }
+        let hasSlot2 = snap.computeSlots.contains { $0.slotID == slot2.id && $0.accountBadge == "B" }
+        #expect(hasSlot1)
+        #expect(hasSlot2)
+
+        // Render offscreen and confirm opaque dark canvas without clipping or height explosion
+        let window = NSWindow(
+            contentRect: CGRect(x: 0, y: 0, width: MenuBarPopoverContentView.popoverWidth, height: 500),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        defer { window.contentView = nil; window.orderOut(nil) }
+        let rootView = MenuBarPopoverContentView(snapshot: snap, actions: Self.noopActions)
+            .environment(\.himalayaTheme, HimalayaTheme(palette: snap.palette, colorScheme: snap.effectiveScheme))
+            .environment(\.colorScheme, snap.effectiveScheme)
+        let rep = try Self.captureOffscreen(view: rootView, width: MenuBarPopoverContentView.popoverWidth, scale: 1.0, isDark: true, window: window)
+        #expect(rep.pixelsWide == Int(MenuBarPopoverContentView.popoverWidth))
+        #expect(rep.pixelsHigh >= 220 && rep.pixelsHigh <= 600)
+        let stats = try Self.inspectBitmapData(rep)
+        #expect(stats.topLeftAlpha == 255 && stats.topRightAlpha == 255 && stats.lumaRange > 30)
+
+        await computeVM.shutdownLocalSubprocessesOnAppTerminate()
     }
 
     // MARK: - 2. Static Modularity, Zero L-Rim & DisplayLink Safety Contracts

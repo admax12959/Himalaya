@@ -111,6 +111,14 @@ struct MainWorkspaceRootView: View {
             }
             return badges
         }()
+        let moduleBadgeCounts: [WorkspaceModuleID: Int] = {
+            var counts: [WorkspaceModuleID: Int] = [:]
+            let activeComputeCount = computeViewModel.sidebarActiveSlotCount
+            if activeComputeCount >= 2 {
+                counts[.compute] = activeComputeCount
+            }
+            return counts
+        }()
 
         AppShellView(
             selectedModule: $navigationState.selectedModule,
@@ -119,6 +127,7 @@ struct MainWorkspaceRootView: View {
             isFullScreen: isFullScreen,
             l10n: l10n,
             moduleBadges: moduleBadges,
+            moduleBadgeCounts: moduleBadgeCounts,
             onModuleTapped: { [computeViewModel, antigravityViewModel] moduleID in
                 Self.returnToModuleHomeIfNeeded(moduleID, computeViewModel: computeViewModel, antigravityViewModel: antigravityViewModel)
             }

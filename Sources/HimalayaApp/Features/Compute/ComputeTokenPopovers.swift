@@ -500,6 +500,10 @@ private struct ComputePortPopoverView: View {
     var body: some View {
         let isDark = colorScheme == .dark, isBusy = viewModel.pipelineMachine.isBusy
         let portError = viewModel.portDraftValidationError ?? viewModel.draftConfig.portValidationError
+        let slotPortError = viewModel.slotPortValidationError(for: viewModel.selectedSlotID)
+        let conflictingAlias = viewModel.conflictingPortSlotAlias(for: viewModel.selectedSlotID)
+        let parsedDraftPort = Int(viewModel.draftPortInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? viewModel.draftConfig.localPort
+        let hasAnyPortError = (portError != nil || slotPortError != nil)
         let durationOptions: [HimalayaSegmentedOption<Int>] = [
             HimalayaSegmentedOption(ComputeGuardsConfig.sessionLifetimeCloudflareMinutes, title: l10n.computeCloudflareDurationSessionLifetimeShort),
             HimalayaSegmentedOption(30, title: "30m"),
@@ -511,10 +515,20 @@ private struct ComputePortPopoverView: View {
             ComputePopoverHeader(l10n.computePopPortTitle, isDark: isDark, helpText: l10n.computePopPortExplain, helpToken: .port, viewModel: viewModel)
             TextField(l10n.computePopPortPlaceholder, text: $viewModel.draftPortInput)
                 .font(.system(size: 12.5, design: .monospaced)).monospacedDigit()
-                .himalayaInputChrome(isError: portError != nil).accessibilityLabel(l10n.computePopPortTitle)
+                .himalayaInputChrome(isError: hasAnyPortError).accessibilityLabel(l10n.computePopPortTitle)
                 .disabled(isBusy).onSubmit { viewModel.commitPortDraft() }
 
-            if let portError {
+            if let conflictingAlias {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(l10n.computeSlotPortConflictMessage(port: parsedDraftPort, ownerAlias: conflictingAlias))
+                        .font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                    HimalayaSecondaryButton(l10n.computeSlotAutoPickFreePortAction, isDisabled: isBusy, fullWidth: true) {
+                        viewModel.autoPickFreePortForSelectedSlot()
+                    }
+                }
+                .padding(.horizontal, 4)
+            } else if let portError {
                 Text(portError == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange)
                     .font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.statusRed(isDark)).padding(.horizontal, 4)
             } else {
@@ -806,6 +820,107 @@ private struct ComputeCodingAgentsPopoverView: View {
         case .staleNeedsCleanup: l10n.computeAgentsPhaseStale
         case .modifiedByUser: l10n.computeAgentsPhaseModified
         case .failed: l10n.computeAgentsPhaseFailed
+        }
+    }
+}
+
+// MARK: - 9. Per-Slot Google Account Picker Popover (DisplayLink-Safe, Multi-Account Concurrent)
+
+private struct ComputeAccountPickerRowModel: Identifiable, Sendable, Equatable {
+    let id: String
+    let badge: String
+    let email: String
+    let balanceText: String
+    let activeCountText: String?
+    let isSelected: Bool
+    let isExpired: Bool
+}
+
+struct ComputeAccountPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accent = theme.accent
+        let rows = buildAccountRows()
+        let onSelect: @MainActor @Sendable (String) -> Void = { [viewModel] accountID in
+            HimalayaHaptics.snap()
+            _ = viewModel.setSelectedSlotAccount(accountID)
+            viewModel.isAccountPopoverPresented = false
+        }
+
+        ComputePopoverContainer(width: 308, padding: 10, spacing: 6) {
+            ComputePopoverHeader(l10n.computePopAccountTitle, isDark: isDark)
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(rows) { @Sendable row in
+                    ComputeSelectableRow(
+                        isSelected: row.isSelected,
+                        isDark: isDark,
+                        minHeight: 38,
+                        verticalPadding: 4,
+                        hoverFill: HimalayaColor.selectedNeutral(isDark)
+                    ) {
+                        onSelect(row.id)
+                    } label: {
+                        HStack(spacing: 8) {
+                            HimalayaIcon("checkmark", size: 11)
+                                .foregroundStyle(accent)
+                                .opacity(row.isSelected ? 1 : 0)
+                                .frame(width: 14)
+                                .accessibilityHidden(true)
+                            Text(row.badge)
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(accent)
+                                .frame(width: 18, height: 18)
+                                .background(accent.opacity(isDark ? 0.18 : 0.12), in: Circle())
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(row.email)
+                                    .font(.system(size: 12.5, weight: row.isSelected ? .semibold : .regular))
+                                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                if let activeText = row.activeCountText {
+                                    Text(activeText)
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 6)
+                            Text(row.balanceText)
+                                .font(.system(size: 11.5, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(row.isExpired ? HimalayaColor.statusAmber(isDark) : HimalayaColor.textSecondary(isDark))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+            HimalayaRowDivider()
+            HimalayaSecondaryButton(l10n.computeBalanceManageLink, fullWidth: true) {
+                viewModel.isAccountPopoverPresented = false
+                viewModel.openConfigCenter(pane: .account)
+            }
+        }
+    }
+
+    private func buildAccountRows() -> [ComputeAccountPickerRowModel] {
+        let currentEffectiveID = viewModel.effectiveAccountID(for: viewModel.selectedSlotID)
+        return viewModel.accounts.map { acct in
+            let liveCU = viewModel.usageSnapshot(for: acct.id)?.balanceCU ?? acct.lastKnownBalanceCU
+            let activeCount = viewModel.activeSlotCount(forAccount: acct.id)
+            return ComputeAccountPickerRowModel(
+                id: acct.id,
+                badge: viewModel.accountBadge(for: acct.id) ?? "?",
+                email: acct.email,
+                balanceText: acct.isExpired ? l10n.computeBalanceExpired : (liveCU.map { String(format: "%.1f CU", $0) } ?? "—"),
+                activeCountText: activeCount > 0 ? l10n.computeAccountActiveSlotsBadge(activeCount) : nil,
+                isSelected: acct.id == currentEffectiveID,
+                isExpired: acct.isExpired
+            )
         }
     }
 }

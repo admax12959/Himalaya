@@ -138,19 +138,33 @@ struct ComputeStopConfirmationSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let willSave = viewModel.effectiveExecutionConfig.effectiveSaveBeforeShutdown && viewModel.driveConsentMachine.state == .mounted
+        let targetSlot = viewModel.stopConfirmationTargetSlot
+        let willSave = targetSlot.effectiveExecutionConfig.effectiveSaveBeforeShutdown && targetSlot.driveConsentMachine.state == .mounted
         let destructiveTitle = willSave ? l10n.computeStopAndSave : l10n.computeStopDirectButton
+        let gpuLabel = (targetSlot.activeAllocationAccelerator ?? targetSlot.effectiveExecutionConfig.accelerator).cliFlagValue
+        let otherActiveCount = viewModel.otherActiveBillingSlotCountExcludingStopTarget
 
         HimalayaSheetChrome(
             title: l10n.computeStopSheetTitle, systemImage: "stop.circle.fill", iconTone: .red, size: .standard,
             cancelTitle: l10n.cancel, closeHelpText: l10n.close, onClose: { viewModel.activeSheet = nil },
-            leadingFooter: { stopDestructiveButton(title: destructiveTitle) },
+            leadingFooter: { stopDestructiveButton(title: destructiveTitle, targetSlot: targetSlot) },
             primaryFooter: { keepRunningPrimaryButton }
         ) {
             VStack(alignment: .leading, spacing: 12) {
+                if viewModel.slots.count > 1 {
+                    Text(l10n.computeStopSheetSlotTarget(alias: targetSlot.displayAlias, gpu: gpuLabel, port: targetSlot.localPort))
+                        .font(.system(size: 13, weight: .semibold)).monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                }
                 Text(willSave ? l10n.computeStopSheetBodySave : l10n.computeStopSheetBodyDirect)
                     .font(.system(size: 13)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
-                ComputeStopMeterLeafText(telemetry: viewModel.telemetry, l10n: l10n, isDark: isDark)
+                if otherActiveCount > 0 {
+                    Text(l10n.computeStopSheetOtherSlotsUnaffected(count: otherActiveCount))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                ComputeStopMeterLeafText(telemetry: targetSlot.telemetry, l10n: l10n, isDark: isDark)
             }
         }
     }
@@ -159,10 +173,10 @@ struct ComputeStopConfirmationSheet: View {
         HimalayaPrimaryButton(l10n.computeStopSheetKeepRunning) { viewModel.activeSheet = nil }.keyboardShortcut(.defaultAction)
     }
 
-    private func stopDestructiveButton(title: String) -> some View {
+    private func stopDestructiveButton(title: String, targetSlot: ComputeSlotModel) -> some View {
         HimalayaDestructiveButton(title, systemImage: "stop.fill", prominence: .solid) {
-            let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: viewModel.pipelineMachine.activeEndpoint)
-            viewModel.requestExplicitStop(token: token, reason: .manualStop)
+            let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: targetSlot.pipelineMachine.activeEndpoint)
+            viewModel.stopSlot(targetSlot.id, token: token, reason: .manualStop)
         }
     }
 }
@@ -203,19 +217,24 @@ struct ComputeSwitchAccountSheet: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
         HimalayaSheetChrome(
             title: l10n.computeSwitchAccountAction, systemImage: "person.2.fill", iconTone: .accent, size: .standard,
             cancelTitle: l10n.cancel, closeHelpText: l10n.close, onClose: { viewModel.dismissActiveSheet() },
             leadingFooter: { EmptyView() },
             primaryFooter: {
-                HimalayaPrimaryButton(l10n.computeSwitchAccountAction, isLoading: isSubmitting, isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy) {
+                HimalayaPrimaryButton(l10n.computeSwitchAccountAction, isLoading: isSubmitting, isDisabled: isSubmitting) {
                     viewModel.confirmSwitchAccount(account)
                 }.keyboardShortcut(.defaultAction)
             }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(account.email).font(.system(size: 13.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(colorScheme == .dark))
+                Text(account.email).font(.system(size: 13.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                Text(l10n.computeSwitchAccountMultiSlotNote)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
                 ComputeSheetActionErrorBlock(phase: viewModel.configSheetActionPhase, l10n: l10n)
             }
         }
@@ -227,15 +246,62 @@ struct ComputeRemoveAccountSheet: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
+        let blockingSlots = viewModel.activeBlockingSlotTabs(forAccount: account.id)
+        let armedSnipers = viewModel.armedSniperSlotTabs(forAccount: account.id)
+        let hasBlockingSlots = !blockingSlots.isEmpty || viewModel.hasActiveLeaseOrBillingSlot(forAccount: account.id)
+        let blockingSlotLabels = blockingSlots.map { "\($0.displayAlias) (:\($0.localPort))" }.joined(separator: l10n.computeListSeparator)
+        let sniperSlotLabels = armedSnipers.map { "\($0.displayAlias) (:\($0.localPort))" }.joined(separator: l10n.computeListSeparator)
+
         HimalayaSheetChrome(
             title: l10n.computeRemoveAction, systemImage: "person.crop.circle.badge.minus", iconTone: .red, size: .standard,
             cancelTitle: l10n.cancel, closeHelpText: l10n.close, onClose: { viewModel.dismissActiveSheet() },
-            leadingFooter: { removeAccountDestructiveButton(isSubmitting: isSubmitting) },
+            leadingFooter: { removeAccountDestructiveButton(isSubmitting: isSubmitting, hasBlockingSlots: hasBlockingSlots) },
             primaryFooter: { cancelRemovePrimaryButton }
         ) {
             VStack(alignment: .leading, spacing: 12) {
-                Text(account.email).font(.system(size: 13.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(colorScheme == .dark))
+                Text(account.email).font(.system(size: 13.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                if !blockingSlots.isEmpty {
+                    ComputeTintedCallout(tint: HimalayaColor.statusRed(isDark), isDark: isDark, verticalPadding: 10, borderOpacity: 0.34) {
+                        HStack(alignment: .top, spacing: 8) {
+                            HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeRemoveAccountActiveSlotsBlocked(slots: blockingSlotLabels))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else if hasBlockingSlots {
+                    ComputeTintedCallout(tint: HimalayaColor.statusRed(isDark), isDark: isDark, verticalPadding: 10, borderOpacity: 0.34) {
+                        HStack(alignment: .top, spacing: 8) {
+                            HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeAccountRemoveBusyError)
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                } else if !armedSnipers.isEmpty {
+                    ComputeTintedCallout(tint: HimalayaColor.statusAmber(isDark), isDark: isDark, verticalPadding: 10, borderOpacity: 0.34) {
+                        HStack(alignment: .top, spacing: 8) {
+                            HimalayaIcon("exclamationmark.triangle.fill", size: 14)
+                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                .padding(.top, 1)
+                                .accessibilityHidden(true)
+                            Text(l10n.computeRemoveAccountArmedSnipersWarning(slots: sniperSlotLabels))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
                 ComputeSheetActionErrorBlock(phase: viewModel.configSheetActionPhase, l10n: l10n)
             }
         }
@@ -245,9 +311,8 @@ struct ComputeRemoveAccountSheet: View {
         HimalayaPrimaryButton(l10n.cancel) { viewModel.dismissActiveSheet() }.keyboardShortcut(.defaultAction)
     }
 
-    private func removeAccountDestructiveButton(isSubmitting: Bool) -> some View {
-        let hasActiveLease = (viewModel.activeRunLease?.accountID == account.id && viewModel.activeRunLease?.isValid == true)
-        return HimalayaDestructiveButton(l10n.computeConfirmRemoveAction, prominence: .solid, isLoading: isSubmitting, isDisabled: isSubmitting || viewModel.pipelineMachine.isBusy || hasActiveLease) {
+    private func removeAccountDestructiveButton(isSubmitting: Bool, hasBlockingSlots: Bool) -> some View {
+        HimalayaDestructiveButton(l10n.computeConfirmRemoveAction, prominence: .solid, isLoading: isSubmitting, isDisabled: isSubmitting || hasBlockingSlots) {
             viewModel.confirmRemoveAccount(account)
         }
     }

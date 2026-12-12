@@ -68,6 +68,7 @@ public struct AppShellView<ModuleContent: View>: View {
     public let isFullScreen: Bool
     public let l10n: L10n
     public let moduleBadges: [WorkspaceModuleID: StatusDotTone]
+    public let moduleBadgeCounts: [WorkspaceModuleID: Int]
     /// Fired on every sidebar tap, including re-tapping the selected module (used to return a module to its home page).
     public let onModuleTapped: (@MainActor @Sendable (WorkspaceModuleID) -> Void)?
     private let moduleContent: (WorkspaceModuleID) -> ModuleContent
@@ -90,6 +91,7 @@ public struct AppShellView<ModuleContent: View>: View {
         isFullScreen: Bool = false,
         l10n: L10n,
         moduleBadges: [WorkspaceModuleID: StatusDotTone] = [:],
+        moduleBadgeCounts: [WorkspaceModuleID: Int] = [:],
         onModuleTapped: (@MainActor @Sendable (WorkspaceModuleID) -> Void)? = nil,
         @ViewBuilder moduleContent: @escaping (WorkspaceModuleID) -> ModuleContent
     ) {
@@ -101,6 +103,7 @@ public struct AppShellView<ModuleContent: View>: View {
         self.isFullScreen = isFullScreen
         self.l10n = l10n
         self.moduleBadges = moduleBadges
+        self.moduleBadgeCounts = moduleBadgeCounts
         self.onModuleTapped = onModuleTapped
         self.moduleContent = moduleContent
     }
@@ -120,6 +123,7 @@ public struct AppShellView<ModuleContent: View>: View {
                 isFullScreen: isFullScreen,
                 l10n: l10n,
                 moduleBadges: moduleBadges,
+                moduleBadgeCounts: moduleBadgeCounts,
                 onSelectModule: selectAction,
                 onToggleSidebar: toggleAction
             )

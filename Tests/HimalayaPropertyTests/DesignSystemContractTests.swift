@@ -2418,4 +2418,139 @@ struct DesignSystemContractTests {
         #expect(toastHideBlock.contains("panel.ignoresMouseEvents = true"), "Hidden toast panel must disable mouse events so bottom-right workspace buttons can never be blocked")
         #expect(toastSource.contains("guard !center.visibleItems.isEmpty else"), "ToastPanelController.presentOrUpdate() must fail-closed to hide() when visibleItems is empty")
     }
+
+    @Test("Phase 4 Multi-Slot UI Contracts: non-blocking external takeover, unlocked multi-account Config Center, a11y on icon buttons, zero Named Tunnel remnants, DisplayLink-safe slot strip, and zero unused Phase 4 L10n keys")
+    func verifyPhase4MultiSlotComputeUIContracts() throws {
+        // 1. ComputeExternalBillingStrip: takeover NEVER disabled by sibling isPipelineBusy and routes to takeoverExternalSessionAsNewSlot
+        let externalStripSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute/ComputeExternalBillingStrip.swift"),
+            encoding: .utf8
+        )
+        #expect(!externalStripSource.contains("isPipelineBusy"), "ComputeExternalBillingStrip must NOT gate external takeover on sibling isPipelineBusy")
+        #expect(externalStripSource.contains("takeoverExternalSessionAsNewSlot("), "ComputeExternalBillingStrip must invoke takeoverExternalSessionAsNewSlot")
+        #expect(externalStripSource.contains("computeExternalTakeoverAsNewSlot"), "ComputeExternalBillingStrip must use multi-slot takeover wording")
+
+        // 2. ComputeConfigCenterView & ComputeSheets: no isPipelineBusy gate blocking account switching/adding; strong per-account active-slot protection on removal
+        let configCenterSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute/ComputeConfigCenterView.swift"),
+            encoding: .utf8
+        )
+        let accountRowBlock = try #require(
+            structBlock(named: "private struct ComputeAccountRow: View", in: configCenterSource),
+            "Anti-false-green: ComputeAccountRow must exist"
+        )
+        #expect(!accountRowBlock.contains("isPipelineBusy"), "ComputeAccountRow must NOT disable account actions with legacy isPipelineBusy")
+        #expect(accountRowBlock.contains("computeAccountNewSlotAction"), "ComputeAccountRow must expose per-account New Slot action")
+        #expect(configCenterSource.contains("computeConfigQuickTunnelNote"), "Keys pane must reflect pure Quick Tunnel architecture")
+
+        let sheetsSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute/ComputeSheets.swift"),
+            encoding: .utf8
+        )
+        let switchSheetBlock = try #require(
+            structBlock(named: "struct ComputeSwitchAccountSheet: View", in: sheetsSource),
+            "Anti-false-green: ComputeSwitchAccountSheet must exist"
+        )
+        #expect(!switchSheetBlock.contains("pipelineMachine.isBusy"), "ComputeSwitchAccountSheet must NOT block account switching while sibling slot runs")
+        let removeSheetBlock = try #require(
+            structBlock(named: "struct ComputeRemoveAccountSheet: View", in: sheetsSource),
+            "Anti-false-green: ComputeRemoveAccountSheet must exist"
+        )
+        #expect(!removeSheetBlock.contains("pipelineMachine.isBusy"), "ComputeRemoveAccountSheet must NOT block unused account removal on selected slot busy")
+        #expect(removeSheetBlock.contains("activeBlockingSlotTabs(forAccount:"), "ComputeRemoveAccountSheet must inspect per-account active blocking slots")
+        #expect(removeSheetBlock.contains("armedSniperSlotTabs(forAccount:"), "ComputeRemoveAccountSheet must warn about armed snipers bound to that account")
+
+        // 3. ComputeModuleView slot switcher: DisplayLink-safe ForEach over slotTabs, fail-closed canCloseDirectly, coyote grace, explicit a11y + help on icon controls
+        let moduleViewSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute/ComputeModuleView.swift"),
+            encoding: .utf8
+        )
+        let switcherBlock = try #require(
+            structBlock(named: "private struct ComputeSlotSwitcherBarView: View", in: moduleViewSource),
+            "Anti-false-green: ComputeSlotSwitcherBarView must exist"
+        )
+        #expect(switcherBlock.contains("HimalayaScrollView(.horizontal"), "Slot switcher must use HimalayaScrollView (zero raw ScrollView)")
+        #expect(switcherBlock.contains("ForEach(tabs) { @Sendable"), "Slot switcher ForEach must be @Sendable over Sendable ComputeSlotTabSnapshot")
+        #expect(switcherBlock.contains("presentStopConfirmation(for:"), "Stopping a running slot from switcher must route through explicit stop confirmation")
+
+        let tabPillBlock = try #require(
+            structBlock(named: "private struct ComputeSlotTabPillView: View", in: moduleViewSource),
+            "Anti-false-green: ComputeSlotTabPillView must exist"
+        )
+        #expect(tabPillBlock.contains("nonisolated init("), "ComputeSlotTabPillView must declare nonisolated init for DisplayLink safety")
+        #expect(tabPillBlock.contains("tab.canCloseDirectly"), "Slot close affordance must gate strictly on tab.canCloseDirectly (fail-closed)")
+        #expect(tabPillBlock.contains(".help(l10n.computeSlotCloseHelp)"), "Slot close icon button must expose .help")
+        #expect(tabPillBlock.contains(".accessibilityLabel(l10n.computeSlotCloseAccessibility("), "Slot close icon button must expose .accessibilityLabel")
+
+        let newSlotBtnBlock = try #require(
+            structBlock(named: "private struct ComputeNewSlotActionButton: View", in: moduleViewSource),
+            "Anti-false-green: ComputeNewSlotActionButton must exist"
+        )
+        #expect(newSlotBtnBlock.contains(".help(helpText)"), "New Slot button must expose .help")
+        #expect(newSlotBtnBlock.contains(".accessibilityLabel("), "New Slot button must expose .accessibilityLabel")
+
+        // 4. Zero Named Tunnel strings or controls reintroduced across all Compute views & L10n
+        let computeDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute")
+        let computeFiles = try swiftFiles(in: computeDir)
+        let l10nSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Localization/L10n.swift"),
+            encoding: .utf8
+        )
+        let forbiddenNamedTunnelTokens = ["Named Tunnel", "CF_TUNNEL_TOKEN", "TUNNEL_TOKEN", "cloudflareTunnelToken", ".cfToken"]
+        for file in computeFiles {
+            let src = try String(contentsOf: file, encoding: .utf8)
+            for token in forbiddenNamedTunnelTokens {
+                #expect(!src.contains(token), "\(file.lastPathComponent) must not reintroduce Named Tunnel token `\(token)`")
+            }
+        }
+        for token in forbiddenNamedTunnelTokens {
+            #expect(!l10nSource.contains(token), "L10n.swift must not reintroduce Named Tunnel token `\(token)`")
+        }
+
+        // 5. Zero unused Phase 4 L10n keys (anti-dead-code guard)
+        let phase4Marker = "// MARK: - Multi-Slot Cloud Compute (Phase 4)"
+        let markerRange = try #require(
+            l10nSource.range(of: phase4Marker),
+            "Anti-false-green: L10n.swift must contain Phase 4 marker"
+        )
+        let phase4L10nSlice = String(l10nSource[markerRange.upperBound...])
+        let declRegex = try NSRegularExpression(pattern: #"public (?:var|func) ([A-Za-z0-9_]+)"#)
+        let nsSlice = phase4L10nSlice as NSString
+        let matches = declRegex.matches(in: phase4L10nSlice, range: NSRange(location: 0, length: nsSlice.length))
+        let phase4Keys = matches.map { nsSlice.substring(with: $0.range(at: 1)) }
+        #expect(phase4Keys.count >= 30, "Anti-false-green: expected >= 30 Phase 4 L10n keys, found \(phase4Keys.count)")
+
+        let appFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaApp"))
+            .filter { $0.lastPathComponent != "L10n.swift" }
+        let combinedAppSource = try appFiles.map { try String(contentsOf: $0, encoding: .utf8) }.joined(separator: "\n")
+        var unusedKeys: [String] = []
+        for key in phase4Keys {
+            if !combinedAppSource.contains(".\(key)") {
+                unusedKeys.append(key)
+            }
+        }
+        #expect(unusedKeys.isEmpty, "Every Phase 4 L10n key must be referenced in Sources/HimalayaApp: unused = \(unusedKeys.joined(separator: ", "))")
+
+        // 6. Carbon Audit P1-1: Zero 1Hz telemetry observation leak (.menuBarSummary / .liveBilledCostCU) in MainWorkspaceRootView or ComputeModuleView
+        let mainRootSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/App/MainWorkspaceRootView.swift"),
+            encoding: .utf8
+        )
+        #expect(!mainRootSource.contains(".menuBarSummary"), "P1-1: MainWorkspaceRootView must NOT read .menuBarSummary (triggers 1Hz root-window invalidation)")
+        #expect(!mainRootSource.contains(".liveBilledCostCU"), "P1-1: MainWorkspaceRootView must NOT read .liveBilledCostCU")
+        #expect(mainRootSource.contains("computeViewModel.sidebarActiveSlotCount"), "P1-1: MainWorkspaceRootView must use telemetry-free sidebarActiveSlotCount")
+        #expect(!moduleViewSource.contains(".menuBarSummary"), "P1-1: ComputeModuleView must NOT read .menuBarSummary (triggers 1Hz full-module invalidation)")
+        #expect(!moduleViewSource.contains(".liveBilledCostCU"), "P1-1: ComputeModuleView must NOT read .liveBilledCostCU")
+        #expect(moduleViewSource.contains("viewModel.totalActiveRateCUPerHour"), "P1-1: ComputeModuleView must use telemetry-free totalActiveRateCUPerHour")
+
+        // 7. Carbon Audit P2-1: ComputeSlotTabPillView contextMenu prioritizes non-destructive cancel ahead of destructive stop
+        let cancelMenuRange = try #require(tabPillBlock.range(of: "else if tab.canCancelWithoutStopConfirmation"))
+        let stopMenuRange = try #require(tabPillBlock.range(of: "else if tab.isBilling && !tab.isHandedOff"))
+        #expect(cancelMenuRange.upperBound < stopMenuRange.lowerBound, "P2-1: .reattaching cancel must precede destructive stop in slot context menu")
+
+        // 8. Carbon Audit P2-2: ComputeRemoveAccountSheet renders fallback red callout for hasBlockingSlots ahead of amber sniper warning
+        let blockingFallbackRange = try #require(removeSheetBlock.range(of: "else if hasBlockingSlots"))
+        let sniperWarnRange = try #require(removeSheetBlock.range(of: "else if !armedSnipers.isEmpty"))
+        #expect(blockingFallbackRange.upperBound < sniperWarnRange.lowerBound, "P2-2: hasBlockingSlots red callout must precede amber sniper warning")
+    }
 }

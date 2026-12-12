@@ -126,16 +126,27 @@ struct ComputeConfigCenterView: View {
                         HimalayaPrimaryButton(l10n.computeFixSignIn) { viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil) }
                     }
                 } else {
-                    let currentL10n = l10n, isBusy = viewModel.pipelineMachine.isBusy
+                    let currentL10n = l10n
+                    let accent = theme.accent
                     let rows = buildAccountRows(status: status)
+                    let onCreateSlot: @MainActor @Sendable (String) -> Void = { [viewModel] accountID in
+                        HimalayaHaptics.tap()
+                        _ = viewModel.createNewSlotFromSwitcher(accountID: accountID)
+                        viewModel.returnToStageFromConfigCenter()
+                    }
                     let onReauth: @MainActor @Sendable (String) -> Void = { [viewModel] in viewModel.beginOAuthAccountFlow(reauthorizingAccountID: $0) }
                     let onSwitch: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.switchAccount($0)) }
                     let onRemove: @MainActor @Sendable (ComputeAccountSummary) -> Void = { [viewModel] in viewModel.presentSheet(.removeAccount($0)) }
                     ForEach(rows) { @Sendable row in
                         ComputeAccountRow(
-                            account: row.account, showLeadingDivider: row.showLeadingDivider, checkStatus: row.checkStatus,
-                            isCompact: isCompact, isPipelineBusy: isBusy, l10n: currentL10n, isDark: isDark,
-                            onReauth: { onReauth(row.account.id) }, onSwitch: { onSwitch(row.account) }, onRemove: { onRemove(row.account) }
+                            account: row.account, accountBadge: row.accountBadge, liveBalanceCU: row.liveBalanceCU,
+                            activeSlotCount: row.activeSlotCount, activeRateCU: row.activeRateCU,
+                            showLeadingDivider: row.showLeadingDivider, checkStatus: row.checkStatus,
+                            isCompact: isCompact, l10n: currentL10n, isDark: isDark, accent: accent,
+                            onCreateSlot: { onCreateSlot(row.account.id) },
+                            onReauth: { onReauth(row.account.id) },
+                            onSwitch: { onSwitch(row.account) },
+                            onRemove: { onRemove(row.account) }
                         )
                     }
                 }
@@ -154,7 +165,16 @@ struct ComputeConfigCenterView: View {
     private func buildAccountRows(status: ComputeCheckStatus) -> [ComputeAccountRowModel] {
         var rows: [ComputeAccountRowModel] = []
         for (idx, account) in viewModel.accounts.enumerated() {
-            rows.append(ComputeAccountRowModel(account: account, showLeadingDivider: idx > 0, checkStatus: account.isActive ? status : nil))
+            let liveCU = viewModel.usageSnapshot(for: account.id)?.balanceCU ?? account.lastKnownBalanceCU
+            rows.append(ComputeAccountRowModel(
+                account: account,
+                accountBadge: viewModel.accountBadge(for: account.id),
+                liveBalanceCU: liveCU,
+                activeSlotCount: viewModel.activeSlotCount(forAccount: account.id),
+                activeRateCU: viewModel.totalActiveRateCUPerHour(forAccount: account.id),
+                showLeadingDivider: idx > 0,
+                checkStatus: account.isActive ? status : nil
+            ))
         }
         return rows
     }
@@ -167,6 +187,7 @@ struct ComputeConfigCenterView: View {
                     HimalayaHelpPopoverTrigger(accessibilityLabel: l10n.computeConfigKeysHelpButton, helpText: l10n.computeConfigKeysHelpButton, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 8) {
                             Text(l10n.computeHFTokenGuide); Text(l10n.computeSSHKeyGuide)
+                            Text(l10n.computeConfigQuickTunnelNote)
                             Text(l10n.computeConfigKeysHelp).foregroundStyle(HimalayaColor.textTertiary(isDark))
                         }
                         .font(.system(size: 12)).foregroundStyle(HimalayaColor.textSecondary(isDark))
@@ -575,7 +596,13 @@ private struct ComputeConfigPaneNavModel: Identifiable, Sendable {
 }
 
 private struct ComputeAccountRowModel: Identifiable, Sendable {
-    let account: ComputeAccountSummary; let showLeadingDivider: Bool; let checkStatus: ComputeCheckStatus?
+    let account: ComputeAccountSummary
+    let accountBadge: String?
+    let liveBalanceCU: Double?
+    let activeSlotCount: Int
+    let activeRateCU: Double
+    let showLeadingDivider: Bool
+    let checkStatus: ComputeCheckStatus?
     var id: String { account.id }
 }
 
@@ -634,18 +661,36 @@ private struct ComputeCheckStatusIndicator: View {
 }
 
 private struct ComputeAccountRow: View {
-    let account: ComputeAccountSummary; let showLeadingDivider: Bool; let checkStatus: ComputeCheckStatus?
-    let isCompact: Bool; let isPipelineBusy: Bool; let l10n: L10n; let isDark: Bool
-    let onReauth: @MainActor @Sendable () -> Void; let onSwitch: @MainActor @Sendable () -> Void; let onRemove: @MainActor @Sendable () -> Void
+    let account: ComputeAccountSummary
+    let accountBadge: String?
+    let liveBalanceCU: Double?
+    let activeSlotCount: Int
+    let activeRateCU: Double
+    let showLeadingDivider: Bool
+    let checkStatus: ComputeCheckStatus?
+    let isCompact: Bool
+    let l10n: L10n
+    let isDark: Bool
+    let accent: Color
+    let onCreateSlot: @MainActor @Sendable () -> Void
+    let onReauth: @MainActor @Sendable () -> Void
+    let onSwitch: @MainActor @Sendable () -> Void
+    let onRemove: @MainActor @Sendable () -> Void
 
     nonisolated init(
-        account: ComputeAccountSummary, showLeadingDivider: Bool, checkStatus: ComputeCheckStatus?,
-        isCompact: Bool, isPipelineBusy: Bool, l10n: L10n, isDark: Bool,
-        onReauth: @escaping @MainActor @Sendable () -> Void, onSwitch: @escaping @MainActor @Sendable () -> Void, onRemove: @escaping @MainActor @Sendable () -> Void
+        account: ComputeAccountSummary, accountBadge: String?, liveBalanceCU: Double?,
+        activeSlotCount: Int, activeRateCU: Double, showLeadingDivider: Bool, checkStatus: ComputeCheckStatus?,
+        isCompact: Bool, l10n: L10n, isDark: Bool, accent: Color,
+        onCreateSlot: @escaping @MainActor @Sendable () -> Void,
+        onReauth: @escaping @MainActor @Sendable () -> Void,
+        onSwitch: @escaping @MainActor @Sendable () -> Void,
+        onRemove: @escaping @MainActor @Sendable () -> Void
     ) {
-        self.account = account; self.showLeadingDivider = showLeadingDivider; self.checkStatus = checkStatus
-        self.isCompact = isCompact; self.isPipelineBusy = isPipelineBusy; self.l10n = l10n; self.isDark = isDark
-        self.onReauth = onReauth; self.onSwitch = onSwitch; self.onRemove = onRemove
+        self.account = account; self.accountBadge = accountBadge; self.liveBalanceCU = liveBalanceCU
+        self.activeSlotCount = activeSlotCount; self.activeRateCU = activeRateCU
+        self.showLeadingDivider = showLeadingDivider; self.checkStatus = checkStatus
+        self.isCompact = isCompact; self.l10n = l10n; self.isDark = isDark; self.accent = accent
+        self.onCreateSlot = onCreateSlot; self.onReauth = onReauth; self.onSwitch = onSwitch; self.onRemove = onRemove
     }
 
     var body: some View {
@@ -653,22 +698,40 @@ private struct ComputeAccountRow: View {
             if showLeadingDivider { HimalayaRowDivider() }
             ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 8, regularSpacing: 10) {
                 HStack(spacing: 8) {
-                    Text(account.email).font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).truncationMode(.middle)
-                    if isCompact { Spacer(minLength: 8) }
-                    if let balance = account.lastKnownBalanceCU {
-                        Text("\(String(format: "%.1f", balance)) CU").font(.system(size: 12)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    if let accountBadge {
+                        Text(accountBadge)
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(accent)
+                            .frame(width: 20, height: 20)
+                            .background(accent.opacity(isDark ? 0.18 : 0.12), in: Circle())
                     }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 8) {
+                            Text(account.email).font(.system(size: 13, weight: account.isActive ? .semibold : .regular))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark)).lineLimit(1).truncationMode(.middle)
+                            if let balance = liveBalanceCU {
+                                Text("\(String(format: "%.1f", balance)) CU").font(.system(size: 12)).monospacedDigit().foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            }
+                        }
+                        if activeSlotCount > 0 {
+                            Text(l10n.computeAccountActiveSlotsRate(count: activeSlotCount, rateCU: activeRateCU))
+                                .font(.system(size: 11))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                                .lineLimit(1)
+                        }
+                    }
+                    if isCompact { Spacer(minLength: 4) }
                 }
             } trailing: {
                 if isCompact {
                     SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 6) { accountActions }
                 } else {
-                    HStack(spacing: 10) { accountActions }
+                    HStack(spacing: 8) { accountActions }
                 }
             }
             .padding(.horizontal, 4)
-            .padding(.vertical, isCompact ? 8 : 0)
+            .padding(.vertical, isCompact ? 8 : (activeSlotCount > 0 ? 6 : 0))
             .frame(minHeight: HimalayaControlHeight.rowMin, alignment: isCompact ? .leading : .center)
         }
     }
@@ -676,10 +739,11 @@ private struct ComputeAccountRow: View {
     @ViewBuilder
     private var accountActions: some View {
         if let checkStatus { ComputeCheckStatusIndicator(status: checkStatus, l10n: l10n, isDark: isDark) }
+        HimalayaSecondaryButton(l10n.computeAccountNewSlotAction, systemImage: "plus", isDisabled: account.isExpired, action: onCreateSlot)
         if !account.isActive {
-            HimalayaSecondaryButton(l10n.computeSwitchAccountAction, isDisabled: isPipelineBusy, action: onSwitch)
+            HimalayaSecondaryButton(l10n.computeSwitchAccountAction, action: onSwitch)
         }
         HimalayaSecondaryButton(l10n.computeReauthAccountAction, action: onReauth)
-        HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, isDisabled: isPipelineBusy, action: onRemove)
+        HimalayaDestructiveButton(l10n.computeRemoveAction, prominence: .subtle, action: onRemove)
     }
 }

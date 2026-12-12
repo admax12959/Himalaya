@@ -719,7 +719,7 @@ struct ComputeViewModelTests {
         #expect(FileManager.default.fileExists(atPath: paths.computeHistoryFileURL.path), "Termination must flush debounced persistence")
     }
 
-    @Test("Switching or removing accounts is strictly rejected while pipelineMachine.isBusy")
+    @Test("Multi-slot account management: removing active-slot account is strictly rejected, while switching default or removing unused account succeeds without disturbing running slot")
     @MainActor
     func forbidsAccountSwitchAndRemoveWhilePipelineBusy() async throws {
         let acct1 = ComputeAccountSummary(id: "acct-1", email: "one@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 80.0)
@@ -729,32 +729,53 @@ struct ComputeViewModelTests {
         await vm.bootstrapIfNeeded()
 
         vm.setMountDrive(false)
+        vm.setCloudflareEnabled(false)
         vm.requestStartRun()
         for _ in 0..<100 {
             if vm.pipelineMachine.isRunning { break }
             try await Task.sleep(for: .milliseconds(15))
         }
         #expect(vm.pipelineMachine.isBusy)
+        let runningEndpoint = vm.pipelineMachine.activeEndpoint
 
-        vm.presentSheet(.switchAccount(acct2))
-        vm.confirmSwitchAccount(acct2)
-        #expect(vm.activeSheet == .switchAccount(acct2))
+        // 1. Removing the account owning the running slot MUST STILL be strictly rejected (fail-closed)
+        #expect(!vm.activeBlockingSlotTabs(forAccount: acct1.id).isEmpty)
+        vm.presentSheet(.removeAccount(acct1))
+        vm.confirmRemoveAccount(acct1)
+        #expect(vm.activeSheet == .removeAccount(acct1))
         if case .failed(let summary, _) = vm.configSheetActionPhase {
             #expect(!summary.isEmpty)
         } else {
-            Issue.record("Expected failed phase when switching account while busy")
-        }
-        #expect(await backend.recordedSwitchAccountCallCount() == 0)
-
-        vm.presentSheet(.removeAccount(acct2))
-        vm.confirmRemoveAccount(acct2)
-        #expect(vm.activeSheet == .removeAccount(acct2))
-        if case .failed(let summary, _) = vm.configSheetActionPhase {
-            #expect(!summary.isEmpty)
-        } else {
-            Issue.record("Expected failed phase when removing account while busy")
+            Issue.record("Expected failed phase when removing account owning a running slot")
         }
         #expect(await backend.recordedRemoveAccountCallCount() == 0)
+        vm.dismissActiveSheet()
+
+        // 2. Switching global default account to acct2 while Slot 1 runs on acct1 MUST succeed without touching Slot 1
+        vm.presentSheet(.switchAccount(acct2))
+        vm.confirmSwitchAccount(acct2)
+        for _ in 0..<100 {
+            if vm.activeAccount?.id == acct2.id && vm.activeSheet == nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedSwitchAccountCallCount() == 1)
+        #expect(vm.activeAccount?.id == acct2.id)
+        #expect(vm.selectedSlot.pipelineMachine.isRunning)
+        #expect(vm.selectedSlot.pipelineMachine.activeEndpoint == runningEndpoint)
+        #expect(vm.selectedSlot.activeRunAccountID == acct1.id)
+
+        // 3. Removing unused acct2 while Slot 1 runs on acct1 MUST succeed without touching Slot 1
+        #expect(vm.activeBlockingSlotTabs(forAccount: acct2.id).isEmpty)
+        vm.presentSheet(.removeAccount(acct2))
+        vm.confirmRemoveAccount(acct2)
+        for _ in 0..<100 {
+            if !vm.accounts.contains(where: { $0.id == acct2.id }) && vm.activeSheet == nil { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(await backend.recordedRemoveAccountCallCount() == 1)
+        #expect(!vm.accounts.contains(where: { $0.id == acct2.id }))
+        #expect(vm.selectedSlot.pipelineMachine.isRunning)
+        #expect(vm.selectedSlot.pipelineMachine.activeEndpoint == runningEndpoint)
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 
@@ -5745,7 +5766,8 @@ struct ComputeViewModelTests {
         #expect(slot1.tunnelMachine.isSSHConnected)
         #expect(slot1.activePublicExposure?.publicURL == cfURL1)
         #expect(!(await backend.recordedClosedTunnels()).contains(ep1))
-        #expect(await backend.recordedClosedCloudflareSessions().allSatisfy { !$0.contains(slot1.activeSessionName ?? "__none__") })
+        let slot1Session = try #require(slot1.activeSessionName)
+        #expect(await backend.recordedClosedCloudflareSessions().allSatisfy { !$0.hasSuffix(":\(slot1Session)") })
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
@@ -6645,5 +6667,291 @@ struct ComputeViewModelTests {
             #expect(await backend.recordedMaxConcurrentRecoverCalls() >= 2, "P2-2: Startup lease recovery must execute concurrently across slots")
             await vm.shutdownLocalSubprocessesOnAppTerminate()
         }
+    }
+
+    @Test("Phase 4 UI Integration: 412 alternate-account quick-switch, Coding Agent ownership badge/hitstop transfer, non-selected stop target isolation, armed-sniper account guard, and 5-locale L10n")
+    @MainActor
+    func phase4MultiSlotUIWorkflowAndL10nContracts() async throws {
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "alice@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 92.4, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "bob@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 48.6, lastSyncedAt: Date())
+        let extSession = ColabServerSession(
+            endpoint: "m-s-ext-phase4",
+            sessionName: nil,
+            accelerator: .l4,
+            hardwareLabel: "L4",
+            isHighMem: false,
+            origin: .externalBrowser,
+            estimatedCUPerHour: 4.8,
+            ageMinutes: 12,
+            accountID: "acct-a"
+        )
+        let backend = MockComputeBackendService(accounts: [acctA, acctB], sessions: [extSession], simulatedDelayMs: 2)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // 1. Start Slot 1 (LLM on Account A, :8000) -> becomes Coding Agent primary owner
+        let slot1 = vm.selectedSlot
+        vm.setMountDrive(false, for: slot1.id)
+        vm.setCloudflareEnabled(false, for: slot1.id)
+        vm.requestStartRun(for: slot1.id)
+        #expect(try await waitUntil { slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected })
+        let slot1Endpoint = try #require(slot1.activeEndpoint)
+        #expect(vm.codingAgentOwnerSlotID == slot1.id)
+        #expect(vm.slotTabs.first(where: { $0.id == slot1.id })?.isCodingAgentOwner == true)
+        #expect(vm.slotTabs.first(where: { $0.id == slot1.id })?.canCloseDirectly == false)
+
+        // 2. Non-blocking external takeover as new slot while Slot 1 is busy/running
+        #expect(vm.externalSessionsOrdered.contains(where: { $0.endpoint == "m-s-ext-phase4" }))
+        vm.takeoverExternalSessionAsNewSlot(endpoint: "m-s-ext-phase4")
+        #expect(try await waitUntil {
+            vm.slots.contains(where: { $0.activeEndpoint == "m-s-ext-phase4" && $0.pipelineMachine.isRunning })
+        })
+        let extSlot = try #require(vm.slots.first(where: { $0.activeEndpoint == "m-s-ext-phase4" }))
+        #expect(extSlot.id != slot1.id)
+        #expect(slot1.pipelineMachine.isRunning && slot1.activeEndpoint == slot1Endpoint)
+        #expect(!vm.externalSessionsOrdered.contains(where: { $0.endpoint == "m-s-ext-phase4" }))
+
+        // 3. Create LLM Slot 3 bound to Account A -> force HTTP 412 -> 1-click quick-switch to Account B & retry leaves Slot 1 untouched!
+        let slot3 = try vm.createSlot(recipe: .llm, accountID: "acct-a", select: true).get()
+        #expect(slot3.draftConfig.localPort != slot1.localPort)
+        #expect(slot3.draftConfig.localPort != 8080)
+        vm.setMountDrive(false, for: slot3.id)
+        vm.setCloudflareEnabled(false, for: slot3.id)
+        await backend.setAllocateErrorQueue([.precondition412(activeAssignments: 1)])
+        vm.requestStartRun(for: slot3.id)
+        #expect(try await waitUntil {
+            if case .failed = slot3.pipelineMachine.state { return true }
+            return false
+        })
+        let ctx412 = try #require(slot3.concurrencyLimit412Context)
+        #expect(ctx412.isLikelyConcurrencyLimit)
+        #expect(ctx412.primarySuggestedAlternateAccount?.id == "acct-b")
+        #expect(vm.slotTabs.first(where: { $0.id == slot3.id })?.has412ConcurrencyHint == true)
+        #expect(slot1.pipelineMachine.isRunning && slot1.activeEndpoint == slot1Endpoint, "412 on Slot 3 must NEVER disturb Slot 1")
+
+        await backend.setAllocateErrorQueue([])
+        vm.switchSlotAccountAndRetryAfter412(slotID: slot3.id, toAccountID: "acct-b", startImmediately: true)
+        #expect(try await waitUntil { slot3.pipelineMachine.isRunning && slot3.tunnelMachine.isSSHConnected })
+        #expect(slot3.activeRunAccountID == "acct-b")
+        #expect(slot3.concurrencyLimit412Context == nil)
+        #expect(slot1.pipelineMachine.isRunning && slot1.activeEndpoint == slot1Endpoint && slot1.activeRunAccountID == "acct-a")
+
+        // 4. Single-owner Coding Agent transfer from Slot 1 -> Slot 3 with hitstop confirmation
+        #expect(vm.codingAgentOwnerSlotID == slot1.id)
+        let transferResult = vm.transferCodingAgentOwnership(to: slot3.id)
+        if case .failure(let err) = transferResult {
+            Issue.record("Unexpected Coding Agent ownership transfer failure: \(err)")
+        }
+        #expect(vm.codingAgentOwnerSlotID == slot3.id)
+        #expect(vm.codingAgentOwnershipConfirmedSlotID == slot3.id, "Ownership transfer must activate brief in-place hitstop confirmation")
+        #expect(vm.slotTabs.first(where: { $0.id == slot3.id })?.isCodingAgentOwner == true)
+        #expect(vm.slotTabs.first(where: { $0.id == slot1.id })?.isCodingAgentOwner == false)
+
+        // 5. Non-selected Stop Confirmation target isolation (selected is Slot 3, stop confirmation targets Slot 1)
+        #expect(vm.selectedSlotID == slot3.id)
+        vm.presentStopConfirmation(for: slot1.id)
+        #expect(vm.activeSheet == .stopConfirmation)
+        #expect(vm.stopConfirmationTargetSlot.id == slot1.id)
+        #expect(vm.otherActiveBillingSlotCountExcludingStopTarget == 2)
+        let stopToken = UserReleaseToken(source: .stopConfirmationSheet, endpoint: slot1Endpoint)
+        vm.stopSlot(slot1.id, token: stopToken, reason: .manualStop)
+        #expect(try await waitUntil { !slot1.pipelineMachine.isBilling })
+        #expect(slot3.pipelineMachine.isRunning && vm.codingAgentOwnerSlotID == slot3.id, "Stopping non-owner Slot 1 must leave owner Slot 3 intact")
+
+        // 6. Account removal guard helpers accurately report active blocking slots and armed snipers
+        let slot4 = try vm.createNewSlotFromSwitcher(accountID: "acct-a").get()
+        var sniperCfg = vm.sniperScheduleConfig
+        sniperCfg.schedule = SniperWindowSchedule(startMinute: 0, endMinute: 60, recurrence: .daily)!
+        vm.updateSniperScheduleConfig(sniperCfg)
+        let noon = vm.calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        vm.clockProvider = { noon }
+        vm.startWindowedSniper(for: slot4.id)
+        #expect(vm.armedSniperSlotTabs(forAccount: "acct-a").contains(where: { $0.id == slot4.id }))
+        #expect(vm.activeBlockingSlotTabs(forAccount: "acct-b").contains(where: { $0.id == slot3.id }))
+
+        // 7. Account popover Escape dismissal & mutual exclusion
+        vm.isAccountPopoverPresented = true
+        #expect(vm.handleEscape() == true)
+        #expect(vm.isAccountPopoverPresented == false)
+
+        // 8. All 5 resolved locales return non-empty, zero-Emoji Phase 4 L10n strings
+        let allResolvedLanguages: [ResolvedLanguage] = [.en, .zhHans, .zhHant, .ja, .de]
+        for lang in allResolvedLanguages {
+            let l10n = L10n(resolved: lang)
+            let samples: [String] = [
+                l10n.computeSlotNewAction,
+                l10n.computeSlotNewHelp,
+                l10n.computeSlotCloseHelp,
+                l10n.computeSlotCloseAccessibility(alias: "LLM #2"),
+                l10n.computeSlotStopMenuAction,
+                l10n.computeSlotCancelSniperMenuAction,
+                l10n.computeSlotCancelLaunchMenuAction,
+                l10n.computeSlotMetaStarting,
+                l10n.computeSlotMetaParked(gpu: "A100"),
+                l10n.computeSlotMetaSniping(gpu: "T4"),
+                l10n.computeSlotMeta412,
+                l10n.computeSlotMetaIdle(port: 8001),
+                l10n.computeSlotAgentOwnerBadge,
+                l10n.computeSlotAgentOwnerHelp,
+                l10n.computeSlotPortAutoAdjustedToast(port: 8001, from: 8000),
+                l10n.computeSlotPortAutoAdjustedHint(port: 8001, from: 8000),
+                l10n.computeSlotPortConflictMessage(port: 8000, ownerAlias: "LLM"),
+                l10n.computeSlotAutoPickFreePortAction,
+                l10n.computeSentenceAccountConnector,
+                l10n.computeAccountBadgeShort("A"),
+                l10n.computeHelpAccount,
+                l10n.computePopAccountTitle,
+                l10n.computeAccountActiveSlotsBadge(2),
+                l10n.computeRecipeLockedSlotHelp,
+                l10n.computeRecipeSwitchHelp,
+                l10n.compute412ConcurrencyTitle,
+                l10n.compute412ConcurrencyBody(email: "alice@example.com", activeCount: 1),
+                l10n.compute412SwitchAndRetryAction(email: "bob@example.com", balanceCU: 48.6),
+                l10n.compute412SwitchAndRetryAction(email: "bob@example.com", balanceCU: nil),
+                l10n.compute412AddAlternateHint,
+                l10n.computeAgentsPrimaryOwnerBadge,
+                l10n.computeAgentsOtherOwnerSummary(alias: "LLM"),
+                l10n.computeAgentsUnownedSummary,
+                l10n.computeAgentsSetPrimaryOwnerAction,
+                l10n.computeAgentsPrimaryOwnerConfirmed,
+                l10n.computeExternalTakeoverAsNewSlot,
+                l10n.computeExternalTakeoverAsNewSlotHelp,
+                l10n.computeAccountNewSlotAction,
+                l10n.computeAccountActiveSlotsRate(count: 2, rateCU: 17.9),
+                l10n.computeConfigQuickTunnelNote,
+                l10n.computeSwitchAccountMultiSlotNote,
+                l10n.computeRemoveAccountActiveSlotsBlocked(slots: "LLM (:8000)"),
+                l10n.computeRemoveAccountArmedSnipersWarning(slots: "Notebook (:8888)"),
+                l10n.computeStopSheetSlotTarget(alias: "LLM", gpu: "A100", port: 8000),
+                l10n.computeStopSheetOtherSlotsUnaffected(count: 1),
+                l10n.computeBalanceAllAccountsHeader,
+                l10n.menuBarComputeMultiSlotSummary(running: 2, sniper: 1, parked: 0, totalRateCU: 17.9),
+                l10n.menuBarComputeMultiSlotSummary(running: 2, sniper: 0, parked: 0, totalRateCU: 17.9),
+                l10n.menuBarComputeMultiSlotSummary(running: 0, sniper: 1, parked: 1, totalRateCU: 0),
+                l10n.menuBarComputeMultiSlotSummary(running: 0, sniper: 1, parked: 0, totalRateCU: 0),
+                l10n.menuBarComputeMultiSlotSummary(running: 0, sniper: 0, parked: 2, totalRateCU: 0),
+                l10n.menuBarComputeSlotSelectHelp(alias: "LLM")
+            ]
+            for text in samples {
+                #expect(!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Empty Phase 4 L10n string for \(lang)")
+            }
+        }
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Phase 4 Carbon Audit Regressions: P1-1 telemetry-free sidebar/rate, P1-2 bound sniper survival, P1-3 expired 412 guard, P1-4 deleted-account 412/activeRun cleanup, and P2-1 reattaching cancel snapshot")
+    @MainActor
+    func phase4CarbonAuditRegressions() async throws {
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "alice@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 90.0, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "bob@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 65.0, lastSyncedAt: Date())
+        let acctCExpired = ComputeAccountSummary(id: "acct-c", email: "expired@example.com", isActive: false, isExpired: true, lastKnownBalanceCU: 50.0, lastSyncedAt: Date())
+        let extSession = ColabServerSession(
+            endpoint: "m-s-reattach-p21",
+            sessionName: nil,
+            accelerator: .t4,
+            hardwareLabel: "T4",
+            isHighMem: false,
+            origin: .externalBrowser,
+            estimatedCUPerHour: 1.96,
+            ageMinutes: 5,
+            accountID: "acct-a"
+        )
+        let backend = MockComputeBackendService(accounts: [acctA, acctB, acctCExpired], sessions: [extSession], simulatedDelayMs: 2)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+
+        // P1-2: Selected Slot 1 explicitly bound to Account A with armed sniper MUST survive confirmSwitchAccount(acctB) and confirmRemoveAccount(acctB)
+        let slot1 = vm.selectedSlot
+        try vm.setSlotAccount(slot1.id, accountID: "acct-a").get()
+        var sniperCfg = vm.sniperScheduleConfig
+        sniperCfg.schedule = SniperWindowSchedule(startMinute: 0, endMinute: 60, recurrence: .daily)!
+        vm.updateSniperScheduleConfig(sniperCfg)
+        let noon = vm.calendar.date(bySettingHour: 12, minute: 0, second: 0, of: Date())!
+        vm.clockProvider = { noon }
+        vm.startWindowedSniper(for: slot1.id)
+        #expect(slot1.sniperMachine.state.isArmed)
+        #expect(vm.sidebarActiveSlotCount == 1)
+
+        vm.presentSheet(.switchAccount(acctB))
+        vm.confirmSwitchAccount(acctB)
+        #expect(try await waitUntil { vm.activeAccount?.id == "acct-b" })
+        #expect(slot1.sniperMachine.state.isArmed, "P1-2: confirmSwitchAccount(acctB) must NOT cancel armed sniper explicitly bound to acctA")
+        vm.dismissActiveSheet()
+
+        // P1-3 & P1-4: Fail Slot 2 with 412 on acctB AND fail Slot 3 with 412 on acctA (suggesting acctB), verify expired acctC is rejected,
+        // then remove acctB -> Slot 2 activeRunAccountID & concurrencyLimit412Context cleared, Slot 3 suggestedAlternateAccounts purged of acctB, AND Slot 1 sniper STILL armed!
+        let slot2 = try vm.createSlot(recipe: .llm, accountID: "acct-b", select: false).get()
+        vm.setMountDrive(false, for: slot2.id)
+        vm.setCloudflareEnabled(false, for: slot2.id)
+        await backend.setAllocateErrorQueue([.precondition412(activeAssignments: 1)], forAccount: "acct-b")
+        vm.requestStartRun(for: slot2.id)
+        #expect(try await waitUntil {
+            if case .failed = slot2.pipelineMachine.state { return true }
+            return false
+        })
+        #expect(slot2.activeRunAccountID == "acct-b")
+        #expect(slot2.concurrencyLimit412Context?.accountID == "acct-b")
+
+        // P1-3: Single authoritative switchSlotAccountAndRetryAfter412 rejects expired acct-c cleanly
+        let allocCountBeforeExpired = await backend.recordedAllocateRequests().count
+        vm.switchSlotAccountAndRetryAfter412(slotID: slot2.id, toAccountID: "acct-c", startImmediately: true)
+        try await Task.sleep(for: .milliseconds(25))
+        #expect(await backend.recordedAllocateRequests().count == allocCountBeforeExpired, "P1-3: must reject expired alternate account")
+
+        // Also put Slot 3 into 412 on acct-a so its suggestedAlternateAccounts contains acct-b
+        let slot3 = try vm.createSlot(recipe: .comfyui, accountID: "acct-a", select: false).get()
+        vm.setMountDrive(false, for: slot3.id)
+        vm.setCloudflareEnabled(false, for: slot3.id)
+        await backend.setAllocateErrorQueue([.precondition412(activeAssignments: 1)], forAccount: "acct-a")
+        vm.requestStartRun(for: slot3.id)
+        #expect(try await waitUntil {
+            if case .failed = slot3.pipelineMachine.state { return true }
+            return false
+        })
+        #expect(slot3.concurrencyLimit412Context?.suggestedAlternateAccounts.contains(where: { $0.id == "acct-b" }) == true)
+
+        // Select Slot 1 (bound to acct-a, sniper armed) and remove acct-b!
+        try vm.selectSlot(slot1.id).get()
+        #expect(vm.selectedSlotID == slot1.id)
+        vm.presentSheet(.removeAccount(acctB))
+        vm.confirmRemoveAccount(acctB)
+        #expect(try await waitUntil { !vm.accounts.contains(where: { $0.id == "acct-b" }) })
+        #expect(slot1.sniperMachine.state.isArmed, "P1-2: confirmRemoveAccount(acctB) must NOT cancel selectedSlot sniper explicitly bound to acctA")
+        #expect(slot2.boundAccountID == nil, "P1-4: deleted account boundAccountID must clear")
+        #expect(slot2.activeRunAccountID == nil, "P1-4: deleted account stale activeRunAccountID must clear")
+        #expect(slot2.concurrencyLimit412Context == nil, "P1-4: deleted account 412 context must clear")
+        #expect(slot3.concurrencyLimit412Context?.suggestedAlternateAccounts.contains(where: { $0.id == "acct-b" }) == false, "P1-4: deleted account must be stripped from sibling 412 suggestions")
+        vm.dismissActiveSheet()
+
+        // P2-1: .reattaching slot exposes canCancelWithoutStopConfirmation == true on ComputeSlotTabSnapshot
+        await backend.setRecoverDelayMs(250, forEndpoint: "m-s-reattach-p21")
+        vm.takeoverExternalSessionAsNewSlot(endpoint: "m-s-reattach-p21")
+        let enteredReattaching = try await waitUntil {
+            vm.slots.contains { s in
+                if case .reattaching = s.pipelineMachine.state { return true }
+                return false
+            }
+        }
+        #expect(enteredReattaching)
+        let reattachSlot = try #require(vm.slots.first { s in
+            if case .reattaching = s.pipelineMachine.state { return true }
+            return false
+        })
+        let reattachTab = try #require(vm.slotTabs.first(where: { $0.id == reattachSlot.id }))
+        #expect(reattachTab.canCancelWithoutStopConfirmation == true, "P2-1: .reattaching tab snapshot must advertise non-destructive cancel")
+        vm.cancelSlot(reattachSlot.id)
+
+        // P1-1: Verify totalActiveRateCUPerHour & sidebarActiveSlotCount reflect live billing accurately
+        vm.cancelSniper(for: slot1.id)
+        await backend.setAllocateErrorQueue([], forAccount: "acct-a")
+        vm.setMountDrive(false, for: slot1.id)
+        vm.setCloudflareEnabled(false, for: slot1.id)
+        vm.requestStartRun(for: slot1.id)
+        #expect(try await waitUntil { slot1.pipelineMachine.isRunning && slot1.tunnelMachine.isSSHConnected })
+        #expect(vm.sidebarActiveSlotCount == 1)
+        #expect(vm.totalActiveRateCUPerHour > 0)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
     }
 }

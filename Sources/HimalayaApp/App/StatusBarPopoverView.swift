@@ -77,24 +77,74 @@ internal struct StatusBarFooterData: Equatable, Sendable {
     let isDark: Bool
 }
 
+internal struct StatusBarComputeSlotItem: Equatable, Sendable, Identifiable {
+    let slotID: ComputeSlotID
+    let label: String
+    let metaText: String
+    let accountBadge: String?
+    let dotTone: StatusBarPulseTone?
+    let helpText: String
+    let isDark: Bool
+
+    var id: ComputeSlotID { slotID }
+}
+
 internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
     let effectiveScheme: ColorScheme
     let palette: AccentPalette
     let header: StatusBarHeaderData
     let alert: StatusBarAlertData?
     let modules: [StatusBarModulePulseItem]
+    let computeSlots: [StatusBarComputeSlotItem]
     let activeError: StatusBarErrorData?
     let footer: StatusBarFooterData
+
+    init(
+        effectiveScheme: ColorScheme,
+        palette: AccentPalette,
+        header: StatusBarHeaderData,
+        alert: StatusBarAlertData?,
+        modules: [StatusBarModulePulseItem],
+        computeSlots: [StatusBarComputeSlotItem] = [],
+        activeError: StatusBarErrorData?,
+        footer: StatusBarFooterData
+    ) {
+        self.effectiveScheme = effectiveScheme
+        self.palette = palette
+        self.header = header
+        self.alert = alert
+        self.modules = modules
+        self.computeSlots = computeSlots
+        self.activeError = activeError
+        self.footer = footer
+    }
 
     var isDark: Bool { effectiveScheme == .dark }
 }
 
 internal struct StatusBarPopoverActions: Sendable {
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
+    let onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)?
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
     let onRetryError: @MainActor @Sendable () -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
     let onQuit: @MainActor @Sendable () -> Void
+
+    init(
+        onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void,
+        onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)? = nil,
+        onInlineAction: @escaping @MainActor @Sendable (StatusBarInlineActionKind) -> Void,
+        onRetryError: @escaping @MainActor @Sendable () -> Void,
+        onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
+        onQuit: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.onSelectModule = onSelectModule
+        self.onSelectComputeSlot = onSelectComputeSlot
+        self.onInlineAction = onInlineAction
+        self.onRetryError = onRetryError
+        self.onOpenMainWindow = onOpenMainWindow
+        self.onQuit = onQuit
+    }
 }
 
 // MARK: - Thin Observable Adapter (Reads Minimal In-Memory Fields Only, Zero Disk I/O)
@@ -141,6 +191,15 @@ internal struct MenuBarPopoverContainerView: View {
         let isLaunchError = snapshot.activeError?.isLaunchError ?? false
         let actions = StatusBarPopoverActions(
             onSelectModule: onSelectModule,
+            onSelectComputeSlot: { [computeViewModel, onSelectModule] slotID in
+                if let computeViewModel {
+                    _ = computeViewModel.selectSlot(slotID)
+                    if computeViewModel.activeRoute != .stage {
+                        computeViewModel.returnToStageFromConfigCenter()
+                    }
+                }
+                onSelectModule(.compute)
+            },
             onInlineAction: { [proxySentinelViewModel, antigravityViewModel, l10n] kind in
                 switch kind {
                 case .probeProxy, .cancelProbeProxy, .probeProxyConfirmed:
@@ -334,12 +393,15 @@ internal struct MenuBarPopoverContainerView: View {
             isDark: isDark
         )
 
+        let computeSlots = buildComputeSlotItems(compute: compute, l10n: l10n, isDark: isDark)
+
         return StatusBarPopoverSnapshot(
             effectiveScheme: effectiveScheme,
             palette: palette,
             header: header,
             alert: alert,
             modules: modules,
+            computeSlots: computeSlots,
             activeError: activeError,
             footer: footer
         )
@@ -658,10 +720,40 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         }
-        let gpuLabel = (compute.activeAllocationAccelerator ?? compute.draftConfig.accelerator).cliFlagValue
-        switch compute.pipelineMachine.state {
+        let summary = compute.menuBarSummary
+        let activeMultiCount = summary.billingSlotCount + summary.sniperActiveSlotCount + summary.parkedSlotCount
+        if activeMultiCount >= 2 || summary.activeRunningSlotCount >= 2 {
+            let aggregateTone: StatusBarPulseTone = switch summary.sidebarBadgeTone {
+            case .red: .red
+            case .amber: .amber
+            case .green: .green
+            case .neutral: .accent
+            case nil: .neutral
+            }
+            let summaryText = l10n.menuBarComputeMultiSlotSummary(
+                running: max(summary.activeRunningSlotCount, summary.billingSlotCount),
+                sniper: summary.sniperActiveSlotCount,
+                parked: summary.parkedSlotCount,
+                totalRateCU: summary.totalActiveRateCUPerHour
+            )
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: aggregateTone,
+                summaryText: summaryText,
+                summaryTone: aggregateTone,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+
+        let targetSlot = compute.slots.first(where: { $0.coordinatorPhase != .idle || $0.statusTone != nil }) ?? compute.selectedSlot
+        let gpuLabel = (targetSlot.activeAllocationAccelerator ?? targetSlot.effectiveExecutionConfig.accelerator).cliFlagValue
+        switch targetSlot.pipelineMachine.state {
         case .ready:
-            let costStr = String(format: "%.2f CU", compute.liveBilledCostCU)
+            let costStr = String(format: "%.2f CU", targetSlot.telemetry.liveBilledCostCU)
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
@@ -785,8 +877,8 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         case .failed:
-            if compute.sniperMachine.state.isActive {
-                let retryState = compute.sniperMachine.state
+            if targetSlot.sniperMachine.state.isActive {
+                let retryState = targetSlot.sniperMachine.state
                 let retryDetail: String = if case .armed = retryState {
                     "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
                 } else if retryState.currentAttempt > 0 {
@@ -832,8 +924,8 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         case .idle, .receipt:
-            if compute.sniperMachine.state.isActive {
-                let retryState = compute.sniperMachine.state
+            if targetSlot.sniperMachine.state.isActive {
+                let retryState = targetSlot.sniperMachine.state
                 let sniperDetail: String = if case .armed = retryState {
                     "\(gpuLabel) · \(l10n.menuBarComputeAutoRetrying)"
                 } else if retryState.currentAttempt > 0 {
@@ -880,6 +972,52 @@ internal struct MenuBarPopoverContainerView: View {
             )
         }
     }
+
+    private static func buildComputeSlotItems(
+        compute: ComputeViewModel?,
+        l10n: L10n,
+        isDark: Bool
+    ) -> [StatusBarComputeSlotItem] {
+        guard let compute else { return [] }
+        let summary = compute.menuBarSummary
+        guard summary.totalSlotCount >= 2 else { return [] }
+        let relevantTabs = summary.slotTabs.filter { tab in
+            tab.isBilling || tab.isSniperActive || tab.isParkedForShuttle || tab.phase == .starting || tab.phase == .stopping || tab.statusTone == .red
+        }
+        guard !relevantTabs.isEmpty else { return [] }
+
+        return relevantTabs.prefix(4).map { tab in
+            let tone: StatusBarPulseTone? = switch tab.statusTone {
+            case .green: .green
+            case .amber: .amber
+            case .red: .red
+            case .neutral: .accent
+            case nil: nil
+            }
+            let metaText: String = if tab.isRunning {
+                ":\(tab.localPort)"
+            } else if tab.isParkedForShuttle {
+                l10n.computeSlotMetaParked(gpu: tab.accelerator.cliFlagValue)
+            } else if tab.isSniperActive {
+                l10n.computeSlotMetaSniping(gpu: tab.accelerator.cliFlagValue)
+            } else if tab.has412ConcurrencyHint {
+                l10n.computeSlotMeta412
+            } else if tab.phase == .starting || tab.phase == .stopping {
+                l10n.computeSlotMetaStarting
+            } else {
+                ":\(tab.localPort)"
+            }
+            return StatusBarComputeSlotItem(
+                slotID: tab.id,
+                label: "\(tab.displayAlias) · \(tab.accelerator.cliFlagValue)",
+                metaText: metaText,
+                accountBadge: tab.accountBadge,
+                dotTone: tone,
+                helpText: l10n.menuBarComputeSlotSelectHelp(alias: tab.displayAlias),
+                isDark: isDark
+            )
+        }
+    }
 }
 
 // MARK: - Pure Modular Workbench Pulse Popover Root View (ViewModel-Free, Offscreen-Testable)
@@ -921,8 +1059,10 @@ internal struct MenuBarPopoverContentView: View, Equatable {
                 // Zone 2 · Single Quiet Sanctuary Modular Workbench Pulse List
                 StatusBarModulePulseCardView(
                     modules: snapshot.modules,
+                    computeSlots: snapshot.computeSlots,
                     isDark: isDark,
                     onSelectModule: actions.onSelectModule,
+                    onSelectComputeSlot: actions.onSelectComputeSlot,
                     onInlineAction: actions.onInlineAction
                 )
                 .equatable()
@@ -1069,14 +1209,16 @@ private struct StatusBarAlertBannerView: View, Equatable {
 
 private struct StatusBarModulePulseCardView: View, Equatable {
     let modules: [StatusBarModulePulseItem]
+    let computeSlots: [StatusBarComputeSlotItem]
     let isDark: Bool
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
+    let onSelectComputeSlot: (@MainActor @Sendable (ComputeSlotID) -> Void)?
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     nonisolated static func == (lhs: StatusBarModulePulseCardView, rhs: StatusBarModulePulseCardView) -> Bool {
-        lhs.modules == rhs.modules && lhs.isDark == rhs.isDark
+        lhs.modules == rhs.modules && lhs.computeSlots == rhs.computeSlots && lhs.isDark == rhs.isDark
     }
 
     var body: some View {
@@ -1084,17 +1226,36 @@ private struct StatusBarModulePulseCardView: View, Equatable {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let lastID = modules.last?.id
         let selectHandler = onSelectModule
+        let selectSlotHandler = onSelectComputeSlot
         let inlineHandler = onInlineAction
+        let slots = computeSlots
 
         VStack(spacing: 0) {
             ForEach(modules) { @Sendable item in
+                let hasSubSlots = (item.moduleID == .compute && !slots.isEmpty)
                 StatusBarModulePulseRowView(
                     item: item,
-                    showsBottomDivider: item.id != lastID,
+                    showsBottomDivider: item.id != lastID && !hasSubSlots,
                     onSelect: selectHandler,
                     onInlineAction: inlineHandler
                 )
                 .equatable()
+
+                if hasSubSlots {
+                    StatusBarComputeSlotsSubListView(
+                        slots: slots,
+                        showsBottomDivider: item.id != lastID,
+                        isDark: isDark,
+                        onSelectSlot: { slotID in
+                            if let selectSlotHandler {
+                                selectSlotHandler(slotID)
+                            } else {
+                                selectHandler(.compute)
+                            }
+                        }
+                    )
+                    .equatable()
+                }
             }
         }
         .background(HimalayaColor.cardSurface(isDark), in: shape)
@@ -1104,7 +1265,141 @@ private struct StatusBarModulePulseCardView: View, Equatable {
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                 lineWidth: 1
             )
+            .allowsHitTesting(false)
         )
+    }
+}
+
+/// DisplayLink-safe per-slot compact sub-list rendered under the Compute pulse row when 2+ slots exist.
+private struct StatusBarComputeSlotsSubListView: View, Equatable {
+    let slots: [StatusBarComputeSlotItem]
+    let showsBottomDivider: Bool
+    let isDark: Bool
+    let onSelectSlot: @MainActor @Sendable (ComputeSlotID) -> Void
+
+    nonisolated init(
+        slots: [StatusBarComputeSlotItem],
+        showsBottomDivider: Bool,
+        isDark: Bool,
+        onSelectSlot: @escaping @MainActor @Sendable (ComputeSlotID) -> Void
+    ) {
+        self.slots = slots
+        self.showsBottomDivider = showsBottomDivider
+        self.isDark = isDark
+        self.onSelectSlot = onSelectSlot
+    }
+
+    nonisolated static func == (lhs: StatusBarComputeSlotsSubListView, rhs: StatusBarComputeSlotsSubListView) -> Bool {
+        lhs.slots == rhs.slots && lhs.showsBottomDivider == rhs.showsBottomDivider && lhs.isDark == rhs.isDark
+    }
+
+    var body: some View {
+        let selectHandler = onSelectSlot
+        VStack(spacing: 0) {
+            ForEach(slots) { @Sendable slot in
+                StatusBarComputeSlotRowView(slot: slot, onSelect: selectHandler)
+                    .equatable()
+            }
+            if showsBottomDivider {
+                Rectangle()
+                    .fill(HimalayaColor.shellDivider(isDark))
+                    .frame(height: 1)
+                    .padding(.leading, 38)
+                    .padding(.trailing, 12)
+                    .accessibilityHidden(true)
+            }
+        }
+        .padding(.bottom, 4)
+    }
+}
+
+private struct StatusBarComputeSlotRowView: View, Equatable {
+    let slot: StatusBarComputeSlotItem
+    let onSelect: @MainActor @Sendable (ComputeSlotID) -> Void
+
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    nonisolated init(
+        slot: StatusBarComputeSlotItem,
+        onSelect: @escaping @MainActor @Sendable (ComputeSlotID) -> Void
+    ) {
+        self.slot = slot
+        self.onSelect = onSelect
+    }
+
+    nonisolated static func == (lhs: StatusBarComputeSlotRowView, rhs: StatusBarComputeSlotRowView) -> Bool {
+        lhs.slot == rhs.slot
+    }
+
+    var body: some View {
+        let isDark = slot.isDark
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+
+        Button {
+            HimalayaHaptics.tap()
+            onSelect(slot.slotID)
+        } label: {
+            HStack(spacing: 6) {
+                if let dotTone = slot.dotTone {
+                    Circle()
+                        .fill(resolvedToneColor(dotTone, isDark: isDark, accent: theme.accent))
+                        .frame(width: 5.5, height: 5.5)
+                        .accessibilityHidden(true)
+                } else {
+                    Circle()
+                        .strokeBorder(HimalayaColor.textTertiary(isDark).opacity(0.6), lineWidth: 1)
+                        .frame(width: 5.5, height: 5.5)
+                        .accessibilityHidden(true)
+                }
+
+                Text(slot.label)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if let badge = slot.accountBadge {
+                    Text(badge)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(theme.accent)
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 1)
+                        .background(theme.accent.opacity(isDark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                }
+
+                Spacer(minLength: 6)
+
+                Text(verbatim: slot.metaText)
+                    .font(.system(size: 11, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+            }
+            .padding(.leading, 38)
+            .padding(.trailing, 14)
+            .frame(height: 26)
+            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .overlay(
+                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                    .padding(.horizontal, 6)
+                    .allowsHitTesting(false)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(slot.helpText)
+        .accessibilityLabel("\(slot.label), \(slot.metaText)")
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 

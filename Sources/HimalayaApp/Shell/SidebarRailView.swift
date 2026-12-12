@@ -12,6 +12,7 @@ struct SidebarRailView: View {
     let isFullScreen: Bool
     let l10n: L10n
     let moduleBadges: [WorkspaceModuleID: StatusDotTone]
+    let moduleBadgeCounts: [WorkspaceModuleID: Int]
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onToggleSidebar: @MainActor @Sendable () -> Void
 
@@ -25,6 +26,7 @@ struct SidebarRailView: View {
         let collapsed = isCollapsed
         let currentL10n = l10n
         let badges = moduleBadges
+        let badgeCounts = moduleBadgeCounts
         let selectAction = onSelectModule
         let railWidth = collapsed
             ? AppShellMetrics.collapsedRailWidth
@@ -96,6 +98,7 @@ struct SidebarRailView: View {
                             isSelected: activeModule == module.id,
                             isCollapsed: collapsed,
                             badgeTone: badges[module.id],
+                            badgeCount: badgeCounts[module.id],
                             onSelect: selectAction
                         )
                     }
@@ -110,6 +113,7 @@ struct SidebarRailView: View {
                     isSelected: activeModule == settingsModule.id,
                     isCollapsed: collapsed,
                     badgeTone: badges[settingsModule.id],
+                    badgeCount: badgeCounts[settingsModule.id],
                     onSelect: selectAction
                 )
                 .padding(.bottom, 8)
