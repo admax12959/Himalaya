@@ -69,7 +69,40 @@ struct ColabInfraContractTests {
         throw NSError(domain: "ColabInfraContractTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(url.lastPathComponent)"])
     }
 
+    private static let claimedLoopbackPorts = OSAllocatedUnfairLock<Set<Int>>(initialState: [])
+
     private func reserveFreeLoopbackPort() throws -> Int {
+        // Use a dedicated band (32_000..<48_000) disjoint from macOS ephemeral ports (49152..65535)
+        // and ColabPipelineE2ETests (20_000..<32_000), skip SO_REUSEADDR, verify bind+listen, and
+        // deduplicate in-process so parallel Pass 4 tests never collide on the same loopback port.
+        let bandBase = 32_000
+        let bandSize = 16_000
+        let startOffset = Int.random(in: 0..<bandSize)
+        for step in 0..<512 {
+            let candidate = UInt16(bandBase + ((startOffset + step) % bandSize))
+            let portInt = Int(candidate)
+            let reserved = Self.claimedLoopbackPorts.withLock { $0.insert(portInt).inserted }
+            guard reserved else { continue }
+            let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            guard fd >= 0 else {
+                Self.claimedLoopbackPorts.withLock { _ = $0.remove(portInt) }
+                continue
+            }
+            var addr = sockaddr_in()
+            addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = candidate.bigEndian
+            addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+            let bindRC = withUnsafePointer(to: &addr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                    Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            let listenRC = bindRC == 0 ? Darwin.listen(fd, 1) : -1
+            _ = Darwin.close(fd)
+            if bindRC == 0 && listenRC == 0 { return portInt }
+            Self.claimedLoopbackPorts.withLock { _ = $0.remove(portInt) }
+        }
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw NSError(domain: "ColabInfraContractTests", code: 3)
