@@ -2042,6 +2042,25 @@ public final class ComputeViewModel {
             }
         case .channelUnavailable(let runID, let endpoint):
             guard isNetworkAvailable else { return }
+            if let coldStart = slot.pendingColdStartReattach,
+               coldStart.matches(runID: runID, endpoint: endpoint),
+               !(slot.tunnelMachine.state.endpoint == endpoint && slot.tunnelMachine.isAnyChannelUsable)
+            {
+                logCompute(.info, "[\(slot.displayAlias)] Connectivity changed (\(source)) while in unverified cold-start channelUnavailable; running fail-closed cold-start recovery for \(endpoint)")
+                slot.tasks.cancel(.wakeOwnerInspect)
+                scheduleColdStartReattachBackgroundReconnect(
+                    for: slot,
+                    runID: runID,
+                    endpoint: endpoint,
+                    origin: coldStart.origin,
+                    forceClaim: coldStart.forceClaim,
+                    resolvedAccelerator: coldStart.resolvedAccelerator,
+                    persistedLease: coldStart.persistedLease,
+                    attempt: 1,
+                    immediate: true
+                )
+                return
+            }
             inspectRemoteOwnerBeforeReconnect(for: slot, source: source, runID: runID, endpoint: endpoint) { [weak self, weak slot] in
                 guard let self, let slot, self.isSlotLive(slot), !self.isTerminating,
                       case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state, curRun == runID, curEP == endpoint else { return }
@@ -3750,6 +3769,7 @@ public final class ComputeViewModel {
         slot.activeRemoteAuth = nil; slot.activeRemoteDisplayName = nil; slot.localOwnedLeaseEpoch = nil
         slot.burnRateCalibrationBaseline = nil; slot.pendingAllocationNotebookHash = nil
         slot.isActiveRunHimalayaManagedShuttle = false; slot.pendingAttachRemoteSwapdAlive = false; slot.pendingAttachRemoteSwapTarget = nil; slot.pendingReattachForceClaim = false
+        slot.pendingColdStartReattach = nil; slot.pendingReattachWorkloadReconcileRunID = nil
         slot.activeTunnelHandle = nil; slot.activePublicExposure = nil; slot.activeDriveChallenge = nil; slot.activeTakeoverOriginSession = nil
         slot.isActiveRunExternalTakeover = false; slot.renewalPhase = .idle; slot.tasks.cancel(.renewalConfirm); slot.tasks.cancel(.extendWatchdog)
         let startedAt = clockProvider()
@@ -3968,11 +3988,13 @@ public final class ComputeViewModel {
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: slot.telemetry.liveBilledCostCU)), for: slot)
                 } else {
                     slot.lastErrorDetails = self.localizedBackendError(err)
+                    self.rescheduleColdStartReattachIfStillPending(for: slot)
                 }
             } catch {
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot), slot.shuttleOperationGeneration == gen else { return }
                 slot.lastErrorDetails = self.localizedBackendError(error)
                 self.logCompute(.warning, "[\(slot.displayAlias)] Shuttle park failed (GPU preserved): \(error)")
+                self.rescheduleColdStartReattachIfStillPending(for: slot)
             }
         })
     }
@@ -4026,6 +4048,8 @@ public final class ComputeViewModel {
         let deviceName = rawName.isEmpty ? (owner?.ownerDeviceID ?? "") : rawName
         let remoteEpoch = owner?.leaseEpoch ?? max(1, (slot.localOwnedLeaseEpoch ?? 0) + 1)
         slot.localOwnedLeaseEpoch = nil
+        slot.pendingColdStartReattach = nil
+        slot.pendingReattachWorkloadReconcileRunID = nil
         slot.consecutiveSSH429Count = 0; slot.needsRemoteSSHReapBeforeNextOpen = false; slot.lastRemoteSSHReapAt = nil
         slot.tasks.cancel(.guardShutdownFence)
         slot.tasks.cancel(.wakeOwnerInspect)
@@ -4404,6 +4428,7 @@ public final class ComputeViewModel {
         slot.activeRemoteServingPort = nil
         slot.burnRateCalibrationBaseline = nil; slot.pendingAllocationNotebookHash = nil
         slot.isActiveRunHimalayaManagedShuttle = false; slot.pendingAttachRemoteSwapdAlive = false; slot.pendingAttachRemoteSwapTarget = nil; slot.pendingReattachForceClaim = false
+        slot.pendingColdStartReattach = nil; slot.pendingReattachWorkloadReconcileRunID = nil
         slot.isShuttleActionInFlight = false
         slot.activeRunAccountID = nil; slot.pendingReleaseToken = nil; slot.pendingStopClearsCodingAgents = false
         slot.usageSnapshotBilledBaselineCU = 0.0
@@ -4484,6 +4509,24 @@ public final class ComputeViewModel {
             }
             return
         }
+        if case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+           let coldStart = slot.pendingColdStartReattach,
+           coldStart.matches(runID: curRun, endpoint: curEP)
+        {
+            slot.tasks.cancel(.wakeOwnerInspect)
+            scheduleColdStartReattachBackgroundReconnect(
+                for: slot,
+                runID: curRun,
+                endpoint: curEP,
+                origin: coldStart.origin,
+                forceClaim: coldStart.forceClaim,
+                resolvedAccelerator: coldStart.resolvedAccelerator,
+                persistedLease: coldStart.persistedLease,
+                attempt: 1,
+                immediate: true
+            )
+            return
+        }
         switch slot.pipelineMachine.state {
         case .channelUnavailable, .recoveringTunnel, .ready, .exposing, .reattaching:
             applyPipelineEffects(slot.pipelineMachine.transition(.forceReconnectNow(runID: runID)), for: slot)
@@ -4520,8 +4563,10 @@ public final class ComputeViewModel {
         case .starting, .active: false
         }
         slot.lastCloudflareErrorDetails = nil
+        let isUnverifiedColdStart: Bool = if case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+            let pending = slot.pendingColdStartReattach, pending.matches(runID: curRun, endpoint: curEP) { true } else { false }
         forceReconnectNow(for: slot.id)
-        if shouldRetryCF,
+        if shouldRetryCF, !isUnverifiedColdStart,
            let endpoint = slot.pipelineMachine.activeEndpoint,
            slot.pipelineMachine.activeRunID > 0 {
             openOrTransitionTunnel(for: slot, endpoint: endpoint, runID: slot.pipelineMachine.activeRunID, enableSSH: false, enableCF: true) {
@@ -5743,11 +5788,15 @@ public final class ComputeViewModel {
                     executeReconnectTunnel(for: slot, runID: id, endpoint: ep, attempt: a, manual: m)
                 }
             case .lockTunnelClosed(let ep):
+                slot.pendingColdStartReattach = nil
+                slot.pendingReattachWorkloadReconcileRunID = nil
                 slot.tasks.cancel(.sshTunnel); slot.tasks.cancel(.cloudflareExposure); slot.tasks.cancel(.backgroundTunnelReconnect)
                 let te = slot.tunnelMachine.transition(.lockForShutdown)
                 applyTunnelEffects(te, for: slot, explicitCloseEndpoint: ep)
                 if !te.contains(.terminateLocalSSHForward) { Task { [backend] in await backend.closeLocalTunnel(endpoint: ep) } }
             case .detachLocalTunnelForShuttle(let ep):
+                slot.pendingColdStartReattach = nil
+                slot.pendingReattachWorkloadReconcileRunID = nil
                 slot.tasks.cancel(.sshTunnel); slot.tasks.cancel(.cloudflareExposure); slot.tasks.cancel(.backgroundTunnelReconnect)
                 slot.tasks.cancel(.guardShutdownFence); slot.tasks.cancel(.wakeOwnerInspect); slot.tasks.cancel(.reattachReconcile)
                 if coordinator.codingAgentOwnerSlotID == slot.id {
@@ -6650,7 +6699,7 @@ public final class ComputeViewModel {
                 if lower.contains("rolled_back=true") || lower.contains("oom") || lower.contains("exited_early") || lower.contains("disk_insufficient") || lower.contains("hf_auth") {
                     return false
                 }
-                return ["connection", "broken_pipe", "eof", "network", "transport", "poll_timeout"].contains(where: lower.contains)
+                return ["connection", "broken_pipe", "eof", "network", "transport", "poll_timeout", "exec_timeout"].contains(where: lower.contains)
             default:
                 return false
             }
@@ -7452,6 +7501,8 @@ public final class ComputeViewModel {
         let forceClaim = slot.pendingReattachForceClaim || (origin == .externalTakeover)
         let persistedLease = (slot.activeRunLease?.endpoint == endpoint) ? slot.activeRunLease : nil
         slot.pendingReattachForceClaim = false
+        slot.pendingColdStartReattach = nil
+        slot.pendingReattachWorkloadReconcileRunID = nil
         slot.pendingAttachRemoteSwapdAlive = false
         slot.pendingAttachRemoteSwapTarget = nil
         if origin == .appRestartRecovery {
@@ -7691,6 +7742,10 @@ public final class ComputeViewModel {
                     guard let self, let slot, self.isSlotLive(slot), slot.pipelineMachine.activeRunID == runID else { return }
                     slot.lastErrorDetails = self.localizedBackendError(err)
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)), for: slot)
+                    self.handleColdStartReattachChannelUnavailable(
+                        for: slot, runID: runID, endpoint: endpoint, origin: origin,
+                        forceClaim: forceClaim, resolvedAccelerator: resolvedAccelerator, persistedLease: persistedLease
+                    )
                 }
             } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
                 guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
@@ -7702,6 +7757,332 @@ public final class ComputeViewModel {
                       slot.slotOperationEpoch == opEpoch, slot.pipelineMachine.activeRunID == runID else { return }
                 slot.lastErrorDetails = self.localizedBackendError(error)
                 self.applyPipelineEffects(slot.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)), for: slot)
+                self.handleColdStartReattachChannelUnavailable(
+                    for: slot, runID: runID, endpoint: endpoint, origin: origin,
+                    forceClaim: forceClaim, resolvedAccelerator: resolvedAccelerator, persistedLease: persistedLease
+                )
+            }
+        })
+    }
+
+    /// P1-3: Closes the cold-start silent liveness gap when `executeReattachTunnel` fails transiently into
+    /// `.channelUnavailable` before `tunnelMachine.open` was ever reached (`tunnelMachine.state == .disconnected`).
+    /// Preserves Carbon P0-1C fail-closed shuttle ownership verification (never blind-claims or opens SSH while
+    /// `inspectOnly` fails or detects another Mac / parked state).
+    private func handleColdStartReattachChannelUnavailable(
+        for slot: ComputeSlotModel,
+        runID: UInt64,
+        endpoint: String,
+        origin: ColabReattachOrigin,
+        forceClaim: Bool,
+        resolvedAccelerator: ColabAccelerator,
+        persistedLease: ActiveRunLease?
+    ) {
+        guard !isTerminating, isSlotLive(slot),
+              case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+              curRun == runID, curEP == endpoint else { return }
+        if case .active = slot.tunnelMachine.state { return }
+        slot.pendingColdStartReattach = PendingColdStartReattachContext(
+            runID: runID,
+            endpoint: endpoint,
+            origin: origin,
+            forceClaim: forceClaim,
+            resolvedAccelerator: resolvedAccelerator,
+            persistedLease: persistedLease
+        )
+        scheduleColdStartReattachBackgroundReconnect(
+            for: slot,
+            runID: runID,
+            endpoint: endpoint,
+            origin: origin,
+            forceClaim: forceClaim,
+            resolvedAccelerator: resolvedAccelerator,
+            persistedLease: persistedLease,
+            attempt: 1,
+            immediate: false
+        )
+    }
+
+    private func rescheduleColdStartReattachIfStillPending(for slot: ComputeSlotModel) {
+        guard !isTerminating, isSlotLive(slot),
+              case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+              let coldStart = slot.pendingColdStartReattach,
+              coldStart.matches(runID: curRun, endpoint: curEP),
+              !slot.tasks.has(.backgroundTunnelReconnect) else { return }
+        scheduleColdStartReattachBackgroundReconnect(
+            for: slot,
+            runID: curRun,
+            endpoint: curEP,
+            origin: coldStart.origin,
+            forceClaim: coldStart.forceClaim,
+            resolvedAccelerator: coldStart.resolvedAccelerator,
+            persistedLease: coldStart.persistedLease,
+            attempt: 1,
+            immediate: false
+        )
+    }
+
+    private func scheduleColdStartReattachBackgroundReconnect(
+        for slot: ComputeSlotModel,
+        runID: UInt64,
+        endpoint: String,
+        origin: ColabReattachOrigin,
+        forceClaim: Bool,
+        resolvedAccelerator: ColabAccelerator,
+        persistedLease: ActiveRunLease?,
+        attempt: Int,
+        immediate: Bool = false
+    ) {
+        guard !isTerminating, isSlotLive(slot),
+              case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+              curRun == runID, curEP == endpoint else { return }
+        slot.pendingColdStartReattach = PendingColdStartReattachContext(
+            runID: runID,
+            endpoint: endpoint,
+            origin: origin,
+            forceClaim: forceClaim,
+            resolvedAccelerator: resolvedAccelerator,
+            persistedLease: persistedLease
+        )
+        let clampedAttempt = min(max(attempt, 1), ColabTunnelMachine.backgroundReconnectBackoffSeconds.count)
+        let delaySeconds = immediate ? 0.0 : ColabTunnelMachine.backgroundReconnectDelaySeconds(forAttempt: clampedAttempt)
+        let jitterFactor = 0.85 + 0.30 * min(1.0, max(0.0, jitterUnitProvider()))
+        let delay: Duration = immediate
+            ? .zero
+            : (backgroundReconnectDelayOverride ?? .milliseconds(max(100, Int(delaySeconds * jitterFactor * 1_000))))
+        let opEpoch = slot.slotOperationEpoch
+        let localDev = localDeviceIdentity
+        recordTimelineMilestone(
+            for: slot,
+            stage: "background_reconnect_scheduled",
+            detail: "attempt=\(clampedAttempt) delay=\(Int(delaySeconds))s source=cold_start_reattach"
+        )
+        slot.tasks.set(.backgroundTunnelReconnect, task: Task { [weak self, weak slot] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self, let slot, !self.isTerminating, self.isSlotLive(slot),
+                  slot.slotOperationEpoch == opEpoch,
+                  case .channelUnavailable(let activeRun, let activeEP) = slot.pipelineMachine.state,
+                  activeRun == runID, activeEP == endpoint else { return }
+            if case .active = slot.tunnelMachine.state { return }
+
+            let nextAttempt = min(clampedAttempt + 1, ColabTunnelMachine.backgroundReconnectBackoffSeconds.count)
+            guard let accountID = self.effectiveAccountID(for: slot) else {
+                self.scheduleColdStartReattachBackgroundReconnect(
+                    for: slot, runID: runID, endpoint: endpoint, origin: origin,
+                    forceClaim: forceClaim, resolvedAccelerator: resolvedAccelerator,
+                    persistedLease: persistedLease, attempt: nextAttempt
+                )
+                return
+            }
+            self.recordTimelineMilestone(
+                for: slot,
+                stage: "background_reconnect_tick",
+                detail: "attempt=\(clampedAttempt) endpoint=\(endpoint) source=cold_start_reattach"
+            )
+            do {
+                let adoptedName: String
+                if let existing = slot.activeSessionName?.trimmingCharacters(in: .whitespacesAndNewlines), !existing.isEmpty {
+                    adoptedName = existing
+                } else if origin == .externalTakeover {
+                    adoptedName = try await self.backend.adoptExternalSession(accountID: accountID, endpoint: endpoint)
+                } else {
+                    await self.backend.unlockEndpointForReattach(endpoint)
+                    let knownName = slot.activeRunLease?.sessionName
+                        ?? self.managedSessionCacheByEndpoint[endpoint]?.sessionName
+                    if let knownName, !knownName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        adoptedName = knownName
+                    } else {
+                        adoptedName = try await self.backend.adoptExternalSession(accountID: accountID, endpoint: endpoint)
+                    }
+                }
+                guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                      slot.slotOperationEpoch == opEpoch,
+                      case .channelUnavailable(let postAdoptRun, let postAdoptEP) = slot.pipelineMachine.state,
+                      postAdoptRun == runID, postAdoptEP == endpoint else { return }
+                slot.activeSessionName = adoptedName
+
+                var remoteTruth: RemoteShuttleTruthSnapshot?
+                var passiveClaimExpectedEpoch: Int? = nil
+                if !forceClaim {
+                    let inspected = try await self.backend.claimOrInspectRemoteShuttle(
+                        accountID: accountID,
+                        sessionName: adoptedName,
+                        mode: .inspectOnly,
+                        device: localDev,
+                        expectedEpoch: nil,
+                        handoffGraceSeconds: nil
+                    )
+                    guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                          slot.slotOperationEpoch == opEpoch,
+                          case .channelUnavailable(let postInspectRun, let postInspectEP) = slot.pipelineMachine.state,
+                          postInspectRun == runID, postInspectEP == endpoint else { return }
+                    if let owner = inspected.owner {
+                        if !owner.isOwned(by: localDev.deviceID) {
+                            self.logCompute(.info, "[\(slot.displayAlias)] Cold-start background recovery detected VM \(endpoint) owned by \(owner.ownerDeviceName.isEmpty ? owner.ownerDeviceID : owner.ownerDeviceName) (state=\(owner.state.rawValue)); yielding to .handedOff with 0 claimActive and 0 SSH")
+                            _ = self.applyRemoteShuttleTruth(inspected, for: slot, endpoint: endpoint, origin: origin)
+                            await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: adoptedName)
+                            return
+                        }
+                        if owner.state != .active {
+                            let keepaliveActive = (owner.state == .parkedKeepalive)
+                            self.logCompute(.info, "[\(slot.displayAlias)] Cold-start background recovery restoring local parked state (\(owner.state.rawValue), epoch=\(owner.leaseEpoch)) for \(endpoint) with 0 claimActive and 0 SSH")
+                            _ = self.applyRemoteShuttleTruth(inspected, for: slot, endpoint: endpoint, origin: origin)
+                            slot.localOwnedLeaseEpoch = owner.leaseEpoch
+                            self.persistShuttleLeaseDisposition(
+                                for: slot, accountID: accountID, endpoint: endpoint, sessionName: adoptedName,
+                                shuttleState: owner.state, lastKnownLeaseEpoch: owner.leaseEpoch, handedOffToDeviceName: nil
+                            )
+                            _ = self.releaseCoordinatorCodingAgentOnPark(for: slot, keepaliveActive: keepaliveActive)
+                            self.applyPipelineEffects(
+                                slot.pipelineMachine.transition(.parkForShuttle(keepaliveActive: keepaliveActive, leaseEpoch: owner.leaseEpoch)),
+                                for: slot,
+                                deferShuttleRetainToCaller: true
+                            )
+                            await self.backend.retainLocalSessionBinding(accountID: accountID, sessionName: adoptedName, endpoint: endpoint)
+                            await self.backend.closeLocalTunnel(endpoint: endpoint)
+                            guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot) else { return }
+                            if case .parkedForShuttle(let parkedEP, true, let parkedEpoch) = slot.pipelineMachine.state, parkedEP == endpoint {
+                                self.startShuttleKeepaliveHeartbeatLoop(for: slot, endpoint: parkedEP, expectedEpoch: parkedEpoch)
+                            } else {
+                                self.stopSessionMaintenanceLoops(for: slot)
+                                slot.kernelHeartbeatPhase = .idle
+                            }
+                            self.reconcileSystemActivityAssertion()
+                            return
+                        }
+                        passiveClaimExpectedEpoch = owner.leaseEpoch
+                    } else {
+                        passiveClaimExpectedEpoch = 0
+                    }
+                }
+
+                do {
+                    let claimed = try await self.backend.claimOrInspectRemoteShuttle(
+                        accountID: accountID,
+                        sessionName: adoptedName,
+                        mode: .claimActive,
+                        device: localDev,
+                        expectedEpoch: forceClaim ? nil : passiveClaimExpectedEpoch,
+                        handoffGraceSeconds: nil
+                    )
+                    guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                          slot.slotOperationEpoch == opEpoch,
+                          case .channelUnavailable(let postClaimRun, let postClaimEP) = slot.pipelineMachine.state,
+                          postClaimRun == runID, postClaimEP == endpoint else { return }
+                    if claimed.fencedOut, let owner = claimed.owner, !owner.isOwned(by: localDev.deviceID) {
+                        await self.handleFencedOutByRemoteOwner(for: slot, owner: owner, endpoint: endpoint, accountID: accountID, sessionName: adoptedName)
+                        return
+                    }
+                    if claimed.fencedOut {
+                        throw ComputeBackendError.backendFailure(code: "shuttle_claim_fenced_out")
+                    }
+                    remoteTruth = claimed
+                } catch let err as ComputeBackendError where err == .sessionLost404 || err == .proxyGuardBlockedAssign {
+                    throw err
+                } catch {
+                    if !forceClaim {
+                        self.logCompute(.warning, "[\(slot.displayAlias)] Cold-start background recovery claimActive failed (fail-closed): \(error)")
+                        throw error
+                    }
+                    self.logCompute(.warning, "[\(slot.displayAlias)] Background recovery claimActive failed transiently (continuing with tunnel open): \(error)")
+                }
+
+                let hasLiveRemoteCF: Bool
+                if let remoteTruth {
+                    hasLiveRemoteCF = self.applyRemoteShuttleTruth(remoteTruth, for: slot, endpoint: endpoint, origin: origin)
+                } else {
+                    hasLiveRemoteCF = false
+                }
+                slot.pendingColdStartReattach = nil
+                slot.pendingReattachWorkloadReconcileRunID = runID
+                slot.lastErrorDetails = nil
+                slot.lastSSHErrorDetails = nil
+
+                let resolvedExecAfterTruth = slot.effectiveExecutionConfig
+                let leaseAcquiredAt = slot.billingStartedAt
+                    ?? (persistedLease?.endpoint == endpoint ? (persistedLease?.acquiredAt ?? self.clockProvider()) : self.clockProvider())
+                if slot.billingStartedAt == nil {
+                    slot.billingStartedAt = leaseAcquiredAt
+                }
+                self.persistActiveRunLease(ActiveRunLease(
+                    slotID: slot.id,
+                    accountID: accountID, endpoint: endpoint, sessionName: adoptedName,
+                    accelerator: resolvedAccelerator, localPort: resolvedExecAfterTruth.localPort,
+                    recipe: resolvedExecAfterTruth.recipe, enableCloudflare: resolvedExecAfterTruth.enableCloudflareTunnel,
+                    acquiredAt: leaseAcquiredAt,
+                    shuttleState: .active,
+                    lastKnownLeaseEpoch: slot.localOwnedLeaseEpoch,
+                    handedOffToDeviceName: nil,
+                    contextLength: resolvedExecAfterTruth.contextLength,
+                    extraLlamaArgs: resolvedExecAfterTruth.extraLlamaArgs
+                ), for: slot)
+
+                let restoredPublicExposure = hasLiveRemoteCF ? slot.activePublicExposure : nil
+                let resetEffects = slot.tunnelMachine.transition(.resetForNewSession).filter { effect in
+                    if hasLiveRemoteCF, case .closeCloudflareTunnel = effect { return false }
+                    return true
+                }
+                self.applyTunnelEffects(resetEffects, for: slot, pipelineRunID: runID)
+                if let restoredPublicExposure {
+                    slot.activePublicExposure = restoredPublicExposure
+                }
+                if hasLiveRemoteCF {
+                    let openEffects = slot.tunnelMachine.transition(.open(endpoint: endpoint, enableSSH: true, enableCloudflare: true))
+                    let filteredOpenEffects = openEffects.filter { effect in
+                        if case .startCloudflareTunnel = effect { return false }
+                        return true
+                    }
+                    self.applyTunnelEffects(filteredOpenEffects, for: slot, pipelineRunID: runID)
+                    let cfGen = slot.tunnelMachine.activeCloudflareGeneration
+                    if cfGen != 0 {
+                        self.applyTunnelEffects(slot.tunnelMachine.transition(.cloudflareReady(generation: cfGen)), for: slot, pipelineRunID: runID)
+                        _ = self.reconcilePipelineWhenChannelUsable(for: slot, runID: runID, endpoint: endpoint)
+                    }
+                } else if case .channelUnavailable(let curRun, _) = slot.pipelineMachine.state, curRun == runID {
+                    self.applyPipelineEffects(slot.pipelineMachine.transition(.backgroundReconnectTick(runID: runID)), for: slot)
+                }
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                      slot.slotOperationEpoch == opEpoch,
+                      case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+                      curRun == runID, curEP == endpoint else { return }
+                self.verifySessionLost404Authoritatively(for: slot, runID: runID, endpoint: endpoint, source: "cold_start_background_reconnect") { [weak self, weak slot] in
+                    guard let self, let slot, self.isSlotLive(slot), slot.pipelineMachine.activeRunID == runID else { return }
+                    slot.pendingColdStartReattach = nil
+                    slot.lastErrorDetails = self.localizedBackendError(err)
+                    self.applyPipelineEffects(slot.pipelineMachine.transition(.remoteSessionLost404(runID: runID, costCU: slot.telemetry.liveBilledCostCU)), for: slot)
+                } onStillPresentOrInconclusive: { [weak self, weak slot] _ in
+                    guard let self, let slot, self.isSlotLive(slot),
+                          case .channelUnavailable(let latestRun, let latestEP) = slot.pipelineMachine.state,
+                          latestRun == runID, latestEP == endpoint else { return }
+                    slot.lastErrorDetails = self.localizedBackendError(err)
+                    self.scheduleColdStartReattachBackgroundReconnect(
+                        for: slot, runID: runID, endpoint: endpoint, origin: origin,
+                        forceClaim: forceClaim, resolvedAccelerator: resolvedAccelerator,
+                        persistedLease: persistedLease, attempt: nextAttempt
+                    )
+                }
+            } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
+                guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                      slot.slotOperationEpoch == opEpoch,
+                      case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+                      curRun == runID, curEP == endpoint else { return }
+                slot.pendingColdStartReattach = nil
+                slot.lastErrorDetails = self.localizedBackendError(err)
+                self.applyPipelineEffects(slot.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: slot.telemetry.liveBilledCostCU)), for: slot)
+            } catch {
+                guard !Task.isCancelled, !self.isTerminating, self.isSlotLive(slot),
+                      slot.slotOperationEpoch == opEpoch,
+                      case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
+                      curRun == runID, curEP == endpoint else { return }
+                slot.lastErrorDetails = self.localizedBackendError(error)
+                self.scheduleColdStartReattachBackgroundReconnect(
+                    for: slot, runID: runID, endpoint: endpoint, origin: origin,
+                    forceClaim: forceClaim, resolvedAccelerator: resolvedAccelerator,
+                    persistedLease: persistedLease, attempt: nextAttempt
+                )
             }
         })
     }
@@ -8120,16 +8501,26 @@ public final class ComputeViewModel {
         switch slot.pipelineMachine.state {
         case .exposing(let activeID, _) where activeID == runID,
              .channelUnavailable(let activeID, _) where activeID == runID:
+            slot.pendingColdStartReattach = nil
             slot.tasks.cancel(.backgroundTunnelReconnect)
             recordTimelineMilestone(for: slot, stage: "channel_ready", detail: "ssh=\(slot.tunnelMachine.state.sshPhase) cf=\(slot.tunnelMachine.state.cloudflarePhase.rawValue)")
             applyPipelineEffects(slot.pipelineMachine.transition(.exposeSucceeded(runID: runID)), for: slot)
+            if slot.pendingReattachWorkloadReconcileRunID == runID {
+                slot.pendingReattachWorkloadReconcileRunID = nil
+                reconcileRemoteWorkloadAfterReattach(for: slot, runID: runID, endpoint: endpoint)
+            }
             return true
         case .recoveringTunnel(let activeID, let ep, _) where activeID == runID:
+            slot.pendingColdStartReattach = nil
             slot.tasks.cancel(.backgroundTunnelReconnect)
             recordTimelineMilestone(for: slot, stage: "channel_ready", detail: "ssh=\(slot.tunnelMachine.state.sshPhase) cf=\(slot.tunnelMachine.state.cloudflarePhase.rawValue)")
             applyPipelineEffects(slot.pipelineMachine.transition(.tunnelRecovered(runID: runID)), for: slot)
             if !slot.tasks.has(.meterTimer) { startMeterTimer(for: slot) }
             ensureKernelHeartbeatRunning(for: slot, runID: runID, endpoint: ep)
+            if slot.pendingReattachWorkloadReconcileRunID == runID {
+                slot.pendingReattachWorkloadReconcileRunID = nil
+                reconcileRemoteWorkloadAfterReattach(for: slot, runID: runID, endpoint: ep)
+            }
             syncCodingAgentsForOwnerSlot(slot, runID: runID, resetStopCount: false)
             return true
         case .reattaching(let activeID, _, _) where activeID == runID:

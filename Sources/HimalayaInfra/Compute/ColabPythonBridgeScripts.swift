@@ -379,9 +379,11 @@ def _himalaya_state_flock(state_path):
     if not state_path:
         yield
         return
-    lock_path = os.path.abspath(str(state_path)) + ".lock"
-    parent = os.path.dirname(lock_path) or "."
+    abs_p = os.path.abspath(str(state_path))
+    parent = os.path.dirname(abs_p) or "."
     os.makedirs(parent, mode=0o700, exist_ok=True)
+    canon_parent = os.path.realpath(parent)
+    lock_path = os.path.join(canon_parent, os.path.basename(abs_p)) + ".himalaya.lock"
     with _HIMALAYA_FLOCK_GUARD:
         entry = _HIMALAYA_FLOCK_TABLE.get(lock_path)
         if entry is None:

@@ -591,11 +591,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private struct WorkerPoolEntry: Sendable { let key: AssignWorkerKey; let worker: AssignWorkerProcess }
     private struct InFlightWorkerStart { let key: AssignWorkerKey; let generation: UInt64; let epoch: UInt64; let task: Task<AssignWorkerProcess, any Error>; var waiters: [UUID: WorkerStartWaiter] }
 
-    /// Dedicated serial dispatch queue for short POSIX `flock(LOCK_EX)` state-file critical sections
-    /// so cross-process lock waits never block Swift's cooperative thread pool.
-    private static let stateFileLockQueue = DispatchQueue(label: "dev.himalaya.infra.colab-state-flock", qos: .userInitiated)
+    internal struct StateFileLockTimeoutError: Error, Sendable, Equatable, LocalizedError {
+        let lockPath: String
+        let timeout: Duration
+        var errorDescription: String? { "Timed out acquiring state file lock at \(lockPath)" }
+    }
+
+    /// Concurrent dispatch queue for short POSIX `.himalaya.lock` I/O critical sections so
+    /// cross-process lock operations never block Swift's cooperative pool and never serialize unrelated accounts.
+    private static let stateFileLockIOQueue = DispatchQueue(
+        label: "dev.himalaya.infra.colab-state-flock-io",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    internal static let defaultStateFileLockTimeout: Duration = .seconds(15)
     private static let proxyTokenNearExpiryLeadSeconds: TimeInterval = 600.0
-    private static let nearExpiryRefreshCooldown: Duration = .seconds(15)
+    private static let defaultNearExpiryRefreshTimeout: Duration = .seconds(8)
+    private static let defaultNearExpiryRefreshCooldown: Duration = .seconds(15)
+    private static let defaultGuardedExecTimeout: Duration = .seconds(25)
 
     public nonisolated let paths: AppSupportPaths
     public nonisolated let homeDirectoryURL: URL
@@ -618,12 +631,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private let workloadPollInterval: Duration
     private let workloadIdleTimeout: Duration
     private let workerStartupTimeout: Duration
+    private let nearExpiryRefreshTimeout: Duration
+    private let nearExpiryRefreshCooldown: Duration
+    private let guardedExecTimeout: Duration
     private let logCenter: AppLogCenter?
     private let logCategory: AppLogCategory
 
     /// Lock ordering DAG (strictly acyclic):
-    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `worker.commandLock` -> `flock(colab-state.json.lock)`
-    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `flock(colab-state.json.lock)`
+    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `worker.commandLock` -> `flock(colab-state.json.himalaya.lock)` -> `colab_cli` `StateStore(.lock)`
+    /// `accountAssignLocks[acct]` -> `accountStateLocks[acct]` -> `flock(colab-state.json.himalaya.lock)`
     /// and `accountAssignLocks[acct]` -> `slotCoordinator.slotLock` (CLI fallback only) -> `slotCoordinator.registryLock`.
     private let accountAssignLocks = KeyedAsyncMutex<String>()
     private let accountStateLocks = KeyedAsyncMutex<String>()
@@ -640,7 +656,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var measuredVRAMGBBySession: [String: Double] = [:]
     private var inFlightAllocatedSessionNames: [String: Set<String>] = [:]
     private var inFlightAllocatedEndpoints: [String: Set<String>] = [:]
+    private struct NearExpiryFailureCooldownEntry: Sendable {
+        let recordedAt: ContinuousClock.Instant
+        let proxyFingerprint: String
+    }
+
     private var lastNearExpiryTokenRefreshByAccount: [String: ContinuousClock.Instant] = [:]
+    private var lastNearExpiryTokenRefreshFailureByAccount: [String: NearExpiryFailureCooldownEntry] = [:]
+    private var inFlightNearExpiryTokenRefreshAccounts: Set<String> = []
     private var controlWorkers: [String: WorkerPoolEntry] = [:]
     private var assignWorkers: [String: WorkerPoolEntry] = [:]
     private var inFlightWorkerStarts: [WorkerSlotID: InFlightWorkerStart] = [:]
@@ -673,6 +696,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         workloadPollInterval: Duration = .milliseconds(1_500),
         workloadIdleTimeout: Duration = .seconds(180),
         workerStartupTimeout: Duration = .seconds(10),
+        nearExpiryRefreshTimeout: Duration = .seconds(8),
+        nearExpiryRefreshCooldown: Duration = .seconds(15),
+        guardedExecTimeout: Duration = .seconds(25),
         logCenter: AppLogCenter? = .shared, logCategory: AppLogCategory = .compute
     ) {
         self.paths = paths; self.slotCoordinator = slotCoordinator; self.secretStore = secretStore
@@ -686,6 +712,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         self.workloadPollInterval = max(.milliseconds(50), workloadPollInterval)
         self.workloadIdleTimeout = max(.seconds(5), workloadIdleTimeout)
         self.workerStartupTimeout = max(.milliseconds(100), workerStartupTimeout)
+        self.nearExpiryRefreshTimeout = max(.milliseconds(50), nearExpiryRefreshTimeout)
+        self.nearExpiryRefreshCooldown = max(.zero, nearExpiryRefreshCooldown)
+        self.guardedExecTimeout = max(.milliseconds(100), guardedExecTimeout)
         self.logCenter = logCenter; self.logCategory = logCategory
     }
 
@@ -706,56 +735,107 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     /// Acquires BOTH the in-process per-account state mutex AND the cross-process POSIX
-    /// `flock(LOCK_EX)` on sibling `colab-state.json.lock` (matching Python's patched `StateStore`)
+    /// `flock(LOCK_EX | LOCK_NB)` on canonical sibling `colab-state.json.himalaya.lock`
+    /// (strictly disjoint from `colab_cli`'s `filelock.ReadWriteLock` `.lock`, matching Python's patched `StateStore`)
     /// so Swift and Python processes never overwrite sibling slots, `kernel_id`, or fresher tokens.
     private func withAccountStateFileLock<T: Sendable>(
         accountID: String,
         stateFileURL: URL,
+        timeout: Duration = defaultStateFileLockTimeout,
         _ op: @escaping @Sendable () throws -> T
     ) async throws -> T {
         try await withAccountStateLock(accountID: accountID) {
-            try await Self.withPOSIXStateFileLock(stateFileURL: stateFileURL, op)
+            try await Self.withPOSIXStateFileLock(stateFileURL: stateFileURL, timeout: timeout, op)
         }
+    }
+
+    internal static func canonicalStateLockURL(for stateFileURL: URL) throws -> URL {
+        let stdURL = stateFileURL.standardizedFileURL
+        let parentDir = stdURL.deletingLastPathComponent()
+        try ComputeInfraHelpers.ensurePrivateDirectory(parentDir)
+        let canonicalParentPath = SafeUserPathResolver.resolveRealPath(parentDir.path) ?? parentDir.resolvingSymlinksInPath().path
+        let canonicalParent = URL(fileURLWithPath: canonicalParentPath, isDirectory: true)
+        let lockURL = canonicalParent.appendingPathComponent(stdURL.lastPathComponent + ".himalaya.lock", isDirectory: false)
+        try AtomicFileStore.rejectIfSymlink(at: lockURL)
+        return lockURL
     }
 
     internal static func withPOSIXStateFileLock<T: Sendable>(
         stateFileURL: URL,
+        timeout: Duration = defaultStateFileLockTimeout,
         _ op: @escaping @Sendable () throws -> T
     ) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            stateFileLockQueue.async {
+        try Task.checkCancellation()
+        let (fd, lockPath): (Int32, String) = try await withCheckedThrowingContinuation { continuation in
+            stateFileLockIOQueue.async {
                 do {
-                    let value = try performUnderPOSIXStateFileLock(stateFileURL: stateFileURL, op)
+                    let lockURL = try canonicalStateLockURL(for: stateFileURL)
+                    let openedFD = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+                    guard openedFD >= 0 else {
+                        let err = errno
+                        if err == ELOOP {
+                            throw AtomicFileStoreError.symlinkRejected(lockURL.path)
+                        }
+                        throw AtomicFileStoreError.openFailed(err, lockURL.path)
+                    }
+                    var fdStat = stat()
+                    guard fstat(openedFD, &fdStat) == 0, (fdStat.st_mode & S_IFMT) == S_IFREG else {
+                        let err = errno
+                        _ = Darwin.close(openedFD)
+                        throw AtomicFileStoreError.openFailed(err == 0 ? EFTYPE : err, lockURL.path)
+                    }
+                    continuation.resume(returning: (openedFD, lockURL.path))
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+
+        let boundedTimeout = max(.zero, timeout)
+        let deadline = ContinuousClock.now.advanced(by: boundedTimeout)
+        var acquired = false
+        defer {
+            if !acquired {
+                _ = Darwin.close(fd)
+            }
+        }
+
+        var backoffMs: Int64 = 5
+        while true {
+            try Task.checkCancellation()
+            if himalayaPOSIXFlock(fd, LOCK_EX | LOCK_NB) == 0 {
+                acquired = true
+                break
+            }
+            let err = errno
+            if err == EINTR { continue }
+            guard err == EWOULDBLOCK || err == EAGAIN else {
+                throw AtomicFileStoreError.writeFailed(err, lockPath)
+            }
+            let now = ContinuousClock.now
+            if now >= deadline {
+                throw StateFileLockTimeoutError(lockPath: lockPath, timeout: boundedTimeout)
+            }
+            let remaining = deadline - now
+            let sleepDuration = min(.milliseconds(backoffMs), remaining)
+            try await Task.sleep(for: sleepDuration)
+            backoffMs = min(backoffMs * 2, 50)
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
+            stateFileLockIOQueue.async {
+                defer {
+                    _ = himalayaPOSIXFlock(fd, LOCK_UN)
+                    _ = Darwin.close(fd)
+                }
+                do {
+                    let value = try op()
                     continuation.resume(returning: value)
                 } catch {
                     continuation.resume(throwing: error)
                 }
             }
         }
-    }
-
-    private static func performUnderPOSIXStateFileLock<T>(
-        stateFileURL: URL,
-        _ op: () throws -> T
-    ) throws -> T {
-        let stdURL = stateFileURL.standardizedFileURL
-        let parentDir = stdURL.deletingLastPathComponent()
-        try ComputeInfraHelpers.ensurePrivateDirectory(parentDir)
-        let lockURL = URL(fileURLWithPath: stdURL.path + ".lock", isDirectory: false)
-        try AtomicFileStore.rejectIfSymlink(at: lockURL)
-        let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw AtomicFileStoreError.openFailed(errno, lockURL.path)
-        }
-        defer {
-            _ = himalayaPOSIXFlock(fd, LOCK_UN)
-            _ = Darwin.close(fd)
-        }
-        while himalayaPOSIXFlock(fd, LOCK_EX) != 0 {
-            if errno == EINTR { continue }
-            throw AtomicFileStoreError.writeFailed(errno, lockURL.path)
-        }
-        return try op()
     }
 
     /// Best-effort near-expiry proxy token refresh (`< 10 min` remaining) via the warm `.control` worker
@@ -774,12 +854,26 @@ public actor ColabCLIRunner: ColabCLIRunning {
             Self.isLocalProxyTokenNearExpiry(stateFileURL: stateFileURL, sessionName: sessionName, endpoint: endpoint)
         }) ?? false
         guard needsRefresh else { return }
+        let proxyConfig = proxyConfigProvider()
+        let proxyFP = Self.proxyRefreshFingerprint(for: proxyConfig)
         let now = ContinuousClock.now
-        if let last = lastNearExpiryTokenRefreshByAccount[accountID], now - last < Self.nearExpiryRefreshCooldown {
+        if let lastFailure = lastNearExpiryTokenRefreshFailureByAccount[accountID] {
+            if lastFailure.proxyFingerprint == proxyFP {
+                if now - lastFailure.recordedAt < nearExpiryRefreshCooldown {
+                    return
+                }
+            } else {
+                // Proxy routing/config changed -> immediately invalidate stale failure cooldown.
+                lastNearExpiryTokenRefreshFailureByAccount.removeValue(forKey: accountID)
+            }
+        }
+        if let last = lastNearExpiryTokenRefreshByAccount[accountID], now - last < nearExpiryRefreshCooldown {
             return
         }
+        guard !inFlightNearExpiryTokenRefreshAccounts.contains(accountID) else { return }
+        inFlightNearExpiryTokenRefreshAccounts.insert(accountID)
+        defer { inFlightNearExpiryTokenRefreshAccounts.remove(accountID) }
 
-        let proxyConfig = proxyConfigProvider()
         let snapshot = await toolchainProvider()
         guard let colabURL = snapshot.colabExecutableURL else { return }
         let key = makeWorkerKey(
@@ -790,16 +884,40 @@ public actor ColabCLIRunner: ColabCLIRunning {
             cliPythonURL: cliPythonURL
         )
         let controlSlot = WorkerSlotID(accountID: accountID, lane: .control)
-        guard let worker = try? await ensureWorker(
-            lane: .control,
-            key: key,
-            cliPythonURL: cliPythonURL,
-            stateFileURL: stateFileURL,
-            environment: environment
-        ) else { return }
+        let worker: AssignWorkerProcess?
         do {
-            let resp = try await worker.send(.sessions, timeout: .seconds(8))
-            guard resp.ok else { return }
+            worker = try await ensureWorker(
+                lane: .control,
+                key: key,
+                cliPythonURL: cliPythonURL,
+                stateFileURL: stateFileURL,
+                environment: environment
+            )
+        } catch is CancellationError {
+            return
+        } catch let err as ComputeBackendError where err == .cancelled {
+            return
+        } catch {
+            if !Task.isCancelled && !isAppTerminating {
+                lastNearExpiryTokenRefreshFailureByAccount[accountID] = NearExpiryFailureCooldownEntry(recordedAt: ContinuousClock.now, proxyFingerprint: proxyFP)
+            }
+            return
+        }
+        guard let worker else {
+            if !Task.isCancelled && !isAppTerminating {
+                lastNearExpiryTokenRefreshFailureByAccount[accountID] = NearExpiryFailureCooldownEntry(recordedAt: ContinuousClock.now, proxyFingerprint: proxyFP)
+            }
+            return
+        }
+        do {
+            let resp = try await worker.send(.sessions, timeout: nearExpiryRefreshTimeout)
+            guard resp.ok else {
+                if !Task.isCancelled && !isAppTerminating {
+                    lastNearExpiryTokenRefreshFailureByAccount[accountID] = NearExpiryFailureCooldownEntry(recordedAt: ContinuousClock.now, proxyFingerprint: proxyFP)
+                }
+                return
+            }
+            lastNearExpiryTokenRefreshFailureByAccount.removeValue(forKey: accountID)
             lastNearExpiryTokenRefreshByAccount[accountID] = ContinuousClock.now
             guard !resp.listedSessions.isEmpty else { return }
             _ = try? await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
@@ -809,13 +927,64 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if !(await worker.isAlive) {
                 await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
             }
+        } catch is CancellationError {
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+            }
+        } catch let err as ComputeBackendError where err == .cancelled {
+            if !(await worker.isAlive) {
+                await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
+            }
         } catch is AssignWorkerTimeoutError {
+            if !Task.isCancelled && !isAppTerminating {
+                lastNearExpiryTokenRefreshFailureByAccount[accountID] = NearExpiryFailureCooldownEntry(recordedAt: ContinuousClock.now, proxyFingerprint: proxyFP)
+            }
+            logCenter?.warning(
+                category: logCategory,
+                source: "Compute",
+                "Near-expiry proxy token refresh timed out after \(Self.formatDurationSeconds(nearExpiryRefreshTimeout)) (account=\(accountID)); entering \(Self.formatDurationSeconds(nearExpiryRefreshCooldown)) cooldown"
+            )
             await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
         } catch {
+            if !Task.isCancelled && !isAppTerminating {
+                lastNearExpiryTokenRefreshFailureByAccount[accountID] = NearExpiryFailureCooldownEntry(recordedAt: ContinuousClock.now, proxyFingerprint: proxyFP)
+            }
             if !(await worker.isAlive) {
                 await invalidateAndTerminateWorker(slot: controlSlot, expected: worker)
             }
         }
+    }
+
+    private static func proxyRefreshFingerprint(for proxyConfig: ProxyConfig) -> String {
+        "\(proxyConfig.routingMode.rawValue)|\(proxyConfig.portMode.rawValue)|\(proxyConfig.host)|\(proxyConfig.mixedPort)|\(proxyConfig.socksPort)|\(proxyConfig.httpPort)|\(proxyConfig.httpsPort)|\(proxyConfig.noProxy)"
+    }
+
+    internal static func classifyGuardedExecTimeout(
+        operation: String,
+        stdout: String,
+        stderr: String,
+        proxyConfig: ProxyConfig
+    ) -> ComputeBackendError {
+        let combined = "\(stdout)\n\(stderr)"
+        if isLocalProxyRefusal(stderr: combined, proxyConfig: proxyConfig) {
+            return .proxyOffline
+        }
+        let lower = combined.lowercased()
+        let explicitNetworkMarkers = [
+            "proxyerror", "unable to connect to proxy", "cannot connect to proxy", "failed to connect to proxy",
+            "proxy connection failed", "407 proxy authentication",
+            "socksproxyerror", "proxyconnectionerror", "general socks server failure",
+            "socks connection", "socks5 connection", "error connecting to socks",
+            "could not connect to socks", "socks authentication",
+            "name or service not known", "nodename nor servname", "temporary failure in name resolution",
+            "network is unreachable", "sslerror", "connectionreseterror"
+        ]
+        if explicitNetworkMarkers.contains(where: { lower.contains($0) }) {
+            return .proxyOffline
+        }
+        let sanitizedOp = operation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = sanitizedOp.isEmpty ? "colab" : sanitizedOp
+        return .backendFailure(code: "\(prefix)_exec_timeout")
     }
 
     /// Unified guarded `colab exec` runner routing through `proxy_guard.py --himalaya-account-id`
@@ -825,12 +994,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
         cliPythonURL: URL,
         stateFileURL: URL,
         sessionName: String,
+        operation: String = "colab",
         extraExecArguments: [String] = [],
         environment: [String: String],
-        timeout: Duration = .seconds(25),
+        timeout: Duration? = nil,
         stdinPayload: String,
         onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
+        let effectiveTimeout = timeout ?? guardedExecTimeout
         await refreshLocalProxyTokenIfNearExpiry(
             accountID: accountID,
             sessionName: sessionName,
@@ -847,15 +1018,35 @@ public actor ColabCLIRunner: ColabCLIRunning {
             "exec", "-s", sessionName
         ]
         args.append(contentsOf: extraExecArguments)
-        return try await Self.runStreamingCommand(
+        let result = try await Self.runStreamingCommand(
             executable: cliPythonURL,
             arguments: args,
             environment: environment,
-            timeout: timeout,
+            timeout: effectiveTimeout,
             abortOnNonInteractiveOAuthPrompt: true,
             stdinPayload: stdinPayload,
             onStdoutLine: onStdoutLine
         )
+        if result.exit.timedOut {
+            let classified = Self.classifyGuardedExecTimeout(
+                operation: operation,
+                stdout: result.stdout,
+                stderr: result.stderr,
+                proxyConfig: proxyConfigProvider()
+            )
+            let rawDiag = [result.stderr, result.stdout]
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            let tail = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: 512)
+                .map { " | tail=\($0)" } ?? ""
+            logCenter?.warning(
+                category: logCategory,
+                source: "Compute",
+                "Guarded colab exec timed out (op=\(operation), session=\(sessionName), timeout=\(Self.formatDurationSeconds(effectiveTimeout)), classified=\(classified), stdoutBytes=\(result.stdout.utf8.count), stderrBytes=\(result.stderr.utf8.count))\(tail)"
+            )
+        }
+        return result
     }
 
     private static func classifyProxyGuardExit(exitCode: Int32, combinedLower: String) -> ComputeBackendError? {
@@ -870,12 +1061,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     /// Explicitly shuts down all resident dual-lane workers across all accounts so network/proxy transitions never reuse stale connections.
     public func resetAssignWorkerPool() async {
+        lastNearExpiryTokenRefreshByAccount.removeAll()
+        lastNearExpiryTokenRefreshFailureByAccount.removeAll()
         await shutdownAllWorkers()
     }
 
     /// Shuts down and clears ONLY the workers (`control` and `assign` lanes) belonging to `accountID`,
     /// leaving all other accounts' warm workers completely untouched.
     public func invalidateWorkers(forAccountID accountID: String) async {
+        lastNearExpiryTokenRefreshByAccount.removeValue(forKey: accountID)
+        lastNearExpiryTokenRefreshFailureByAccount.removeValue(forKey: accountID)
         assignWorkerImportUnsupportedKeys = assignWorkerImportUnsupportedKeys.filter { $0.accountID != accountID }
         var workersToShutdown: [AssignWorkerProcess] = []
         var tasksToDrain: [Task<AssignWorkerProcess, any Error>] = []
@@ -1148,8 +1343,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return snap
         }
         // Bare CLI fallback only: requires global active Keychain slot.
-        let fallbackStateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", fallbackStateFileURL.path, "usage"], environment: env, commandLabel: "colab usage", markAccountExpiredOnOAuth: true)
+        // Isolate bare `colab usage` onto an empty disposable config file so it never touches live `colab-state.json`.
+        _ = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
+        let readonlyUsageDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-ro-usage-\(UUID().uuidString)", isDirectory: true)
+        try ComputeInfraHelpers.ensurePrivateDirectory(readonlyUsageDir)
+        defer { try? FileManager.default.removeItem(at: readonlyUsageDir) }
+        let readonlyUsageStateURL = readonlyUsageDir.appendingPathComponent("colab-state.json", isDirectory: false)
+        try AtomicFileStore.writeAtomically(Data("{}".utf8), to: readonlyUsageStateURL, permissions: 0o600)
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", readonlyUsageStateURL.path, "usage"], environment: env, commandLabel: "colab usage", markAccountExpiredOnOAuth: true)
         let snap = Self.parseUsageSnapshot(stdout: result.stdout, now: Date())
         _ = try? await slotCoordinator.updateAccountMetadata(accountID: accountID, isExpired: false, lastKnownBalanceCU: snap.balanceCU, lastSyncedAt: snap.fetchedAt)
         return snap
@@ -1164,6 +1366,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
         if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .accountSync) {
+            lastNearExpiryTokenRefreshFailureByAccount.removeValue(forKey: accountID)
             let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
                 Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
             }
@@ -1209,6 +1412,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.ensureAccountExistsAndStateFileURL(accountID: accountID)
 
         if let resp = try await sendWarmWorkerControlRPC(accountID: accountID, proxyConfig: proxyConfig, certifi: certifi, colabURL: colabURL, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, env: env, cmd: .sessions) {
+            lastNearExpiryTokenRefreshFailureByAccount.removeValue(forKey: accountID)
             let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
                 Self.refreshLocalProxyTokensAndReadMaps(stateFileURL: stateFileURL, listedSessions: resp.listedSessions)
             }
@@ -1222,24 +1426,25 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return includeInFlightAllocations ? sessions : filterInFlightAllocations(sessions, accountID: accountID)
         }
         // Bare CLI fallback only: requires global active Keychain slot.
-        // Snapshot `localManaged` and pass an isolated disposable copy of `colab-state.json` to `colab sessions`
-        // so `colab_cli`'s `state.sync_sessions()` -> `prune_session()` can NEVER prune or mutate authoritative state.
+        // Snapshot `localManaged` and ALWAYS pass an isolated disposable copy of `colab-state.json` (even when live state
+        // does not exist yet) to `colab sessions` so bare `colab_cli` can NEVER mutate or race against authoritative state.
         let fallbackStateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
-        let readonlyStateURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("himalaya-ro-sessions-\(UUID().uuidString).json")
-        defer { try? FileManager.default.removeItem(at: readonlyStateURL) }
+        let readonlyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-ro-sessions-\(UUID().uuidString)", isDirectory: true)
+        try ComputeInfraHelpers.ensurePrivateDirectory(readonlyDir)
+        defer { try? FileManager.default.removeItem(at: readonlyDir) }
+        let readonlyStateURL = readonlyDir.appendingPathComponent("colab-state.json", isDirectory: false)
         let (localManaged, localProxyURLs) = try await withAccountStateFileLock(accountID: accountID, stateFileURL: fallbackStateFileURL) {
             if FileManager.default.fileExists(atPath: fallbackStateFileURL.path),
                let raw = try? AtomicFileStore.readData(at: fallbackStateFileURL)
             {
-                try? AtomicFileStore.writeAtomically(raw, to: readonlyStateURL, permissions: 0o600)
+                try AtomicFileStore.writeAtomically(raw, to: readonlyStateURL, permissions: 0o600)
+            } else {
+                try AtomicFileStore.writeAtomically(Data("{}".utf8), to: readonlyStateURL, permissions: 0o600)
             }
             return (Self.readLocalManagedSessionMap(stateFileURL: fallbackStateFileURL), Self.readLocalProxyURLMap(stateFileURL: fallbackStateFileURL))
         }
-        let configPathForReadOnlyCLI = FileManager.default.fileExists(atPath: readonlyStateURL.path)
-            ? readonlyStateURL.path
-            : fallbackStateFileURL.path
-        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", configPathForReadOnlyCLI, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
+        let result = try await runColabCLI(accountID: accountID, colabURL: colabURL, arguments: ["--config", readonlyStateURL.path, "sessions"], environment: env, commandLabel: "colab sessions", markAccountExpiredOnOAuth: true)
         let parsed = Self.parseServerSessions(stdout: result.stdout, accountID: accountID, localManagedByEndpoint: localManaged, localProxyURLByEndpoint: localProxyURLs)
         knownServerEndpointsByAccount[accountID] = Set(parsed.map(\.endpoint))
         return includeInFlightAllocations ? parsed : filterInFlightAllocations(parsed, accountID: accountID)
@@ -1375,6 +1580,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     cliPythonURL: cliPythonURL,
                     stateFileURL: stateFileURL,
                     sessionName: uniqueSessionName,
+                    operation: "vram_probe",
                     environment: env,
                     timeout: .seconds(30),
                     stdinPayload: vramProbeScript
@@ -1904,17 +2110,99 @@ public actor ColabCLIRunner: ColabCLIRunning {
         workerKey: AssignWorkerKey, request: ComputeAllocationRequest, uniqueSessionName: String, effectiveHighMem: Bool,
         preAssignKnownEndpoints: Set<String>, colabURL: URL, cliPythonURL: URL, stateFileURL: URL, environment: [String: String]
     ) async throws -> (endpoint: String, runtimeProxyURL: String?) {
-        var args = ["--config", stateFileURL.path, "new", "--gpu", request.accelerator.cliFlagValue]
+        // P1-5: Isolate bare `colab new` to a disposable temp config so unpatched CLI writes NEVER race
+        // with live `colab-state.json` or drop sibling slots; merge the allocated session atomically under `.himalaya.lock`.
+        let isolatedDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-cli-alloc-\(UUID().uuidString)", isDirectory: true)
+        try ComputeInfraHelpers.ensurePrivateDirectory(isolatedDir)
+        defer { try? FileManager.default.removeItem(at: isolatedDir) }
+        let isolatedStateURL = isolatedDir.appendingPathComponent("colab-state.json", isDirectory: false)
+        try AtomicFileStore.writeAtomically(Data("{}".utf8), to: isolatedStateURL, permissions: 0o600)
+
+        var args = ["--config", isolatedStateURL.path, "new", "--gpu", request.accelerator.cliFlagValue]
         if effectiveHighMem && request.accelerator.supportsHighMem { args.append("--high-mem") }
         args.append(contentsOf: ["-s", uniqueSessionName])
 
         let newResult = try await Self.runStreamingCommand(executable: colabURL, arguments: args, environment: environment, timeout: .seconds(60), abortOnNonInteractiveOAuthPrompt: true)
         if newResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if newResult.exit.cancelled || Task.isCancelled {
+            // Harvest any endpoint already written to the isolated temp config before `defer` removes it
+            // so cancel NEVER leaks an unassigned billing GPU and app termination preserves it for restart reattach.
+            let isolatedObj = Self.readRawStateJSON(at: isolatedStateURL)
+            let isolatedEntry = (isolatedObj[uniqueSessionName] as? [String: Any])
+                ?? isolatedObj.values.compactMap { $0 as? [String: Any] }.first { entry in
+                    guard let ep = entry["endpoint"] as? String else { return false }
+                    return Self.isValidEndpoint(ep)
+                }
+            let harvestedEndpoint: String? = {
+                if let ep = isolatedEntry?["endpoint"] as? String, Self.isValidEndpoint(ep) { return ep }
+                if let parsed = Self.parseAllocatedEndpoint(stdout: newResult.stdout, stderr: newResult.stderr, sessionName: uniqueSessionName, stateFileURL: isolatedStateURL),
+                   Self.isValidEndpoint(parsed)
+                {
+                    return parsed
+                }
+                return nil
+            }()
+            if let ep = harvestedEndpoint, !preAssignKnownEndpoints.contains(ep) {
+                if isAppTerminating {
+                    let proxyURL = ((isolatedEntry?["url"] as? String) ?? (isolatedEntry?["runtime_proxy_url"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let payload = isolatedEntry ?? ["name": uniqueSessionName, "endpoint": ep, "token": "", "url": proxyURL ?? ""]
+                    if let payloadData = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+                        await Task {
+                            try? await self.withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
+                                var rootObj = Self.readRawStateJSON(at: stateFileURL)
+                                var incoming = (try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any]) ?? [:]
+                                incoming["name"] = uniqueSessionName
+                                incoming["endpoint"] = ep
+                                rootObj[uniqueSessionName] = Self.mergeSessionEntry(existing: rootObj[uniqueSessionName] as? [String: Any], incoming: incoming)
+                                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+                            }
+                        }.value
+                    }
+                    logInfo("App terminating during bare CLI allocation cancel: persisted isolated endpoint \(ep) as \(uniqueSessionName) for restart reattach (zero unassign)")
+                } else {
+                    await unassignGhostEndpointsBounded(
+                        endpoints: [ep],
+                        workerKey: workerKey,
+                        cliPythonURL: cliPythonURL,
+                        stateFileURL: stateFileURL,
+                        environment: environment
+                    )
+                }
+            }
             await reconcileAndUnassignOnCancel(workerKey: workerKey, accountID: request.accountID, pendingSessionName: uniqueSessionName, expectedAccelerator: request.accelerator, expectedHighMem: effectiveHighMem && request.accelerator.supportsHighMem, notebookHash: nil, knownEndpoints: preAssignKnownEndpoints, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment)
             throw ComputeBackendError.cancelled
         }
+
+        let mergeIsolatedEntryIfPresent: () async throws -> (endpoint: String, runtimeProxyURL: String?)? = {
+            let isolatedObj = Self.readRawStateJSON(at: isolatedStateURL)
+            let rawEntry = (isolatedObj[uniqueSessionName] as? [String: Any])
+                ?? isolatedObj.values.compactMap { $0 as? [String: Any] }.first { entry in
+                    guard let ep = entry["endpoint"] as? String else { return false }
+                    return Self.isValidEndpoint(ep)
+                }
+            guard let rawEntry,
+                  let ep = rawEntry["endpoint"] as? String,
+                  Self.isValidEndpoint(ep)
+            else {
+                return nil
+            }
+            let proxyURL = ((rawEntry["url"] as? String) ?? (rawEntry["runtime_proxy_url"] as? String))?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedProxyURL = (proxyURL?.isEmpty == false) ? proxyURL : nil
+            let entryJSONData = try JSONSerialization.data(withJSONObject: rawEntry, options: [])
+            try await self.withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
+                var rootObj = Self.readRawStateJSON(at: stateFileURL)
+                var incoming = (try? JSONSerialization.jsonObject(with: entryJSONData) as? [String: Any]) ?? [:]
+                incoming["name"] = uniqueSessionName
+                incoming["endpoint"] = ep
+                rootObj[uniqueSessionName] = Self.mergeSessionEntry(existing: rootObj[uniqueSessionName] as? [String: Any], incoming: incoming)
+                try Self.writeRawStateJSON(rootObj, to: stateFileURL)
+            }
+            return (ep, normalizedProxyURL)
+        }
+
         if newResult.exit.timedOut {
+            if let merged = try await mergeIsolatedEntryIfPresent() { return merged }
             let rec = try await reconcileViaCLIFallback(accountID: request.accountID, sessionName: uniqueSessionName, stateFileURL: stateFileURL, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator)
             if let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
             throw ComputeBackendError.allocationCapacity503
@@ -1927,18 +2215,37 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 if let sessions = try? await listServerSessions(accountID: request.accountID) { throw ComputeBackendError.precondition412(activeAssignments: sessions.count) }
                 throw mapped
             }
-            if mapped == .gatewayTimeout502_504,
-               let rec = try? await reconcileViaCLIFallback(accountID: request.accountID, sessionName: uniqueSessionName, stateFileURL: stateFileURL, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator),
-               let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
+            if mapped == .gatewayTimeout502_504 {
+                if let merged = try? await mergeIsolatedEntryIfPresent() { return merged }
+                if let rec = try? await reconcileViaCLIFallback(accountID: request.accountID, sessionName: uniqueSessionName, stateFileURL: stateFileURL, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator),
+                   let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
+            }
             throw mapped
         }
-        let parsed = try await withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
-            let ep = Self.parseAllocatedEndpoint(stdout: newResult.stdout, stderr: newResult.stderr, sessionName: uniqueSessionName, stateFileURL: stateFileURL)
-            let proxyURL = Self.parseAllocatedRuntimeProxyURL(stdout: newResult.stdout, sessionName: uniqueSessionName, stateFileURL: stateFileURL)
-            return (ep, proxyURL)
+        let parsedEndpoint = Self.parseAllocatedEndpoint(stdout: newResult.stdout, stderr: newResult.stderr, sessionName: uniqueSessionName, stateFileURL: isolatedStateURL)
+        let parsedProxyURL = Self.parseAllocatedRuntimeProxyURL(stdout: newResult.stdout, sessionName: uniqueSessionName, stateFileURL: isolatedStateURL)
+        guard let endpoint = parsedEndpoint, Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed") }
+        let isolatedObj = Self.readRawStateJSON(at: isolatedStateURL)
+        let isolatedEntry: [String: Any] = (isolatedObj[uniqueSessionName] as? [String: Any])
+            ?? isolatedObj.values.compactMap { $0 as? [String: Any] }.first { ($0["endpoint"] as? String) == endpoint }
+            ?? ["name": uniqueSessionName, "endpoint": endpoint, "token": "", "url": parsedProxyURL ?? ""]
+        let isolatedEntryData = try JSONSerialization.data(withJSONObject: isolatedEntry, options: [])
+        try await withAccountStateFileLock(accountID: request.accountID, stateFileURL: stateFileURL) {
+            var rootObj = Self.readRawStateJSON(at: stateFileURL)
+            var incoming = (try? JSONSerialization.jsonObject(with: isolatedEntryData) as? [String: Any]) ?? [:]
+            incoming["name"] = uniqueSessionName
+            if (incoming["endpoint"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                incoming["endpoint"] = endpoint
+            }
+            if let parsedProxyURL, !parsedProxyURL.isEmpty,
+               (incoming["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+            {
+                incoming["url"] = parsedProxyURL
+            }
+            rootObj[uniqueSessionName] = Self.mergeSessionEntry(existing: rootObj[uniqueSessionName] as? [String: Any], incoming: incoming)
+            try Self.writeRawStateJSON(rootObj, to: stateFileURL)
         }
-        guard let endpoint = parsed.0, Self.isValidEndpoint(endpoint) else { throw ComputeBackendError.backendFailure(code: "allocate_endpoint_unparsed") }
-        return (endpoint, parsed.1)
+        return (endpoint, parsedProxyURL)
     }
 
     private func reconcileViaCLIFallback(accountID: String, sessionName: String, stateFileURL: URL, knownEndpoints: Set<String>, expectedAccelerator: ColabAccelerator) async throws -> (claimedEndpoint: String?, runtimeProxyURL: String?, activeAssignments: Int) {
@@ -2072,7 +2379,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         {
             _ = try? await runGuardedColabExec(
                 accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-                sessionName: sessionName, environment: env, timeout: .seconds(8),
+                sessionName: sessionName, operation: "drive_sync", environment: env, timeout: .seconds(8),
                 stdinPayload: "import os\nos.sync()\n"
             )
         }
@@ -2145,8 +2452,23 @@ public actor ColabCLIRunner: ColabCLIRunning {
         } else if let sessionName {
             let stateFileURL = try await slotCoordinator.prepareAccountSlot(accountID: accountID)
             guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
+            // P1-5: Isolate bare `colab stop` to a disposable snapshot config so unpatched CLI writes
+            // NEVER race against live `colab-state.json` or drop concurrent sibling slots.
+            let isolatedStopDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-cli-stop-\(UUID().uuidString)", isDirectory: true)
+            try ComputeInfraHelpers.ensurePrivateDirectory(isolatedStopDir)
+            defer { try? FileManager.default.removeItem(at: isolatedStopDir) }
+            let isolatedStopStateURL = isolatedStopDir.appendingPathComponent("colab-state.json", isDirectory: false)
+            try await withAccountStateFileLock(accountID: accountID, stateFileURL: stateFileURL) {
+                var snapshotObj = Self.readRawStateJSON(at: stateFileURL)
+                if snapshotObj[sessionName] == nil {
+                    snapshotObj[sessionName] = ["name": sessionName, "endpoint": endpoint, "token": "", "url": ""]
+                }
+                try Self.writeRawStateJSON(snapshotObj, to: isolatedStopStateURL)
+            }
+            guard !isAppTerminating else { return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false) }
             let stopOutcome = try await Self.runStreamingCommand(
-                executable: colabURL, arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
+                executable: colabURL, arguments: ["--config", isolatedStopStateURL.path, "stop", "-s", sessionName],
                 environment: env, timeout: .seconds(25), abortOnNonInteractiveOAuthPrompt: true
             )
             if stopOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2330,14 +2652,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: "/content/drive")
         let checkResult = try await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, environment: env, timeout: .seconds(25), stdinPayload: verifyScript
+            sessionName: sessionName, operation: "drive_verify", environment: env, timeout: guardedExecTimeout, stdinPayload: verifyScript
         )
         if checkResult.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if checkResult.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
         if let guardErr = Self.classifyProxyGuardExit(exitCode: checkResult.exit.exitCode, combinedLower: "\(checkResult.stdout)\n\(checkResult.stderr)".lowercased()) {
             throw guardErr
         }
-        if checkResult.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if checkResult.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "drive_verify", stdout: checkResult.stdout, stderr: checkResult.stderr, proxyConfig: proxyConfig)
+        }
         if checkResult.stdout.contains("HIMALAYA_DRIVE_CHECK:") { return Self.parseDriveVerificationResult(stdout: checkResult.stdout) }
         if checkResult.exit.exitCode != 0 { throw ColabSlotCoordinator.mapCLIError(stdout: checkResult.stdout, stderr: checkResult.stderr, exitCode: checkResult.exit.exitCode) }
         return Self.parseDriveVerificationResult(stdout: checkResult.stdout)
@@ -2551,8 +2875,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let res = try await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, extraExecArguments: ["--timeout", "15"],
-            environment: env, timeout: .seconds(20),
+            sessionName: sessionName, operation: "workload_reconcile", extraExecArguments: ["--timeout", "15"],
+            environment: env, timeout: min(guardedExecTimeout, .seconds(20)),
             stdinPayload: Self.remoteWorkloadReconcileScript
         )
         if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2560,7 +2884,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
             throw guardErr
         }
-        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if res.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "workload_reconcile", stdout: res.stdout, stderr: res.stderr, proxyConfig: proxyConfig)
+        }
         guard res.exit.exitCode == 0 else {
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
             if mapped == .oauthAuthorizationRequired { await slotCoordinator.invalidateActiveSlotVerification() }
@@ -2585,8 +2911,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
             let res = try await self.runGuardedColabExec(
                 accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-                sessionName: sessionName, extraExecArguments: ["--timeout", "6"],
-                environment: env, timeout: .seconds(8),
+                sessionName: sessionName, operation: "swap_cancel", extraExecArguments: ["--timeout", "6"],
+                environment: env, timeout: min(self.guardedExecTimeout, .seconds(8)),
                 stdinPayload: Self.remoteSwapCancelScript
             )
             if res.exit.oauthPromptDetected { await self.slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2594,7 +2920,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
                 throw guardErr
             }
-            if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+            if res.exit.timedOut {
+                throw Self.classifyGuardedExecTimeout(operation: "swap_cancel", stdout: res.stdout, stderr: res.stderr, proxyConfig: proxyConfig)
+            }
             if res.exit.exitCode != 0 {
                 throw ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
             }
@@ -2814,14 +3142,16 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         """
         let res = try await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, environment: env, timeout: .seconds(20), stdinPayload: script
+            sessionName: sessionName, operation: "watchdog_extend", environment: env, timeout: min(guardedExecTimeout, .seconds(20)), stdinPayload: script
         )
         if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if res.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
         if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
             throw guardErr
         }
-        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if res.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "watchdog_extend", stdout: res.stdout, stderr: res.stderr, proxyConfig: proxyConfig)
+        }
         guard res.exit.exitCode == 0 else {
             logCLIErrorSummary(command: "colab exec (watchdog)", exitCode: res.exit.exitCode, stdout: res.stdout, stderr: res.stderr)
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
@@ -2847,8 +3177,8 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         // Phase 1: NEVER hold `withAccountStateLock` across network `colab exec` (prevents 20s state lock starvation).
         let result = try await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, extraExecArguments: ["--timeout", "15"],
-            environment: env, timeout: .seconds(20), stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
+            sessionName: sessionName, operation: "kernel_heartbeat", extraExecArguments: ["--timeout", "15"],
+            environment: env, timeout: min(guardedExecTimeout, .seconds(20)), stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
         )
         if result.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if result.exit.cancelled || Task.isCancelled { throw ComputeBackendError.cancelled }
@@ -2856,7 +3186,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         if let guardErr = Self.classifyProxyGuardExit(exitCode: result.exit.exitCode, combinedLower: lower) {
             throw guardErr
         }
-        if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if result.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "kernel_heartbeat", stdout: result.stdout, stderr: result.stderr, proxyConfig: proxyConfig)
+        }
         guard result.exit.exitCode == 0 else {
             logCLIErrorSummary(command: "colab exec (kernel heartbeat)", exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
@@ -2895,9 +3227,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             cliPythonURL: cliPythonURL,
             stateFileURL: stateFileURL,
             sessionName: sessionName,
+            operation: "shuttle_\(mode.rawValue)",
             extraExecArguments: ["--timeout", "15"],
             environment: env,
-            timeout: .seconds(25),
+            timeout: guardedExecTimeout,
             stdinPayload: script
         )
         if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2905,7 +3238,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
             throw guardErr
         }
-        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if res.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "shuttle_\(mode.rawValue)", stdout: res.stdout, stderr: res.stderr, proxyConfig: proxyConfig)
+        }
         guard res.exit.exitCode == 0 else {
             logCLIErrorSummary(command: "colab exec (shuttle \(mode.rawValue))", exitCode: res.exit.exitCode, stdout: res.stdout, stderr: res.stderr)
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
@@ -2934,9 +3269,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             cliPythonURL: cliPythonURL,
             stateFileURL: stateFileURL,
             sessionName: sessionName,
+            operation: "kernel_heartbeat_owner",
             extraExecArguments: ["--timeout", "15"],
             environment: env,
-            timeout: .seconds(20),
+            timeout: min(guardedExecTimeout, .seconds(20)),
             stdinPayload: ColabPythonBridgeScripts.kernelHeartbeatPayload
         )
         if result.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2945,7 +3281,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         if let guardErr = Self.classifyProxyGuardExit(exitCode: result.exit.exitCode, combinedLower: lower) {
             throw guardErr
         }
-        if result.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if result.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "kernel_heartbeat_owner", stdout: result.stdout, stderr: result.stderr, proxyConfig: proxyConfig)
+        }
         guard result.exit.exitCode == 0 else {
             logCLIErrorSummary(command: "colab exec (kernel heartbeat owner)", exitCode: result.exit.exitCode, stdout: result.stdout, stderr: result.stderr)
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: result.stdout, stderr: result.stderr, exitCode: result.exit.exitCode)
@@ -2985,9 +3323,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             cliPythonURL: cliPythonURL,
             stateFileURL: stateFileURL,
             sessionName: sessionName,
+            operation: "ssh_reap",
             extraExecArguments: ["--timeout", "15"],
             environment: env,
-            timeout: .seconds(20),
+            timeout: min(guardedExecTimeout, .seconds(20)),
             stdinPayload: script
         )
         if res.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
@@ -2995,7 +3334,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         if let guardErr = Self.classifyProxyGuardExit(exitCode: res.exit.exitCode, combinedLower: "\(res.stdout)\n\(res.stderr)".lowercased()) {
             throw guardErr
         }
-        if res.exit.timedOut { throw ComputeBackendError.proxyOffline }
+        if res.exit.timedOut {
+            throw Self.classifyGuardedExecTimeout(operation: "ssh_reap", stdout: res.stdout, stderr: res.stderr, proxyConfig: proxyConfig)
+        }
         guard res.exit.exitCode == 0 else {
             logCLIErrorSummary(command: "colab exec (reap stale ssh)", exitCode: res.exit.exitCode, stdout: res.stdout, stderr: res.stderr)
             let mapped = ColabSlotCoordinator.mapCLIError(stdout: res.stdout, stderr: res.stderr, exitCode: res.exit.exitCode)
@@ -3812,7 +4153,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let stateFile = (baseEnv["HIMALAYA_CLOUDFLARE_STATE_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "/tmp/himalaya-cloudflare.json"
         _ = try? await runGuardedColabExec(
             accountID: accountID, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL,
-            sessionName: sessionName, extraExecArguments: ["--timeout", "6"],
+            sessionName: sessionName, operation: "cloudflare_close", extraExecArguments: ["--timeout", "6"],
             environment: env, timeout: timeout,
             stdinPayload: ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: pidFile, graceSeconds: 2.0, cleanupPaths: [stateFile])
         )
@@ -4300,7 +4641,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         guard proxyConfig.usesExternalProxy else { return false }
         let lower = stderr.lowercased()
         return ["unable to connect to proxy", "cannot connect to proxy", "failed to connect to proxy", "proxyerror",
-                "proxy connection failed", "407 proxy authentication", "socks", "pysocks",
+                "proxy connection failed", "407 proxy authentication",
+                "socksproxyerror", "proxyconnectionerror", "general socks server failure",
+                "socks connection", "socks5 connection", "error connecting to socks",
+                "could not connect to socks", "socks authentication",
                 "connection refused", "connectionrefusederror", "econnrefused"].contains(where: { lower.contains($0) })
     }
 
