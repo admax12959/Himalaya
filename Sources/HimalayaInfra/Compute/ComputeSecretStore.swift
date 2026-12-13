@@ -5,6 +5,7 @@ import os
 
 public enum ComputeSecretKey: String, Codable, Sendable, CaseIterable, Hashable {
     case huggingFaceToken = "HF_TOKEN"
+    case cloudflareTunnelToken = "CF_TUNNEL_TOKEN"
 }
 
 public enum ComputeSecretStoreError: LocalizedError, Sendable, Equatable {
@@ -24,34 +25,46 @@ public enum ComputeSecretStoreError: LocalizedError, Sendable, Equatable {
 }
 
 /// Persisted compute credentials (`secrets.json`, schema v1).
-/// Decoding silently ignores legacy unknown keys (such as `"cloudflareTunnelToken"` from older releases)
-/// without throwing `corruptSecretsFile`, and omits them cleanly on the next atomic write.
+/// Stores optional Hugging Face access token and optional Cloudflare Named Tunnel token with 0600 permissions.
 public struct ComputeSecretsPayload: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 
     public let schemaVersion: Int
     public var huggingFaceToken: String?
+    public var cloudflareTunnelToken: String?
     public var updatedAt: Date?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, huggingFaceToken, updatedAt
+        case schemaVersion, huggingFaceToken, cloudflareTunnelToken, updatedAt
     }
 
-    public init(schemaVersion: Int = ComputeSecretsPayload.currentSchemaVersion, huggingFaceToken: String? = nil, updatedAt: Date? = nil) {
-        self.schemaVersion = schemaVersion; self.huggingFaceToken = huggingFaceToken; self.updatedAt = updatedAt
+    public init(
+        schemaVersion: Int = ComputeSecretsPayload.currentSchemaVersion,
+        huggingFaceToken: String? = nil,
+        cloudflareTunnelToken: String? = nil,
+        updatedAt: Date? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.huggingFaceToken = huggingFaceToken
+        self.cloudflareTunnelToken = cloudflareTunnelToken
+        self.updatedAt = updatedAt
     }
 
-    public var isEmpty: Bool { huggingFaceToken?.isEmpty ?? true }
+    public var isEmpty: Bool {
+        (huggingFaceToken?.isEmpty ?? true) && (cloudflareTunnelToken?.isEmpty ?? true)
+    }
 
     public func token(for key: ComputeSecretKey) -> String? {
         switch key {
         case .huggingFaceToken: return huggingFaceToken
+        case .cloudflareTunnelToken: return cloudflareTunnelToken
         }
     }
 
     public mutating func setToken(_ token: String?, for key: ComputeSecretKey) {
         switch key {
         case .huggingFaceToken: huggingFaceToken = token
+        case .cloudflareTunnelToken: cloudflareTunnelToken = token
         }
     }
 }

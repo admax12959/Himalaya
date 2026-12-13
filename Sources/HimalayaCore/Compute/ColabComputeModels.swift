@@ -711,7 +711,7 @@ public struct ComputeArtifactSyncConfig: Sendable, Equatable, Hashable, Codable 
 
 /// Explicit `llama-server` context length preset (`Auto` selects 16K–64K by GPU VRAM).
 public enum ComputeContextLengthOption: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case auto, k32, k64, k128, k256
+    case auto, k32, k64, k128, k256, k512, m1
 
     public var id: String { rawValue }
 
@@ -723,6 +723,8 @@ public enum ComputeContextLengthOption: String, Sendable, Equatable, Hashable, C
         case .k64: 65_536
         case .k128: 131_072
         case .k256: 262_144
+        case .k512: 524_288
+        case .m1: 1_048_576
         }
     }
 
@@ -733,6 +735,8 @@ public enum ComputeContextLengthOption: String, Sendable, Equatable, Hashable, C
         case .k64: "64K"
         case .k128: "128K"
         case .k256: "256K"
+        case .k512: "512K"
+        case .m1: "1M"
         }
     }
 
@@ -2203,7 +2207,7 @@ public struct ComputePublicExposureHandle: Sendable, Equatable, Hashable, Codabl
 }
 
 public enum ComputeSecretKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case huggingFace
+    case huggingFace, cloudflareTunnel
     public var id: String { rawValue }
 }
 
@@ -2452,7 +2456,7 @@ public enum ComputeBackendError: Error, Sendable, Equatable, Hashable {
     case quotaExceeded403, denylisted403, localPortInUse(Int)
     case proxyGuardBlockedAssign, socks5MissingPySocks, proxyOffline, driveMountUnverified
     case stopUnverified(endpoint: String), tunnelStartupTimedOut(seconds: Int, detail: String?)
-    case sshTunnelFailed(exitCode: Int32, detail: String?), cloudflareTunnelFailed(detail: String?)
+    case sshTunnelFailed(exitCode: Int32, detail: String?), cloudflareTunnelFailed(detail: String?), cloudflareRateLimited429(detail: String?)
     case toolchainMissing, cancelled, backendFailure(code: String)
 }
 

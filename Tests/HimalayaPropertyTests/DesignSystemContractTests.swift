@@ -2420,7 +2420,7 @@ struct DesignSystemContractTests {
         #expect(toastSource.contains("guard !center.visibleItems.isEmpty else"), "ToastPanelController.presentOrUpdate() must fail-closed to hide() when visibleItems is empty")
     }
 
-    @Test("Phase 4 Multi-Slot UI Contracts: non-blocking external takeover, unlocked multi-account Config Center, a11y on icon buttons, zero Named Tunnel remnants, DisplayLink-safe slot strip, and zero unused Phase 4 L10n keys")
+    @Test("Phase 4 Multi-Slot UI Contracts: non-blocking external takeover, unlocked multi-account Config Center, a11y on icon buttons, optional Named Tunnel token hygiene, DisplayLink-safe slot strip, and zero unused Phase 4 L10n keys")
     func verifyPhase4MultiSlotComputeUIContracts() throws {
         // 1. ComputeExternalBillingStrip: takeover NEVER disabled by sibling isPipelineBusy and routes to takeoverExternalSessionAsNewSlot
         let externalStripSource = try String(
@@ -2490,22 +2490,23 @@ struct DesignSystemContractTests {
         #expect(newSlotBtnBlock.contains(".help(helpText)"), "New Slot button must expose .help")
         #expect(newSlotBtnBlock.contains(".accessibilityLabel("), "New Slot button must expose .accessibilityLabel")
 
-        // 4. Zero Named Tunnel strings or controls reintroduced across all Compute views & L10n
+        // 4. Optional Cloudflare Named Tunnel token stays strictly decoupled from preflight checks (.cfToken) and never leaks raw env/storage keys into UI or L10n
         let computeDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Compute")
         let computeFiles = try swiftFiles(in: computeDir)
         let l10nSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Localization/L10n.swift"),
             encoding: .utf8
         )
-        let forbiddenNamedTunnelTokens = ["Named Tunnel", "CF_TUNNEL_TOKEN", "TUNNEL_TOKEN", "cloudflareTunnelToken", ".cfToken"]
+        #expect(configCenterSource.contains("optionalCloudflareTokenRow"), "Keys pane must expose optional Cloudflare Tunnel Token row to bypass Quick Tunnel 429 rate limits")
+        let forbiddenComputeUITokens = ["CF_TUNNEL_TOKEN", "TUNNEL_TOKEN", "cloudflareTunnelToken", ".cfToken"]
         for file in computeFiles {
             let src = try String(contentsOf: file, encoding: .utf8)
-            for token in forbiddenNamedTunnelTokens {
-                #expect(!src.contains(token), "\(file.lastPathComponent) must not reintroduce Named Tunnel token `\(token)`")
+            for token in forbiddenComputeUITokens {
+                #expect(!src.contains(token), "\(file.lastPathComponent) must not expose raw secret or preflight token `\(token)`")
             }
         }
-        for token in forbiddenNamedTunnelTokens {
-            #expect(!l10nSource.contains(token), "L10n.swift must not reintroduce Named Tunnel token `\(token)`")
+        for token in forbiddenComputeUITokens {
+            #expect(!l10nSource.contains(token), "L10n.swift must not expose raw secret or preflight token `\(token)`")
         }
 
         // 5. Zero unused Phase 4 L10n keys (anti-dead-code guard)

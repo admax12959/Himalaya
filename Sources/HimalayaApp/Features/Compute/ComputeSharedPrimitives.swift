@@ -363,10 +363,13 @@ struct ComputeContextLengthSegmentedControl: View {
                 HimalayaSegmentedOption(.k32, title: "32K"),
                 HimalayaSegmentedOption(.k64, title: "64K"),
                 HimalayaSegmentedOption(.k128, title: "128K"),
-                HimalayaSegmentedOption(.k256, title: "256K")
+                HimalayaSegmentedOption(.k256, title: "256K"),
+                HimalayaSegmentedOption(.k512, title: "512K"),
+                HimalayaSegmentedOption(.m1, title: "1M")
             ],
             selection: $selection,
-            segmentHorizontalPadding: compact ? 7 : 11
+            segmentHorizontalPadding: compact ? 4.5 : 8,
+            fontSize: compact ? 11.5 : 12.5
         )
         .disabled(isDisabled)
         .accessibilityLabel(l10n.computeContextLengthLabel)

@@ -1229,18 +1229,21 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
         cf_url = cf_cfg.get("public_url") if isinstance(cf_cfg.get("public_url"), str) and cf_cfg.get("public_url").strip() else None
         raw_cf_exp = cf_cfg.get("expires_at_epoch")
         cf_exp = float(raw_cf_exp) if isinstance(raw_cf_exp, (int, float)) and not isinstance(raw_cf_exp, bool) and math.isfinite(raw_cf_exp) and raw_cf_exp > 0 else None
+        cf_is_named = bool(cf_cfg.get("is_named", False))
         raw_cf_port = cf_cfg.get("remote_port")
         cf_port = int(raw_cf_port) if isinstance(raw_cf_port, int) and not isinstance(raw_cf_port, bool) and 1024 <= raw_cf_port <= 65535 and raw_cf_port != 8080 else None
-        if cf_alive and cf_port is None and cf_pid:
+        cf_cmdline = ""
+        if cf_alive and cf_pid:
             try:
-                raw_cmd = open(os.path.join(PROC_ROOT, str(cf_pid), "cmdline"), "rb").read().decode("utf-8", errors="ignore")
-                pm = re.search(r"http://127\\.0\\.0\\.1:(\\d{4,5})", raw_cmd)
-                if pm:
-                    cand_p = int(pm.group(1))
-                    if 1024 <= cand_p <= 65535 and cand_p != 8080:
-                        cf_port = cand_p
+                cf_cmdline = open(os.path.join(PROC_ROOT, str(cf_pid), "cmdline"), "rb").read().decode("utf-8", errors="ignore")
             except OSError:
-                pass
+                cf_cmdline = ""
+        if cf_alive and cf_port is None and cf_cmdline:
+            pm = re.search(r"http://127\\.0\\.0\\.1:(\\d{4,5})", cf_cmdline)
+            if pm:
+                cand_p = int(pm.group(1))
+                if 1024 <= cand_p <= 65535 and cand_p != 8080:
+                    cf_port = cand_p
         if cf_alive and cf_url is None and CF_LOG_FILE and os.path.isfile(CF_LOG_FILE):
             try:
                 cf_url_re = re.compile(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com")
@@ -1261,6 +1264,18 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
                     for cf_m in cf_url_re.findall(cf_chunk):
                         if cf_m.lower() != "https://api.trycloudflare.com":
                             last_cf_url = cf_m
+                if not last_cf_url and has_registered and ("--url" not in cf_cmdline):
+                    def _cf_valid_named_host(h):
+                        lh = (h or "").strip().rstrip(".,;:)]}'\\"").lower()
+                        if not lh or "*" in lh or "/" in lh or " " in lh or "." not in lh: return False
+                        if lh in ("localhost", "127.0.0.1") or lh.endswith(".local"): return False
+                        return not any(lh == d or lh.endswith("." + d) for d in ("cloudflare.com", "argotunnel.com", "github.com", "trycloudflare.com"))
+                    for cf_chunk in cf_log_chunks:
+                        for hm in re.finditer(r'(?:\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"|\\bhostname=)([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', cf_chunk):
+                            cand_h = hm.group(1).strip().rstrip(".,;:)]}'\\"")
+                            if _cf_valid_named_host(cand_h):
+                                last_cf_url = "https://" + cand_h
+                                cf_is_named = True
                 if last_cf_url and has_registered:
                     cf_url = last_cf_url
                     cf_exp = None
@@ -1272,6 +1287,8 @@ print("HIMALAYA_KERNEL_HEARTBEAT_OK", flush=True)
                                 "updated_at": round(server_now, 3),
                                 "expires_at_epoch": None,
                             }
+                            if cf_is_named:
+                                state_payload["is_named"] = True
                             if cf_port is not None:
                                 state_payload["remote_port"] = cf_port
                             _atomic_write_json_0600(CF_STATE_FILE, state_payload)

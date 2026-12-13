@@ -519,45 +519,40 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let diskAfterV2Attempt = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
         #expect(diskAfterV2Attempt == futureV2JSON, "Future schemaVersion payload must remain untouched")
 
-        // 4. Backward-compatibility migration: legacy schemaVersion=1 secrets.json containing removed `"cloudflareTunnelToken"`
-        //    MUST decode losslessly (NEVER throw corruptSecretsFile), preserve huggingFaceToken, and strip the legacy field on next write!
-        let legacyWithBothJSON = """
+        // 4. Optional Cloudflare Named Tunnel token round-trips atomically alongside huggingFaceToken in schemaVersion=1
+        let withBothJSON = """
         {
           "schemaVersion": 1,
-          "huggingFaceToken": "hf_legacy_preserved_7777",
-          "cloudflareTunnelToken": "eyJ_legacy_cf_token_should_be_ignored",
+          "huggingFaceToken": "hf_preserved_7777",
+          "cloudflareTunnelToken": "eyJ_cf_token_preserved_1234",
           "updatedAt": "2026-12-01T00:00:00Z"
         }
         """
-        try AtomicFileStore.writeAtomically(Data(legacyWithBothJSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data(withBothJSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
 
-        let migratedBoth = try store.load()
-        #expect(migratedBoth.huggingFaceToken == "hf_legacy_preserved_7777")
-        #expect(!migratedBoth.isEmpty)
-        #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_legacy_preserved_7777")
+        let loadedBoth = try store.load()
+        #expect(loadedBoth.huggingFaceToken == "hf_preserved_7777")
+        #expect(loadedBoth.cloudflareTunnelToken == "eyJ_cf_token_preserved_1234")
+        #expect(!loadedBoth.isEmpty)
+        #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_preserved_7777")
+        #expect(try await store.tokenAsync(for: .cloudflareTunnelToken) == "eyJ_cf_token_preserved_1234")
 
-        try await store.setToken("hf_migrated_clean_8888", for: .huggingFaceToken)
-        let diskAfterMigrationWrite = String(decoding: try AtomicFileStore.readData(at: paths.computeSecretsFileURL), as: UTF8.self)
-        #expect(diskAfterMigrationWrite.contains("hf_migrated_clean_8888"))
-        #expect(!diskAfterMigrationWrite.contains("cloudflareTunnelToken"), "Legacy cloudflareTunnelToken field must be stripped on next write")
-        #expect(!diskAfterMigrationWrite.contains("eyJ_legacy_cf_token_should_be_ignored"))
+        try await store.setToken("hf_updated_8888", for: .huggingFaceToken)
+        #expect(try await store.tokenAsync(for: .cloudflareTunnelToken) == "eyJ_cf_token_preserved_1234", "Updating HF token must preserve CF token")
 
-        // 5. Legacy secrets.json containing ONLY `"cloudflareTunnelToken"` (no huggingFaceToken) decodes cleanly as isEmpty == true
-        let legacyCFOnlyJSON = """
-        {
-          "schemaVersion": 1,
-          "cloudflareTunnelToken": "eyJ_legacy_only_cf_token_0000",
-          "updatedAt": "2026-12-01T00:00:00Z"
-        }
-        """
-        try AtomicFileStore.writeAtomically(Data(legacyCFOnlyJSON.utf8), to: paths.computeSecretsFileURL, permissions: 0o600)
+        try await store.setToken("eyJ_cf_token_updated_9999", for: .cloudflareTunnelToken)
+        #expect(try await store.tokenAsync(for: .huggingFaceToken) == "hf_updated_8888")
+        #expect(try await store.tokenAsync(for: .cloudflareTunnelToken) == "eyJ_cf_token_updated_9999")
 
-        let migratedCFOnly = try store.load()
-        #expect(migratedCFOnly.huggingFaceToken == nil)
-        #expect(migratedCFOnly.isEmpty == true)
-        #expect(try await store.tokenAsync(for: .huggingFaceToken) == nil)
-        // Clearing/writing nil removes the obsolete legacy-only file cleanly
+        // 5. Clearing HF token while CF token remains keeps secrets.json non-empty; clearing both removes secrets.json cleanly
         try await store.setToken(nil, for: .huggingFaceToken)
+        #expect(FileManager.default.fileExists(atPath: paths.computeSecretsFileURL.path))
+        let cfOnly = try store.load()
+        #expect(cfOnly.huggingFaceToken == nil)
+        #expect(cfOnly.cloudflareTunnelToken == "eyJ_cf_token_updated_9999")
+        #expect(!cfOnly.isEmpty)
+
+        try await store.setToken(nil, for: .cloudflareTunnelToken)
         #expect(!FileManager.default.fileExists(atPath: paths.computeSecretsFileURL.path))
     }
 

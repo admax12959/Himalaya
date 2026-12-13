@@ -93,11 +93,12 @@ struct ComputeSecretEditorSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let (checkItem, openURL, guide, openLabel): (ComputeCheckItemID, URL?, String, String) = switch kind {
+        let (title, openURL, guide, openLabel, placeholder): (String, URL?, String, String, String) = switch kind {
         case .huggingFace:
-            (.hfToken, URL(string: "https://huggingface.co/settings/tokens"), l10n.computeHFTokenGuide, l10n.computeHFTokenOpenPage)
+            (l10n.computeCheckItemName(.hfToken), URL(string: "https://huggingface.co/settings/tokens"), l10n.computeHFTokenGuide, l10n.computeHFTokenOpenPage, l10n.computeTokenSheetPlaceholder)
+        case .cloudflareTunnel:
+            (l10n.computeCFTokenLabel, URL(string: "https://one.dash.cloudflare.com/"), l10n.computeCFTokenGuide, l10n.computeCFTokenOpenPage, l10n.computeCFTokenPlaceholder)
         }
-        let title = l10n.computeCheckItemName(checkItem)
         let trimmed = tokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)
 
@@ -119,7 +120,7 @@ struct ComputeSecretEditorSheet: View {
                         NSWorkspace.shared.open(openURL)
                     }
                 }
-                SecureField(l10n.computeTokenSheetPlaceholder, text: $tokenValue)
+                SecureField(placeholder, text: $tokenValue)
                     .font(.system(size: 12.5, design: .monospaced)).himalayaInputChrome()
                     .accessibilityLabel(title).disabled(isSubmitting)
                     .onSubmit { if !trimmed.isEmpty && !isSubmitting { viewModel.saveSecret(kind: kind, value: trimmed) } }

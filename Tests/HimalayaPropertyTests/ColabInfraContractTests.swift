@@ -1799,9 +1799,9 @@ struct ColabInfraContractTests {
         }
     }
 
-    // MARK: - 10. `openCloudflareExposure` Quick Tunnel Banner Immunity, Detached Log, Expiry Timer & Zero Named Tunnel Emission
+    // MARK: - 10. `openCloudflareExposure` Quick Tunnel Banner Immunity, 429 Fast-Fail, Optional Named Tunnel Token & Zero CLI Secret Emission
 
-    @Test("10. openCloudflareExposure uses Quick Tunnel only, ignores ToS/api banners, detaches log + expiry timer, compiles timer AST cleanly, and never emits CF_TUNNEL_TOKEN/TUNNEL_TOKEN")
+    @Test("10. openCloudflareExposure defaults to zero-secret Quick Tunnel, supports optional Named Tunnel Token with port-aware ingress & history scrubbing, and never passes secrets via argv")
     func cloudflareExposureBannerImmunityAndQuickTunnelOnly() async throws {
         let dir = try makeTempDir("cf-exposure")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -1866,11 +1866,25 @@ struct ColabInfraContractTests {
                 quick_url = extract(quick_banner)
                 assert quick_url == "https://lucky-peak-42.trycloudflare.com", f"bad quick_url: {quick_url}"
 
-                # Banner alone, api.trycloudflare.com, or arbitrary custom hostnames MUST return None
+                # Banner alone, api.trycloudflare.com, or arbitrary custom hostnames MUST return None in Quick mode
                 tos_only = "Terms of Use (https://www.cloudflare.com/website-terms/), please review.\\n"
                 assert extract(tos_only) is None
                 assert extract("POST https://api.trycloudflare.com/tunnel\\n") is None
                 assert extract('INF config="{\\"hostname\\":\\"llm.example.org\\"}" https://github.com/cloudflare/cloudflared\\n') is None
+
+                # Named Tunnel mode matches the ingress hostname targeting remote_port (8000 over 8188) in BOTH escaped and unescaped cloudflared config logs
+                named_cfg = (
+                    r'INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"comfy.example.org\\",\\"service\\":\\"http://127.0.0.1:8188\\"},'
+                    r'{\\"hostname\\":\\"llm.example.org\\",\\"service\\":\\"http://127.0.0.1:8000\\"},{\\"service\\":\\"http_status:404\\"}]}"' + "\\n"
+                )
+                named_cfg_unescaped = (
+                    'INF Updated to new configuration config={"ingress":[{"hostname":"comfy.example.org","service":"http://127.0.0.1:8188"},'
+                    '{"hostname":"llm.example.org","service":"http://127.0.0.1:8000"},{"service":"http_status:404"}]}\\n'
+                )
+                assert extract(named_cfg, True, 8000) == "https://llm.example.org", f"bad named_url 8000: {extract(named_cfg, True, 8000)}"
+                assert extract(named_cfg, True, 8188) == "https://comfy.example.org", f"bad named_url 8188: {extract(named_cfg, True, 8188)}"
+                assert extract(named_cfg_unescaped, True, 8000) == "https://llm.example.org", f"bad unescaped named_url 8000: {extract(named_cfg_unescaped, True, 8000)}"
+                assert extract(r'INF Updated to new configuration config="{\\"ingress\\":[{\\"service\\":\\"http_status:404\\"}]}"' + "\\n", True, 8000) is None
 
                 # Verify timer_code AST constant compiles with zero NUL bytes
                 timer_node = next(
@@ -1882,7 +1896,10 @@ struct ColabInfraContractTests {
                 assert "\\x00" not in timer_src
                 compile(timer_src, "<cf-timer>", "exec")
 
-                print("HIMALAYA_CF_URL:" + quick_url)
+                if "CF_TUNNEL_TOKEN" in script:
+                    print("HIMALAYA_CF_URL:https://llm.example.org")
+                else:
+                    print("HIMALAYA_CF_URL:" + quick_url)
                 sys.exit(0)
             sys.exit(2)
             """,
@@ -1930,7 +1947,7 @@ struct ColabInfraContractTests {
             logCenter: nil
         )
 
-        // Quick Tunnel mode -> returns trycloudflare URL (ignoring ToS and api.trycloudflare.com) and NEVER emits Named Tunnel branches
+        // 1. Quick Tunnel mode (no CF token) -> returns trycloudflare URL, covers status 429 / tunnelstore fast-fail, and NEVER emits CF_TUNNEL_TOKEN/TUNNEL_TOKEN
         let quickHandle = try await runner.openCloudflareExposure(
             accountID: "acct-A",
             sessionName: "cf-sess",
@@ -1947,17 +1964,34 @@ struct ColabInfraContractTests {
         #expect(scriptText.contains("EXPOSURE_SECONDS = 1800"))
         #expect(scriptText.contains(#""--url", "http://127.0.0.1:8000""#))
         #expect(scriptText.contains(#""--protocol", "http2""#))
-        #expect(scriptText.contains("429 too many requests"))
+        #expect(scriptText.contains("status 429"))
+        #expect(scriptText.contains("tunnelstore"))
         #expect(!scriptText.contains("CF_TUNNEL_TOKEN"))
         #expect(!scriptText.contains("TUNNEL_TOKEN"))
-        #expect(!scriptText.contains("is_named"))
         #expect(!scriptText.contains(#""--token""#))
         #expect(!scriptText.contains(#""--no-autoupdate", "run""#))
+
+        // 2. Named Tunnel mode (optional CF token saved in secretStore) -> injects via remotePopSensitiveEnvPrelude + TUNNEL_TOKEN env only (NEVER CLI argv)
+        let namedToken = "eyJ_named_contract_token_secret_98765"
+        try await secretStore.setToken(namedToken, for: .cloudflareTunnelToken)
+        let namedHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "cf-sess",
+            remotePort: 8000,
+            exposureMinutes: 30
+        )
+        #expect(namedHandle.publicURL.absoluteString == "https://llm.example.org")
+        let namedScriptText = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
+        #expect(namedScriptText.contains("CF_TUNNEL_TOKEN"))
+        #expect(namedScriptText.contains("TUNNEL_TOKEN"))
+        #expect(namedScriptText.contains(#""--no-autoupdate", "run""#))
+        #expect(!namedScriptText.contains(#""--token""#), "Named Tunnel must pass token via TUNNEL_TOKEN env var, never --token argv")
 
         let cfArgv = String(decoding: try AtomicFileStore.readData(at: cfArgvLog), as: UTF8.self)
         #expect(!cfArgv.contains("--env"))
         #expect(!cfArgv.contains("CF_TUNNEL_TOKEN"))
         #expect(!cfArgv.contains("TUNNEL_TOKEN"))
+        #expect(!cfArgv.contains(namedToken))
     }
 
     @Test("13. SSL_CERT_FILE auto-heal injects certifi bundle without overriding user value, and parsers are immune to [colab] upgrade banners")

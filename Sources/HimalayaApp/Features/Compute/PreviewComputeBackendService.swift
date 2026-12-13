@@ -51,7 +51,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         self.isToolchainAvailable = isToolchainAvailable; self.isKeyringAvailable = isKeyringAvailable
         self.simulatedDelayMs = simulatedDelayMs
         self.secrets = [
-            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9k2m" : nil)
+            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9k2m" : nil),
+            .cloudflareTunnel: ComputeSecretMetadata(kind: .cloudflareTunnel, isPresent: false, maskedPreview: nil)
         ]
     }
 

@@ -343,7 +343,8 @@ public actor MockComputeBackendService: ComputeBackendService {
         self.hasPySocks = hasPySocks
         self.simulatedDelayMs = max(0, simulatedDelayMs)
         self.secrets = [
-            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9a2f" : nil)
+            .huggingFace: ComputeSecretMetadata(kind: .huggingFace, isPresent: hasHFToken, maskedPreview: hasHFToken ? "hf_••••9a2f" : nil),
+            .cloudflareTunnel: ComputeSecretMetadata(kind: .cloudflareTunnel, isPresent: false, maskedPreview: nil)
         ]
     }
 

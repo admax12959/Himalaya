@@ -23,15 +23,18 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
     public let options: [HimalayaSegmentedOption<Value>]
     @Binding public var selection: Value
     public let segmentHorizontalPadding: CGFloat
+    public let fontSize: CGFloat
 
     public init(
         options: [HimalayaSegmentedOption<Value>],
         selection: Binding<Value>,
-        segmentHorizontalPadding: CGFloat = 11
+        segmentHorizontalPadding: CGFloat = 11,
+        fontSize: CGFloat = 12.5
     ) {
         self.options = options
         self._selection = selection
         self.segmentHorizontalPadding = segmentHorizontalPadding
+        self.fontSize = fontSize
     }
 
     public var body: some View {
@@ -49,6 +52,7 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
                     isSelected: selectedValue == option.id,
                     isDark: isDark,
                     horizontalPadding: segmentHorizontalPadding,
+                    fontSize: fontSize,
                     namespace: namespace,
                     onSelect: onSelect
                 )
@@ -90,6 +94,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
     let isSelected: Bool
     let isDark: Bool
     let horizontalPadding: CGFloat
+    let fontSize: CGFloat
     let namespace: Namespace.ID
     let onSelect: @MainActor @Sendable (Value) -> Void
 
@@ -102,6 +107,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
         isSelected: Bool,
         isDark: Bool,
         horizontalPadding: CGFloat,
+        fontSize: CGFloat,
         namespace: Namespace.ID,
         onSelect: @escaping @MainActor @Sendable (Value) -> Void
     ) {
@@ -109,6 +115,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
         self.isSelected = isSelected
         self.isDark = isDark
         self.horizontalPadding = horizontalPadding
+        self.fontSize = fontSize
         self.namespace = namespace
         self.onSelect = onSelect
     }
@@ -120,7 +127,7 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
 
         Button(action: triggerSelection) {
             Text(option.title)
-                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                .font(.system(size: fontSize, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(
                     (isSelected || effectiveHovered)
                         ? HimalayaColor.textPrimary(isDark)

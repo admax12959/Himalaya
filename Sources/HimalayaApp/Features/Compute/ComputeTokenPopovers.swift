@@ -551,6 +551,8 @@ private struct ComputePortPopoverView: View {
                     HimalayaSegmentedControl(options: durationOptions, selection: $viewModel.draftCloudflareExposureMinutes).disabled(isBusy)
                     Text(viewModel.draftConfig.isCloudflareSessionLifetime ? l10n.computeCloudflareDurationSessionLifetimeNote : l10n.computeCloudflareDurationTimedNote)
                         .font(.system(size: 11)).foregroundStyle(HimalayaColor.textTertiary(isDark)).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
+                    Text(viewModel.hasCFToken ? l10n.computeCloudflareModeNamedNote : l10n.computeCloudflareModeQuickNote)
+                        .font(.system(size: 11)).foregroundStyle(viewModel.hasCFToken ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textTertiary(isDark)).fixedSize(horizontal: false, vertical: true).padding(.horizontal, 4)
                 }
             }
         }

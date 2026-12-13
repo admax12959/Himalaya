@@ -63,7 +63,7 @@ public enum ColabPipelineFailureReason: Sendable, Equatable, Hashable, Codable {
         case .backendFailure(let code):
             Self.classifyBackendFailureCode(code)
         case .stopUnverified(let endpoint): .stopUnverified(endpoint: endpoint)
-        case .tunnelStartupTimedOut, .sshTunnelFailed, .cloudflareTunnelFailed: .exposeFailed
+        case .tunnelStartupTimedOut, .sshTunnelFailed, .cloudflareTunnelFailed, .cloudflareRateLimited429: .exposeFailed
         case .sessionLost404, .localPortInUse, .proxyGuardBlockedAssign, .driveMountUnverified, .cancelled: .preflightRejected
         }
     }

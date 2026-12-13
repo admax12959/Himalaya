@@ -3900,10 +3900,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     public func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord? { activeTunnels[endpoint]?.record }
     public func isTunnelLockedForShutdown(endpoint: String) async -> Bool { lockedShutdownEndpoints.contains(endpoint) }
 
-    // MARK: - Optional Remote Cloudflare Exposure
+    // MARK: - Optional Remote Cloudflare Exposure (Quick Tunnel default + Optional Named Tunnel Token)
 
     public func openCloudflareExposure(accountID: String, sessionName: String, remotePort: Int, exposureMinutes: Int) async throws -> ComputePublicExposureHandle {
-        do { try ColabHistoryRedactor.validateSessionName(sessionName) }
+        let historyFileURL: URL
+        do { historyFileURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: homeDirectoryURL, sessionName: sessionName) }
         catch { throw ComputeBackendError.backendFailure(code: "invalid_session_name") }
         guard ComputeDraftConfig.validatePort(remotePort) == nil else { throw ComputeBackendError.backendFailure(code: "forbidden_remote_port") }
 
@@ -3911,10 +3912,18 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
+        let cfToken = (try? secretStore.token(for: .cloudflareTunnelToken)).flatMap { $0.isEmpty ? nil : $0 }
+        let hasToken = cfToken != nil
+        let injectedSecrets = cfToken.map { [$0] } ?? []
+        let preludeSection = cfToken.map {
+            ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(keys: ["CF_TUNNEL_TOKEN"], injectedEnv: ["CF_TUNNEL_TOKEN": $0]) + "\n"
+        } ?? ""
+
         let normalizedMinutes = ComputeGuardsConfig.clampCloudflareMinutes(exposureMinutes)
         let isSessionLifetime = normalizedMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes
         let lifetimeLabel = isSessionLifetime ? "session" : "\(normalizedMinutes)m"
-        let banner = "Starting Cloudflare Quick Tunnel: remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
+        let modeLabel = hasToken ? "Named Tunnel" : "Quick Tunnel"
+        let banner = "Starting Cloudflare \(modeLabel): remotePort=\(remotePort) session=\(sessionName) lifetime=\(lifetimeLabel)"
         Self.logger.info("\(banner, privacy: .public)")
         logCenter?.info(category: logCategory, source: "ComputeTunnel", banner)
 
@@ -3924,27 +3933,56 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         subprocess.Popen([sys.executable, "-c", timer_code, PID_FILE, str(proc.pid), str(EXPOSURE_SECONDS), CF_STATE_FILE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         """
 
-        let remoteScript = """
+        let namedLaunchSection = hasToken ? """
+        _cf_token = _himalaya_env.get("CF_TUNNEL_TOKEN") or ""
+        is_named = bool(_cf_token)
+        cf_env = dict(os.environ)
+        cf_env.pop("CF_TUNNEL_TOKEN", None)
+        if is_named:
+            cf_env["TUNNEL_TOKEN"] = _cf_token
+            attempts = [
+                ([cf_bin, "tunnel", "--no-autoupdate", "run"], _cf_wait_s("HIMALAYA_CF_NAMED_ATTEMPT1_WAIT_S", 18.0)),
+                ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "run"], _cf_wait_s("HIMALAYA_CF_NAMED_ATTEMPT2_WAIT_S", 18.0)),
+            ]
+        else:
+            attempts = [
+                ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT1_WAIT_S", 14.0)),
+                ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT2_WAIT_S", 16.0)),
+            ]
+        """ : """
+        _cf_token = ""
+        is_named = False
+        cf_env = None
+        attempts = [
+            ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT1_WAIT_S", 14.0)),
+            ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT2_WAIT_S", 16.0)),
+        ]
+        """
+
+        let remoteScriptBody = """
         import json, os, re, shutil, signal, subprocess, sys, time
         PID_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_PID_FILE", "/tmp/himalaya-cloudflared.pid")
         LOG_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_LOG_FILE", "/tmp/himalaya-cloudflared.log")
         CF_STATE_FILE = os.environ.get("HIMALAYA_CLOUDFLARE_STATE_FILE", "/tmp/himalaya-cloudflare.json")
         BIN_FALLBACK = "/tmp/cloudflared"
+        REMOTE_PORT = \(remotePort)
         def _remove_cf_state():
             try:
                 if os.path.exists(CF_STATE_FILE): os.remove(CF_STATE_FILE)
             except OSError: pass
-        def _write_cf_state(pid, url, expires_epoch):
+        def _write_cf_state(pid, url, expires_epoch, named=False):
             parent = os.path.dirname(CF_STATE_FILE) or "."
             os.makedirs(parent, exist_ok=True)
             tmp = f"{CF_STATE_FILE}.tmp.{os.getpid()}"
             payload = {
                 "pid": int(pid),
                 "public_url": url,
-                "remote_port": \(remotePort),
+                "remote_port": REMOTE_PORT,
                 "updated_at": round(time.time(), 3),
                 "expires_at_epoch": expires_epoch,
             }
+            if named:
+                payload["is_named"] = True
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as sfh:
                 json.dump(payload, sfh, separators=(",", ":"), sort_keys=True)
@@ -3991,8 +4029,11 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK): return BIN_FALLBACK
             subprocess.run(["curl", "-fsSL", "--connect-timeout", "8", "--max-time", "15", "--retry", "1", "-o", BIN_FALLBACK, "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"], check=True)
             os.chmod(BIN_FALLBACK, 0o755); return BIN_FALLBACK
-        def _emit_cloudflared_failure(reason, prior_tail=""):
-            sys.stderr.write(f"HIMALAYA_CF_ERROR: {reason}\\n")
+        def _emit_cloudflared_failure(reason, err_code="", prior_tail="", tok=""):
+            if err_code:
+                sys.stderr.write(f"HIMALAYA_CF_ERROR_CODE: {err_code}\\n")
+            safe_reason = reason.replace(tok, "[REDACTED]") if tok else reason
+            sys.stderr.write(f"HIMALAYA_CF_ERROR: {safe_reason}\\n")
             parts = []
             if prior_tail and prior_tail.strip(): parts.append("[attempt 1]\\n" + prior_tail.strip())
             try:
@@ -4001,16 +4042,72 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     if tail.strip(): parts.append(("[attempt 2]\\n" if parts else "") + tail.strip())
             except OSError: pass
             combined = "\\n".join(parts)[-8192:]
+            if tok: combined = combined.replace(tok, "[REDACTED]")
             if combined.strip(): sys.stderr.write(combined + ("" if combined.endswith("\\n") else "\\n"))
             sys.stderr.flush()
-        def _extract_public_url(txt):
-            for m in re.finditer(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", txt):
-                url = m.group(0)
-                if url.lower() != "https://api.trycloudflare.com":
-                    return url
+        def _extract_public_url(txt, named=False, remote_port=\(remotePort)):
+            if not named:
+                for m in re.finditer(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", txt or ""):
+                    url = m.group(0)
+                    if url.lower() != "https://api.trycloudflare.com":
+                        return url
+                return None
+            import json as _json
+            def _valid_host(h):
+                h = (h or "").strip().rstrip(".,;:)]}'\\"").lower()
+                if not h or "*" in h or "/" in h or " " in h or "." not in h: return False
+                if h in ("localhost", "127.0.0.1") or h.endswith(".local"): return False
+                return not any(h == d or h.endswith("." + d) for d in ("cloudflare.com", "argotunnel.com", "github.com", "trycloudflare.com"))
+            raw = txt or ""
+            entries = []
+            for cm in re.finditer(r'config\\s*=\\s*"((?:[^"\\\\]|\\\\.)*)"', raw):
+                blob = cm.group(1)
+                try:
+                    decoded = _json.loads('"' + blob + '"')
+                    cfg = _json.loads(decoded)
+                    if isinstance(cfg, dict) and isinstance(cfg.get("ingress"), list):
+                        for item in cfg["ingress"]:
+                            if isinstance(item, dict) and isinstance(item.get("hostname"), str):
+                                entries.append((item["hostname"], str(item.get("service") or "")))
+                except Exception:
+                    pass
+            for cm in re.finditer(r'config\\s*=\\s*"?(\\{[^\\n]*\\})"?', raw):
+                try:
+                    cfg = _json.loads(cm.group(1))
+                    if isinstance(cfg, dict) and isinstance(cfg.get("ingress"), list):
+                        for item in cfg["ingress"]:
+                            if isinstance(item, dict) and isinstance(item.get("hostname"), str):
+                                entries.append((item["hostname"], str(item.get("service") or "")))
+                except Exception:
+                    pass
+            port_re = re.compile(rf":{int(remote_port)}(?:$|/|\\s)")
+            for h, svc in entries:
+                if _valid_host(h) and port_re.search(svc):
+                    return "https://" + h.strip().rstrip(".,;:)]}'\\"")
+            for h, _ in entries:
+                if _valid_host(h):
+                    return "https://" + h.strip().rstrip(".,;:)]}'\\"")
+            for hm in re.finditer(r'(?:\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"|\\bhostname=)([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', raw):
+                h = hm.group(1).strip().rstrip(".,;:)]}'\\"")
+                if _valid_host(h):
+                    return "https://" + h
             return None
         def _is_tunnel_registered(txt):
             return "registered tunnel connection" in (txt or "").lower()
+        def _is_rate_limited_tail(txt):
+            low = (txt or "").lower()
+            return any(m in low for m in (
+                "status 429", "429 too many requests", "too many requests",
+                "tunnelstore", "rate limit", "error code: 1015", "retry-after",
+                "http 429", "code 429", "429:"
+            ))
+        def _is_named_auth_error_tail(txt):
+            low = (txt or "").lower()
+            return any(m in low for m in (
+                "provided tunnel token is not valid", "invalid tunnel token",
+                "invalid token", "failed to decode", "unauthorized",
+                "authentication failed", "tunnel not found"
+            ))
         def _cf_wait_s(env_key, default_s):
             raw = os.environ.get(env_key, "").strip()
             if raw:
@@ -4024,11 +4121,9 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         print("HIMALAYA_CF_PROGRESS:ensure_bin", flush=True)
         try: cf_bin = _ensure_cf()
         except Exception as exc: _emit_cloudflared_failure(f"cloudflared binary unavailable: {exc}"); sys.exit(1)
-        attempts = [
-            ([cf_bin, "tunnel", "--no-autoupdate", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT1_WAIT_S", 14.0)),
-            ([cf_bin, "tunnel", "--no-autoupdate", "--protocol", "http2", "--url", "http://127.0.0.1:\(remotePort)"], _cf_wait_s("HIMALAYA_CF_ATTEMPT2_WAIT_S", 16.0)),
-        ]
-        proc, found_url, last_reason, prior_tail = None, None, "timed out waiting for cloudflared public URL", ""
+        \(namedLaunchSection)
+        proc, found_url, last_reason, last_err_code, prior_tail = None, None, "timed out waiting for cloudflared public URL", "", ""
+        named_hostname_grace = _cf_wait_s("HIMALAYA_CF_NAMED_HOSTNAME_GRACE_S", 4.0)
         for idx, (cmd, wait_s) in enumerate(attempts):
             if idx > 0:
                 _stop_old_pid(PID_FILE, 1.0)
@@ -4036,12 +4131,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             print(f"HIMALAYA_CF_PROGRESS:attempt_{idx + 1}", flush=True)
             try:
                 with open(LOG_FILE, "w", encoding="utf-8") as lfh:
-                    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
+                    proc = subprocess.Popen(cmd, env=cf_env, stdin=subprocess.DEVNULL, stdout=lfh, stderr=subprocess.STDOUT, start_new_session=True)
             except Exception as exc:
                 last_reason = f"failed to launch cloudflared: {exc}"
-                _emit_cloudflared_failure(last_reason, prior_tail); sys.exit(1)
+                _emit_cloudflared_failure(last_reason, last_err_code, prior_tail, _cf_token); sys.exit(1)
             open(PID_FILE, "w", encoding="utf-8").write(f"{proc.pid}\\n")
-            dl, exited_early, seen_url, registered = time.monotonic() + wait_s, False, None, False
+            dl, exited_early, seen_url, registered, registered_since, missing_hostname = time.monotonic() + wait_s, False, None, False, None, False
             while time.monotonic() < dl:
                 if proc.poll() is not None:
                     last_reason = f"cloudflared exited with code {proc.returncode}"
@@ -4049,31 +4144,54 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     break
                 try:
                     txt = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()
-                    seen_url = _extract_public_url(txt)
-                    if seen_url and _is_tunnel_registered(txt) and proc.poll() is None:
+                    seen_url = _extract_public_url(txt, is_named, REMOTE_PORT)
+                    reg_now = _is_tunnel_registered(txt)
+                    if reg_now and registered_since is None:
+                        registered_since = time.monotonic()
+                    if seen_url and reg_now and proc.poll() is None:
                         found_url = seen_url
                         registered = True
+                        break
+                    if is_named and reg_now and not seen_url and registered_since is not None and (time.monotonic() - registered_since) >= named_hostname_grace:
+                        missing_hostname = True
+                        last_err_code = "named_no_hostname"
+                        last_reason = f"named tunnel connected but no Public Hostname is configured in Cloudflare Zero Trust Dashboard (expected service http://127.0.0.1:{REMOTE_PORT})"
                         break
                 except OSError: pass
                 time.sleep(0.2)
             if found_url and registered and proc.poll() is None: break
             found_url = None
-            if not exited_early:
-                last_reason = "timed out waiting for cloudflared edge registration" if seen_url else "timed out waiting for cloudflared public URL"
             try: cur_tail = open(LOG_FILE, "r", encoding="utf-8", errors="replace").read()[-4096:]
             except OSError: cur_tail = ""
             low_tail = cur_tail.lower()
-            if idx + 1 < len(attempts) and any(m in low_tail for m in ("429 too many requests", "too many requests", "rate limit", "exec format error", "permission denied")):
+            if missing_hostname:
+                break
+            if not is_named and _is_rate_limited_tail(cur_tail):
+                last_err_code = "rate_limited_429"
+                last_reason = "quick tunnel provisioning rate-limited by Cloudflare (status 429)"
+                break
+            if is_named and _is_named_auth_error_tail(cur_tail):
+                last_err_code = "named_token_invalid"
+                last_reason = "Cloudflare Tunnel Token is invalid or unauthorized"
+                break
+            if not exited_early:
+                if is_named and registered_since is not None and not seen_url:
+                    last_err_code = "named_no_hostname"
+                    last_reason = f"named tunnel connected but no Public Hostname is configured in Cloudflare Zero Trust Dashboard (expected service http://127.0.0.1:{REMOTE_PORT})"
+                    break
+                last_reason = "timed out waiting for cloudflared edge registration" if seen_url else "timed out waiting for cloudflared public URL"
+            if idx + 1 < len(attempts) and any(m in low_tail for m in ("exec format error", "permission denied")):
                 break
             if idx + 1 < len(attempts): prior_tail = cur_tail
         if not found_url:
-            _emit_cloudflared_failure(last_reason, prior_tail)
+            _emit_cloudflared_failure(last_reason, last_err_code, prior_tail, _cf_token)
             _stop_old_pid(PID_FILE, 1.0); _remove_cf_state(); sys.exit(1)
         \(expiryTimerSection)
         _cf_exp = None if \(isSessionLifetime ? "True" : "False") else round(time.time() + \(normalizedMinutes * 60), 3)
-        _write_cf_state(proc.pid, found_url, _cf_exp)
+        _write_cf_state(proc.pid, found_url, _cf_exp, is_named)
         print("HIMALAYA_CF_URL:" + found_url)
         """
+        let remoteScript = preludeSection + remoteScriptBody
 
         let coord = slotCoordinator
         let proxyGuardURL = try ensureProxyGuardScriptOnDisk()
@@ -4086,11 +4204,21 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             cliPythonURL: cliPythonURL,
             environment: env
         )
-        let execOutcome = try await Self.runStreamingCommand(
-            executable: cliPythonURL,
-            arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "60"],
-            environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
-        )
+        let runExec: () async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) = {
+            try await Self.runStreamingCommand(
+                executable: cliPythonURL,
+                arguments: [proxyGuardURL.path, "--himalaya-account-id", accountID, "--config", stateFileURL.path, "exec", "-s", sessionName, "--timeout", "60"],
+                environment: env, timeout: .seconds(75), abortOnNonInteractiveOAuthPrompt: true, stdinPayload: remoteScript
+            )
+        }
+        let execOutcome: (stdout: String, stderr: String, exit: StreamingProcessExitResult)
+        if injectedSecrets.isEmpty {
+            execOutcome = try await runExec()
+        } else {
+            execOutcome = try await ColabHistoryRedactor.withGuaranteedRedaction(historyFileURL: historyFileURL, secrets: injectedSecrets) {
+                try await runExec()
+            }
+        }
         if execOutcome.exit.oauthPromptDetected { await slotCoordinator.invalidateActiveSlotVerification(); throw ComputeBackendError.oauthAuthorizationRequired }
         if execOutcome.exit.cancelled || Task.isCancelled {
             if !isAppTerminating {
@@ -4105,25 +4233,43 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
         let errTrim = execOutcome.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
         let outTrim = execOutcome.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         let rawDiag = (!errTrim.isEmpty && !outTrim.isEmpty) ? "\(errTrim)\n\(outTrim)" : (!errTrim.isEmpty ? errTrim : outTrim)
-        let sanitized = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters)
-        let logDet = Self.sanitizeDiagnosticDetail(rawDiag, homeDirectory: homeDirectoryURL, maxCharacters: 1_024).map { ": \($0)" } ?? ""
+        let sanitized = Self.extractCloudflareDiagnosticDetail(
+            stdout: execOutcome.stdout,
+            stderr: execOutcome.stderr,
+            homeDirectory: homeDirectoryURL,
+            extraSecrets: injectedSecrets,
+            maxCharacters: ComputeDiagnosticBundleFormatter.maxDetailCharacters
+        )
+        let logDet = Self.extractCloudflareDiagnosticDetail(
+            stdout: execOutcome.stdout,
+            stderr: execOutcome.stderr,
+            homeDirectory: homeDirectoryURL,
+            extraSecrets: injectedSecrets,
+            maxCharacters: 1_024
+        ).map { ": \($0)" } ?? ""
 
         if execOutcome.exit.timedOut {
             if !isAppTerminating {
                 await closeCloudflareExposureUncancelled(accountID: accountID, sessionName: sessionName, timeout: .seconds(8))
             }
             if Self.isLocalProxyRefusal(stderr: rawDiag, proxyConfig: proxyConfig) { throw ComputeBackendError.proxyOffline }
-            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel startup timed out (session=\(sessionName))\(logDet)")
+            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare \(modeLabel) startup timed out (session=\(sessionName))\(logDet)")
             throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized ?? "Timed out waiting for cloudflared tunnel startup")
         }
         guard execOutcome.exit.exitCode == 0, let url = Self.parseCloudflareURL(stdout: execOutcome.stdout) else {
             if ColabSlotCoordinator.mapCLIError(stdout: execOutcome.stdout, stderr: execOutcome.stderr, exitCode: execOutcome.exit.exitCode) == .sessionLost404 {
                 throw ComputeBackendError.sessionLost404
             }
-            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare tunnel failed (session=\(sessionName), exit=\(execOutcome.exit.exitCode))\(logDet)")
+            let errorCode = Self.parseCloudflareErrorCode(stdout: execOutcome.stdout, stderr: execOutcome.stderr)
+            let isRateLimited = (errorCode == "rate_limited_429")
+                || (!hasToken && Self.isCloudflareRateLimitOutput(stdout: execOutcome.stdout, stderr: execOutcome.stderr))
+            logCenter?.warning(category: logCategory, source: "ComputeTunnel", "Cloudflare \(modeLabel) failed (session=\(sessionName), exit=\(execOutcome.exit.exitCode)\(isRateLimited ? ", rateLimited429=true" : ""))\(logDet)")
+            if isRateLimited {
+                throw ComputeBackendError.cloudflareRateLimited429(detail: sanitized)
+            }
             throw ComputeBackendError.cloudflareTunnelFailed(detail: sanitized)
         }
-        logCenter?.info(category: logCategory, source: "ComputeTunnel", "Opened Cloudflare Quick Tunnel: \(url.absoluteString) (lifetime=\(lifetimeLabel))")
+        logCenter?.info(category: logCategory, source: "ComputeTunnel", "Opened Cloudflare \(modeLabel): \(url.absoluteString) (lifetime=\(lifetimeLabel))")
         return ComputePublicExposureHandle(publicURL: url, expiresAt: isSessionLifetime ? nil : Date().addingTimeInterval(Double(normalizedMinutes) * 60.0))
     }
 
@@ -5093,6 +5239,93 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                url.scheme?.lowercased() == "https", let host = url.host, !host.isEmpty { return url }
         }
         return nil
+    }
+
+    static func parseCloudflareErrorCode(stdout: String, stderr: String) -> String? {
+        for raw in [stderr, stdout] {
+            for line in raw.components(separatedBy: .newlines).reversed() {
+                if let r = line.range(of: "HIMALAYA_CF_ERROR_CODE:") {
+                    let code = String(line[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !code.isEmpty { return code }
+                }
+            }
+        }
+        return nil
+    }
+
+    static func isCloudflareRateLimitOutput(stdout: String, stderr: String) -> Bool {
+        let lower = "\(stderr)\n\(stdout)".lowercased()
+        let markers = [
+            "status 429", "429 too many requests", "too many requests",
+            "tunnelstore", "rate limit", "error code: 1015",
+            "http 429", "code 429", "429:"
+        ]
+        return markers.contains(where: { lower.contains($0) })
+    }
+
+    /// Extracts actionable `cloudflared` error output by filtering `[colab]` upgrade banners,
+    /// `HIMALAYA_CF_PROGRESS` markers, and IPython `SystemExit` boilerplate before truncation so
+    /// tail-truncated logs and 256-char timeline entries always retain the root cause.
+    public static func extractCloudflareDiagnosticDetail(
+        stdout: String,
+        stderr: String,
+        homeDirectory: URL? = nil,
+        extraSecrets: [String] = [],
+        maxCharacters: Int = ComputeDiagnosticBundleFormatter.maxDetailCharacters
+    ) -> String? {
+        func isNoiseLine(_ trimmed: String) -> Bool {
+            if trimmed.isEmpty { return true }
+            let low = trimmed.lowercased()
+            if low.hasPrefix("[colab]") { return true }
+            if trimmed.hasPrefix("HIMALAYA_CF_PROGRESS:") || trimmed.hasPrefix("HIMALAYA_CF_ERROR_CODE:") { return true }
+            if low.hasPrefix("an exception has occurred, use %tb") { return true }
+            if low == "systemexit: 1" || low == "systemexit: 0" { return true }
+            if low.contains("interactiveshell.py:") && low.contains("userwarning: to exit:") { return true }
+            if low.hasPrefix("warn(\"to exit: use 'exit'") || low.hasPrefix("warn('to exit: use \"exit\"") { return true }
+            return false
+        }
+
+        var cfErrorHeadline: String?
+        var bodyLines: [String] = []
+        for raw in [stderr, stdout] {
+            for line in raw.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if isNoiseLine(trimmed) { continue }
+                if let r = trimmed.range(of: "HIMALAYA_CF_ERROR:") {
+                    let msg = String(trimmed[r.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !msg.isEmpty { cfErrorHeadline = msg }
+                    continue
+                }
+                bodyLines.append(trimmed)
+            }
+        }
+
+        // Preserve any high-signal `cloudflared` failure lines at the tail so suffix truncation never drops them.
+        var signalLines: [String] = []
+        let signalMarkers = [
+            "status 429", "tunnelstore", "429", "err ", "failed", "error",
+            "invalid", "unauthorized", "timed out", "refused", "permission denied", "exec format"
+        ]
+        for line in bodyLines {
+            let low = line.lowercased()
+            if signalMarkers.contains(where: { low.contains($0) }) {
+                if signalLines.last != line { signalLines.append(line) }
+            }
+        }
+
+        var ordered: [String] = []
+        if !bodyLines.isEmpty {
+            ordered.append(contentsOf: bodyLines)
+        }
+        if let headline = cfErrorHeadline {
+            let formatted = "HIMALAYA_CF_ERROR: \(headline)"
+            if ordered.last != formatted { ordered.append(formatted) }
+        } else if let topSignal = signalLines.last, ordered.last != topSignal {
+            ordered.append(topSignal)
+        }
+
+        let fallbackRaw = ordered.isEmpty ? "\(stderr)\n\(stdout)" : ordered.joined(separator: "\n")
+        return sanitizeDiagnosticDetail(fallbackRaw, homeDirectory: homeDirectory, extraSecrets: extraSecrets, maxCharacters: maxCharacters)
     }
 
     static func readPersistedMaxRunMinutes(historyFileURL: URL) -> Int {
@@ -6603,6 +6836,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     overhead_mib = float(globals().get("SYSTEM_OVERHEAD_GB", 1.2)) * 1024.0 + w_mib * float(globals().get("WEIGHTS_OVERHEAD_RATIO", 0.03))
                     if (w_mib + kv_f16_mib + overhead_mib) <= budget_mib:
                         return ["f16", "q8_0"]
+                    if context_window >= 524288:
+                        kv_q8_mib = kv_f16_mib * 0.53125
+                        if (w_mib + kv_q8_mib + overhead_mib) > budget_mib:
+                            return ["q8_0", "q4_0"]
                     return ["q8_0"]
                 return ["f16", "q8_0"]
 

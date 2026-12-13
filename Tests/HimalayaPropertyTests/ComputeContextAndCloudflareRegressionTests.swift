@@ -1680,4 +1680,256 @@ struct ComputeContextAndCloudflareRegressionTests {
         )
         #expect(agentCtx == expectedCtx, "R5: CodingAgentEndpointDescriptor must match resolvedTargetContextWindow for -c 0 without modelSpec")
     }
+
+    @Test("512K and 1M context length presets: Codable, telemetry formatting, VRAM scaling/clamping, hot-swap & Pi/OpenCode 1M sync")
+    @MainActor
+    func contextLength512KAnd1MEndToEnd() async throws {
+        // 1. Preset token counts, labels, matching, and Codable round-trip
+        #expect(ComputeContextLengthOption.k512.tokenCount == 524_288)
+        #expect(ComputeContextLengthOption.k512.shortLabel == "512K")
+        #expect(ComputeContextLengthOption.m1.tokenCount == 1_048_576)
+        #expect(ComputeContextLengthOption.m1.shortLabel == "1M")
+        #expect(ComputeContextLengthOption.matching(tokenCount: 524_288) == .k512)
+        #expect(ComputeContextLengthOption.matching(tokenCount: 1_048_576) == .m1)
+        let encodedM1 = try JSONEncoder().encode(ComputeContextLengthOption.m1)
+        #expect(try JSONDecoder().decode(ComputeContextLengthOption.self, from: encodedM1) == .m1)
+        let encoded512 = try JSONEncoder().encode(ComputeContextLengthOption.k512)
+        #expect(try JSONDecoder().decode(ComputeContextLengthOption.self, from: encoded512) == .k512)
+
+        // 2. Telemetry formatting displays "1M ctx" (not "1024K ctx") and "512K ctx"
+        let l10n = L10n(.en)
+        #expect(l10n.computeTelemetryContextShort(tokens: 1_048_576) == "1M ctx")
+        #expect(l10n.computeTelemetryContextShort(tokens: 1_000_000) == "1M ctx")
+        #expect(l10n.computeTelemetryContextShort(tokens: 524_288) == "512K ctx")
+        #expect(l10n.computeContextLengthOptionLabel(.k512) == "512K")
+        #expect(l10n.computeContextLengthOptionLabel(.m1) == "1M")
+
+        // 3. effectiveContextLengthPreset maps `-c 524288` -> .k512 and `-c 1048576` -> .m1
+        var cfgExtra1M = ComputeDraftConfig.defaultConfig(for: .llm)
+        cfgExtra1M.accelerator = .g4
+        cfgExtra1M.extraLlamaArgs = "-c 1048576"
+        #expect(cfgExtra1M.effectiveContextLengthPreset == .m1)
+        cfgExtra1M.extraLlamaArgs = "--ctx-size=524288"
+        #expect(cfgExtra1M.effectiveContextLengthPreset == .k512)
+
+        // 4. VRAM estimator scales KV smoothly up to 1M and clamps to model.maxContextTokens when lower
+        let model1M = ComputeModelSpec(
+            id: "test-1m-model",
+            recipe: .llm,
+            displayName: "Test 1M Model",
+            hfRepoID: "org/test-1m-gguf",
+            weightsGBByQuant: [.q8_0: 14.0, .q4_K_M: 8.0],
+            kvCacheGB: nil,
+            hasGGUFFiles: true,
+            kvBytesPerToken: 32_768.0, // 32 KiB/tok q8_0 KV -> 8 GiB @ 256K, 32 GiB @ 1M
+            maxContextTokens: 1_048_576
+        )
+        var cfg256 = ComputeDraftConfig.defaultConfig(for: .llm)
+        cfg256.accelerator = .g4
+        cfg256.quantization = .q8_0
+        cfg256.contextLength = .k256
+        var cfg1M = cfg256
+        cfg1M.contextLength = .m1
+        let est256 = try #require(ComputeVRAMEstimator.estimate(config: cfg256, model: model1M, actualMeasuredVRAMGB: 96.0).breakdown)
+        let est1M = try #require(ComputeVRAMEstimator.estimate(config: cfg1M, model: model1M, actualMeasuredVRAMGB: 96.0).breakdown)
+        #expect(abs(est256.kvCacheGB - 8.0) < 0.2)
+        #expect(abs(est1M.kvCacheGB - 32.0) < 0.2)
+
+        let model256Cap = ComputeModelSpec(
+            id: "test-256k-cap",
+            recipe: .llm,
+            displayName: "Test 256K Cap",
+            hfRepoID: "org/test-256k-gguf",
+            weightsGBByQuant: [.q8_0: 14.0],
+            kvCacheGB: nil,
+            hasGGUFFiles: true,
+            kvBytesPerToken: 32_768.0,
+            maxContextTokens: 262_144
+        )
+        let estClamped = try #require(ComputeVRAMEstimator.estimate(config: cfg1M, model: model256Cap, actualMeasuredVRAMGB: 96.0).breakdown)
+        #expect(abs(estClamped.kvCacheGB - 8.0) < 0.2, "1M preset on 256K-native model must clamp KV estimate to 256K")
+
+        // 5. Same-model hot-swap 64K -> 1M propagates 1_048_576 to UI telemetry and Pi / OpenCode JSON on disk
+        let tempHome = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-1m-ctx-\(UUID().uuidString)", isDirectory: true)
+        let tempBin = tempHome.appendingPathComponent("bin", isDirectory: true)
+        let tempAppSupport = tempHome.appendingPathComponent("app-support", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempBin, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: tempAppSupport, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempHome) }
+        for exe in ["pi", "opencode"] {
+            let exeURL = tempBin.appendingPathComponent(exe)
+            try Data("#!/bin/sh\nexit 0\n".utf8).write(to: exeURL)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: exeURL.path)
+        }
+        let manager = CodingAgentConfigManager(
+            appSupportPaths: AppSupportPaths(rootURL: tempAppSupport),
+            homeDirectoryURL: tempHome,
+            cliSearchPaths: [tempBin.path],
+            logCenter: nil
+        )
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
+        let initialReady = RemoteWorkloadSnapshot(
+            epoch: 1,
+            phase: "ready",
+            stage: "healthChecking",
+            progress: 1.0,
+            measuredVRAMGB: 96.0,
+            isProcessAlive: true,
+            isHealthy: true,
+            measuredTokPerSec: 120.0,
+            actualContextWindow: 65_536
+        )
+        let oneMReady = RemoteWorkloadSnapshot(
+            epoch: 2,
+            phase: "ready",
+            stage: "healthChecking",
+            progress: 1.0,
+            measuredVRAMGB: 96.0,
+            isProcessAlive: true,
+            isHealthy: true,
+            measuredTokPerSec: 95.0,
+            actualContextWindow: 1_048_576
+        )
+        await backend.setBootstrapSnapshotQueue([initialReady, oneMReady])
+        await backend.setSimulatedAllocationVRAMGB(96.0, for: .g4)
+        let (vm, _) = makeFixture(backend: backend, codingAgentManager: manager)
+        await vm.bootstrapIfNeeded()
+        vm.agentPreferences.enabledAgents = [.pi, .opencode]
+        vm.agentPreferences.autoImportOnReady = true
+        vm.selectAccelerator(.g4)
+        vm.selectBuiltInModel(try #require(ComputeModelCatalog.model(id: "qwen25-7b")))
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(false)
+        vm.selectContextLength(.k64)
+        vm.requestStartRun()
+        #expect(await waitUntil { vm.pipelineMachine.isRunning && vm.activeActualContextWindow == 65_536 })
+
+        let target1M = ComputeModelSwapTarget(
+            recipe: .llm,
+            modelID: vm.effectiveExecutionConfig.modelID,
+            quantization: vm.effectiveExecutionConfig.quantization,
+            contextLength: .m1,
+            displayName: "Qwen2.5-7B"
+        )
+        let verdict1M = vm.evaluateModelSwap(target1M)
+        #expect(verdict1M.isAllowed, "Qwen2.5-7B 64K -> 1M must fit on 96GB G4, got \(verdict1M)")
+        let started1M = vm.startModelHotSwap(target: target1M)
+        #expect(started1M)
+        #expect(await waitUntil { !vm.modelSwapMachine.isBusy && vm.activeActualContextWindow == 1_048_576 })
+        #expect(vm.effectiveExecutionConfig.contextLength == .m1)
+        let activeDesc = try #require(vm.activeCodingAgentDescriptor)
+        #expect(activeDesc.contextWindow == 1_048_576)
+        #expect(await waitUntil {
+            vm.selectedSlot.lastPublishedCodingAgentDescriptor == activeDesc
+        })
+
+        let piModelsURL = tempHome.appendingPathComponent(".pi/agent/models.json")
+        let piJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: piModelsURL)) as? [String: Any])
+        let piProviders = try #require(piJSON["providers"] as? [String: Any])
+        let piProvider = try #require(piProviders[CodingAgentEndpointDescriptor.providerID] as? [String: Any])
+        let piModels = try #require(piProvider["models"] as? [[String: Any]])
+        #expect(piModels.first?["contextWindow"] as? Int == 1_048_576)
+
+        let ocURL = tempHome.appendingPathComponent(".config/opencode/opencode.json")
+        let ocJSON = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: ocURL)) as? [String: Any])
+        let ocProviders = try #require(ocJSON["provider"] as? [String: Any])
+        let ocProvider = try #require(ocProviders[CodingAgentEndpointDescriptor.providerID] as? [String: Any])
+        let ocModels = try #require(ocProvider["models"] as? [String: Any])
+        let ocModel = try #require(ocModels[activeDesc.modelAlias] as? [String: Any])
+        let ocLimit = try #require(ocModel["limit"] as? [String: Any])
+        #expect(ocLimit["context"] as? Int == 1_048_576)
+    }
+
+    @Test("Cloudflare 429 hardening: diagnostic extraction strips colab/progress noise, ViewModel enforces 429 cooldown without spamming, and saving Named Tunnel Token normalizes command input & clears cooldown")
+    @MainActor
+    func cloudflare429DiagnosticExtractionCooldownAndNamedToken() async throws {
+        // 1. Diagnostic extraction preserves actual Tunnelstore 429 error even under 256-char timeline cap
+        let noisyStderr = """
+        HIMALAYA_CF_ERROR_CODE: rate_limited_429
+        HIMALAYA_CF_ERROR: quick tunnel provisioning rate-limited by Cloudflare (status 429)
+        2026-12-13T02:41:45Z INF Requesting new quick Tunnel on https://api.trycloudflare.com...
+        quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed
+        /usr/local/lib/python3.13/dist-packages/IPython/core/interactiveshell.py:3561: UserWarning: To exit: use 'exit', 'quit', or Ctrl-D.
+          warn("To exit: use 'exit', 'quit', or Ctrl-D.", stacklevel=1)
+        An exception has occurred, use %tb to see the full traceback.
+        SystemExit: 1
+        [colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)
+        [colab] Run 'colab update' to update.
+        [colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json
+        """
+        let noisyStdout = """
+        HIMALAYA_CF_PROGRESS:ensure_bin
+        HIMALAYA_CF_PROGRESS:attempt_1
+        """
+        let extracted = try #require(
+            ColabCLIRunner.extractCloudflareDiagnosticDetail(
+                stdout: noisyStdout,
+                stderr: noisyStderr,
+                maxCharacters: 256
+            )
+        )
+        #expect(extracted.contains("Tunnelstore request failed") || extracted.contains("status 429"))
+        #expect(!extracted.contains("[colab]"))
+        #expect(!extracted.contains("HIMALAYA_CF_PROGRESS:"))
+        #expect(!extracted.contains("SystemExit: 1"))
+
+        // 2. Named Tunnel Token input normalization strips pasted cloudflared install/run commands
+        let rawTok = "eyJhIjoiYWNjdDEiLCJ0IjoidHVubmVsMSIsInMiOiJzZWNyZXQxIn0="
+        #expect(ComputeViewModel.normalizeSecretInput(kind: .cloudflareTunnel, rawValue: "  \(rawTok)  ") == rawTok)
+        #expect(ComputeViewModel.normalizeSecretInput(kind: .cloudflareTunnel, rawValue: "sudo cloudflared service install \(rawTok)") == rawTok)
+        #expect(ComputeViewModel.normalizeSecretInput(kind: .cloudflareTunnel, rawValue: "cloudflared tunnel run --token \(rawTok)") == rawTok)
+        #expect(ComputeViewModel.normalizeSecretInput(kind: .cloudflareTunnel, rawValue: "cloudflared tunnel --no-autoupdate run --token=\"\(rawTok)\"") == rawTok)
+        #expect(ComputeViewModel.normalizeSecretInput(kind: .huggingFace, rawValue: "hf_token_keep_me") == "hf_token_keep_me")
+
+        // 3. ViewModel 429 cooldown stops rapid retry spamming, then saving Named Tunnel Token immediately clears cooldown & succeeds
+        let backend = MockComputeBackendService(simulatedDelayMs: 1)
+        await backend.setCloudflareExposureErrorQueue([
+            .cloudflareRateLimited429(detail: "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed")
+        ])
+        let namedURL = URL(string: "https://llm.my-custom.example")!
+        await backend.setCloudflarePublicURLQueue([namedURL])
+
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.setCloudflareEnabled(true)
+        vm.requestStartRun()
+
+        let cfFailed429 = await waitUntil {
+            vm.pipelineMachine.isRunning
+                && vm.tunnelMachine.isSSHConnected
+                && vm.tunnelMachine.state.cloudflarePhase == .failed
+                && vm.lastCloudflareFailureWasRateLimit
+        }
+        #expect(cfFailed429)
+        #expect(!vm.hasCFToken)
+        #expect(vm.cloudflareRateLimitRemainingSeconds > 0)
+        #expect(vm.lastCloudflareErrorDetails?.contains("429") == true)
+        let failedTimeline = vm.diagnosticTimeline.last(where: { $0.stage == "cloudflare_failed" })
+        #expect(failedTimeline?.detail?.contains("429") == true)
+
+        let attemptsAfter429 = await backend.recordedCloudflareOpenAttempts()
+        #expect(attemptsAfter429 == 1)
+
+        // Rapid manual retry while in Quick Tunnel 429 cooldown MUST NOT hammer backend
+        vm.retryOrEnableCloudflareChannel()
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(await backend.recordedCloudflareOpenAttempts() == attemptsAfter429, "Manual Quick Tunnel retry during active 429 cooldown must not hammer api.trycloudflare.com")
+
+        // Saving a Cloudflare Tunnel Token immediately lifts cooldown so Named Tunnel retry proceeds right away
+        vm.saveSecret(kind: .cloudflareTunnel, value: "cloudflared service install \(rawTok)")
+        let tokenSaved = await waitUntil { vm.hasCFToken }
+        #expect(tokenSaved)
+        #expect(!vm.lastCloudflareFailureWasRateLimit)
+        #expect(vm.cloudflareRateLimitRemainingSeconds == 0)
+
+        vm.retryOrEnableCloudflareChannel()
+        let namedActive = await waitUntil {
+            vm.tunnelMachine.state.cloudflarePhase == .active
+                && vm.activePublicExposure?.publicURL == namedURL
+        }
+        #expect(namedActive)
+        #expect(await backend.recordedCloudflareOpenAttempts() == attemptsAfter429 + 1)
+    }
 }

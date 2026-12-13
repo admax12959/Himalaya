@@ -425,6 +425,8 @@ public final class ComputeSlotModel: Identifiable {
     public internal(set) var lastErrorDetails: String?
     public internal(set) var lastSSHErrorDetails: String?
     public internal(set) var lastCloudflareErrorDetails: String?
+    public internal(set) var lastCloudflareFailureWasRateLimit: Bool = false
+    public internal(set) var cloudflareRateLimitCooldownUntil: Date?
     public internal(set) var modelSwapLastErrorDetails: String?
     @ObservationIgnored public internal(set) var diagnosticTimeline: [ComputeDiagnosticTimelineEntry] = []
     public internal(set) var lastAllocationError: ComputeBackendError?

@@ -531,6 +531,7 @@ struct ComputeViewModelTests {
             .tunnelStartupTimedOut(seconds: 45, detail: "kex_exchange_identification: read timeout"),
             .sshTunnelFailed(exitCode: 255, detail: "Permission denied (publickey)"),
             .cloudflareTunnelFailed(detail: "ERR failed to create quick tunnel 502"),
+            .cloudflareRateLimited429(detail: "quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed"),
             .toolchainMissing,
             .cancelled,
             .backendFailure(code: "E_TEST")
@@ -549,6 +550,7 @@ struct ComputeViewModelTests {
             #expect(!msg.contains("tunnelStartupTimedOut"))
             #expect(!msg.contains("sshTunnelFailed"))
             #expect(!msg.contains("cloudflareTunnelFailed"))
+            #expect(!msg.contains("cloudflareRateLimited429"))
             #expect(!msg.contains("kex_exchange_identification"))
             #expect(!msg.contains("E_TEST"))
         }

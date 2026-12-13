@@ -388,6 +388,8 @@ public final class ComputeViewModel {
     public var lastErrorDetails: String? { selectedSlot.lastErrorDetails }
     public var lastSSHErrorDetails: String? { selectedSlot.lastSSHErrorDetails }
     public var lastCloudflareErrorDetails: String? { selectedSlot.lastCloudflareErrorDetails }
+    public var lastCloudflareFailureWasRateLimit: Bool { selectedSlot.lastCloudflareFailureWasRateLimit }
+    public var cloudflareRateLimitRemainingSeconds: Int { cloudflareRateLimitRemainingSeconds(for: selectedSlot) }
     public var modelSwapLastErrorDetails: String? { selectedSlot.modelSwapLastErrorDetails }
     public var diagnosticTimeline: [ComputeDiagnosticTimelineEntry] { selectedSlot.diagnosticTimeline }
     public var lastAllocationError: ComputeBackendError? { selectedSlot.lastAllocationError }
@@ -1480,6 +1482,39 @@ public final class ComputeViewModel {
     public var extraLlamaArgsValidationError: ColabLlamaArgsValidationError? { selectedSlot.draftConfig.extraLlamaArgsValidationError }
     public var isExtraLlamaArgsValid: Bool { selectedSlot.draftConfig.isExtraLlamaArgsValid }
     public var hasHFToken: Bool { secretMetadata[.huggingFace]?.isPresent == true }
+    public var hasCFToken: Bool { secretMetadata[.cloudflareTunnel]?.isPresent == true }
+
+    public static let cloudflareQuickTunnel429CooldownSeconds: TimeInterval = 30
+    @ObservationIgnored internal var cloudflare429CooldownOverrideSeconds: TimeInterval?
+
+    public func cloudflareRateLimitRemainingSeconds(for slot: ComputeSlotModel) -> Int {
+        guard !hasCFToken, let until = slot.cloudflareRateLimitCooldownUntil else { return 0 }
+        return max(0, Int(ceil(until.timeIntervalSince(clockProvider()))))
+    }
+
+    /// Normalizes user-pasted secrets; for Cloudflare Tunnel Token, cleanly extracts the raw token
+    /// if the user pasted the full `cloudflared service install <token>` or `--token <token>` command.
+    public static func normalizeSecretInput(kind: ComputeSecretKind, rawValue: String) -> String {
+        let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard kind == .cloudflareTunnel, !trimmed.isEmpty else { return trimmed }
+        let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard parts.count >= 2 else { return trimmed }
+        for (idx, part) in parts.enumerated() {
+            if part == "--token", idx + 1 < parts.count {
+                let candidate = parts[idx + 1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                if !candidate.isEmpty { return candidate }
+            } else if part.hasPrefix("--token=") {
+                let candidate = String(part.dropFirst("--token=".count)).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+                if !candidate.isEmpty { return candidate }
+            }
+        }
+        let lowerParts = parts.map { $0.lowercased() }
+        if lowerParts.contains("cloudflared"), let installIdx = lowerParts.firstIndex(of: "install"), installIdx + 1 < parts.count {
+            let candidate = parts[installIdx + 1].trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
+            if !candidate.isEmpty, !candidate.hasPrefix("-") { return candidate }
+        }
+        return trimmed
+    }
 
     public var isFetchingCurrentModelMetadata: Bool {
         let slot = selectedSlot
@@ -3763,6 +3798,7 @@ public final class ComputeViewModel {
         slot.pendingStopClearsCodingAgents = false
 
         slot.footerNotice = .none; slot.lastErrorDetails = nil; slot.lastSSHErrorDetails = nil; slot.lastCloudflareErrorDetails = nil
+        slot.lastCloudflareFailureWasRateLimit = false; slot.cloudflareRateLimitCooldownUntil = nil
         slot.lastAllocationError = nil; slot.concurrencyLimit412Context = nil; slot.lastPreflightBlockedReason = nil
         slot.activeMeasuredVRAMGB = nil; slot.activeAllocationAccelerator = nil
         slot.activeRuntimeRegion = nil; slot.activeMeasuredTokPerSec = nil; slot.activeActualContextWindow = nil; slot.activeMMProjFile = nil
@@ -4219,6 +4255,7 @@ public final class ComputeViewModel {
             _ = coordinator.completeStop(slotID: slot.id)
             syncCoordinatorOwnershipToPublished()
             slot.footerNotice = .none; slot.lastErrorDetails = nil; slot.lastSSHErrorDetails = nil; slot.lastCloudflareErrorDetails = nil
+            slot.lastCloudflareFailureWasRateLimit = false; slot.cloudflareRateLimitCooldownUntil = nil
             slot.lastAllocationError = nil; slot.concurrencyLimit412Context = nil; slot.lastPreflightBlockedReason = nil; slot.wasAcquiredBySniper = false
             slot.isActiveRunExternalTakeover = false; slot.kernelHeartbeatPhase = .idle; slot.artifactSyncPhase = .idle
             slot.activeArtifactSyncLocalDirectoryPath = nil; slot.sessionSyncedArtifactsCount = 0; slot.sessionSyncedArtifactsBytes = 0
@@ -4542,8 +4579,20 @@ public final class ComputeViewModel {
     public func retryOrEnableCloudflareChannel(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard !isTerminating, slot.pipelineMachine.isRunning, let endpoint = slot.pipelineMachine.activeEndpoint else { return }
+        let cooldownRemaining = cloudflareRateLimitRemainingSeconds(for: slot)
+        if cooldownRemaining > 0 {
+            HimalayaToastCenter.shared.show(
+                l10nProvider().computeCloudflare429CooldownToast(seconds: cooldownRemaining),
+                tone: .warning,
+                deduplicationKey: "compute.cf.429.cooldown"
+            )
+            HimalayaHaptics.tap()
+            return
+        }
         slot.lastCloudflareErrorDetails = nil
-        recordTimelineMilestone(for: slot, stage: "user_retry_cloudflare", detail: "endpoint=\(endpoint)")
+        slot.lastCloudflareFailureWasRateLimit = false
+        slot.cloudflareRateLimitCooldownUntil = nil
+        recordTimelineMilestone(for: slot, stage: "user_retry_cloudflare", detail: "endpoint=\(endpoint) mode=\(hasCFToken ? "named" : "quick")")
         openOrTransitionTunnel(for: slot, endpoint: endpoint, runID: slot.pipelineMachine.activeRunID, enableSSH: false, enableCF: true) {
             var combined: [ColabTunnelMachine.Effect] = []
             if case .active(_, _, let cf) = slot.tunnelMachine.state, cf == .active || cf == .starting {
@@ -4557,12 +4606,17 @@ public final class ComputeViewModel {
     public func retryAllChannels(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
         guard case .channelUnavailable = slot.pipelineMachine.state else { return }
+        let cfInCooldown = cloudflareRateLimitRemainingSeconds(for: slot) > 0
         let shouldRetryCF: Bool = switch slot.tunnelMachine.state.cloudflarePhase {
-        case .failed, .expired: true
-        case .disabled: slot.effectiveExecutionConfig.enableCloudflareTunnel
+        case .failed, .expired: !cfInCooldown
+        case .disabled: slot.effectiveExecutionConfig.enableCloudflareTunnel && !cfInCooldown
         case .starting, .active: false
         }
-        slot.lastCloudflareErrorDetails = nil
+        if shouldRetryCF {
+            slot.lastCloudflareErrorDetails = nil
+            slot.lastCloudflareFailureWasRateLimit = false
+            slot.cloudflareRateLimitCooldownUntil = nil
+        }
         let isUnverifiedColdStart: Bool = if case .channelUnavailable(let curRun, let curEP) = slot.pipelineMachine.state,
             let pending = slot.pendingColdStartReattach, pending.matches(runID: curRun, endpoint: curEP) { true } else { false }
         forceReconnectNow(for: slot.id)
@@ -4993,21 +5047,30 @@ public final class ComputeViewModel {
         }
     }
 
-    private static func checkItem(for kind: ComputeSecretKind) -> ComputeCheckItemID {
+    private static func checkItem(for kind: ComputeSecretKind) -> ComputeCheckItemID? {
         switch kind {
         case .huggingFace: return .hfToken
+        case .cloudflareTunnel: return nil
         }
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) {
         tasks.cancelKeyed(.secretRemove(kind))
         let secretGen = (secretMutationGeneration[kind] ?? 0) &+ 1; secretMutationGeneration[kind] = secretGen
+        let normalizedValue = Self.normalizeSecretInput(kind: kind, rawValue: value)
         if kind == .huggingFace { invalidateModelBrowserCache() }
         let backendRef = backend
-        runConfigSheetAction(logLabel: "Save secret", operation: { try await backendRef.saveSecret(kind: kind, value: value) }) { [weak self] meta in
+        runConfigSheetAction(logLabel: "Save secret", operation: { try await backendRef.saveSecret(kind: kind, value: normalizedValue) }) { [weak self] meta in
             guard let self, self.secretMutationGeneration[kind] == secretGen else { return }
-            self.secretMetadata[kind] = meta; self.invalidateCheckItem(Self.checkItem(for: kind))
+            self.secretMetadata[kind] = meta
+            if let item = Self.checkItem(for: kind) { self.invalidateCheckItem(item) }
             if kind == .huggingFace { self.invalidateModelBrowserCache() }
+            if kind == .cloudflareTunnel {
+                for slot in self.slots {
+                    slot.cloudflareRateLimitCooldownUntil = nil
+                    slot.lastCloudflareFailureWasRateLimit = false
+                }
+            }
         }
     }
 
@@ -5029,7 +5092,9 @@ public final class ComputeViewModel {
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
                 self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
                 if kind == .huggingFace { self.invalidateModelBrowserCache() }
-                self.invalidateCheckItem(Self.checkItem(for: kind)); self.triggerConfigCheckRefreshIfIdle()
+                if let item = Self.checkItem(for: kind) {
+                    self.invalidateCheckItem(item); self.triggerConfigCheckRefreshIfIdle()
+                }
             } catch {
                 guard !Task.isCancelled, self.secretMutationGeneration[kind] == secretGen else { return }
                 self.configCenterInlineError = self.makeInlineError(for: error); self.logCompute(.warning, "Remove secret failed: \(error)")
@@ -8489,7 +8554,27 @@ public final class ComputeViewModel {
             recordTimelineMilestone(for: slot, stage: "ssh_attempt_failed", detail: "attempt=\(attempt) \(msg)")
             applyTunnelEffects(slot.tunnelMachine.transition(.reconnectAttemptFailed(generation: generation, isHTTP404: false)), for: slot, pipelineRunID: runID)
         } else {
-            recordTimelineMilestone(for: slot, stage: "cloudflare_failed", detail: msg)
+            if case .cloudflareRateLimited429 = (error as? ComputeBackendError) {
+                slot.lastCloudflareFailureWasRateLimit = true
+                if !hasCFToken {
+                    let cooldownSec = cloudflare429CooldownOverrideSeconds ?? Self.cloudflareQuickTunnel429CooldownSeconds
+                    if cooldownSec > 0 {
+                        slot.cloudflareRateLimitCooldownUntil = clockProvider().addingTimeInterval(cooldownSec)
+                    }
+                }
+            } else {
+                slot.lastCloudflareFailureWasRateLimit = false
+                slot.cloudflareRateLimitCooldownUntil = nil
+            }
+            let timelineDetail: String = {
+                let parsed = parseBackendError(error)
+                if let detail = parsed.detail, !detail.isEmpty {
+                    let tailLine = detail.components(separatedBy: .newlines).last(where: { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) ?? detail
+                    return "\(parsed.summary) | \(tailLine)"
+                }
+                return parsed.summary
+            }()
+            recordTimelineMilestone(for: slot, stage: "cloudflare_failed", detail: timelineDetail)
             applyTunnelEffects(slot.tunnelMachine.transition(.cloudflareFailed(generation: generation)), for: slot, pipelineRunID: runID)
         }
     }
@@ -8705,6 +8790,7 @@ public final class ComputeViewModel {
                             return
                         }
                         slot.activePublicExposure = pub; slot.lastCloudflareErrorDetails = nil
+                        slot.lastCloudflareFailureWasRateLimit = false; slot.cloudflareRateLimitCooldownUntil = nil
                         self.recordTimelineMilestone(for: slot, stage: "cloudflare_active", detail: "sessionLifetime=\(pub.isSessionLifetime) port=\(remotePort)")
                         self.applyTunnelEffects(slot.tunnelMachine.transition(.cloudflareReady(generation: generation)), for: slot, pipelineRunID: runID)
                         _ = self.reconcilePipelineWhenChannelUsable(for: slot, runID: runID, endpoint: endpoint)
@@ -9595,7 +9681,7 @@ public final class ComputeViewModel {
         case .backendFailure(let code):
             let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? (summary, nil, nil) : (summary, "code=\(trimmed)", trimmed)
-        case .tunnelStartupTimedOut(_, let detail), .sshTunnelFailed(_, let detail), .cloudflareTunnelFailed(let detail):
+        case .tunnelStartupTimedOut(_, let detail), .sshTunnelFailed(_, let detail), .cloudflareTunnelFailed(let detail), .cloudflareRateLimited429(let detail):
             return (summary, ComputeDiagnosticBundleFormatter.sanitizeAndTruncate(detail), nil)
         default:
             return (summary, nil, nil)

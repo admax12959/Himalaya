@@ -571,6 +571,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     private static func secretKey(for kind: ComputeSecretKind) -> ComputeSecretKey {
         switch kind {
         case .huggingFace: return .huggingFaceToken
+        case .cloudflareTunnel: return .cloudflareTunnelToken
         }
     }
 

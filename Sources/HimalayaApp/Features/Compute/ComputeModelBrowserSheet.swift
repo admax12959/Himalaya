@@ -1799,6 +1799,9 @@ struct ComputeModelBrowserSheet: View {
 
     private nonisolated static func formatContextTokens(_ tokens: Int?) -> String? {
         guard let tokens, tokens > 0 else { return nil }
+        if tokens >= 1_048_576 && tokens % 1_048_576 == 0 {
+            return "\(tokens / 1_048_576)M ctx"
+        }
         if tokens >= 1_000_000 {
             let m = Double(tokens) / 1_000_000.0
             return m == floor(m) ? "\(Int(m))M ctx" : String(format: "%.1fM ctx", m)

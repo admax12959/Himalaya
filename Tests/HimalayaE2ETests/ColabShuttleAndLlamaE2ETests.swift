@@ -2512,6 +2512,11 @@ struct ColabShuttleAndLlamaE2ETests {
         assert captured_kv_ctxs == [131072], f"_choose_kv_fallback_order must receive model_ctx=131072, got {captured_kv_ctxs}"
         assert captured_cmds and captured_cmds[0].count("-c") == 1 and captured_cmds[0][captured_cmds[0].index("-c") + 1] == "0", captured_cmds
 
+        # 4d. 1M context (1048576): 3-tier KV selection (f16 fits -> ["f16", "q8_0"], q8_0 fits -> ["q8_0"], q8_0 overflows -> ["q8_0", "q4_0"])
+        assert ns["_choose_kv_fallback_order"](True, int(14 * GIB), 65536, 1048576, 96.0) == ["f16", "q8_0"], "1M context fitting f16 KV keeps f16"
+        assert ns["_choose_kv_fallback_order"](True, int(29 * GIB), 65536, 1048576, 96.0) == ["q8_0"], "1M context overflowing f16 but fitting q8_0 KV chooses q8_0"
+        assert ns["_choose_kv_fallback_order"](True, int(29 * GIB), 131072, 1048576, 96.0) == ["q8_0", "q4_0"], "1M context overflowing q8_0 KV must fall back to q4_0"
+
         print("SWAPD_CTX_256K_E2E_OK")
         """
 
@@ -2611,6 +2616,217 @@ struct ColabShuttleAndLlamaE2ETests {
         #expect(returnedSnap?.phase == "ready")
         #expect(returnedSnap?.actualContextWindow == 262_144)
         #expect(returnedSnap?.measuredTokPerSec == 55.2)
+        await service.shutdownLocalSubprocessesOnly()
+    }
+
+    @Test("Shuttle E2E 13. Cloudflare 429 fast-fails on attempt 1 with clean diagnostics; optional Named Tunnel Token routes by remote_port, fails cleanly on missing hostname / bad token, and scrubs token from history")
+    func cloudflare429FastFailAndNamedTunnelE2E() async throws {
+        let dir = try makeTempDir("cf-429-named-e2e")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let appSupportDir = dir.appendingPathComponent("app-support", isDirectory: true)
+        let homeDir = dir.appendingPathComponent("home", isDirectory: true)
+        let stateDir = dir.appendingPathComponent("himalaya-state", isDirectory: true)
+        let historyDir = homeDir.appendingPathComponent(".config/colab-cli/history", isDirectory: true)
+        let cfStateFile = dir.appendingPathComponent("himalaya-cloudflare.json")
+        let cfPidFile = dir.appendingPathComponent("himalaya-cloudflared.pid")
+        let cfLogFile = dir.appendingPathComponent("himalaya-cloudflared.log")
+        let modeFile = dir.appendingPathComponent("cf-mode.txt")
+        let invokeLog = dir.appendingPathComponent("cf-invokes.jsonl")
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+
+        for u in [binDir, siteDir, appSupportDir, homeDir, stateDir, historyDir] {
+            try FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        }
+        try installFakeKeyringModule(in: siteDir)
+        let tokenJSON = #"{"token":"acc-cf429","refresh_token":"rt-cf429","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenJSON,
+                "dev.himalaya.colab.slot::acct-cf429": tokenJSON
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeCloudflared = binDir.appendingPathComponent("cloudflared")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, signal, sys, time
+            signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+            mode = open("\(modeFile.path)", "r", encoding="utf-8").read().strip()
+            with open("\(invokeLog.path)", "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({
+                    "args": sys.argv[1:],
+                    "has_tunnel_token_env": bool(os.environ.get("TUNNEL_TOKEN")),
+                    "has_cf_tunnel_token_env": bool(os.environ.get("CF_TUNNEL_TOKEN")),
+                }) + "\\n")
+            if mode == "quick_429":
+                print("2026-12-13T02:41:45Z INF Requesting new quick Tunnel on https://api.trycloudflare.com...", flush=True)
+                print("quick tunnel provisioning failed with status 429: [10000] Tunnelstore request failed", flush=True)
+                sys.exit(1)
+            elif mode == "named_ok":
+                assert os.environ.get("TUNNEL_TOKEN"), "Expected TUNNEL_TOKEN in env"
+                assert "--token" not in sys.argv[1:], "Token must never be passed on argv"
+                print('INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"comfy.my-tunnel.example\\",\\"service\\":\\"http://127.0.0.1:8188\\"},{\\"hostname\\":\\"llm.my-tunnel.example\\",\\"service\\":\\"http://127.0.0.1:8000\\"},{\\"service\\":\\"http_status:404\\"}]}"', flush=True)
+                print("INF Registered tunnel connection connIndex=0 location=sjc01 protocol=quic", flush=True)
+                while True: time.sleep(0.1)
+            elif mode == "named_no_hostname":
+                print('INF Updated to new configuration config="{\\"ingress\\":[{\\"service\\":\\"http_status:404\\"}]}"', flush=True)
+                print("INF Registered tunnel connection connIndex=0 location=sjc01 protocol=quic", flush=True)
+                while True: time.sleep(0.1)
+            elif mode == "named_bad_token":
+                tok = os.environ.get("TUNNEL_TOKEN", "")
+                print(f"ERR Provided Tunnel token is not valid ({tok})", flush=True)
+                sys.exit(1)
+            sys.exit(2)
+            """,
+            at: fakeCloudflared
+        )
+
+        let fakeColab = binDir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, subprocess, sys
+            args = sys.argv[1:]
+            if "whoami" in args:
+                print("cf429-e2e@example.com")
+                sys.exit(0)
+            if "exec" in args:
+                code = sys.stdin.read()
+                sess = args[args.index("-s") + 1] if "-s" in args else "sess"
+                hist_path = os.path.join("\(historyDir.path)", f"{sess}.jsonl")
+                with open(hist_path, "a", encoding="utf-8") as hfh:
+                    hfh.write(json.dumps({"code": code}) + "\\n")
+                res = subprocess.run([sys.executable, "-c", code], env=dict(os.environ), capture_output=True, text=True)
+                if res.stdout:
+                    sys.stdout.write(res.stdout)
+                    sys.stdout.flush()
+                if res.stderr:
+                    sys.stderr.write(res.stderr)
+                if res.returncode != 0:
+                    sys.stderr.write("An exception has occurred, use %tb to see the full traceback.\\nSystemExit: 1\\n")
+                    sys.stderr.write("[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\\n[colab] Run 'colab update' to update.\\n")
+                sys.stderr.flush()
+                sys.exit(res.returncode)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+        try writeProxyGuardColabShims(in: siteDir, fakeColab: fakeColab)
+
+        let paths = AppSupportPaths(rootURL: appSupportDir)
+        try paths.ensureBaseDirectories()
+        let baseEnv: [String: String] = [
+            "HIMALAYA_TEST_SANDBOX": "1",
+            "PATH": "\(binDir.path):/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path,
+            "HIMALAYA_STATE_DIR": stateDir.path,
+            "HIMALAYA_CLOUDFLARE_STATE_FILE": cfStateFile.path,
+            "HIMALAYA_CLOUDFLARE_PID_FILE": cfPidFile.path,
+            "HIMALAYA_CLOUDFLARE_LOG_FILE": cfLogFile.path,
+            "HIMALAYA_CF_ATTEMPT1_WAIT_S": "3.0",
+            "HIMALAYA_CF_ATTEMPT2_WAIT_S": "3.0",
+            "HIMALAYA_CF_NAMED_ATTEMPT1_WAIT_S": "5.0",
+            "HIMALAYA_CF_NAMED_ATTEMPT2_WAIT_S": "5.0",
+            "HIMALAYA_CF_NAMED_HOSTNAME_GRACE_S": "0.6"
+        ]
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: AppLogCenter(capacity: 64),
+            appSupportPaths: paths,
+            homeDirectoryURL: homeDir,
+            baseEnvironmentProvider: { baseEnv },
+            customColabPath: fakeColab.path
+        )
+        let acct = try #require(try await service.adoptActiveKeyringAccount())
+
+        // Case 1: Quick Tunnel hits 429 Tunnelstore -> MUST fast-fail after 1 attempt ONLY and throw .cloudflareRateLimited429 with clean detail
+        try "quick_429".write(to: modeFile, atomically: true, encoding: .utf8)
+        do {
+            _ = try await service.openCloudflareExposure(accountID: acct.id, sessionName: "sess-cf429", remotePort: 8000, exposureMinutes: 0)
+            Issue.record("Expected .cloudflareRateLimited429")
+        } catch let err as ComputeBackendError {
+            guard case .cloudflareRateLimited429(let detail) = err else {
+                Issue.record("Expected .cloudflareRateLimited429, got \(err)")
+                return
+            }
+            let d = try #require(detail)
+            #expect(d.contains("Tunnelstore request failed"))
+            #expect(!d.contains("[colab]"))
+            #expect(!d.contains("HIMALAYA_CF_PROGRESS:"))
+        }
+        let quickInvokes = try String(contentsOf: invokeLog, encoding: .utf8).split(separator: "\n")
+        #expect(quickInvokes.count == 1, "Quick Tunnel 429 MUST abort after attempt 1 without hammering attempt 2 (--protocol http2), got \(quickInvokes.count) invocations")
+
+        // Case 2: Save optional Named Tunnel Token -> runs `tunnel run` via env, matches remotePort 8000 -> https://llm.my-tunnel.example, and scrubs history
+        let secretToken = "eyJ_named_e2e_super_secret_token_9911"
+        _ = try await service.saveSecret(kind: .cloudflareTunnel, value: secretToken)
+        try "".write(to: invokeLog, atomically: true, encoding: .utf8)
+        try "named_ok".write(to: modeFile, atomically: true, encoding: .utf8)
+        let namedHandle = try await service.openCloudflareExposure(accountID: acct.id, sessionName: "sess-cf429", remotePort: 8000, exposureMinutes: 0)
+        #expect(namedHandle.publicURL.absoluteString == "https://llm.my-tunnel.example")
+
+        let namedState = try #require(try JSONSerialization.jsonObject(with: try AtomicFileStore.readData(at: cfStateFile)) as? [String: Any])
+        #expect((namedState["is_named"] as? NSNumber)?.boolValue == true)
+        #expect((namedState["remote_port"] as? NSNumber)?.intValue == 8000)
+
+        let dev = ColabDeviceIdentity(deviceID: "dev-named-check", deviceName: "TestMac")
+        let truth = try await service.claimOrInspectRemoteShuttle(
+            accountID: acct.id, sessionName: "sess-cf429", mode: .inspectOnly,
+            device: dev, expectedEpoch: nil, handoffGraceSeconds: nil
+        )
+        #expect(truth.cloudflare?.active == true)
+        #expect(truth.cloudflare?.publicURL == "https://llm.my-tunnel.example")
+        #expect(truth.cloudflare?.remotePort == 8000)
+
+        let historyContent = try String(contentsOf: historyDir.appendingPathComponent("sess-cf429.jsonl"), encoding: .utf8)
+        #expect(!historyContent.contains(secretToken), "Named Tunnel token MUST be scrubbed from Colab CLI history")
+
+        await service.closeCloudflareExposure(accountID: acct.id, sessionName: "sess-cf429")
+
+        // Case 3: Named Tunnel connected without Public Hostname -> fast-fails after 1 attempt with actionable guidance
+        try "".write(to: invokeLog, atomically: true, encoding: .utf8)
+        try "named_no_hostname".write(to: modeFile, atomically: true, encoding: .utf8)
+        do {
+            _ = try await service.openCloudflareExposure(accountID: acct.id, sessionName: "sess-cf429", remotePort: 8000, exposureMinutes: 0)
+            Issue.record("Expected .cloudflareTunnelFailed for missing hostname")
+        } catch let err as ComputeBackendError {
+            guard case .cloudflareTunnelFailed(let detail) = err else {
+                Issue.record("Expected .cloudflareTunnelFailed, got \(err)")
+                return
+            }
+            let d = try #require(detail)
+            #expect(d.contains("Public Hostname"))
+            #expect(!d.contains(secretToken))
+        }
+        let noHostInvokes = try String(contentsOf: invokeLog, encoding: .utf8).split(separator: "\n")
+        #expect(noHostInvokes.count == 1, "Missing Public Hostname must fast-fail without redundant http2 retry")
+
+        // Case 4: Named Tunnel bad token -> fast-fails after 1 attempt and NEVER leaks token
+        try "".write(to: invokeLog, atomically: true, encoding: .utf8)
+        try "named_bad_token".write(to: modeFile, atomically: true, encoding: .utf8)
+        do {
+            _ = try await service.openCloudflareExposure(accountID: acct.id, sessionName: "sess-cf429", remotePort: 8000, exposureMinutes: 0)
+            Issue.record("Expected .cloudflareTunnelFailed for bad token")
+        } catch let err as ComputeBackendError {
+            guard case .cloudflareTunnelFailed(let detail) = err else {
+                Issue.record("Expected .cloudflareTunnelFailed, got \(err)")
+                return
+            }
+            let d = try #require(detail)
+            #expect(d.contains("invalid") || d.contains("unauthorized"))
+            #expect(!d.contains(secretToken), "Bad token diagnostic must NEVER leak raw CF_TUNNEL_TOKEN")
+        }
+        let badTokInvokes = try String(contentsOf: invokeLog, encoding: .utf8).split(separator: "\n")
+        #expect(badTokInvokes.count == 1, "Invalid Named Tunnel token must fast-fail after attempt 1")
+
         await service.shutdownLocalSubprocessesOnly()
     }
 }

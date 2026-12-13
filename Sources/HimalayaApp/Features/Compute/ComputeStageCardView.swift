@@ -1470,10 +1470,11 @@ private struct ComputeDualChannelPanelView: View {
         case .failed: HimalayaColor.statusRed(isDark)
         case .disabled, .expired: HimalayaColor.textTertiary(isDark).opacity(0.6)
         }
+        let isRateLimited = (phase == .failed && viewModel.lastCloudflareFailureWasRateLimit && !viewModel.hasCFToken)
         let status: String = switch phase {
         case .active: l10n.computeChannelActiveShort
         case .starting: l10n.computeChannelStartingShort
-        case .failed: l10n.computeChannelFailedShort
+        case .failed: isRateLimited ? l10n.computeChannelRateLimitedShort : l10n.computeChannelFailedShort
         case .expired: l10n.computeChannelExpiredShort
         case .disabled: l10n.computeChannelCloudflareDisabledNote
         }
@@ -1498,6 +1499,12 @@ private struct ComputeDualChannelPanelView: View {
             HimalayaSecondaryButton(l10n.computeChannelRestartAction) { viewModel.retryOrEnableCloudflareChannel() }
             HimalayaSecondaryButton(l10n.computeClosePublicLink) { viewModel.closeActivePublicExposure(expired: false) }
         } else if phase == .failed || phase == .expired {
+            if phase == .failed && viewModel.lastCloudflareFailureWasRateLimit && !viewModel.hasCFToken {
+                HimalayaSecondaryButton(l10n.computeCFTokenConfigureShortAction, systemImage: "key.fill") {
+                    viewModel.resetSecretRemovePhase()
+                    viewModel.presentSheet(.secretEditor(.cloudflareTunnel))
+                }
+            }
             HimalayaSecondaryButton(l10n.computeChannelRetryCloudflareAction, systemImage: "arrow.clockwise") { viewModel.retryOrEnableCloudflareChannel() }
         } else if phase == .disabled {
             HimalayaSecondaryButton(l10n.computeChannelEnableCloudflareAction, systemImage: "cloud") { viewModel.retryOrEnableCloudflareChannel() }

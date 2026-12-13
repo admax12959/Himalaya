@@ -5593,6 +5593,7 @@ public struct L10n: Sendable, Equatable {
     public var computeChannelOfflineShort: String { t(en: "Offline", zhHans: "未连接", zhHant: "未連線", ja: "未接続", de: "Getrennt") }
     public var computeChannelDisabledShort: String { t(en: "Off", zhHans: "未开启", zhHant: "未開啟", ja: "オフ", de: "Aus") }
     public var computeChannelFailedShort: String { t(en: "Unavailable", zhHans: "暂不可用", zhHant: "暫不可用", ja: "利用不可", de: "Nicht verfügbar") }
+    public var computeChannelRateLimitedShort: String { t(en: "Rate limited (429)", zhHans: "已限流 (429)", zhHant: "已限流 (429)", ja: "レート制限 (429)", de: "Ratenbegrenzt (429)") }
     public var computeChannelExpiredShort: String { t(en: "Timer expired", zhHans: "已到期关闭", zhHant: "已到期關閉", ja: "期限終了", de: "Abgelaufen") }
     public func computeChannelSSHReconnectingShort(_ attempt: Int) -> String {
         t(en: "Reconnecting (\(attempt)/5)…", zhHans: "自动重连中 (\(attempt)/5)…", zhHant: "自動重連中 (\(attempt)/5)…", ja: "自動再接続中 (\(attempt)/5)…", de: "Verbinde neu (\(attempt)/5)…")
@@ -5950,6 +5951,32 @@ public struct L10n: Sendable, Equatable {
     public var computeTokenSheetPlaceholder: String { t(en: "Paste token here", zhHans: "在此粘贴令牌", zhHant: "在此貼上權杖", ja: "トークンを貼り付け", de: "Token hier einfügen") }
     public var computeHFTokenGuide: String { t(en: "Go to Hugging Face → Settings → Access Tokens, create a Read token, then paste it below.", zhHans: "获取步骤：前往 Hugging Face → Settings → Access Tokens 创建 Read 权限令牌，复制后粘贴到下方。", zhHant: "取得步驟：前往 Hugging Face → Settings → Access Tokens 建立 Read 權限權杖，複製後貼到下方。", ja: "取得手順：Hugging Face → Settings → Access Tokens で Read トークンを作成し、下に貼り付けてください。", de: "Anleitung: Öffnen Sie Hugging Face → Settings → Access Tokens, erstellen Sie ein Read-Token und fügen Sie es unten ein.") }
     public var computeHFTokenOpenPage: String { t(en: "Open Hugging Face Tokens", zhHans: "打开 Hugging Face 获取令牌", zhHant: "開啟 Hugging Face 取得權杖", ja: "Hugging Face トークンページを開く", de: "Hugging Face Tokens öffnen") }
+    public var computeCFTokenLabel: String { t(en: "Cloudflare Tunnel Token (Optional)", zhHans: "Cloudflare Tunnel 令牌（可选）", zhHant: "Cloudflare Tunnel 權杖（選填）", ja: "Cloudflare Tunnel トークン（任意）", de: "Cloudflare-Tunnel-Token (Optional)") }
+    public var computeCFTokenGuide: String {
+        t(
+            en: "Optional: go to Cloudflare Zero Trust → Networks → Tunnels, create a Tunnel, add a Public Hostname pointing to http://127.0.0.1:8000 (or 8188/8888), then paste the token (or install command) below to bypass trycloudflare.com 429 rate limits. Recommended for single-slot use; leave empty to keep zero-config Quick Tunnels.",
+            zhHans: "可选：前往 Cloudflare Zero Trust → Networks → Tunnels 创建隧道，添加 Public Hostname 指向 http://127.0.0.1:8000（ComfyUI 为 8188 / Notebook 为 8888），粘贴 Token 或安装命令即可彻底绕过 trycloudflare.com 429 限流。单机位推荐，留空则默认使用零配置 Quick Tunnel。",
+            zhHant: "選填：前往 Cloudflare Zero Trust → Networks → Tunnels 建立隧道，新增 Public Hostname 指向 http://127.0.0.1:8000（ComfyUI 為 8188 / Notebook 為 8888），貼上 Token 或安裝命令即可徹底繞過 trycloudflare.com 429 限流。單機位推薦，留空則預設使用零設定 Quick Tunnel。",
+            ja: "任意：Cloudflare Zero Trust → Networks → Tunnels でトンネルを作成し、Public Hostname を http://127.0.0.1:8000（ComfyUI は 8188 / Notebook は 8888）へ向け、トークンまたはインストールコマンドを貼り付けると trycloudflare.com の 429 制限を回避できます。空欄なら既定の Quick Tunnel になります。",
+            de: "Optional: Erstellen Sie unter Cloudflare Zero Trust → Networks → Tunnels einen Tunnel mit Public Hostname für http://127.0.0.1:8000 (8188/8888) und fügen Sie das Token (oder den Installationsbefehl) ein, um trycloudflare.com 429-Limits zu umgehen. Leer lassen für Zero-Config Quick Tunnels."
+        )
+    }
+    public var computeCFTokenOpenPage: String { t(en: "Open Cloudflare Zero Trust", zhHans: "打开 Cloudflare Zero Trust", zhHant: "開啟 Cloudflare Zero Trust", ja: "Cloudflare Zero Trust を開く", de: "Cloudflare Zero Trust öffnen") }
+    public var computeCFTokenPlaceholder: String { t(en: "Paste eyJ… token or cloudflared command", zhHans: "粘贴 eyJ… 令牌或 cloudflared 命令", zhHant: "貼上 eyJ… 權杖或 cloudflared 命令", ja: "eyJ… トークンまたは cloudflared コマンドを貼り付け", de: "eyJ…-Token oder cloudflared-Befehl einfügen") }
+    public var computeCFTokenConfigureShortAction: String { t(en: "Set Token", zhHans: "配置 Token", zhHant: "設定 Token", ja: "トークン設定", de: "Token setzen") }
+    public var computeCFTokenDefaultQuickBadge: String { t(en: "Quick Tunnel (Default)", zhHans: "Quick Tunnel（默认）", zhHant: "Quick Tunnel（預設）", ja: "Quick Tunnel（既定）", de: "Quick Tunnel (Standard)") }
+    public var computeCFTokenNamedActiveBadge: String { t(en: "Named Tunnel", zhHans: "Named Tunnel", zhHant: "Named Tunnel", ja: "Named Tunnel", de: "Named Tunnel") }
+    public var computeCloudflareModeQuickNote: String { t(en: "Mode: Zero-config Quick Tunnel (trycloudflare.com). Set a Token in Config → Keys if hit by 429 rate limits.", zhHans: "当前模式：零配置 Quick Tunnel（trycloudflare.com）；如遇 429 限流，可在「配置 → 密钥」设置自有 Token 绕过。", zhHant: "目前模式：零設定 Quick Tunnel（trycloudflare.com）；如遇 429 限流，可在「設定 → 金鑰」設定自有 Token 繞過。", ja: "モード：ゼロ設定 Quick Tunnel（trycloudflare.com）。429 制限時は「設定 → キー」でトークンを設定して回避できます。", de: "Modus: Zero-Config Quick Tunnel (trycloudflare.com). Bei 429-Limits optionales Token unter Konfiguration → Schlüssel setzen.") }
+    public var computeCloudflareModeNamedNote: String { t(en: "Mode: Named Tunnel (custom domain via saved Token, bypasses trycloudflare 429 limits).", zhHans: "当前模式：Named Tunnel（使用已保存 Token 连接你的固定域名，不受 trycloudflare 429 限流影响）。", zhHant: "目前模式：Named Tunnel（使用已儲存 Token 連線至你的固定網域，不受 trycloudflare 429 限流影響）。", ja: "モード：Named Tunnel（保存済みトークンで独自ドメインへ接続し、trycloudflare の 429 制限を回避します）。", de: "Modus: Named Tunnel (eigene Domain über gespeichertes Token, umgeht trycloudflare 429-Limits).") }
+    public func computeCloudflare429CooldownToast(seconds: Int) -> String {
+        t(
+            en: "Quick Tunnel rate-limited (429); wait \(seconds)s before retrying or set a Cloudflare Tunnel Token in Config → Keys.",
+            zhHans: "Cloudflare Quick Tunnel 限流冷却中（剩余 \(seconds) 秒），频繁重试会延长封禁；也可直接设置 Cloudflare Tunnel Token 立即绕过。",
+            zhHant: "Cloudflare Quick Tunnel 限流冷卻中（剩餘 \(seconds) 秒），頻繁重試會延長封鎖；也可直接設定 Cloudflare Tunnel Token 立即繞過。",
+            ja: "Quick Tunnel が 429 制限中です（残り \(seconds) 秒）。待機後に再試行するか Cloudflare Tunnel トークンを設定してください。",
+            de: "Quick Tunnel ist ratenbegrenzt (429): \(seconds)s warten oder ein Cloudflare-Tunnel-Token einrichten."
+        )
+    }
     public var computeSSHKeyGuide: String { t(en: "Generate or regenerate only manages Himalaya's dedicated ~/.ssh/himalaya_colab_ed25519 key and never modifies your default id_ed25519 or id_rsa keys (e.g., GitLab/GitHub).", zhHans: "生成或重新生成仅作用于 Himalaya 专用密钥 ~/.ssh/himalaya_colab_ed25519，绝不修改或覆盖默认的 id_ed25519 / id_rsa（如 GitLab、GitHub 密钥）。", zhHant: "產生或重新產生僅作用於 Himalaya 專用金鑰 ~/.ssh/himalaya_colab_ed25519，絕不修改預設的 id_ed25519 / id_rsa（如 GitLab、GitHub 金鑰）。", ja: "生成・再生成は Himalaya 専用の ~/.ssh/himalaya_colab_ed25519 のみを対象とし、既定の id_ed25519 / id_rsa（GitLab / GitHub 用など）は一切変更しません。", de: "Erzeugen oder Neu-Erzeugen betrifft ausschließlich den dedizierten Schlüssel ~/.ssh/himalaya_colab_ed25519 und verändert niemals Ihre Standard-Schlüssel id_ed25519 oder id_rsa.") }
 
     // Menu Bar Pulse
@@ -6037,6 +6064,14 @@ public struct L10n: Sendable, Equatable {
                 zhHant: "Cloudflare 通道啟動失敗（雲端顯示卡仍保持執行），可一鍵重試或繼續使用本機 SSH 通道。",
                 ja: "Cloudflare トンネルの起動に失敗しました（クラウド GPU は稼働中）。再試行またはローカル SSH をご利用ください。",
                 de: "Cloudflare-Tunnel konnte nicht gestartet werden (Cloud-GPU läuft weiter)."
+            )
+        case .cloudflareRateLimited429:
+            return t(
+                en: "Cloudflare Quick Tunnel was rate-limited (HTTP 429) on this Colab shared IP; your GPU is unaffected. Wait briefly before retrying, or set a free Cloudflare Tunnel Token in Config → Keys to bypass 429 limits.",
+                zhHans: "Cloudflare Quick Tunnel 触发共享出口 IP 限流（HTTP 429，云端显卡未受影响）。请等待冷却后重试，或在「配置 → 密钥」设置免费 Cloudflare Tunnel Token 彻底绕过限流。",
+                zhHant: "Cloudflare Quick Tunnel 觸發共享出口 IP 限流（HTTP 429，雲端顯示卡未受影響）。請等待冷卻後重試，或在「設定 → 金鑰」設定免費 Cloudflare Tunnel Token 徹底繞過限流。",
+                ja: "Colab 共有 IP により Cloudflare Quick Tunnel がレート制限（HTTP 429）されました（GPU は稼働中）。少し待って再試行するか、設定 → キーで無料の Cloudflare Tunnel トークンを設定してください。",
+                de: "Cloudflare Quick Tunnel wurde für diese Colab-IP ratenbegrenzt (HTTP 429, GPU läuft weiter). Kurz warten oder ein kostenloses Cloudflare-Tunnel-Token unter Konfiguration → Schlüssel setzen."
             )
         case .toolchainMissing:
             return computeBlockCLIMissing
@@ -7021,6 +7056,13 @@ extension L10n {
         )
     }
     public func computeTelemetryContextShort(tokens: Int) -> String {
+        if tokens >= 1_048_576 && tokens % 1_048_576 == 0 {
+            return "\(tokens / 1_048_576)M ctx"
+        }
+        if tokens >= 1_000_000 {
+            let m = Double(tokens) / 1_000_000.0
+            return m == floor(m) ? "\(Int(m))M ctx" : String(format: "%.1fM ctx", m)
+        }
         if tokens >= 1024 && tokens % 1024 == 0 {
             return "\(tokens / 1024)K ctx"
         }
@@ -7567,11 +7609,11 @@ extension L10n {
     }
     public var computeConfigQuickTunnelNote: String {
         t(
-            en: "Public exposure uses isolated zero-config Cloudflare Quick Tunnels (trycloudflare.com) per slot with no tunnel token required.",
-            zhHans: "公网访问已统一为每机位独立零配置 Cloudflare Quick Tunnel（trycloudflare.com），无需配置任何固定域名 Token。",
-            zhHant: "公網存取已統一為每機位獨立零設定 Cloudflare Quick Tunnel（trycloudflare.com），無需設定任何固定網域 Token。",
-            ja: "公開アクセスはスロットごとに独立したゼロ設定 Cloudflare Quick Tunnel（trycloudflare.com）を使用し、トークン設定は不要です。",
-            de: "Öffentlicher Zugriff nutzt pro Slot einen isolierten Zero-Config Cloudflare Quick Tunnel (trycloudflare.com) ohne Tunnel-Token."
+            en: "Public exposure defaults to zero-config Cloudflare Quick Tunnels (trycloudflare.com) per slot. Optionally set a Cloudflare Tunnel Token above to use your own Named Tunnel and bypass Quick Tunnel 429 rate limits.",
+            zhHans: "公网访问默认使用每机位零配置 Cloudflare Quick Tunnel（trycloudflare.com）；如 Colab 出口 IP 触发 429 限流，可在上方可选填入自己的 Cloudflare Tunnel Token 切换为稳定固定域名 Named Tunnel。",
+            zhHant: "公網存取預設使用每機位零設定 Cloudflare Quick Tunnel（trycloudflare.com）；如 Colab 出口 IP 觸發 429 限流，可在上方選填自己的 Cloudflare Tunnel Token 切換為穩定固定網域 Named Tunnel。",
+            ja: "公開アクセスは既定でスロットごとのゼロ設定 Quick Tunnel（trycloudflare.com）を使用します。429 制限時は上で Cloudflare Tunnel トークンを設定すると独自 Named Tunnel で回避できます。",
+            de: "Öffentlicher Zugriff nutzt standardmäßig pro Slot einen Zero-Config Quick Tunnel (trycloudflare.com). Optionales Cloudflare-Tunnel-Token umgeht 429-Limits per Named Tunnel."
         )
     }
     public var computeSwitchAccountMultiSlotNote: String {

@@ -219,7 +219,7 @@ struct ComputeConfigCenterView: View {
                 configCheckToolbarCluster(isDark: isDark) {
                     HimalayaHelpPopoverTrigger(accessibilityLabel: l10n.computeConfigKeysHelpButton, helpText: l10n.computeConfigKeysHelpButton, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(l10n.computeHFTokenGuide); Text(l10n.computeSSHKeyGuide)
+                            Text(l10n.computeHFTokenGuide); Text(l10n.computeCFTokenGuide); Text(l10n.computeSSHKeyGuide)
                             Text(l10n.computeConfigQuickTunnelNote)
                             Text(l10n.computeConfigKeysHelp).foregroundStyle(HimalayaColor.textTertiary(isDark))
                         }
@@ -230,6 +230,8 @@ struct ComputeConfigCenterView: View {
             }
             ConcentricCard {
                 secretTokenRow(kind: .huggingFace, checkItem: .hfToken, guide: l10n.computeHFTokenGuide, openHelp: l10n.computeHFTokenOpenPage, pageURL: "https://huggingface.co/settings/tokens", isDark: isDark)
+                HimalayaRowDivider()
+                optionalCloudflareTokenRow(isDark: isDark)
                 HimalayaRowDivider()
                 adaptiveRow(l10n.computeCheckItemName(.sshKey), helpText: l10n.computeSSHKeyGuide, isDark: isDark) {
                     ComputeCheckStatusIndicator(status: viewModel.preflightCheckMachine.status(for: .sshKey), l10n: l10n, isDark: isDark)
@@ -251,6 +253,33 @@ struct ComputeConfigCenterView: View {
             }
             HimalayaIconButton(systemImage: "arrow.up.right.square", helpText: openHelp) {
                 if let url = URL(string: pageURL) { NSWorkspace.shared.open(url) }
+            }
+            HimalayaSecondaryButton(meta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
+                viewModel.resetSecretRemovePhase(); viewModel.presentSheet(.secretEditor(kind))
+            }
+            if meta?.isPresent == true {
+                let confirming = viewModel.secretRemovePhase == .confirming(kind)
+                HimalayaDestructiveButton(confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction, prominence: confirming ? .solid : .subtle) {
+                    viewModel.handleRemoveSecretTap(kind: kind)
+                }
+            }
+        }
+    }
+
+    private func optionalCloudflareTokenRow(isDark: Bool) -> some View {
+        let kind: ComputeSecretKind = .cloudflareTunnel
+        let meta = viewModel.secretMetadata[kind]
+        return adaptiveRow(l10n.computeCFTokenLabel, helpText: l10n.computeCFTokenGuide, isDark: isDark) {
+            if meta?.isPresent == true {
+                HimalayaBadge(l10n.computeCFTokenNamedActiveBadge, tone: .green).fixedSize()
+                if let preview = meta?.maskedPreview {
+                    Text(preview).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                HimalayaBadge(l10n.computeCFTokenDefaultQuickBadge, tone: .neutral).fixedSize()
+            }
+            HimalayaIconButton(systemImage: "arrow.up.right.square", helpText: l10n.computeCFTokenOpenPage) {
+                if let url = URL(string: "https://one.dash.cloudflare.com/") { NSWorkspace.shared.open(url) }
             }
             HimalayaSecondaryButton(meta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
                 viewModel.resetSecretRemovePhase(); viewModel.presentSheet(.secretEditor(kind))
