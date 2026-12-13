@@ -2,6 +2,21 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.18.2] - 2026-12-12
+
+### 新增 / Added
+- **上下文长度扩展至 `512K` 与 `1M`（512K & 1M Context Length Support）**：
+  - 上下文长度分段选择器统一扩展为七档（`自动 / 32K / 64K / 128K / 256K / 512K / 1M`），自适应配置中心、热切换弹窗与模型浏览器紧凑侧栏；遥测与模型详情将 `1,048,576` / `1,000,000` 精准展示为 `1M ctx`。
+  - 远端 `swapd.py` 针对 `≥ 512K` 超长上下文在 `q8_0` KV 仍超显存预算时自动降级 `["q8_0", "q4_0"]`，并端到端同步 `1,048,576` 至 Pi（`models.json`）与 OpenCode（`opencode.json`）。
+- **可选 Cloudflare Named Tunnel Token（Optional Cloudflare Named Tunnel Token）**：
+  - 默认保持零配置 Quick Tunnel（`trycloudflare.com`）；当 Colab 共享出口 IP 触发 `api.trycloudflare.com` 限流时，可在「云算力 → 配置 → 密钥」（或 429 报错行一键「配置 Token」）可选填入自有 Cloudflare Zero Trust Tunnel Token（自动剥离粘贴的 `cloudflared service install ...` / `--token ...` 命令前缀），通过 `0600` 存储、环境变量 `TUNNEL_TOKEN` 内存注入与 `ColabHistoryRedactor` 全程脱敏，按 `remotePort` 自动解析 Cloudflare 下发的 Public Hostname 直连自家固定域名，彻底绕过 Quick Tunnel 429 限流。
+
+### 修复与优化 / Fixed & Improved
+- **Cloudflare Quick Tunnel 429 快速失败、报错去噪与冷却保护（Quick Tunnel 429 Hardening）**：
+  - 扩展远端 `openCloudflareExposure` 429 识别覆盖 `status 429`、`Tunnelstore request failed`、`error code: 1015` 等新版 `cloudflared` 报错，命中 429 后于第 1 次尝试即刻中止，不再触发无意义的 `--protocol http2` 二次撞墙请求。
+  - 新增 `extractCloudflareDiagnosticDetail` 在截断前剥离 `[colab]` 升级提示、`HIMALAYA_CF_PROGRESS:` 与 IPython `SystemExit` 噪音，确保日志、错误详情弹窗与 256 字符时间线始终完整保留真实错误原因。
+  - 新增 `.cloudflareRateLimited429` 错误分类、五语本地化提示与 30 秒 Quick Tunnel 429 冷却保护（防止高频重试延长封禁；保存 Named Tunnel Token 后立即解除冷却），并在 Named Tunnel 漏配 Public Hostname 或 Token 无效时快速给出可操作提示。
+
 ## [v0.18.1] - 2026-12-12
 
 ### 新增 / Added
