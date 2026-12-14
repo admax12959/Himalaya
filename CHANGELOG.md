@@ -2,6 +2,17 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.19.0] - 2026-12-14
+
+### 新增 / Added
+- **本机 MCP 服务与 Colab 全量操作适配（Local MCP Server & Full Colab Tool Pilot）**：
+  - 零第三方依赖实现标准 MCP JSON-RPC 2.0 协议核心（`2025-03-26` / `2024-11-05`）与模块无关工具注册中心（`MCPServerRouter`），为后续接入全模块预留扩展架构。
+  - 采用本机安全双进程桥接：`Himalaya.app` 默认关闭（Opt-in），在 **设置 → MCP 服务接入** 开启后监听 `~/Library/Application Support/Himalaya/mcp.sock`（`0600` 权限 + `getpeereid` 同 UID 校验，退出自动清理）；新增 `Himalaya --mcp` 标准 `stdio` 桥接入口与一键「复制 MCP 配置」按钮，支持 Antigravity、Claude Code、Codex、Cursor 等客户端无缝接入。
+  - 首批完整试点 **22 项高内聚 Colab MCP 工具**（覆盖多槽位编排、配置草稿、运行启停、Sniper 抢卡控制、原地模型热切换、SSH/Cloudflare 通道与 Watchdog、Drive 授权、跨机穿梭、外部会话接管、账号列表/切换/OAuth、Coding Agent 绑定、诊断包导出与 Lark Webhook 状态/测试），严格复用 `ComputeViewModel` 单一事实来源与 FSM；停止计费 GPU 与外部会话强制要求 `confirm: true`，禁止 MCP 删除账号或读取任何明文密钥。
+- **飞书 / Lark 抢卡 Webhook 实时推送（Feishu / Lark GPU Acquisition Webhook Notifications）**：
+  - 在 **云算力 → 配置中心 → 密钥与令牌** 新增「飞书 / Lark 抢卡推送通知」面板，支持官方飞书（`open.feishu.cn`）与 Lark 国际版（`open.larksuite.com`）HTTPS 白名单校验、可选 HMAC-SHA256 签名校验、`0600` 凭据隔离与日志脱敏，以及一键「发送测试卡片」。
+  - 在 Sniper 抢到 GPU（及可选手动启动）完成租约落盘后第一时间推送交互式卡片（含 GPU 型号、实测显存、区域、槽位/账号、模型与来源），并可选在服务 `.ready` 通道打通后追加带本机/公网访问地址的就绪卡片；支持按 `(runID, eventKind)` 去重、5xx/429 有界重试、业务错误码（`code != 0`）反假绿识别及「系统/直连 vs 跟随应用代理」网络路径切换。
+
 ## [v0.18.2] - 2026-12-12
 
 ### 新增 / Added
