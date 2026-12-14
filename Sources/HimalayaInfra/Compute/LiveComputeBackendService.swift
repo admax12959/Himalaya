@@ -217,6 +217,11 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
+        if kind == .larkWebhookURL {
+            if case .failure(let err) = ColabLarkWebhookURLValidator.validate(value) {
+                throw ComputeBackendError.backendFailure(code: "lark_webhook_invalid_url:\(err.localizedDescription)")
+            }
+        }
         let key = Self.secretKey(for: kind)
         let metadata = try await mapSecretErrors(defaultCode: "secret_save_failed") {
             try await secretStore.setToken(value, for: key)
@@ -572,6 +577,8 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         switch kind {
         case .huggingFace: return .huggingFaceToken
         case .cloudflareTunnel: return .cloudflareTunnelToken
+        case .larkWebhookURL: return .larkWebhookURL
+        case .larkWebhookSecret: return .larkWebhookSecret
         }
     }
 

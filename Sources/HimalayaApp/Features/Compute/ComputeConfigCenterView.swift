@@ -241,6 +241,131 @@ struct ComputeConfigCenterView: View {
                     }
                 }
             }
+
+            larkWebhookSection(isDark: isDark)
+                .padding(.top, 6)
+        }
+    }
+
+    private func larkWebhookSection(isDark: Bool) -> some View {
+        let routeOpts: [HimalayaSegmentedOption<ColabLarkWebhookProxyRoute>] = [
+            HimalayaSegmentedOption(.systemDirect, title: l10n.computeLarkWebhookRouteDirect),
+            HimalayaSegmentedOption(.followAppProxy, title: l10n.computeLarkWebhookRouteProxy)
+        ]
+        let isSending: Bool = (viewModel.larkWebhookDeliveryPhase == .sending)
+
+        return VStack(alignment: .leading, spacing: 8) {
+            sectionHelpHeader(l10n.computeLarkWebhookSectionTitle, helpBody: l10n.computeLarkWebhookHelpText, popoverWidth: 276, isDark: isDark)
+            ConcentricCard {
+                LabeledRow(l10n.computeLarkWebhookEnableLabel) {
+                    Toggle(l10n.computeLarkWebhookEnableLabel, isOn: $viewModel.larkWebhookConfig.enabled)
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                }
+                HimalayaRowDivider()
+                optionalLarkSecretRow(
+                    kind: .larkWebhookURL,
+                    label: l10n.computeLarkWebhookURLLabel,
+                    helpText: l10n.computeLarkWebhookURLGuide,
+                    unsetBadge: l10n.computeLarkWebhookNotConfiguredBadge,
+                    isDark: isDark
+                )
+                HimalayaRowDivider()
+                optionalLarkSecretRow(
+                    kind: .larkWebhookSecret,
+                    label: l10n.computeLarkWebhookSecretLabel,
+                    helpText: l10n.computeLarkWebhookSecretGuide,
+                    unsetBadge: l10n.computeLarkWebhookOptionalBadge,
+                    isDark: isDark
+                )
+                if viewModel.larkWebhookConfig.enabled {
+                    HimalayaRowDivider()
+                    LabeledRow(l10n.computeLarkWebhookNotifySniperLabel) {
+                        Toggle(l10n.computeLarkWebhookNotifySniperLabel, isOn: $viewModel.larkWebhookConfig.notifyOnSniperAcquire)
+                            .labelsHidden()
+                            .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+                    HimalayaRowDivider()
+                    LabeledRow(l10n.computeLarkWebhookNotifyManualLabel) {
+                        Toggle(l10n.computeLarkWebhookNotifyManualLabel, isOn: $viewModel.larkWebhookConfig.notifyOnManualAcquire)
+                            .labelsHidden()
+                            .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+                    HimalayaRowDivider()
+                    LabeledRow(l10n.computeLarkWebhookNotifyReadyLabel) {
+                        Toggle(l10n.computeLarkWebhookNotifyReadyLabel, isOn: $viewModel.larkWebhookConfig.notifyOnRuntimeReady)
+                            .labelsHidden()
+                            .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+                    HimalayaRowDivider()
+                    adaptiveSegmentedRow(l10n.computeLarkWebhookRouteLabel, isDark: isDark) {
+                        HimalayaSegmentedControl(options: routeOpts, selection: $viewModel.larkWebhookConfig.proxyRoute)
+                    }
+                }
+                HimalayaRowDivider()
+                adaptiveRow(l10n.computeLarkWebhookTestAction, isDark: isDark) {
+                    larkDeliveryStatusBadge(isDark: isDark)
+                    HimalayaSecondaryButton(
+                        l10n.computeLarkWebhookTestAction,
+                        systemImage: "paperplane",
+                        isLoading: isSending,
+                        isDisabled: !viewModel.hasLarkWebhookURL || isSending
+                    ) {
+                        viewModel.triggerLarkWebhookTest()
+                    }
+                }
+            }
+            if case .failed(_, let errMsg) = viewModel.larkWebhookDeliveryPhase {
+                HimalayaErrorCardView(
+                    title: l10n.computeLarkWebhookSectionTitle,
+                    summary: errMsg,
+                    details: nil,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func larkDeliveryStatusBadge(isDark: Bool) -> some View {
+        switch viewModel.larkWebhookDeliveryPhase {
+        case .idle, .sending:
+            EmptyView()
+        case .succeeded:
+            HimalayaBadge(l10n.computeLarkWebhookTestSuccessBadge, tone: .green).fixedSize()
+        case .failed:
+            HimalayaBadge(l10n.mcpStatusFailed, tone: .red).fixedSize()
+        }
+    }
+
+    private func optionalLarkSecretRow(
+        kind: ComputeSecretKind,
+        label: String,
+        helpText: String,
+        unsetBadge: String,
+        isDark: Bool
+    ) -> some View {
+        let meta = viewModel.secretMetadata[kind]
+        return adaptiveRow(label, helpText: helpText, isDark: isDark) {
+            if meta?.isPresent == true {
+                HimalayaBadge(l10n.computeLarkWebhookConfiguredBadge, tone: .green).fixedSize()
+                if let preview = meta?.maskedPreview {
+                    Text(preview).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                }
+            } else {
+                HimalayaBadge(unsetBadge, tone: .neutral).fixedSize()
+            }
+            HimalayaSecondaryButton(meta?.isPresent == true ? l10n.computeReplaceTokenAction : l10n.computeSetTokenAction) {
+                viewModel.resetSecretRemovePhase(); viewModel.presentSheet(.secretEditor(kind))
+            }
+            if meta?.isPresent == true {
+                let confirming = viewModel.secretRemovePhase == .confirming(kind)
+                HimalayaDestructiveButton(confirming ? l10n.computeConfirmRemoveAction : l10n.computeRemoveAction, prominence: confirming ? .solid : .subtle) {
+                    viewModel.handleRemoveSecretTap(kind: kind)
+                }
+            }
         }
     }
 

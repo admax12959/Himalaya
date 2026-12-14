@@ -17,6 +17,11 @@ struct HimalayaEntry {
             exit(exitCode)
         }
 
+        if args.contains("--mcp") {
+            let exitCode = MCPServerController.runStdioBridge(arguments: args)
+            exit(exitCode)
+        }
+
         if args.contains("--gui-smoke") {
             GUISmokeRunner.run()
         }

@@ -96,6 +96,7 @@ private final class ComputeGlobalTaskBag {
         case connectivityTopologyChange, defaultAccountInlineSwitch, defaultAccountSwitchHitstop
         case toolchainLaunch, toolchainPoll, toolchainActivation, toolchainFinalize, toolchainRoute, toolchainRecheck
         case toolchainPurge, toolchainPurgeTimeout, toolchainCustomPath
+        case larkWebhookTest
     }
     enum KeyedSlot: Hashable {
         case check(ComputeCheckItemID)
@@ -104,6 +105,7 @@ private final class ComputeGlobalTaskBag {
         case secretRemove(ComputeSecretKind)
         case accountUsageRefresh(String)
         case accountLeaseKeeper(String)
+        case larkWebhookDelivery(ColabLarkWebhookDedupKey)
     }
 
     private var single: [Slot: Task<Void, Never>] = [:]
@@ -469,6 +471,12 @@ public final class ComputeViewModel {
     public var sniperScheduleConfig: SniperScheduleConfig = SniperScheduleConfig() {
         didSet { if !isRestoringPersistedState && sniperScheduleConfig != oldValue { schedulePersistState() } }
     }
+    public var larkWebhookConfig: ColabLarkWebhookConfig = ColabLarkWebhookConfig() {
+        didSet { if !isRestoringPersistedState && larkWebhookConfig != oldValue { schedulePersistState() } }
+    }
+    public private(set) var larkWebhookDeliveryPhase: ColabLarkWebhookDeliveryPhase = .idle
+    public var hasLarkWebhookURL: Bool { secretMetadata[.larkWebhookURL]?.isPresent == true }
+    public var hasLarkWebhookSecret: Bool { secretMetadata[.larkWebhookSecret]?.isPresent == true }
     public private(set) var sniperTelemetry: SniperTelemetryRingBuffer = SniperTelemetryRingBuffer() {
         didSet { cachedSniperBestHoursSummaryByAccelerator.removeAll() }
     }
@@ -503,6 +511,9 @@ public final class ComputeViewModel {
 
     // MARK: Unobserved Internal Tasks, Generations & O(1) Caches
     @ObservationIgnored private let tasks = ComputeGlobalTaskBag()
+    @ObservationIgnored private let larkWebhookNotifier: ComputeLarkWebhookNotifier
+    @ObservationIgnored private let larkProxyConfigMirror: OSAllocatedUnfairLock<ProxyConfig>
+    @ObservationIgnored private var larkWebhookTestGeneration: UInt64 = 0
     @ObservationIgnored private let wakeObserverBox = ComputeWakeObserverBox()
     @ObservationIgnored private let networkPathObserverBox = ComputeNetworkPathObserverBox()
     @ObservationIgnored private var customModelLookupTasks: [String: (id: UUID, task: Task<Void, Never>)] = [:]
@@ -604,12 +615,19 @@ public final class ComputeViewModel {
         codingAgentManager: any CodingAgentBindingManaging = PreviewCodingAgentBindingManager(),
         paths: AppSupportPaths = AppSupportPaths(), logCenter: AppLogCenter = .shared,
         enableIO: Bool = true, l10nProvider: @escaping @MainActor () -> L10n = { L10n(.system) },
-        initialRecentRuns: [ComputeRunHistoryEntry] = [], activityController: (any SystemActivityAsserting)? = nil
+        initialRecentRuns: [ComputeRunHistoryEntry] = [], activityController: (any SystemActivityAsserting)? = nil,
+        larkWebhookNotifier: ComputeLarkWebhookNotifier? = nil
     ) {
         self.proxyHub = proxyHub; self.backend = backend; self.codingAgentManager = codingAgentManager
         self.activityController = activityController ?? SystemActivityAssertionManager()
         self.paths = paths; self.logCenter = logCenter; self.enableIO = enableIO
         self.l10nProvider = l10nProvider; self.recentRuns = initialRecentRuns
+        let proxyMirror = OSAllocatedUnfairLock(initialState: proxyHub.config)
+        self.larkProxyConfigMirror = proxyMirror
+        self.larkWebhookNotifier = larkWebhookNotifier ?? ComputeLarkWebhookNotifier(
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { proxyMirror.withLock { $0 } }
+        )
 
         var initialCoordinator = ComputeMultiSlotCoordinator()
         let defaultDraft = ComputeDraftConfig.defaultConfig(for: .llm)
@@ -1943,6 +1961,8 @@ public final class ComputeViewModel {
     }
 
     public func handleProxyConfigChanged() {
+        let updatedProxyConfig = proxyHub.config
+        larkProxyConfigMirror.withLock { $0 = updatedProxyConfig }
         invalidateCheckItem(.proxy); invalidateCheckItem(.cliToolchain)
         if activeSheet == .toolchainManager { refreshToolchainRoute() }
         proxyRefreshGeneration &+= 1; let gen = proxyRefreshGeneration
@@ -2247,6 +2267,7 @@ public final class ComputeViewModel {
             customModelsByID = loaded.customModelMetadataCache.filter { Self.hasUsefulCustomMetadata($0.value) }
             immediateAutoRetryEnabled = loaded.autoRetryOnAllocationFailure
             sniperScheduleConfig = loaded.sniperScheduleConfig
+            larkWebhookConfig = loaded.larkWebhookConfig
             sniperTelemetry = loaded.sniperTelemetry
             customColabPath = loaded.customColabPath
 
@@ -2497,7 +2518,8 @@ public final class ComputeViewModel {
             activeRunLeases: leases,
             slotDescriptors: descriptors,
             codingAgentOwnerSlotID: coordinator.codingAgentOwnerSlotID,
-            selectedSlotID: selectedSlotID
+            selectedSlotID: selectedSlotID,
+            larkWebhookConfig: larkWebhookConfig
         )
         let targetPaths = paths, historyURL = paths.computeHistoryFileURL, capturedLogCenter = logCenter
         persistenceQueue.enqueue {
@@ -5050,8 +5072,126 @@ public final class ComputeViewModel {
     private static func checkItem(for kind: ComputeSecretKind) -> ComputeCheckItemID? {
         switch kind {
         case .huggingFace: return .hfToken
-        case .cloudflareTunnel: return nil
+        case .cloudflareTunnel, .larkWebhookURL, .larkWebhookSecret: return nil
         }
+    }
+
+    // MARK: - Lark / Feishu Webhook Push Notifications
+
+    public func updateLarkWebhookConfig(_ updated: ColabLarkWebhookConfig) {
+        guard larkWebhookConfig != updated else { return }
+        larkWebhookConfig = updated
+    }
+
+    public func searchHFModelsDirectly(query: String, limit: Int) async throws -> [ComputeHFModelSearchItem] {
+        try await backend.searchHFModels(query: query, limit: limit)
+    }
+
+    public func triggerLarkWebhookTest() {
+        larkWebhookTestGeneration &+= 1
+        let gen = larkWebhookTestGeneration
+        larkWebhookDeliveryPhase = .sending
+        tasks.set(.larkWebhookTest, task: Task { [weak self] in
+            guard let self else { return }
+            let result = await self.sendLarkWebhookTest()
+            guard !Task.isCancelled, self.larkWebhookTestGeneration == gen else { return }
+            let now = self.clockProvider()
+            switch result {
+            case .success:
+                self.larkWebhookDeliveryPhase = .succeeded(now)
+            case .failure(let err):
+                self.larkWebhookDeliveryPhase = .failed(now, err.localizedDescription)
+            }
+        })
+    }
+
+    public func sendLarkWebhookTest() async -> Result<Void, ColabLarkWebhookError> {
+        let slot = selectedSlot
+        let execConfig = slot.effectiveExecutionConfig
+        let accountEmail = accountSummary(for: slot.id)?.email
+        let modelName = modelSpec(for: execConfig)?.displayName ?? execConfig.customModelRepoID ?? execConfig.modelID
+        let event = ColabLarkWebhookEvent(
+            kind: .test,
+            runID: 0,
+            slotAlias: slot.displayAlias,
+            accountEmail: accountEmail,
+            accelerator: execConfig.accelerator,
+            measuredVRAMGB: slot.activeMeasuredVRAMGB,
+            runtimeRegion: slot.activeRuntimeRegion?.code,
+            recipe: execConfig.recipe,
+            modelDisplayName: modelName,
+            wasAcquiredBySniper: false,
+            localAccessURL: "http://127.0.0.1:\(execConfig.localPort)",
+            publicAccessURL: slot.activePublicExposure?.publicURL.absoluteString,
+            timestamp: clockProvider()
+        )
+        let result = await larkWebhookNotifier.send(
+            event: event,
+            config: larkWebhookConfig,
+            bypassEnabledCheck: true
+        )
+        let now = clockProvider()
+        switch result {
+        case .success:
+            larkWebhookDeliveryPhase = .succeeded(now)
+            logCompute(.info, "Lark webhook test notification delivered")
+        case .failure(let err):
+            larkWebhookDeliveryPhase = .failed(now, err.localizedDescription)
+            logCompute(.warning, "Lark webhook test notification failed: \(err.localizedDescription)")
+        }
+        return result
+    }
+
+    private func dispatchLarkWebhookIfEligible(
+        for slot: ComputeSlotModel,
+        runID: UInt64,
+        kind: ColabLarkWebhookEventKind
+    ) {
+        guard !isTerminating else { return }
+        let configSnapshot = larkWebhookConfig
+        let wasSniper = slot.wasAcquiredBySniper || slot.activeRunOriginatesFromSniper
+        guard configSnapshot.shouldNotify(eventKind: kind, wasAcquiredBySniper: wasSniper) else { return }
+
+        let execConfig = slot.effectiveExecutionConfig
+        let accelerator = slot.activeAllocationAccelerator ?? execConfig.accelerator
+        let accountEmail = accountSummary(for: slot.id)?.email
+        let modelName = slot.activeRemoteDisplayName
+            ?? modelSpec(for: execConfig)?.displayName
+            ?? execConfig.customModelRepoID
+            ?? execConfig.modelID
+        let localURL: String? = (kind == .runtimeReady) ? "http://127.0.0.1:\(execConfig.localPort)" : nil
+        let publicURL: String? = (kind == .runtimeReady) ? slot.activePublicExposure?.publicURL.absoluteString : nil
+
+        let event = ColabLarkWebhookEvent(
+            kind: kind,
+            runID: runID,
+            slotAlias: slot.displayAlias,
+            accountEmail: accountEmail,
+            accelerator: accelerator,
+            measuredVRAMGB: slot.activeMeasuredVRAMGB,
+            runtimeRegion: slot.activeRuntimeRegion?.code,
+            recipe: execConfig.recipe,
+            modelDisplayName: modelName,
+            wasAcquiredBySniper: wasSniper,
+            localAccessURL: localURL,
+            publicAccessURL: publicURL,
+            timestamp: clockProvider()
+        )
+        let key = ColabLarkWebhookDedupKey(runID: runID, kind: kind)
+        let notifier = larkWebhookNotifier
+        tasks.setKeyed(.larkWebhookDelivery(key), task: Task { [weak self] in
+            let result = await notifier.send(event: event, config: configSnapshot)
+            guard let self, !self.isTerminating, !Task.isCancelled else { return }
+            let now = self.clockProvider()
+            switch result {
+            case .success:
+                self.larkWebhookDeliveryPhase = .succeeded(now)
+                self.logCompute(.info, "[\(slot.displayAlias)] Lark webhook pushed (\(kind.rawValue), sniper=\(wasSniper))")
+            case .failure(let err):
+                self.larkWebhookDeliveryPhase = .failed(now, err.localizedDescription)
+                self.logCompute(.warning, "[\(slot.displayAlias)] Lark webhook failed (\(kind.rawValue)): \(err.localizedDescription)")
+            }
+        })
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) {
@@ -5901,6 +6041,7 @@ public final class ComputeViewModel {
                 recordTimelineMilestone(for: slot, stage: "ready", detail: "ssh=\(slot.tunnelMachine.state.sshPhase) cf=\(slot.tunnelMachine.state.cloudflarePhase.rawValue)")
                 startMeterTimer(for: slot); startSessionMaintenanceLoops(for: slot, runID: id); HimalayaHaptics.success()
                 claimOwnershipIfEligibleAndSyncCodingAgents(for: slot, runID: id, resetStopCount: true)
+                dispatchLarkWebhookIfEligible(for: slot, runID: id, kind: .runtimeReady)
                 slot.tasks.after(.readyConfirmTimer, ms: 1600) { [weak self, weak slot] in
                     guard let self, let slot, self.isSlotLive(slot) else { return }
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.readyConfirmationElapsed(runID: id)), for: slot)
@@ -7153,6 +7294,7 @@ public final class ComputeViewModel {
                     runID: runID, endpoint: result.endpoint, requiresDriveMount: execConfig.mountDrive,
                     deferDriveMountAfterBootstrap: execConfig.recipe != .comfyui
                 )), for: slot)
+                self.dispatchLarkWebhookIfEligible(for: slot, runID: runID, kind: .gpuAcquired)
             } catch {
                 if slot.pendingAllocationSessionName == sessionName {
                     slot.pendingAllocationSessionName = nil

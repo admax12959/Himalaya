@@ -1163,6 +1163,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
     public var codingAgentOwnerSlotID: ComputeSlotID?
     public var selectedSlotID: ComputeSlotID?
     public var customColabPath: String?
+    public var larkWebhookConfig: ColabLarkWebhookConfig
 
     /// Source-compatible bridge for legacy single-slot callers.
     public var activeRunLease: ActiveRunLease? {
@@ -1232,7 +1233,8 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         activeRunLease: ActiveRunLease? = nil,
         slotDescriptors: [ComputeSlotPersistedDescriptor] = [],
         codingAgentOwnerSlotID: ComputeSlotID? = nil,
-        selectedSlotID: ComputeSlotID? = nil
+        selectedSlotID: ComputeSlotID? = nil,
+        larkWebhookConfig: ColabLarkWebhookConfig = ColabLarkWebhookConfig()
     ) {
         self.draftConfig = draftConfig
         self.guardsConfig = guardsConfig
@@ -1263,6 +1265,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         self.slotDescriptors = Self.sanitizeDescriptors(slotDescriptors)
         self.codingAgentOwnerSlotID = codingAgentOwnerSlotID
         self.selectedSlotID = selectedSlotID
+        self.larkWebhookConfig = larkWebhookConfig
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -1270,7 +1273,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         case savedCustomModels, favoriteModelKeys, customModelMetadataCache, customModelMetadataCacheVersion
         case autoRetryOnAllocationFailure, sniperScheduleConfig, sniperTelemetry
         case activeRunLeases, armedSnipersBySlot, slotDescriptors, codingAgentOwnerSlotID, selectedSlotID
-        case customColabPath
+        case customColabPath, larkWebhookConfig
         // Legacy singular keys (read-only migration fallback)
         case activeRunLease, armedSniperState
     }
@@ -1385,6 +1388,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         slotDescriptors = Self.sanitizeDescriptors(rawDescriptors)
         codingAgentOwnerSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .codingAgentOwnerSlotID)) ?? nil
         selectedSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .selectedSlotID)) ?? nil
+        larkWebhookConfig = (try? c.decodeIfPresent(ColabLarkWebhookConfig.self, forKey: .larkWebhookConfig)) ?? ColabLarkWebhookConfig()
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -1407,6 +1411,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         try c.encodeIfPresent(codingAgentOwnerSlotID, forKey: .codingAgentOwnerSlotID)
         try c.encodeIfPresent(selectedSlotID, forKey: .selectedSlotID)
         try c.encodeIfPresent(customColabPath, forKey: .customColabPath)
+        try c.encode(larkWebhookConfig, forKey: .larkWebhookConfig)
     }
 }
 
@@ -2207,7 +2212,7 @@ public struct ComputePublicExposureHandle: Sendable, Equatable, Hashable, Codabl
 }
 
 public enum ComputeSecretKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case huggingFace, cloudflareTunnel
+    case huggingFace, cloudflareTunnel, larkWebhookURL, larkWebhookSecret
     public var id: String { rawValue }
 }
 

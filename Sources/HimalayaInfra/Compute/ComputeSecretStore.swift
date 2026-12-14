@@ -6,6 +6,8 @@ import os
 public enum ComputeSecretKey: String, Codable, Sendable, CaseIterable, Hashable {
     case huggingFaceToken = "HF_TOKEN"
     case cloudflareTunnelToken = "CF_TUNNEL_TOKEN"
+    case larkWebhookURL = "LARK_WEBHOOK_URL"
+    case larkWebhookSecret = "LARK_WEBHOOK_SECRET"
 }
 
 public enum ComputeSecretStoreError: LocalizedError, Sendable, Equatable {
@@ -32,32 +34,43 @@ public struct ComputeSecretsPayload: Codable, Sendable, Equatable {
     public let schemaVersion: Int
     public var huggingFaceToken: String?
     public var cloudflareTunnelToken: String?
+    public var larkWebhookURL: String?
+    public var larkWebhookSecret: String?
     public var updatedAt: Date?
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, huggingFaceToken, cloudflareTunnelToken, updatedAt
+        case schemaVersion, huggingFaceToken, cloudflareTunnelToken, larkWebhookURL, larkWebhookSecret, updatedAt
     }
 
     public init(
         schemaVersion: Int = ComputeSecretsPayload.currentSchemaVersion,
         huggingFaceToken: String? = nil,
         cloudflareTunnelToken: String? = nil,
+        larkWebhookURL: String? = nil,
+        larkWebhookSecret: String? = nil,
         updatedAt: Date? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.huggingFaceToken = huggingFaceToken
         self.cloudflareTunnelToken = cloudflareTunnelToken
+        self.larkWebhookURL = larkWebhookURL
+        self.larkWebhookSecret = larkWebhookSecret
         self.updatedAt = updatedAt
     }
 
     public var isEmpty: Bool {
-        (huggingFaceToken?.isEmpty ?? true) && (cloudflareTunnelToken?.isEmpty ?? true)
+        (huggingFaceToken?.isEmpty ?? true)
+            && (cloudflareTunnelToken?.isEmpty ?? true)
+            && (larkWebhookURL?.isEmpty ?? true)
+            && (larkWebhookSecret?.isEmpty ?? true)
     }
 
     public func token(for key: ComputeSecretKey) -> String? {
         switch key {
         case .huggingFaceToken: return huggingFaceToken
         case .cloudflareTunnelToken: return cloudflareTunnelToken
+        case .larkWebhookURL: return larkWebhookURL
+        case .larkWebhookSecret: return larkWebhookSecret
         }
     }
 
@@ -65,6 +78,8 @@ public struct ComputeSecretsPayload: Codable, Sendable, Equatable {
         switch key {
         case .huggingFaceToken: huggingFaceToken = token
         case .cloudflareTunnelToken: cloudflareTunnelToken = token
+        case .larkWebhookURL: larkWebhookURL = token
+        case .larkWebhookSecret: larkWebhookSecret = token
         }
     }
 }

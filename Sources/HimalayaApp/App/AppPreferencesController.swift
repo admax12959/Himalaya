@@ -115,6 +115,14 @@ public final class AppPreferencesController {
         }
     }
 
+    public var mcpServerEnabled: Bool {
+        didSet {
+            guard mcpServerEnabled != oldValue else { return }
+            persist()
+            onMCPServerEnabledChanged?(mcpServerEnabled)
+        }
+    }
+
     public private(set) var skippedUpdateVersion: String?
 
     public enum SkippedUpdateVersionPersistenceError: LocalizedError, Sendable {
@@ -138,6 +146,7 @@ public final class AppPreferencesController {
     @ObservationIgnored public var onProxyMonitorIntervalChanged: ((ProxyMonitorInterval) -> Void)?
     @ObservationIgnored public var onMuteTimezoneMismatchAlertChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onLogLevelChanged: ((AppLogLevel) -> Void)?
+    @ObservationIgnored public var onMCPServerEnabledChanged: ((Bool) -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
 
@@ -193,6 +202,7 @@ public final class AppPreferencesController {
         self.usageRefreshInterval = initial.usageRefreshInterval
         self.proxyMonitorInterval = initial.proxyMonitorInterval
         self.muteTimezoneMismatchAlert = initial.muteTimezoneMismatchAlert
+        self.mcpServerEnabled = initial.mcpServerEnabled
         self.skippedUpdateVersion = AppPreferences.normalizedSkippedUpdateVersion(initial.skippedUpdateVersion)
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
@@ -249,7 +259,8 @@ public final class AppPreferencesController {
             usageRefreshInterval: usageRefreshInterval,
             proxyMonitorInterval: proxyMonitorInterval,
             muteTimezoneMismatchAlert: muteTimezoneMismatchAlert,
-            skippedUpdateVersion: skippedUpdateVersion
+            skippedUpdateVersion: skippedUpdateVersion,
+            mcpServerEnabled: mcpServerEnabled
         )
     }
 

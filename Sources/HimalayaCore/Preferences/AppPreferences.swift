@@ -101,6 +101,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var proxyMonitorInterval: ProxyMonitorInterval
     public var muteTimezoneMismatchAlert: Bool
     public var skippedUpdateVersion: String?
+    public var mcpServerEnabled: Bool
 
     /// Normalizes a raw skipped-version preference string fail-closed:
     /// trims whitespace and returns canonical SemVer tag (`vX.Y.Z`) if valid, or `nil` for empty/corrupted values.
@@ -127,7 +128,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         usageRefreshInterval: UsageRefreshInterval = .seconds60,
         proxyMonitorInterval: ProxyMonitorInterval = .minutes5,
         muteTimezoneMismatchAlert: Bool = false,
-        skippedUpdateVersion: String? = nil
+        skippedUpdateVersion: String? = nil,
+        mcpServerEnabled: Bool = false
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -143,6 +145,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.proxyMonitorInterval = proxyMonitorInterval
         self.muteTimezoneMismatchAlert = muteTimezoneMismatchAlert
         self.skippedUpdateVersion = Self.normalizedSkippedUpdateVersion(skippedUpdateVersion)
+        self.mcpServerEnabled = mcpServerEnabled
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -160,6 +163,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case proxyMonitorInterval
         case muteTimezoneMismatchAlert
         case skippedUpdateVersion
+        case mcpServerEnabled
     }
 
     public init(from decoder: any Decoder) throws {
@@ -194,5 +198,6 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         } else {
             self.skippedUpdateVersion = nil
         }
+        self.mcpServerEnabled = try c.decodeIfPresent(Bool.self, forKey: .mcpServerEnabled) ?? false
     }
 }

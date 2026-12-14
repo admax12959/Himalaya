@@ -76,6 +76,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var logsViewModel: LogsViewModel
     @Bindable var computeViewModel: ComputeViewModel
     @Bindable var appUpdateViewModel: AppUpdateViewModel
+    var mcpServerController: MCPServerController? = nil
     @Bindable var navigationState: WorkspaceNavigationState
 
     @Environment(\.colorScheme) private var systemScheme
@@ -177,6 +178,7 @@ struct MainWorkspaceRootView: View {
                 SettingsModuleView(
                     preferencesController: preferencesController,
                     appUpdateViewModel: appUpdateViewModel,
+                    mcpServerController: mcpServerController,
                     l10n: l10n
                 )
             }

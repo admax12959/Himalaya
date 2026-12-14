@@ -1,19 +1,24 @@
+import AppKit
 import SwiftUI
 import HimalayaCore
 import HimalayaDesign
+import HimalayaInfra
 
 public struct SettingsModuleView: View {
     @Bindable public var preferencesController: AppPreferencesController
     public let appUpdateViewModel: AppUpdateViewModel
+    public let mcpServerController: MCPServerController?
     public let l10n: L10n
 
     public init(
         preferencesController: AppPreferencesController,
         appUpdateViewModel: AppUpdateViewModel,
+        mcpServerController: MCPServerController? = nil,
         l10n: L10n
     ) {
         self.preferencesController = preferencesController
         self.appUpdateViewModel = appUpdateViewModel
+        self.mcpServerController = mcpServerController
         self.l10n = l10n
     }
 
@@ -35,6 +40,11 @@ public struct SettingsModuleView: View {
             )
             SettingsDataAndLogsCardView(
                 preferencesController: preferencesController,
+                l10n: l10n
+            )
+            SettingsMCPServerCardView(
+                preferencesController: preferencesController,
+                mcpServerController: mcpServerController,
                 l10n: l10n
             )
             SettingsUpdatesCardView(
@@ -1345,6 +1355,96 @@ private struct IndeterminateProgressFillView: View {
                     }
             }
             .clipShape(Capsule(style: .circular))
+        }
+    }
+}
+
+// MARK: - Card · Local MCP Server Integration
+
+private struct SettingsMCPServerCardView: View {
+    @Bindable var preferencesController: AppPreferencesController
+    let mcpServerController: MCPServerController?
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var effectivePhase: MCPServerLifecyclePhase {
+        if let controller = mcpServerController {
+            return controller.phase
+        }
+        return preferencesController.mcpServerEnabled
+            ? .running(socketPath: preferencesController.paths.mcpSocketURL.path)
+            : .stopped
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let phase = effectivePhase
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                HimalayaSectionHeader(l10n.sectionMCPServer)
+                HimalayaHelpPopoverTrigger(
+                    accessibilityLabel: l10n.sectionMCPServer,
+                    helpText: l10n.sectionMCPServer,
+                    arrowEdge: .trailing
+                ) {
+                    Text(l10n.mcpHelpText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 280, alignment: .leading)
+                        .padding(12)
+                }
+                Spacer(minLength: 0)
+            }
+
+            ConcentricCard {
+                HimalayaToggleRow(l10n.mcpEnableLabel, isOn: $preferencesController.mcpServerEnabled)
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.mcpStatusLabel) {
+                    switch phase {
+                    case .running:
+                        HimalayaBadge(l10n.mcpStatusRunning, tone: .green)
+                    case .stopped:
+                        HimalayaBadge(l10n.mcpStatusStopped, tone: .neutral)
+                    case .failed:
+                        HimalayaBadge(l10n.mcpStatusFailed, tone: .red)
+                    }
+                }
+
+                if preferencesController.mcpServerEnabled {
+                    HimalayaRowDivider()
+
+                    LabeledRow(l10n.mcpClientConfigLabel) {
+                        HimalayaSecondaryButton(l10n.mcpCopyConfigAction, systemImage: "doc.on.doc") {
+                            let snippet = MCPServerController.clientConfigSnippet()
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(snippet, forType: .string)
+                            HimalayaHaptics.tap()
+                            HimalayaToastCenter.shared.show(
+                                l10n.mcpCopiedConfigToast,
+                                tone: .success,
+                                deduplicationKey: "settings.mcp.copy"
+                            )
+                        }
+                    }
+                }
+            }
+
+            if case .failed(let errorMessage) = phase {
+                HimalayaErrorCardView(
+                    title: l10n.mcpStatusFailed,
+                    summary: errorMessage,
+                    details: nil,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
+                )
+                .padding(.top, 8)
+            }
         }
     }
 }

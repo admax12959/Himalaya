@@ -51,6 +51,11 @@ public struct AppSupportPaths: Sendable, Equatable {
         logsDirectoryURL.appendingPathComponent("himalaya.log", isDirectory: false)
     }
 
+    /// Local same-UID Unix domain socket for the embedded MCP control plane.
+    public var mcpSocketURL: URL {
+        rootURL.appendingPathComponent("mcp.sock", isDirectory: false)
+    }
+
     // MARK: - App Updates layout
 
     public var updatesDirectoryURL: URL {

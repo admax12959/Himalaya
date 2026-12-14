@@ -95,6 +95,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private weak var antigravityViewModel: AntigravityViewModel?
     private weak var computeViewModel: ComputeViewModel?
     private weak var appUpdateViewModel: AppUpdateViewModel?
+    private weak var mcpServerController: MCPServerController?
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
     private var terminationPowerState: AppTerminationPowerState = .normal
@@ -252,6 +253,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             computeViewModel?.handleApplicationWillTerminate()
         }
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
+        mcpServerController?.shutdown()
         AppLogCenter.shared.info(
             category: .app,
             source: "HimalayaApp",
@@ -290,6 +292,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         logsViewModel: LogsViewModel,
         computeViewModel: ComputeViewModel,
         appUpdateViewModel: AppUpdateViewModel,
+        mcpServerController: MCPServerController,
         onReopenMainWindow: @escaping () -> Void,
         onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
     ) {
@@ -298,6 +301,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         self.antigravityViewModel = antigravityViewModel
         self.computeViewModel = computeViewModel
         self.appUpdateViewModel = appUpdateViewModel
+        self.mcpServerController = mcpServerController
         guard !isConfigured else { return }
         isConfigured = true
 
@@ -446,6 +450,7 @@ public struct HimalayaDesktopApp: App {
     @State private var logsViewModel: LogsViewModel
     @State private var computeViewModel: ComputeViewModel
     @State private var appUpdateViewModel: AppUpdateViewModel
+    @State private var mcpServerController: MCPServerController
     @State private var navigationState = WorkspaceNavigationState()
     @State private var hasBootstrapped = false
     private let computeProxyConfigMirror: OSAllocatedUnfairLock<ProxyConfig>
@@ -506,6 +511,12 @@ public struct HimalayaDesktopApp: App {
             enableIO: true,
             l10nProvider: l10nProvider
         )
+        let mcpController = MCPServerController(
+            paths: paths,
+            providers: [ComputeMCPToolProvider(viewModel: computeVM)],
+            logCenter: .shared,
+            enableIO: true
+        )
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
         }
@@ -533,6 +544,12 @@ public struct HimalayaDesktopApp: App {
         prefs.onLogLevelChanged = { [weak logsVM] level in
             logsVM?.handleExternalLogLevelChanged(level)
         }
+        prefs.onMCPServerEnabledChanged = { [weak mcpController] enabled in
+            mcpController?.setEnabled(enabled)
+        }
+        if prefs.mcpServerEnabled {
+            mcpController.startIfNeeded()
+        }
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _proxySentinelViewModel = State(initialValue: sentinelVM)
@@ -541,6 +558,7 @@ public struct HimalayaDesktopApp: App {
         _logsViewModel = State(initialValue: logsVM)
         _computeViewModel = State(initialValue: computeVM)
         _appUpdateViewModel = State(initialValue: updateVM)
+        _mcpServerController = State(initialValue: mcpController)
     }
 
     public var body: some Scene {
@@ -554,6 +572,7 @@ public struct HimalayaDesktopApp: App {
                 logsViewModel: logsViewModel,
                 computeViewModel: computeViewModel,
                 appUpdateViewModel: appUpdateViewModel,
+                mcpServerController: mcpServerController,
                 navigationState: navigationState
             )
             .onAppear {
@@ -566,6 +585,7 @@ public struct HimalayaDesktopApp: App {
                     logsViewModel: logsViewModel,
                     computeViewModel: computeViewModel,
                     appUpdateViewModel: appUpdateViewModel,
+                    mcpServerController: mcpServerController,
                     onReopenMainWindow: {
                         openWindow(id: "main")
                     },
