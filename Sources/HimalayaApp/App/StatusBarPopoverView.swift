@@ -858,17 +858,45 @@ internal struct MenuBarPopoverContainerView: View {
                 isDark: isDark
             )
         case .mountingDrive:
-            return StatusBarModulePulseItem(
-                moduleID: .compute,
-                title: title,
-                dotTone: .amber,
-                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeAwaitingDrive)",
-                summaryTone: .amber,
-                monospaced: false,
-                isDimmed: false,
-                inlineAction: nil,
-                isDark: isDark
-            )
+            let driveState = targetSlot.driveConsentMachine.state
+            switch driveState {
+            case .awaitingUserConsent, .linkExpired:
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: "\(gpuLabel) · \(l10n.menuBarComputeAwaitingDrive)",
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            case .verifyingMount:
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .accent,
+                    summaryText: "\(gpuLabel) · \(l10n.computeDriveVerifyingBadge)",
+                    summaryTone: .accent,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            default:
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .accent,
+                    summaryText: "\(gpuLabel) · \(l10n.menuBarComputeStarting)",
+                    summaryTone: .accent,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
         case .preflight, .allocating, .bootstrapping, .exposing, .reattaching:
             return StatusBarModulePulseItem(
                 moduleID: .compute,

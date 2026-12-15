@@ -1400,9 +1400,11 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         if persistedDriveMigVer < Self.currentDriveDefaultMigrationVersion {
             if draftConfig.recipe == .llm && draftConfig.mountDrive {
                 draftConfig.mountDrive = false
+                draftConfig.saveBeforeShutdown = false
             }
             for idx in sanitizedDescriptors.indices where sanitizedDescriptors[idx].draftConfig.recipe == .llm && sanitizedDescriptors[idx].draftConfig.mountDrive {
                 sanitizedDescriptors[idx].draftConfig.mountDrive = false
+                sanitizedDescriptors[idx].draftConfig.saveBeforeShutdown = false
             }
         }
         slotDescriptors = sanitizedDescriptors

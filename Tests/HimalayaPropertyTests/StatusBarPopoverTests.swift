@@ -1045,11 +1045,26 @@ struct StatusBarPopoverTests {
             compute: computeVM, isProbeRevealed: false
         )
         let awaitingRow = try #require(snapAwaiting.modules.first(where: { $0.moduleID == .compute }))
-        #expect(awaitingRow.dotTone == .amber, ".mountingDrive must surface amber alert dot in menu bar")
+        #expect(awaitingRow.dotTone == .amber, ".mountingDrive(.awaitingUserConsent) must surface amber alert dot in menu bar")
         #expect(awaitingRow.summaryText.contains(l10n.menuBarComputeAwaitingDrive), "Expected Drive auth copy, got \(awaitingRow.summaryText)")
-        #expect(!awaitingRow.summaryText.contains(l10n.menuBarComputeStarting), ".mountingDrive must not hide behind generic starting copy")
+        #expect(!awaitingRow.summaryText.contains(l10n.menuBarComputeStarting), ".mountingDrive(.awaitingUserConsent) must not hide behind generic starting copy")
+        #expect(computeVM.cachedSlotTabs.first?.isAwaitingDriveConsent == true, "Slot tab must flag awaiting Drive consent while in .awaitingUserConsent")
 
-        // Trigger Drive timeout -> menu bar must distinguish Drive timeout from generic deployment failure
+        // Transition into .verifyingMount -> menu bar & slot tab must switch out of amber "Drive auth needed" into verifying state!
+        computeVM.applyDriveConsentEventForTesting(.userConfirmedConsent)
+        let snapVerifying = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark, palette: .glacier, l10n: l10n, isDark: true,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            compute: computeVM, isProbeRevealed: false
+        )
+        let verifyingRow = try #require(snapVerifying.modules.first(where: { $0.moduleID == .compute }))
+        #expect(verifyingRow.dotTone == .accent, ".mountingDrive(.verifyingMount) must use accent tone instead of amber auth-needed alert")
+        #expect(verifyingRow.summaryText.contains(l10n.computeDriveVerifyingBadge), "Expected verifying copy, got \(verifyingRow.summaryText)")
+        #expect(!verifyingRow.summaryText.contains(l10n.menuBarComputeAwaitingDrive), ".verifyingMount must not falsely report awaiting Drive auth")
+        #expect(computeVM.cachedSlotTabs.first?.isAwaitingDriveConsent == false, "Slot tab must not report awaiting Drive auth while verifying")
+
+        // Fail verification back to .linkExpired, then trigger Drive timeout -> menu bar must distinguish Drive timeout from generic deployment failure
+        computeVM.applyDriveConsentEventForTesting(.mountVerificationCompleted(generation: computeVM.driveConsentMachine.activeGeneration, hasFuseDriveInProcMounts: false, hasMyDriveDirectory: false))
         computeVM.applyDriveConsentEventForTesting(.countdownExpired(generation: computeVM.driveConsentMachine.activeGeneration))
         for _ in 0..<150 {
             if case .workloadFailed(_, _, .driveMountTimedOut, _) = computeVM.pipelineMachine.state { break }

@@ -149,9 +149,15 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             return [.abortDriveMountAndCancelPipeline]
 
         case .skipDrive:
-            guard state.isInFlight else { return [] }
-            state = .skipped
-            return [.abortDriveMountProcess, .continuePipelineWithoutDrive]
+            if state.isInFlight {
+                state = .skipped
+                return [.abortDriveMountProcess, .continuePipelineWithoutDrive]
+            }
+            if case .timedOut = state {
+                state = .skipped
+                return []
+            }
+            return []
 
         case .cancel:
             guard state.isInFlight else { return [] }

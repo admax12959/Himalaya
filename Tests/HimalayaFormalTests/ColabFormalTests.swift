@@ -1605,6 +1605,7 @@ struct ColabFormalTests {
         var validGenTickWitnesses = 0
         var verifyingTickPausedWitnesses = 0
         var immediateCompleteWitnesses = 0
+        var timedOutSkippedWitnesses = 0
 
         func tag(_ s: ColabDriveConsentMachine.State) -> String {
             switch s {
@@ -1699,6 +1700,12 @@ struct ColabFormalTests {
                         violations += 1
                     }
                 }
+                if case .timedOut = current.state, case .skipDrive = event {
+                    timedOutSkippedWitnesses += 1
+                    if next.state != .skipped || !effects.isEmpty {
+                        violations += 1
+                    }
+                }
 
                 let nextID: Int
                 if let existing = stateToID[norm] {
@@ -1740,6 +1747,7 @@ struct ColabFormalTests {
         #expect(verifiedMountWitnesses > 0)
         #expect(verifyingTickPausedWitnesses > 0)
         #expect(immediateCompleteWitnesses > 0)
+        #expect(timedOutSkippedWitnesses > 0)
         #expect(timedOutWitnesses > 0)
         #expect(staleTickDroppedWitnesses > 0)
         #expect(validGenTickWitnesses > 0)
@@ -2592,6 +2600,7 @@ struct ColabFormalTests {
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
 
             case .skipDriveAfterTimeout:
+                _ = d.transition(.skipDrive)
                 let effs = p.transition(.driveMountSkipped(runID: rid))
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
 
@@ -2951,6 +2960,7 @@ struct ColabFormalTests {
                 if (event == .retryBootstrap || event == .retryDriveMount || event == .skipDriveAfterTimeout), case .workloadFailed = current.pipeline.state {
                     coupledWorkloadFailedRecoveryWitnesses += 1
                     if !next.pipeline.isBilling || next.pipeline.isWorkloadFailed { violations += 1 }
+                    if event == .skipDriveAfterTimeout && next.drive.state != .skipped { violations += 1 }
                 }
                 if event == .channelUnavailableForceReconnect, case .channelUnavailable = current.pipeline.state {
                     coupledNetworkForceReconnectSyncWitnesses += 1

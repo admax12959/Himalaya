@@ -425,6 +425,7 @@ public final class ComputeSlotModel: Identifiable {
     public internal(set) var activePublicExposure: ComputePublicExposureHandle?
     public internal(set) var activeDriveChallenge: ComputeDriveMountChallenge?
     @ObservationIgnored internal var pendingDriveCancelTask: Task<Void, Never>?
+    @ObservationIgnored internal var driveCancelSequence: UInt64 = 0
     public internal(set) var runStartedAt: Date?
     @ObservationIgnored public internal(set) var billingStartedAt: Date?
     public internal(set) var watchdogDeadlineAt: Date?

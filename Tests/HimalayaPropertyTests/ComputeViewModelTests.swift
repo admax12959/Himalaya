@@ -8077,6 +8077,7 @@ struct ComputeViewModelTests {
         await vm.bootstrapIfNeeded()
 
         #expect(vm.slots.first(where: { $0.id == .primary })?.draftConfig.mountDrive == false, "Legacy LLM slot must migrate mountDrive to false")
+        #expect(vm.slots.first(where: { $0.id == .primary })?.draftConfig.saveBeforeShutdown == false, "Legacy LLM slot migration must also clear saveBeforeShutdown")
         #expect(vm.slots.first(where: { $0.id == ComputeSlotID("slot-2") })?.draftConfig.mountDrive == true, "ComfyUI slot must preserve mountDrive=true")
 
         // Default LLM launch must skip `.mountingDrive` completely
@@ -8128,8 +8129,12 @@ struct ComputeViewModelTests {
                 return false
             }, "Deferred Drive timeout must preserve afterBootstrap=true in .workloadFailed")
 
-            // Click Skip Drive -> MUST transition directly to .exposing -> .ready without re-running bootstrap!
+            // Click Skip Drive -> MUST transition directly to .exposing -> .ready without re-running bootstrap,
+            // AND align driveConsentMachine (.timedOut -> .skipped) with specs/HimalayaMachines.tla + clear stale activeDriveChallenge!
+            #expect(vm.activeDriveChallenge == nil, "Drive timeout must clear stale OAuth challenge")
             vm.skipDriveAndRetryBootstrap()
+            #expect(vm.driveConsentMachine.state == .skipped, "Skip Drive after timeout must transition driveConsentMachine from .timedOut to .skipped")
+            #expect(vm.activeDriveChallenge == nil, "Skip Drive after timeout must not retain any stale OAuth challenge")
             #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
             let finalOrder = await backend.recordedLifecycleOrder()
             #expect(finalOrder.filter { $0 == "bootstrap" }.count == 1, "Skip Drive after deferred timeout must NOT restart workload, got \(finalOrder)")
@@ -8247,6 +8252,7 @@ struct ComputeViewModelTests {
                 return false
             })
             #expect(vm.lastErrorDetails?.contains("fuse.drive") == true, "Failed Drive verification must populate lastErrorDetails for ComputeDriveConsentInlineBar")
+            #expect(vm.activeDriveChallenge == nil, "Failed Drive verification consumes the helper session and must clear stale activeDriveChallenge")
 
             // Renew link with 45ms slow cancel -> cancel MUST complete BEFORE second request starts!
             vm.renewDriveConsentLink()
@@ -8263,9 +8269,10 @@ struct ComputeViewModelTests {
             let secondRequestStartIdx = try #require(trace.lastIndex(of: "request:start"))
             #expect(cancelStartIdx < cancelEndIdx && cancelEndIdx < secondRequestStartIdx, "renewAuthLink must finish cancelPendingDriveMount BEFORE requestDriveMount starts, trace=\(trace)")
 
-            // Confirm succeeds -> reaches .ready
+            // Confirm succeeds -> reaches .ready and clears stale OAuth challenge
             vm.confirmDriveConsentAuthorized()
             #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
+            #expect(vm.activeDriveChallenge == nil, "Verified Drive mount must clear stale activeDriveChallenge")
 
             let computeLogs = logCenter.snapshot().entries.filter { $0.category == .compute }.map(\.message)
             #expect(computeLogs.contains { $0.contains("Requesting Google Drive mount auth link") })
@@ -8294,6 +8301,47 @@ struct ComputeViewModelTests {
             #expect(attentionCalls == 0, "Immediate Drive completion must NOT trigger OAuth user attention alert")
             #expect(vm.activeDriveChallenge == nil, "Immediate Drive completion must NOT store a fake authorization URL")
             #expect(vm.driveConsentMachine.state == .mounted)
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // 4. Review Hardening: interrupted renewAuthLink -> timeout -> retryFailedWorkload strictly chains all remote cancels FIFO before next requestDriveMount
+        do {
+            let backend = MockComputeBackendService(simulatedDelayMs: 3)
+            await backend.setCancelDriveMountDelayMs(45)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+
+            #expect(try await waitUntil {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+
+            // Start slow renew (enqueues cancel #1 on slot.pendingDriveCancelTask), then immediately time out (enqueues cancel #2 chained on cancel #1) and retry (must await cancel #2!)
+            vm.renewDriveConsentLink()
+            vm.applyDriveConsentEventForTesting(.countdownExpired(generation: vm.driveConsentMachine.activeGeneration))
+            #expect(try await waitUntil {
+                if case .workloadFailed(_, _, .driveMountTimedOut, false) = vm.pipelineMachine.state { return true }
+                return false
+            })
+            #expect(vm.activeDriveChallenge == nil, "Timeout must clear activeDriveChallenge")
+            vm.retryFailedWorkload()
+
+            #expect(try await waitUntil {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+
+            let trace = await backend.recordedDriveOperationTrace()
+            let cancelStarts = trace.indices.filter { trace[$0] == "cancel:start" }
+            let cancelEnds = trace.indices.filter { trace[$0] == "cancel:end" }
+            let lastReqStart = try #require(trace.lastIndex(of: "request:start"))
+            #expect(cancelStarts.count == 2 && cancelEnds.count == 2, "Expected 2 serialized remote cancels, trace=\(trace)")
+            #expect(cancelStarts[0] < cancelEnds[0] && cancelEnds[0] < cancelStarts[1] && cancelStarts[1] < cancelEnds[1] && cancelEnds[1] < lastReqStart,
+                    "All chained remote cancels must complete strictly FIFO before retry requestDriveMount starts, trace=\(trace)")
             await vm.shutdownLocalSubprocessesOnAppTerminate()
         }
     }

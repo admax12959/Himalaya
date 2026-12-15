@@ -1300,7 +1300,13 @@ private struct ComputeStartingProgressBlockView: View {
     let isCompact: Bool; let isDark: Bool; let accent: Color; let reduceMotion: Bool
 
     var body: some View {
-        let isDriveAmber = (viewModel.pipelineMachine.state.activeEndpoint != nil && viewModel.driveConsentMachine.isInFlight)
+        let isDriveAmber: Bool = {
+            guard viewModel.pipelineMachine.state.activeEndpoint != nil else { return false }
+            switch viewModel.driveConsentMachine.state {
+            case .awaitingUserConsent, .linkExpired: return true
+            default: return false
+            }
+        }()
         VStack(alignment: .leading, spacing: 10) {
             ComputeProgressTrack(fraction: resolvedProgressFraction(), fillColor: isDriveAmber ? HimalayaColor.statusAmber(isDark) : accent, isDark: isDark, height: 2, reduceMotion: reduceMotion)
                 .equatable()
@@ -1343,7 +1349,12 @@ private struct ComputeStartingProgressBlockView: View {
         switch viewModel.pipelineMachine.state {
         case .preflight: return retryPrefix + l10n.computeStagePreflight
         case .allocating(_, let attempt): return retryPrefix + l10n.computeStageAllocating(gpu: viewModel.effectiveExecutionConfig.accelerator.cliFlagValue, attempt: attempt)
-        case .mountingDrive: return l10n.computeStageMountingDrive
+        case .mountingDrive:
+            switch viewModel.driveConsentMachine.state {
+            case .verifyingMount: return l10n.computeDriveVerifyingBadge
+            case .waitingForAuthLink: return l10n.computeDriveConsentWaitingPrompt
+            default: return l10n.computeStageMountingDrive
+            }
         case .bootstrapping:
             if let prog = telemetry.workloadProgress {
                 switch prog.stage {
@@ -1566,6 +1577,11 @@ private struct ComputeDriveConsentInlineBar: View {
                 let head = String(raw[..<split.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let tail = String(raw[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !head.isEmpty { return (head, tail.isEmpty ? nil : tail) }
+            }
+            if let code = raw.range(of: " [code: ") {
+                let head = String(raw[..<code.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(raw[code.lowerBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !head.isEmpty { return (head, tail) }
             }
             return (raw, nil)
         }()

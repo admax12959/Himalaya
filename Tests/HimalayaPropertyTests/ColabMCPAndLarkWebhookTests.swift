@@ -563,4 +563,80 @@ struct ColabMCPAndLarkWebhookTests {
         #expect(lstat(store.fileURL.path, &st) == 0)
         #expect((st.st_mode & 0o777) == 0o600)
     }
+
+    @Test("MCP colab_status & colab_drive_consent expose Drive auth URL only while awaitingUserConsent and clear it on linkExpired/timedOut/skipped")
+    func testMCPDriveAuthURLOnlyExposedWhileAwaitingConsent() async throws {
+        let tempDir = try makeShortTempDir(prefix: "hmcp-drive")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        await backend.setDriveMountConfirmResultQueue([
+            ComputeDriveMountResult(isMounted: false, mountPoint: nil, verifiedViaProcMounts: false, hasMyDriveDirectory: false)
+        ])
+        let vm = await makeTestComputeVM(backend: backend, tempDir: tempDir)
+        await vm.bootstrapIfNeeded()
+        await MainActor.run {
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+        }
+
+        for _ in 0..<150 {
+            let ready = await MainActor.run {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            }
+            if ready { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let provider = ComputeMCPToolProvider(viewModel: vm)
+
+        func callJSON(_ name: String, args: [String: MCPJSONValue] = [:]) async throws -> MCPJSONValue {
+            let res = try #require(await provider.callTool(name: name, arguments: args))
+            let text = try #require(res.content.first?.text)
+            #expect(!res.isError, "Tool \(name) returned unexpected error: \(text)")
+            return try decodeJSON(Data(text.utf8))
+        }
+
+        // 1. In .awaitingUserConsent: URL MUST be present
+        let awaitingConsent = try await callJSON("colab_drive_consent", args: ["action": .string("status")])
+        #expect(awaitingConsent["drive_consent_state"] == .string("awaiting_user_consent"))
+        #expect(awaitingConsent["authorization_url"]?.stringValue?.isEmpty == false)
+
+        // 2. Failed verification -> .linkExpired: dead URL MUST be omitted
+        _ = try await callJSON("colab_drive_consent", args: ["action": .string("confirm")])
+        for _ in 0..<150 {
+            let expired = await MainActor.run {
+                if case .linkExpired = vm.driveConsentMachine.state { return true }
+                return false
+            }
+            if expired { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let expiredConsent = try await callJSON("colab_drive_consent", args: ["action": .string("status")])
+        #expect(expiredConsent["authorization_url"] == nil, "Expired Drive consent must not expose dead authorization_url")
+        let expiredStatus = try await callJSON("colab_get_status")
+        #expect(expiredStatus["slots"]?.arrayValue?.first?["drive_authorization_url"] == nil)
+
+        // 3. Timeout -> skip_drive: state transitions timed_out -> skipped and URL stays nil
+        await MainActor.run {
+            vm.applyDriveConsentEventForTesting(.countdownExpired(generation: vm.driveConsentMachine.activeGeneration))
+        }
+        for _ in 0..<150 {
+            let failed = await MainActor.run {
+                if case .workloadFailed(_, _, .driveMountTimedOut, _) = vm.pipelineMachine.state { return true }
+                return false
+            }
+            if failed { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        _ = try await callJSON("colab_retry_or_reset", args: ["action": .string("skip_drive")])
+        let skippedConsent = try await callJSON("colab_drive_consent", args: ["action": .string("status")])
+        #expect(skippedConsent["drive_consent_state"] == .string("skipped"))
+        #expect(skippedConsent["authorization_url"] == nil)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }
