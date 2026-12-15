@@ -2,6 +2,15 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.19.2] - 2026-12-15
+
+### 修复与优化 / Fixed & Improved
+- **Google Drive 授权状态一致性与收尾加固（Drive Consent Lifecycle Follow-Up Hardening）**：
+  - 修复验证失败（`.linkExpired`）、挂载完成（`.mounted`）、跳过（`.skipped`）、超时（`.timedOut`）与取消路径未清理过期 `activeDriveChallenge` 导致旧 OAuth 链接残留并经由 MCP `colab_get_status` / `colab_drive_consent` 泄露的问题；同步在 Drive 授权退出时自动清理已投递的 macOS 系统通知。
+  - 修复超时后点击「跳过 Drive 直接连接 / 部署」（`skipDriveAndRetryBootstrap`）时 `ColabDriveConsentMachine` 仍停留在 `.timedOut` 与 `specs/HimalayaMachines.tla`（`ColabSkipDriveAfterTimeout`）不一致的问题，支持 `.timedOut -> .skipped` 干净收敛并通过 `BFS 3` / `BFS 5` 形式化验证。
+  - 修复静默免弹窗自动验证（`completedImmediately` / `.verifyingMount`）与等待链接阶段在菜单栏、多机位标签和阶段进度条误报琥珀色「等待 Drive 授权」的问题，仅在 `.awaitingUserConsent` 与 `.linkExpired` 展示待授权告警，验证阶段准确展示「正在验证挂载…」。
+  - 将 `.renewAuthLink` 的远端取消统一链式挂载至 `slot.pendingDriveCancelTask`，消除续链取消中途叠加超时/重试时的并发取消竞态；补齐 `ComputeDriveConsentInlineBar` 对 `[code: ...]` 错误后缀的拆分展示，并在旧版 `.llm` 历史迁移时同步清理 `saveBeforeShutdown`。
+
 ## [v0.19.1] - 2026-12-15
 
 ### 修复与优化 / Fixed & Improved
