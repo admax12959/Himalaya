@@ -2,6 +2,18 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.19.1] - 2026-12-15
+
+### 修复与优化 / Fixed & Improved
+- **Google Drive 配方默认策略、存量迁移与诚实文案（Recipe-Aware Drive Default & Migration）**：
+  - 将 `LLM` 配方默认 `mountDrive` 改为 `false`（`ComfyUI` 与 `Notebook` 保持 `true`），并在 `ComputePersistedState` 引入一次性版本迁移（`driveDefaultMigrationVersion = 1`），自动将旧版 `history.json` 中因全局默认值误设为 `true` 的 LLM 槽位迁移为 `false`（不覆盖迁移后用户的显式手动开启）。
+  - 按配方区分 Google Drive 气泡与授权提示文案，明确说明 LLM 推理服务不读写云盘、可直接跳过；修复倒计时文案（由误导性的「后自动取消」改为「后授权超时（显卡保持计费）」）与超时恢复卡片标题/状态条（区分「Drive 授权超时」与「部署失败」）。
+- **保活恢复与 Drive 授权生命周期全链路加固（Drive Consent Lifecycle, `afterBootstrap` Preservation & Anti-Race Hardening）**：
+  - **`afterBootstrap` 保留（FSM + TLA+ + BFS）**：`ColabPipelineMachine.State.workloadFailed` 新增 `afterBootstrap` 标记，后置 Drive 挂载超时后点击「重试挂载 Drive」保持 `afterBootstrap: true`、点击「跳过 Drive 直接连接」直连 `.exposing` 通道，不再误杀重启已加载好的 `llama-server`（同步更新 `specs/HimalayaMachines.tla` 与 `ColabFormalTests` 穷举 BFS 证明）。
+  - **验证期暂停倒计时与免弹窗自动完成**：`ColabDriveConsentMachine` 在 `.verifyingMount` 阶段暂停 120s 倒计时与超时中断，防止临近截止时腰斩 `/proc/mounts` 验证；`ColabCLIRunner` 的 `.completedImmediately` 分支不再伪造残缺 OAuth URL（返回 `authorizationURL = nil, completedImmediately = true`），免弹窗挂载直接进入静默验证并推进管线。
+  - **消除「获取新链接」异步竞态**：`ComputeViewModel` 将 `.renewAuthLink` 的远端取消与新链接请求严格串行化（先 `await cancelPendingDriveMount` 再 `requestDriveMount`），彻底杜绝 fire-and-forget 取消任务反杀新请求导致打回 `.linkExpired`。
+  - **后台提醒、菜单栏可见性、错误透出与日志可观测性**：收到需要浏览器交互的 Drive OAuth 链接时触发系统通知与后台 Dock 提醒；菜单栏 `StatusBarPopoverView` 与多机位标签将 `.mountingDrive`（琥珀色「等待 Drive 授权」）及 Drive 超时从泛化的「启动中… / 部署失败」独立显式透出；`ComputeDriveConsentInlineBar` 展示真实 `lastErrorDetails` 诊断详情；`applyDriveConsentEffects` 全链路写入 `logCompute` 日志。
+
 ## [v0.19.0] - 2026-12-14
 
 ### 新增 / Added
