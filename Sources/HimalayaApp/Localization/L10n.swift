@@ -5355,8 +5355,26 @@ public struct L10n: Sendable, Equatable {
     public var computePopHighMemToggle: String { t(en: "Request High-RAM host", zhHans: "申请高内存主机", zhHant: "申請高記憶體主機", ja: "大容量 RAM を要求", de: "High-RAM-Host anfordern") }
     public var computePopGPUTip: String { t(en: "A100 may allocate 40 GB or 80 GB. Turning on strict 80 GB automatically releases 40 GB instances and retries up to 3 times.", zhHans: "A100 可能分配到 40 GB 或 80 GB。开启后若拿到 40 GB 会自动释放并重新申请，最多重试 3 次。", zhHant: "A100 可能分配到 40 GB 或 80 GB。開啟後若拿到 40 GB 會自動釋放並重新申請，最多重試 3 次。", ja: "A100 は 40 GB または 80 GB が割り当てられます。有効にすると 40 GB を自動解放し最大 3 回再試行します。", de: "A100 kann 40 GB oder 80 GB zuweisen. Bei aktivierter Option werden 40-GB-Instanzen automatisch freigegeben (max. 3 Versuche).") }
     public var computePopDriveTitle: String { t(en: "Google Drive", zhHans: "Google Drive 云盘", zhHant: "Google Drive 雲端硬碟", ja: "Google Drive", de: "Google Drive") }
-    public var computePopDriveMountSub: String { t(en: "Authorize once per new machine; caches weights and saves outputs", zhHans: "每台新机器启动时授权一次，可缓存模型并保存产物", zhHant: "每台新機器啟動時授權一次，可快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Ergebnisse") }
-    public var computePopDriveSkipSub: String { t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren") }
+    public var computePopDriveMountSub: String { computePopDriveMountSub(for: .comfyui) }
+    public func computePopDriveMountSub(for recipe: ComputeRecipe) -> String {
+        switch recipe {
+        case .comfyui:
+            return t(en: "Authorize once per new machine; caches checkpoints and saves outputs", zhHans: "每台新机器启动时授权一次，可在云盘缓存模型并保存出图产物", zhHant: "每台新機器啟動時授權一次，可在雲端硬碟快取模型並儲存產物", ja: "新規マシン起動時に一度認可し、モデルキャッシュと成果物を保存", de: "Einmal pro Maschine autorisieren; speichert Checkpoints und Ergebnisse")
+        case .notebook:
+            return t(en: "Authorize once per new machine; mounts /content/drive/MyDrive for notebooks & files", zhHans: "每台新机器启动时授权一次，挂载至 /content/drive/MyDrive 方便读写文件与保存产物", zhHant: "每台新機器啟動時授權一次，掛載至 /content/drive/MyDrive 方便讀寫檔案與儲存產物", ja: "新規マシン起動時に一度認可し、/content/drive/MyDrive をマウント", de: "Einmal pro Maschine autorisieren; bindet /content/drive/MyDrive ein")
+        case .llm:
+            return t(en: "LLM inference does not use Drive (recommended off); enable only if you need Drive via SSH", zhHans: "LLM 推理服务本身不读写云盘（推荐不挂载）；仅需通过 SSH 访问云盘文件时才开启，每台新机器需重新授权", zhHant: "LLM 推論服務本身不讀寫雲端硬碟（建議不掛載）；僅需透過 SSH 存取雲端檔案時開啟，每台新機器需重新授權", ja: "LLM 推論自体は Drive を使用しません（オフ推奨）。SSH で Drive を使う場合のみ有効化", de: "LLM-Inferenz nutzt kein Drive (Aus empfohlen); nur aktivieren, falls Drive per SSH benötigt wird")
+        }
+    }
+    public var computePopDriveSkipSub: String { computePopDriveSkipSub(for: .comfyui) }
+    public func computePopDriveSkipSub(for recipe: ComputeRecipe) -> String {
+        switch recipe {
+        case .llm:
+            return t(en: "Recommended for LLM: skip Drive authorization and connect directly once the model loads", zhHans: "LLM 推荐：跳过授权步骤，模型就绪后直接连通服务，不阻塞启动", zhHant: "LLM 建議：略過授權步驟，模型就緒後直接連通服務，不阻塞啟動", ja: "LLM 推奨：認可を省略し、モデル準備完了後すぐに接続", de: "Empfohlen für LLM: Autorisierung überspringen und direkt verbinden")
+        case .comfyui, .notebook:
+            return t(en: "Skip authorization; outputs are discarded when machine stops", zhHans: "跳过授权步骤，关机后机器内文件不会保留", zhHant: "略過授權步驟，關機後機器內檔案不會保留", ja: "認可を省略、終了時にファイルは破棄されます", de: "Autorisierung überspringen; Daten gehen beim Stopp verloren")
+        }
+    }
     public var computePopModelTitle: String { t(en: "Model & Precision", zhHans: "模型与精度", zhHant: "模型與精度", ja: "モデルと量子化", de: "Modell & Präzision") }
     public var computePopModelSearchPlaceholder: String { t(en: "Search models or enter org/repo", zhHans: "搜索模型或输入 org/repo", zhHant: "搜尋模型或輸入 org/repo", ja: "モデル検索または org/repo を入力", de: "Modelle suchen oder org/repo eingeben") }
     public var computePopModelCustomGuide: String { t(en: "No built-in match. Enter org/repo (e.g. Qwen/Qwen3-32B-GGUF) and press Enter to save and use any Hugging Face model.", zhHans: "未匹配到模型。直接输入“组织/仓库名”（如 Qwen/Qwen3-32B-GGUF）并回车，将自动保存并使用。", zhHant: "未匹配到模型。直接輸入「組織/儲存庫名」（如 Qwen/Qwen3-32B-GGUF）並按 Enter，將自動儲存並使用。", ja: "一致するモデルがありません。「組織/リポジトリ名」を入力して Enter で保存・適用できます。", de: "Kein Treffer. Geben Sie org/repo ein und drücken Sie Enter zum Speichern und Verwenden.") }
@@ -5533,14 +5551,50 @@ public struct L10n: Sendable, Equatable {
     public var computeStageCanceling: String { t(en: "Cancelling and verifying cleanup…", zhHans: "正在取消并确认释放资源…", zhHant: "正在取消並確認釋放資源…", ja: "キャンセルおよび解放を確認中…", de: "Breche ab und prüfe Freigabe…") }
 
     // Drive Consent Inline Bar
-    public var computeDriveConsentPrompt: String { t(en: "Google Drive is used to persistently save model weights and outputs. Click Allow in the browser, then return here to confirm—or click Skip Drive for a temporary run.", zhHans: "需要 Google Drive 授权以持久化保存模型与产出：请在浏览器点击允许后回到此处点击“我已授权”；如只需临时运行，可直接点击“跳过云盘继续”。", zhHant: "需要 Google Drive 授權以持久化儲存模型與產出：請在瀏覽器點擊允許後回到此處點擊「我已授權」；若只需臨時執行，可直接點擊「略過雲端硬碟繼續」。", ja: "モデルと成果物を永続保存するため Google Drive 認可が必要です。ブラウザで許可後に「認可しました」を押すか、一時実行なら「Drive をスキップ」を選んでください。", de: "Google Drive speichert Modellgewichte und Ergebnisse dauerhaft. Im Browser erlauben und hier bestätigen – oder für einen temporären Lauf Drive überspringen.") }
+    public var computeDriveConsentPrompt: String { computeDriveConsentPrompt(for: .comfyui) }
+    public func computeDriveConsentPrompt(for recipe: ComputeRecipe) -> String {
+        switch recipe {
+        case .comfyui:
+            return t(en: "Google Drive is used to cache checkpoints and save ComfyUI outputs. Click Allow in the browser, then return here to confirm—or click Skip Drive for a temporary run.", zhHans: "需要 Google Drive 授权以在云盘缓存模型与保存产物：请在浏览器点击允许后回到此处点击“我已授权”；如只需临时运行，可直接点击“跳过云盘继续”。", zhHant: "需要 Google Drive 授權以在雲端硬碟快取模型與儲存產物：請在瀏覽器點擊允許後回到此處點擊「我已授權」；若只需臨時執行，可直接點擊「略過雲端硬碟繼續」。", ja: "モデルと成果物を保存するため Google Drive 認可が必要です。ブラウザで許可後に「認可しました」を押すか、一時実行なら「Drive をスキップ」を選んでください。", de: "Google Drive speichert Checkpoints und ComfyUI-Ergebnisse dauerhaft. Im Browser erlauben und hier bestätigen – oder für einen temporären Lauf Drive überspringen.")
+        case .notebook:
+            return t(en: "Google Drive mounts /content/drive/MyDrive for your notebooks and files. Click Allow in the browser, then return here to confirm—or click Skip Drive to continue without Drive.", zhHans: "需要 Google Drive 授权以挂载 /content/drive/MyDrive：请在浏览器点击允许后回到此处点击“我已授权”；如暂不需要，可直接点击“跳过云盘继续”。", zhHant: "需要 Google Drive 授權以掛載 /content/drive/MyDrive：請在瀏覽器點擊允許後回到此處點擊「我已授權」；若暫不需要，可直接點擊「略過雲端硬碟繼續」。", ja: "/content/drive/MyDrive をマウントするため Google Drive 認可が必要です。ブラウザで許可後に「認可しました」を押すか、「Drive をスキップ」を選んでください。", de: "Google Drive bindet /content/drive/MyDrive für Notebooks und Dateien ein. Im Browser erlauben und hier bestätigen – oder Drive überspringen.")
+        case .llm:
+            return t(en: "LLM inference does not require Google Drive. Click Skip Drive to connect immediately, or authorize in the browser and confirm if you need /content/drive over SSH.", zhHans: "LLM 推理服务本身不依赖 Google Drive，如无需通过 SSH 访问云盘文件，可直接点击“跳过云盘继续”立即连接；如需挂载，请在浏览器点击允许后回到此处点击“我已授权”。", zhHant: "LLM 推論服務本身不依賴 Google Drive，若無需透過 SSH 存取雲端檔案，可直接點擊「略過雲端硬碟繼續」立即連線；如需掛載，請在瀏覽器允許後點擊「我已授權」。", ja: "LLM 推論は Google Drive を必要としません。「Drive をスキップ」ですぐに接続するか、SSH で使う場合のみブラウザで許可後に「認可しました」を押してください。", de: "LLM-Inferenz benötigt kein Google Drive. Klicken Sie „Drive überspringen“, um sofort zu verbinden, oder autorisieren Sie im Browser für SSH-Zugriff auf /content/drive.")
+        }
+    }
+    public var computeDriveConsentWaitingPrompt: String { t(en: "Checking Google Drive mount status and preparing authorization link…", zhHans: "正在检查 Google Drive 挂载状态并获取授权链接…", zhHant: "正在檢查 Google Drive 掛載狀態並取得授權連結…", ja: "Google Drive のマウント状態を確認し認可リンクを取得中…", de: "Prüfe Google-Drive-Status und bereite Autorisierungslink vor…") }
     public var computeDriveConsentExpiredPrompt: String { t(en: "Authorization link expired or Drive not mounted yet", zhHans: "授权链接已过期或尚未检测到云盘挂载", zhHant: "授權連結已過期或尚未偵測到雲端硬碟掛載", ja: "認可リンクが期限切れ、またはマウント未確認です", de: "Link abgelaufen oder Google Drive noch nicht eingebunden") }
     public var computeDriveOpenAuthPage: String { t(en: "Open Auth Page", zhHans: "打开授权页", zhHant: "開啟授權頁", ja: "認可ページを開く", de: "Freigabeseite öffnen") }
     public var computeDriveVerifyMount: String { t(en: "I've Authorized", zhHans: "我已授权", zhHant: "我已授權", ja: "認可しました", de: "Autorisiert") }
     public var computeDriveRenewLink: String { t(en: "Get New Link", zhHans: "获取新链接", zhHant: "取得新連結", ja: "新しいリンクを取得", de: "Neuen Link anfordern") }
     public var computeDriveSkipContinue: String { t(en: "Skip Drive", zhHans: "跳过云盘继续", zhHant: "略過雲端硬碟繼續", ja: "Drive をスキップ", de: "Drive überspringen") }
     public func computeDriveAutoCancelCountdown(_ formatted: String) -> String {
-        t(en: "Auto-cancels in \(formatted)", zhHans: "\(formatted) 后自动取消", zhHant: "\(formatted) 後自動取消", ja: "\(formatted) 後に自動キャンセル", de: "Abbruch in \(formatted)")
+        t(en: "Auth timeout in \(formatted) (GPU stays active)", zhHans: "\(formatted) 后授权超时（显卡保持计费）", zhHant: "\(formatted) 後授權逾時（顯示卡保持計費）", ja: "\(formatted) 後に認可タイムアウト（GPU 課金継続）", de: "Zeitlimit in \(formatted) (GPU läuft weiter)")
+    }
+    public var computeDriveVerifyingBadge: String { t(en: "Verifying mount…", zhHans: "正在验证挂载…", zhHant: "正在驗證掛載…", ja: "マウント確認中…", de: "Prüfe Einbindung…") }
+    public func computeDriveNotDetectedDetail(hasFuse: Bool, hasMyDrive: Bool) -> String {
+        if !hasFuse && !hasMyDrive {
+            return t(en: "No fuse.drive entry in /proc/mounts and /content/drive/MyDrive was not found. Complete Google Drive authorization in your browser, then request a new link or skip Drive.", zhHans: "未在 /proc/mounts 检测到 fuse.drive 挂载点，且 /content/drive/MyDrive 目录不存在。请确认已在浏览器完成 Google Drive 授权，然后点击“获取新链接”重试或跳过云盘。", zhHant: "未在 /proc/mounts 偵測到 fuse.drive 掛載點，且 /content/drive/MyDrive 目錄不存在。請確認已在瀏覽器完成授權，再點「取得新連結」重試或略過雲端硬碟。", ja: "/proc/mounts に fuse.drive が無く /content/drive/MyDrive も見つかりません。ブラウザで認可を完了してから新しいリンクを取得するかスキップしてください。", de: "Kein fuse.drive-Eintrag in /proc/mounts und /content/drive/MyDrive nicht gefunden. Bitte Autorisierung im Browser abschließen und neuen Link anfordern oder Drive überspringen.")
+        }
+        if hasFuse && !hasMyDrive {
+            return t(en: "fuse.drive is mounted, but /content/drive/MyDrive is not visible yet. Request a new link to retry or skip Drive.", zhHans: "已检测到 fuse.drive 挂载，但尚未出现 /content/drive/MyDrive 目录。请点击“获取新链接”重试或跳过云盘。", zhHant: "已偵測到 fuse.drive 掛載，但尚未出現 /content/drive/MyDrive 目錄。請點擊「取得新連結」重試或略過雲端硬碟。", ja: "fuse.drive はマウント済みですが /content/drive/MyDrive がまだ見えません。新しいリンクを取得して再試行するかスキップしてください。", de: "fuse.drive ist eingebunden, aber /content/drive/MyDrive ist noch nicht sichtbar. Neuen Link anfordern oder Drive überspringen.")
+        }
+        return t(en: "/content/drive/MyDrive exists locally, but /proc/mounts does not report an active fuse.drive mount. Complete authorization and retry.", zhHans: "存在 /content/drive/MyDrive 目录，但 /proc/mounts 未检测到有效的 fuse.drive 挂载。请完成浏览器授权后重试。", zhHant: "存在 /content/drive/MyDrive 目錄，但 /proc/mounts 未偵測到有效的 fuse.drive 掛載。請完成瀏覽器授權後重試。", ja: "/content/drive/MyDrive は存在しますが /proc/mounts に有効な fuse.drive マウントがありません。認可を完了して再試行してください。", de: "/content/drive/MyDrive existiert, aber /proc/mounts meldet kein aktives fuse.drive. Bitte Autorisierung abschließen und wiederholen.")
+    }
+    public var computeDriveTimedOutErrorSummary: String {
+        t(en: "Google Drive authorization timed out after 120 seconds (cloud GPU stays alive and billing).", zhHans: "120 秒内未完成 Google Drive 授权（云端 GPU 保持运行与计费，未被自动销毁）。", zhHant: "120 秒內未完成 Google Drive 授權（雲端 GPU 保持執行與計費，未被自動銷毀）。", ja: "120 秒以内に Google Drive の認可が完了しませんでした（クラウド GPU は稼働・課金を継続中）。", de: "Google-Drive-Autorisierung nach 120 Sekunden abgelaufen (Cloud-GPU läuft und wird weiter abgerechnet).")
+    }
+    public var computeDriveNotificationTitle: String {
+        t(en: "Google Drive Authorization Needed", zhHans: "需要 Google Drive 授权", zhHant: "需要 Google Drive 授權", ja: "Google Drive の認可が必要です", de: "Google-Drive-Autorisierung erforderlich")
+    }
+    public func computeDriveNotificationBody(slotAlias: String, gpu: String) -> String {
+        t(
+            en: "\(slotAlias) (\(gpu)) is allocated and billing. Open Himalaya to authorize Google Drive or skip Drive to continue.",
+            zhHans: "\(slotAlias)（\(gpu)）已分配并开始计费，请回到 Himalaya 完成 Google Drive 授权或点击跳过云盘继续。",
+            zhHant: "\(slotAlias)（\(gpu)）已分配並開始計費，請回到 Himalaya 完成 Google Drive 授權或點擊略過雲端硬碟繼續。",
+            ja: "\(slotAlias)（\(gpu)）は確保・課金中です。Himalaya で Google Drive を認可するかスキップして続行してください。",
+            de: "\(slotAlias) (\(gpu)) ist zugewiesen und aktiv. Öffne Himalaya für die Drive-Freigabe oder überspringe Drive."
+        )
     }
 
     // Running Stage
@@ -5982,6 +6036,8 @@ public struct L10n: Sendable, Equatable {
     // Menu Bar Pulse
     public var menuBarComputeIdle: String { t(en: "Idle", zhHans: "未运行", zhHant: "未執行", ja: "待機中", de: "Inaktiv") }
     public var menuBarComputeStarting: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
+    public var menuBarComputeAwaitingDrive: String { t(en: "Drive auth needed", zhHans: "等待 Drive 授权", zhHant: "等待 Drive 授權", ja: "Drive 認可待ち", de: "Drive-Freigabe nötig") }
+    public var menuBarComputeDriveTimedOut: String { t(en: "GPU active · Drive timed out", zhHans: "GPU 运行中 · Drive 超时", zhHant: "GPU 運行中 · Drive 逾時", ja: "GPU 稼働中 · Drive タイムアウト", de: "GPU aktiv · Drive-Zeitlimit") }
     public var menuBarComputeStopping: String { t(en: "Stopping…", zhHans: "正在停止…", zhHant: "正在停止…", ja: "停止中…", de: "Wird gestoppt…") }
     public var menuBarComputeSessionLost: String { t(en: "Machine reclaimed", zhHans: "机器已回收", zhHant: "機器已回收", ja: "マシン回収済み", de: "Maschine freigegeben") }
     public var menuBarComputeFailed: String { t(en: "Launch failed", zhHans: "启动失败", zhHant: "啟動失敗", ja: "起動失敗", de: "Start fehlgeschlagen") }
@@ -6396,6 +6452,15 @@ public struct L10n: Sendable, Equatable {
             de: "GPU aktiv · Bereitstellung fehlgeschlagen"
         )
     }
+    public var computeTruthDriveTimedOut: String {
+        t(
+            en: "GPU active · Drive timed out",
+            zhHans: "显卡运行中 · Drive 授权超时",
+            zhHant: "顯示卡運行中 · Drive 授權逾時",
+            ja: "GPU 稼働中 · Drive 認可タイムアウト",
+            de: "GPU aktiv · Drive-Zeitlimit"
+        )
+    }
     public var computeWorkloadFailedBannerTitle: String {
         t(
             en: "GPU Still Running — Deployment Failed",
@@ -6403,6 +6468,15 @@ public struct L10n: Sendable, Equatable {
             zhHant: "GPU 仍在運行，部署失敗",
             ja: "GPU は稼働中 — デプロイに失敗しました",
             de: "GPU läuft weiter — Bereitstellung fehlgeschlagen"
+        )
+    }
+    public var computeWorkloadFailedDriveTitle: String {
+        t(
+            en: "GPU Still Running — Drive Authorization Timed Out",
+            zhHans: "GPU 仍在运行 — Drive 授权超时",
+            zhHant: "GPU 仍在執行 — Drive 授權逾時",
+            ja: "GPU は稼働中 — Drive 認可タイムアウト",
+            de: "GPU läuft weiter — Drive-Autorisierung abgelaufen"
         )
     }
     public var computeWorkloadFailedBannerBody: String {
@@ -6423,6 +6497,15 @@ public struct L10n: Sendable, Equatable {
             de: "Das Einbinden von Google Drive hat das Zeitlimit überschritten, aber die GPU läuft weiter. Du kannst es erneut versuchen, Drive überspringen oder die GPU freigeben."
         )
     }
+    public var computeWorkloadFailedDriveAfterBootstrapBody: String {
+        t(
+            en: "Your cloud GPU and service are already running, and only Google Drive authorization timed out. Retry Drive mount, skip Drive to connect immediately without restarting the service, or stop and release the GPU.",
+            zhHans: "云端 GPU 与模型服务均已启动就绪，仅 Google Drive 授权超时。你可以原地重试挂载、跳过 Drive 直接连接（不会重启模型服务），或手动确认释放 GPU。",
+            zhHant: "雲端 GPU 與模型服務均已啟動就緒，僅 Google Drive 授權逾時。你可以原地重試掛載、略過 Drive 直接連線（不會重啟模型服務），或手動確認釋放 GPU。",
+            ja: "クラウド GPU とサービスは稼働中ですが Google Drive 認可のみタイムアウトしました。マウント再試行、Drive をスキップして再起動せず即接続、または GPU 解放を選択できます。",
+            de: "Cloud-GPU und Dienst laufen bereits; nur die Drive-Autorisierung ist abgelaufen. Mount wiederholen, Drive ohne Neustart überspringen oder GPU freigeben."
+        )
+    }
     public var computeWorkloadRetryDeployAction: String {
         t(en: "Retry Deployment", zhHans: "重试部署", zhHant: "重試部署", ja: "デプロイを再試行", de: "Bereitstellung wiederholen")
     }
@@ -6431,6 +6514,9 @@ public struct L10n: Sendable, Equatable {
     }
     public var computeWorkloadSkipDriveDeployAction: String {
         t(en: "Skip Drive & Deploy", zhHans: "跳过 Drive 直接部署", zhHant: "略過 Drive 直接部署", ja: "Drive をスキップしてデプロイ", de: "Drive überspringen & starten")
+    }
+    public var computeWorkloadSkipDriveConnectAction: String {
+        t(en: "Skip Drive & Connect", zhHans: "跳过 Drive 直接连接", zhHant: "略過 Drive 直接連線", ja: "Drive をスキップして接続", de: "Drive überspringen & verbinden")
     }
     public var menuBarComputeWorkloadFailed: String {
         t(en: "GPU active · deploy failed", zhHans: "GPU 运行中 · 部署失败", zhHant: "GPU 運行中 · 部署失敗", ja: "GPU 稼働中 · デプロイ失敗", de: "GPU aktiv · Fehler")
@@ -7406,6 +7492,12 @@ extension L10n {
     }
     public var computeSlotMetaStarting: String {
         t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…")
+    }
+    public var computeSlotMetaAwaitingDrive: String {
+        t(en: "Drive auth", zhHans: "待授权 Drive", zhHant: "待授權 Drive", ja: "Drive 認可待ち", de: "Drive-Freigabe")
+    }
+    public var computeSlotMetaDriveTimedOut: String {
+        t(en: "Drive timeout", zhHans: "Drive 超时", zhHant: "Drive 逾時", ja: "Drive タイムアウト", de: "Drive-Zeitlimit")
     }
     public var computeSlotMetaStopping: String {
         t(en: "Stopping…", zhHans: "停止中…", zhHant: "停止中…", ja: "停止中…", de: "Stoppt…")

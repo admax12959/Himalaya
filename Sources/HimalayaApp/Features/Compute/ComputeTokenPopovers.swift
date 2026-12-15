@@ -89,13 +89,13 @@ private struct ComputeDrivePopoverView: View {
     @Environment(\.himalayaTheme) private var theme
 
     var body: some View {
-        let isDark = colorScheme == .dark, mountDrive = viewModel.draftConfig.mountDrive
+        let isDark = colorScheme == .dark, mountDrive = viewModel.draftConfig.mountDrive, recipe = viewModel.draftConfig.recipe
         ComputePopoverContainer(width: 280) {
             ComputePopoverHeader(l10n.computePopDriveTitle, isDark: isDark)
-            choiceRow(title: l10n.computeTokenMountDrive, subtitle: l10n.computePopDriveMountSub, isSelected: mountDrive, isDark: isDark, accent: theme.accent) {
+            choiceRow(title: l10n.computeTokenMountDrive, subtitle: l10n.computePopDriveMountSub(for: recipe), isSelected: mountDrive, isDark: isDark, accent: theme.accent) {
                 viewModel.setMountDrive(true); viewModel.sendUXEvent(.closePopover)
             }
-            choiceRow(title: l10n.computeTokenNoDrive, subtitle: l10n.computePopDriveSkipSub, isSelected: !mountDrive, isDark: isDark, accent: theme.accent) {
+            choiceRow(title: l10n.computeTokenNoDrive, subtitle: l10n.computePopDriveSkipSub(for: recipe), isSelected: !mountDrive, isDark: isDark, accent: theme.accent) {
                 viewModel.setMountDrive(false); viewModel.sendUXEvent(.closePopover)
             }
         }

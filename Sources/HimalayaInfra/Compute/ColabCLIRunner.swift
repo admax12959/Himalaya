@@ -2601,8 +2601,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return ComputeDriveMountChallenge(authorizationURL: url, expiresAt: Date().addingTimeInterval(120))
         case .completedImmediately(let inlineCheck):
             pendingDriveMounts[key] = PendingDriveMountEntry(session: process, collector: collector, stderrTail: stderrTail, drainTask: drainTask, completedImmediately: true, driveCheck: inlineCheck)
-            guard let fallbackURL = URL(string: "https://accounts.google.com/o/oauth2/auth") else { throw ComputeBackendError.driveMountUnverified }
-            return ComputeDriveMountChallenge(authorizationURL: fallbackURL, expiresAt: Date().addingTimeInterval(120))
+            return ComputeDriveMountChallenge(
+                authorizationURL: nil,
+                expiresAt: Date().addingTimeInterval(120),
+                completedImmediately: true,
+                immediateResult: inlineCheck
+            )
         }
     }
 

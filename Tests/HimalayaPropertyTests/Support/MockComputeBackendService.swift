@@ -250,6 +250,10 @@ public actor MockComputeBackendService: ComputeBackendService {
     private var removeAccountActiveLeases: [ActiveRunLease?] = []
     private var driveMountErrorQueue: [ComputeBackendError?] = []
     private var driveMountConfirmErrorQueue: [ComputeBackendError?] = []
+    private var driveMountImmediateCompletionQueue: [ComputeDriveMountResult?] = []
+    private var driveMountConfirmResultQueue: [ComputeDriveMountResult] = []
+    private var cancelDriveMountDelayMs: Int = 0
+    private var driveOperationTrace: [String] = []
 
     // Toolchain lifecycle spies / fault injection (Wave 4).
     private var customColabPath: String?
@@ -458,6 +462,10 @@ public actor MockComputeBackendService: ComputeBackendService {
     }
     public func setDriveMountErrorQueue(_ queue: [ComputeBackendError?]) { driveMountErrorQueue = queue }
     public func setDriveMountConfirmErrorQueue(_ queue: [ComputeBackendError?]) { driveMountConfirmErrorQueue = queue }
+    public func setDriveMountImmediateCompletionQueue(_ queue: [ComputeDriveMountResult?]) { driveMountImmediateCompletionQueue = queue }
+    public func setDriveMountConfirmResultQueue(_ queue: [ComputeDriveMountResult]) { driveMountConfirmResultQueue = queue }
+    public func setCancelDriveMountDelayMs(_ ms: Int) { cancelDriveMountDelayMs = max(0, ms) }
+    public func recordedDriveOperationTrace() -> [String] { driveOperationTrace }
     public func recordedRemoveSecretCallCount() -> Int { removeSecretCallCount }
     public func recordedMaxConcurrentCheckItems() -> Int { maxConcurrentCheckItems }
 
@@ -893,9 +901,22 @@ public actor MockComputeBackendService: ComputeBackendService {
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {
         lifecycleOrder.append("requestDriveMount")
+        driveOperationTrace.append("request:start")
+        defer { driveOperationTrace.append("request:end") }
         try await pace()
         if !driveMountErrorQueue.isEmpty, let err = driveMountErrorQueue.removeFirst() {
             throw err
+        }
+        if !driveMountImmediateCompletionQueue.isEmpty {
+            let immediate = driveMountImmediateCompletionQueue.removeFirst()
+            if let immediate {
+                return ComputeDriveMountChallenge(
+                    authorizationURL: nil,
+                    expiresAt: Date().addingTimeInterval(120),
+                    completedImmediately: true,
+                    immediateResult: immediate
+                )
+            }
         }
         return ComputeDriveMountChallenge(
             authorizationURL: URL(string: "https://accounts.google.com/o/oauth2/auth?scope=drive.preview")!,
@@ -905,15 +926,25 @@ public actor MockComputeBackendService: ComputeBackendService {
 
     public func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult {
         lifecycleOrder.append("confirmDriveMount")
+        driveOperationTrace.append("confirm:start")
+        defer { driveOperationTrace.append("confirm:end") }
         try await pace()
         if !driveMountConfirmErrorQueue.isEmpty, let err = driveMountConfirmErrorQueue.removeFirst() {
             throw err
+        }
+        if !driveMountConfirmResultQueue.isEmpty {
+            return driveMountConfirmResultQueue.removeFirst()
         }
         return ComputeDriveMountResult(isMounted: true, mountPoint: "/content/drive", verifiedViaProcMounts: true, hasMyDriveDirectory: true)
     }
 
     public func cancelPendingDriveMount(accountID: String, sessionName: String) async {
+        driveOperationTrace.append("cancel:start")
+        if cancelDriveMountDelayMs > 0 {
+            try? await Task.sleep(for: .milliseconds(cancelDriveMountDelayMs))
+        }
         cancelledDriveMounts.append("\(accountID):\(sessionName)")
+        driveOperationTrace.append("cancel:end")
     }
 
     @discardableResult

@@ -1001,4 +1001,70 @@ struct StatusBarPopoverTests {
             )
         )
     }
+
+    @Test("Drive Audit Fix 2: StatusBarPopoverView surfaces .mountingDrive as amber awaiting-Drive (not starting) and distinguishes Drive timeout from deploy failure")
+    @MainActor
+    func statusBarSurfacesMountingDriveAndDriveTimedOutDistinctly() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-drive-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths, enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false, autoStartTasks: false)
+        defer { sentinel.shutdown() }
+        let agVM = AntigravityViewModel(proxyHub: proxyHub, paths: paths, enableIO: false, overrideDiscoveredApps: [])
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+
+        let acct = ComputeAccountSummary(id: "acct-drive", email: "d@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acct], simulatedDelayMs: 2)
+        let computeVM = ComputeViewModel(
+            proxyHub: proxyHub, backend: backend, paths: paths, logCenter: AppLogCenter(capacity: 32),
+            enableIO: false, l10nProvider: { L10n(.zhHans) }, activityController: StatusBarNoopActivityAsserter()
+        )
+        await computeVM.bootstrapIfNeeded()
+        computeVM.selectRecipe(.comfyui)
+        computeVM.setMountDrive(true)
+        computeVM.requestStartRun()
+
+        for _ in 0..<150 {
+            if case .mountingDrive = computeVM.pipelineMachine.state,
+               case .awaitingUserConsent = computeVM.driveConsentMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let l10n = L10n(.zhHans)
+        let snapAwaiting = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark, palette: .glacier, l10n: l10n, isDark: true,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            compute: computeVM, isProbeRevealed: false
+        )
+        let awaitingRow = try #require(snapAwaiting.modules.first(where: { $0.moduleID == .compute }))
+        #expect(awaitingRow.dotTone == .amber, ".mountingDrive must surface amber alert dot in menu bar")
+        #expect(awaitingRow.summaryText.contains(l10n.menuBarComputeAwaitingDrive), "Expected Drive auth copy, got \(awaitingRow.summaryText)")
+        #expect(!awaitingRow.summaryText.contains(l10n.menuBarComputeStarting), ".mountingDrive must not hide behind generic starting copy")
+
+        // Trigger Drive timeout -> menu bar must distinguish Drive timeout from generic deployment failure
+        computeVM.applyDriveConsentEventForTesting(.countdownExpired(generation: computeVM.driveConsentMachine.activeGeneration))
+        for _ in 0..<150 {
+            if case .workloadFailed(_, _, .driveMountTimedOut, _) = computeVM.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let snapTimedOut = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark, palette: .glacier, l10n: l10n, isDark: true,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            compute: computeVM, isProbeRevealed: false
+        )
+        let timedOutRow = try #require(snapTimedOut.modules.first(where: { $0.moduleID == .compute }))
+        #expect(timedOutRow.dotTone == .amber)
+        #expect(timedOutRow.summaryText.contains(l10n.menuBarComputeDriveTimedOut), "Expected Drive timed out copy, got \(timedOutRow.summaryText)")
+        #expect(!timedOutRow.summaryText.contains(l10n.menuBarComputeWorkloadFailed), "Drive timeout must not misreport deployment failure")
+
+        await computeVM.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }

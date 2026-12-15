@@ -166,7 +166,7 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
         if let account {
             obj["account_email"] = .string(account.email)
         }
-        if let authURL = slot.activeDriveChallenge?.authorizationURL.absoluteString {
+        if let authURL = slot.activeDriveChallenge?.authorizationURL?.absoluteString {
             obj["drive_authorization_url"] = .string(authURL)
         }
         if let errDetail = slot.lastErrorDetails, !errDetail.isEmpty {
@@ -182,7 +182,7 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
         case .allocating(_, let attempt): return "allocating(attempt=\(attempt))"
         case .mountingDrive: return "mounting_drive"
         case .bootstrapping: return "bootstrapping"
-        case .workloadFailed(_, _, let reason): return "workload_failed(\(String(describing: reason)))"
+        case .workloadFailed(_, _, let reason, let afterBootstrap): return "workload_failed(\(String(describing: reason)),afterBootstrap=\(afterBootstrap))"
         case .exposing: return "exposing"
         case .channelUnavailable: return "channel_unavailable"
         case .ready: return "ready"
@@ -1119,7 +1119,7 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
             "slot_id": .string(slot.id.rawValue),
             "drive_consent_state": .string(describeDriveConsentState(slot.driveConsentMachine.state))
         ]
-        if let authURL = slot.activeDriveChallenge?.authorizationURL.absoluteString {
+        if let authURL = slot.activeDriveChallenge?.authorizationURL?.absoluteString {
             obj["authorization_url"] = .string(authURL)
         }
         return .json(MCPJSONValue.object(obj))

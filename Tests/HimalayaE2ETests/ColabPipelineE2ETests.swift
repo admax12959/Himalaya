@@ -608,7 +608,7 @@ struct ColabPipelineE2ETests {
 
         // 5. Drive mount consent -> continue -> dual `/proc/mounts` `fuse.drive` + `MyDrive` verification
         let challenge = try await service.requestDriveMount(accountID: account.id, sessionName: alloc.sessionName)
-        #expect(challenge.authorizationURL.absoluteString.contains("drive.file"))
+        #expect(challenge.authorizationURL?.absoluteString.contains("drive.file") == true)
         let mountResult = try await service.confirmDriveMountAndVerify(accountID: account.id, sessionName: alloc.sessionName)
         #expect(mountResult.isMounted == true)
         #expect(mountResult.verifiedViaProcMounts == true)

@@ -6,6 +6,7 @@ import HimalayaInfra
 import Network
 import os
 import SwiftUI
+import UserNotifications
 
 // MARK: - Backend Factory & Explicit View-Layer Enums
 
@@ -289,6 +290,9 @@ public final class ComputeViewModel {
         didSet { if usageSnapshotByAccount != oldValue { refreshCachedProjectionSnapshots() } }
     }
     public private(set) var serverSessionsByAccount: [String: [ColabServerSession]] = [:]
+
+    /// Injectable test/presentation hook fired when a slot enters `.awaitingUserConsent` for Google Drive.
+    @ObservationIgnored internal var onDriveConsentAttentionNeeded: (@MainActor @Sendable (_ slotAlias: String, _ gpuLabel: String, _ authURL: URL?) -> Void)?
 
     /// Event-driven cached immutable `Sendable` slot-tab snapshots (0Hz on 1Hz telemetry / 120Hz UX drag).
     public private(set) var cachedSlotTabs: [ComputeSlotTabSnapshot] = []
@@ -1454,7 +1458,15 @@ public final class ComputeViewModel {
                 endpoint: slot.leasedOrActiveEndpoint,
                 isSSHConnected: slot.tunnelMachine.isSSHConnected,
                 isCloudflareActive: slot.tunnelMachine.isCloudflareActive,
-                has412ConcurrencyHint: slot.concurrencyLimit412Context?.isLikelyConcurrencyLimit == true
+                has412ConcurrencyHint: slot.concurrencyLimit412Context?.isLikelyConcurrencyLimit == true,
+                isAwaitingDriveConsent: {
+                    if case .mountingDrive = slot.pipelineMachine.state { return true }
+                    return false
+                }(),
+                isDriveMountTimedOut: {
+                    if case .workloadFailed(_, _, .driveMountTimedOut, _) = slot.pipelineMachine.state { return true }
+                    return false
+                }()
             )
         }
     }
@@ -2249,14 +2261,28 @@ public final class ComputeViewModel {
     private func loadPersistedStateIfEnabled() async {
         guard enableIO, !hasLoadedPersistedState else { return }
         let fileURL = paths.computeHistoryFileURL
-        let result = await Task.detached(priority: .userInitiated) { () -> Result<ComputePersistedState?, any Error> in
+        let result = await Task.detached(priority: .userInitiated) { () -> Result<(state: ComputePersistedState, needsDriveDefaultMigrationPersist: Bool)?, any Error> in
             guard FileManager.default.fileExists(atPath: fileURL.path) else { return .success(nil) }
-            return Result { try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL) }
+            return Result {
+                let rawData = try Data(contentsOf: fileURL)
+                let needsMigPersist: Bool
+                if let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                   let ver = obj["driveDefaultMigrationVersion"] as? Int,
+                   ver >= ComputePersistedState.currentDriveDefaultMigrationVersion {
+                    needsMigPersist = false
+                } else {
+                    needsMigPersist = true
+                }
+                let decoded = try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL)
+                return (decoded, needsMigPersist)
+            }
         }.value
         guard !Task.isCancelled else { return }
         hasLoadedPersistedState = true
         switch result {
-        case .success(let loaded?):
+        case .success(let loadedTuple?):
+            let loaded = loadedTuple.state
+            let needsDriveMigrationPersist = loadedTuple.needsDriveDefaultMigrationPersist
             isRestoringPersistedState = true
             guardsConfig = loaded.guardsConfig
             artifactSyncConfig = loaded.artifactSyncConfig
@@ -2385,6 +2411,9 @@ public final class ComputeViewModel {
 
             if !report.remappedPortsBySlotID.isEmpty {
                 logCompute(.info, "Synced remapped local port(s) on startup restore: \(report.remappedPortsBySlotID)")
+                schedulePersistState()
+            } else if needsDriveMigrationPersist {
+                logCompute(.info, "Migrated legacy LLM mountDrive default in persisted compute history")
                 schedulePersistState()
             }
 
@@ -4221,7 +4250,7 @@ public final class ComputeViewModel {
 
     public func retryFailedWorkload(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
-        guard case .workloadFailed(let runID, _, let reason) = slot.pipelineMachine.state else { return }
+        guard case .workloadFailed(let runID, _, let reason, let afterBootstrap) = slot.pipelineMachine.state else { return }
         if reason != .driveMountTimedOut {
             guard slot.draftConfig.isExtraLlamaArgsValid else { return }
             if var exec = slot.activeExecutionConfig {
@@ -4233,15 +4262,32 @@ public final class ComputeViewModel {
         slot.lastErrorDetails = nil
         HimalayaHaptics.tap()
         if reason == .driveMountTimedOut {
+            logCompute(.info, "[\(slot.displayAlias)] Retrying Google Drive mount from workloadFailed (run=\(runID), afterBootstrap=\(afterBootstrap))")
             applyPipelineEffects(slot.pipelineMachine.transition(.retryDriveMount(runID: runID)), for: slot)
         } else {
+            logCompute(.info, "[\(slot.displayAlias)] Retrying workload bootstrap from workloadFailed (run=\(runID))")
             applyPipelineEffects(slot.pipelineMachine.transition(.retryBootstrap(runID: runID)), for: slot)
         }
     }
 
     public func skipDriveAndRetryBootstrap(for slotID: ComputeSlotID? = nil) {
         let slot = slotID.flatMap { self.slot(for: $0) } ?? selectedSlot
-        guard case .workloadFailed(let runID, _, _) = slot.pipelineMachine.state else { return }
+        guard case .workloadFailed(let runID, _, let reason, let afterBootstrap) = slot.pipelineMachine.state else { return }
+        if reason == .driveMountTimedOut {
+            if !afterBootstrap {
+                guard slot.draftConfig.isExtraLlamaArgsValid else { return }
+                if var exec = slot.activeExecutionConfig {
+                    exec.contextLength = slot.draftConfig.contextLength
+                    exec.extraLlamaArgs = slot.draftConfig.extraLlamaArgs
+                    slot.activeExecutionConfig = exec
+                }
+            }
+            slot.lastErrorDetails = nil
+            HimalayaHaptics.tap()
+            logCompute(.info, "[\(slot.displayAlias)] Skipping Google Drive after timeout (run=\(runID), afterBootstrap=\(afterBootstrap)) -> \(afterBootstrap ? "exposing" : "bootstrapping")")
+            applyPipelineEffects(slot.pipelineMachine.transition(.driveMountSkipped(runID: runID)), for: slot)
+            return
+        }
         guard slot.draftConfig.isExtraLlamaArgsValid else { return }
         if var exec = slot.activeExecutionConfig {
             exec.contextLength = slot.draftConfig.contextLength
@@ -4250,6 +4296,7 @@ public final class ComputeViewModel {
         }
         slot.lastErrorDetails = nil
         HimalayaHaptics.tap()
+        logCompute(.info, "[\(slot.displayAlias)] Retrying workload bootstrap from workloadFailed (run=\(runID))")
         applyPipelineEffects(slot.pipelineMachine.transition(.retryBootstrap(runID: runID)), for: slot)
     }
 
@@ -4425,6 +4472,9 @@ public final class ComputeViewModel {
             return (l10n.computeStopUnverifiedSummary, (raw != nil && !raw!.isEmpty && raw != l10n.computeStopUnverifiedSummary) ? raw : nil)
         }
         guard let raw = slot.lastErrorDetails?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            if reason == .driveMountTimedOut {
+                return (l10n.computeDriveTimedOutErrorSummary, nil)
+            }
             return (l10n.computeFailedTitle, nil)
         }
         if let split = raw.range(of: "\n\n") {
@@ -4710,7 +4760,11 @@ public final class ComputeViewModel {
 
     // MARK: - Drive Consent & External Billing Banner Actions
 
-    public func openDriveAuthorizationURL() { guard let url = selectedSlot.activeDriveChallenge?.authorizationURL else { return }; NSWorkspace.shared.open(url) }
+    public func openDriveAuthorizationURL() {
+        guard let url = selectedSlot.activeDriveChallenge?.authorizationURL else { return }
+        logCompute(.info, "[\(selectedSlot.displayAlias)] User opened Google Drive authorization page in browser")
+        NSWorkspace.shared.open(url)
+    }
     public func confirmDriveConsentAuthorized() { applyDriveConsentEffects(transitionDriveConsent(.userConfirmedConsent, for: selectedSlot), for: selectedSlot) }
     public func renewDriveConsentLink() { applyDriveConsentEffects(transitionDriveConsent(.renewAuthLink, for: selectedSlot), for: selectedSlot) }
     public func skipDriveConsentAndContinue() { applyDriveConsentEffects(transitionDriveConsent(.skipDrive, for: selectedSlot), for: selectedSlot) }
@@ -5317,7 +5371,7 @@ public final class ComputeViewModel {
         }
         let errorSummary: String? = switch slot.pipelineMachine.state {
         case .failed(let r): resolvedFailureErrorPresentation(for: r, in: slot, l10n: activeL10n).summary
-        case .workloadFailed(_, _, let r): resolvedFailureErrorPresentation(for: r, in: slot, l10n: activeL10n).summary
+        case .workloadFailed(_, _, let r, _): resolvedFailureErrorPresentation(for: r, in: slot, l10n: activeL10n).summary
         case .channelUnavailable: activeL10n.computeChannelUnavailableBannerTitle
         case .sessionLost(_, let r, _): "\(activeL10n.computeSessionLostTitle) (\(r.rawValue))"
         default:
@@ -5359,7 +5413,7 @@ public final class ComputeViewModel {
         case .idle: "idle"; case .preflight(let id): "preflight (run=\(id))"; case .allocating(let id, let a): "allocating (run=\(id), attempt=\(a))"
         case .mountingDrive(let id, _, let after): "mountingDrive (run=\(id), afterBootstrap=\(after))"
         case .bootstrapping(let id, _, let p): "bootstrapping (run=\(id), pendingDrive=\(p))"
-        case .workloadFailed(let id, _, let r): "workloadFailed (run=\(id), gpuPreserved=true, reason=\(r))"
+        case .workloadFailed(let id, _, let r, let after): "workloadFailed (run=\(id), gpuPreserved=true, reason=\(r), afterBootstrap=\(after))"
         case .exposing(let id, _): "exposing (run=\(id))"
         case .channelUnavailable(let id, _): "channelUnavailable (run=\(id), gpuPreserved=true)"; case .ready(let id, _, _): "ready (run=\(id))"
         case .recoveringTunnel(let id, _, let a): "recoveringTunnel (run=\(id), attempt=\(a))"
@@ -6118,7 +6172,7 @@ public final class ComputeViewModel {
                 }
             }
         }
-        if case .workloadFailed(let runID, let endpoint, _) = slot.pipelineMachine.state, !isTerminating {
+        if case .workloadFailed(let runID, let endpoint, _, _) = slot.pipelineMachine.state, !isTerminating {
             if !slot.tasks.has(.meterTimer) { startMeterTimer(for: slot) }
             ensureKernelHeartbeatRunning(for: slot, runID: runID, endpoint: endpoint)
         }
@@ -9061,14 +9115,66 @@ public final class ComputeViewModel {
         let effects = slot._driveConsentMachine.transition(event)
         let nextRem = slot._driveConsentMachine.remainingSeconds
         if slot.telemetry.driveRemainingSeconds != nextRem { slot.telemetry.driveRemainingSeconds = nextRem }
-        if before != Self.driveConsentCoarseKey(slot._driveConsentMachine.state) { slot.driveConsentPhaseRevision &+= 1 }
+        if before != Self.driveConsentCoarseKey(slot._driveConsentMachine.state) {
+            slot.driveConsentPhaseRevision &+= 1
+            refreshCachedProjectionSnapshots()
+        }
         return effects
     }
 
     private func cancelDriveTasks(for slot: ComputeSlotModel, abortRemote: Bool = false) {
         slot.tasks.cancel(.driveCountdown); slot.tasks.cancel(.driveRequest)
         if abortRemote, !isTerminating, let accountID = effectiveAccountID(for: slot), let sessionName = slot.activeSessionName {
-            Task { [backend] in await backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName) }
+            let previousCancel = slot.pendingDriveCancelTask
+            slot.pendingDriveCancelTask = Task { [backend] in
+                await previousCancel?.value
+                await backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
+            }
+        }
+    }
+
+    private func notifyDriveConsentAttentionNeeded(for slot: ComputeSlotModel, authURL: URL?) {
+        let gpuLabel = (slot.activeAllocationAccelerator ?? slot.effectiveExecutionConfig.accelerator).cliFlagValue
+        let slotAlias = slot.displayAlias
+        if let hook = onDriveConsentAttentionNeeded {
+            hook(slotAlias, gpuLabel, authURL)
+            return
+        }
+        guard enableIO, !isTerminating, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        if let app = NSApp, !app.isActive {
+            app.requestUserAttention(.informationalRequest)
+        }
+        let l10n = l10nProvider()
+        let title = l10n.computeDriveNotificationTitle
+        let body = l10n.computeDriveNotificationBody(slotAlias: slotAlias, gpu: gpuLabel)
+        let notifID = "himalaya.drive.consent.\(slot.id.rawValue)"
+        Self.deliverSystemDriveConsentNotification(identifier: notifID, title: title, body: body)
+    }
+
+    private nonisolated static func deliverSystemDriveConsentNotification(
+        identifier: String,
+        title: String,
+        body: String
+    ) {
+        UNUserNotificationCenter.current().getNotificationSettings { settings in
+            let deliver: @Sendable () -> Void = {
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
+                UNUserNotificationCenter.current().add(request, withCompletionHandler: nil)
+            }
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { deliver() }
+                }
+            default:
+                break
+            }
         }
     }
 
@@ -9076,9 +9182,16 @@ public final class ComputeViewModel {
         guard isSlotLive(slot) else { return }
         let runID = slot.pipelineMachine.activeRunID
         let opEpoch = slot.slotOperationEpoch
+        let willRequestNewAuthLink = effects.contains {
+            if case .requestDriveAuthLink = $0 { return true }
+            return false
+        }
+        let shouldCancelRemoteBeforeRequest = effects.contains(.abortDriveMountProcess) && willRequestNewAuthLink
         for effect in effects {
             switch effect {
             case .requestDriveAuthLink(let generation):
+                slot.activeDriveChallenge = nil
+                slot.lastErrorDetails = nil
                 slot.tasks.set(.driveCountdown, task: Task { [weak self, weak slot] in
                     while !Task.isCancelled {
                         try? await Task.sleep(for: .seconds(1))
@@ -9088,50 +9201,99 @@ public final class ComputeViewModel {
                     }
                 })
                 guard let accountID = effectiveAccountID(for: slot), let sessionName = slot.activeSessionName else {
+                    logCompute(.warning, "[\(slot.displayAlias)] Google Drive auth link request aborted: missing active account or session (gen=\(generation))")
                     slot.lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     applyDriveConsentEffects(transitionDriveConsent(.authLinkExpired(generation: generation), for: slot), for: slot); return
                 }
+                let priorCancelTask = slot.pendingDriveCancelTask
+                slot.pendingDriveCancelTask = nil
+                logCompute(.info, "[\(slot.displayAlias)] Requesting Google Drive mount auth link (gen=\(generation), session=\(sessionName), cancelPrior=\(shouldCancelRemoteBeforeRequest))")
                 slot.tasks.set(.driveRequest, task: Task { [weak self, weak slot] in
                     guard let self, let slot else { return }
+                    if let priorCancelTask {
+                        await priorCancelTask.value
+                    }
+                    if shouldCancelRemoteBeforeRequest {
+                        await self.backend.cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
+                    }
+                    guard !Task.isCancelled, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
+                          slot._driveConsentMachine.activeGeneration == generation else { return }
                     do {
                         let challenge = try await self.backend.requestDriveMount(accountID: accountID, sessionName: sessionName)
                         guard !Task.isCancelled, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                               slot._driveConsentMachine.activeGeneration == generation else { return }
-                        slot.activeDriveChallenge = challenge
-                        self.applyDriveConsentEffects(self.transitionDriveConsent(.authLinkReceived(generation: generation), for: slot), for: slot)
+                        if challenge.completedImmediately {
+                            slot.activeDriveChallenge = nil
+                            slot.lastErrorDetails = nil
+                            self.logCompute(.info, "[\(slot.displayAlias)] Google Drive mount completed immediately without OAuth popup; verifying /proc/mounts (gen=\(generation))")
+                            self.applyDriveConsentEffects(self.transitionDriveConsent(.authCompletedImmediately(generation: generation), for: slot), for: slot)
+                        } else if let authURL = challenge.authorizationURL {
+                            slot.activeDriveChallenge = challenge
+                            slot.lastErrorDetails = nil
+                            self.logCompute(.info, "[\(slot.displayAlias)] Received Google Drive OAuth link; awaiting user consent (gen=\(generation))")
+                            self.applyDriveConsentEffects(self.transitionDriveConsent(.authLinkReceived(generation: generation), for: slot), for: slot)
+                            self.notifyDriveConsentAttentionNeeded(for: slot, authURL: authURL)
+                        } else {
+                            slot.activeDriveChallenge = nil
+                            slot.lastErrorDetails = self.localizedBackendError(ComputeBackendError.driveMountUnverified)
+                            self.logCompute(.warning, "[\(slot.displayAlias)] Google Drive auth link response missing authorization URL (gen=\(generation))")
+                            self.applyDriveConsentEffects(self.transitionDriveConsent(.authLinkExpired(generation: generation), for: slot), for: slot)
+                        }
                     } catch {
                         guard !Task.isCancelled, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                               slot._driveConsentMachine.activeGeneration == generation else { return }
+                        self.logCompute(.warning, "[\(slot.displayAlias)] Google Drive auth link request failed (gen=\(generation)): \(error)")
                         slot.lastErrorDetails = self.localizedBackendError(error)
                         self.applyDriveConsentEffects(self.transitionDriveConsent(.authLinkExpired(generation: generation), for: slot), for: slot)
                     }
                 })
             case .verifyProcMountsFuseDrive(let generation):
+                slot.lastErrorDetails = nil
                 guard let accountID = effectiveAccountID(for: slot), let sessionName = slot.activeSessionName else {
+                    logCompute(.warning, "[\(slot.displayAlias)] Google Drive mount verification aborted: missing active account or session (gen=\(generation))")
                     slot.lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
                     applyDriveConsentEffects(transitionDriveConsent(.mountVerificationCompleted(generation: generation, hasFuseDriveInProcMounts: false, hasMyDriveDirectory: false), for: slot), for: slot); return
                 }
+                logCompute(.info, "[\(slot.displayAlias)] Verifying Google Drive mount via /proc/mounts & MyDrive (gen=\(generation), session=\(sessionName))")
                 slot.tasks.set(.driveRequest, task: Task { [weak self, weak slot] in
                     guard let self, let slot else { return }
                     do {
                         let r = try await self.backend.confirmDriveMountAndVerify(accountID: accountID, sessionName: sessionName)
                         guard !Task.isCancelled, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                               slot._driveConsentMachine.activeGeneration == generation else { return }
+                        self.logCompute(
+                            r.isMounted ? .info : .warning,
+                            "[\(slot.displayAlias)] Google Drive verification completed (gen=\(generation), mounted=\(r.isMounted), fuse=\(r.verifiedViaProcMounts), myDrive=\(r.hasMyDriveDirectory))"
+                        )
+                        if !(r.verifiedViaProcMounts && r.hasMyDriveDirectory) {
+                            slot.lastErrorDetails = self.l10nProvider().computeDriveNotDetectedDetail(
+                                hasFuse: r.verifiedViaProcMounts,
+                                hasMyDrive: r.hasMyDriveDirectory
+                            )
+                        }
                         self.applyDriveConsentEffects(self.transitionDriveConsent(.mountVerificationCompleted(generation: generation, hasFuseDriveInProcMounts: r.verifiedViaProcMounts, hasMyDriveDirectory: r.hasMyDriveDirectory), for: slot), for: slot)
                     } catch {
                         guard !Task.isCancelled, self.isSlotLive(slot), slot.slotOperationEpoch == opEpoch,
                               slot._driveConsentMachine.activeGeneration == generation else { return }
+                        self.logCompute(.warning, "[\(slot.displayAlias)] Google Drive verification failed (gen=\(generation)): \(error)")
                         slot.lastErrorDetails = self.localizedBackendError(error)
                         self.applyDriveConsentEffects(self.transitionDriveConsent(.mountVerificationCompleted(generation: generation, hasFuseDriveInProcMounts: false, hasMyDriveDirectory: false), for: slot), for: slot)
                     }
                 })
             case .notifyDriveMounted:
+                slot.lastErrorDetails = nil
+                logCompute(.info, "[\(slot.displayAlias)] Google Drive mount verified and active (run=\(runID))")
                 cancelDriveTasks(for: slot); applyPipelineEffects(slot.pipelineMachine.transition(.driveMountVerified(runID: runID)), for: slot)
             case .abortDriveMountProcess:
-                cancelDriveTasks(for: slot, abortRemote: true)
+                logCompute(.info, "[\(slot.displayAlias)] Aborting pending Google Drive mount helper (run=\(runID), renew=\(willRequestNewAuthLink))")
+                // When paired with `.requestDriveAuthLink` (`.renewAuthLink`), remote cancellation runs sequentially inside `.driveRequest` before `requestDriveMount` to eliminate async cancellation races.
+                cancelDriveTasks(for: slot, abortRemote: !willRequestNewAuthLink)
             case .continuePipelineWithoutDrive:
+                slot.lastErrorDetails = nil
+                logCompute(.info, "[\(slot.displayAlias)] User skipped Google Drive mount; continuing pipeline (run=\(runID))")
                 cancelDriveTasks(for: slot); applyPipelineEffects(slot.pipelineMachine.transition(.driveMountSkipped(runID: runID)), for: slot)
             case .abortDriveMountAndCancelPipeline:
+                logCompute(.warning, "[\(slot.displayAlias)] Google Drive consent timed out after \(ColabDriveConsentMachine.consentTimeoutSeconds)s; preserving live GPU in workloadFailed (run=\(runID))")
                 cancelDriveTasks(for: slot, abortRemote: true); applyPipelineEffects(slot.pipelineMachine.transition(.driveMountTimedOut(runID: runID)), for: slot)
             }
         }

@@ -832,12 +832,13 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
-        case .workloadFailed:
+        case .workloadFailed(_, _, let reason, _):
+            let statusCopy = (reason == .driveMountTimedOut) ? l10n.menuBarComputeDriveTimedOut : l10n.menuBarComputeWorkloadFailed
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
                 dotTone: .amber,
-                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeWorkloadFailed)",
+                summaryText: "\(gpuLabel) · \(statusCopy)",
                 summaryTone: .amber,
                 monospaced: false,
                 isDimmed: false,
@@ -856,7 +857,19 @@ internal struct MenuBarPopoverContainerView: View {
                 inlineAction: nil,
                 isDark: isDark
             )
-        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
+        case .mountingDrive:
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .amber,
+                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeAwaitingDrive)",
+                summaryTone: .amber,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .preflight, .allocating, .bootstrapping, .exposing, .reattaching:
             return StatusBarModulePulseItem(
                 moduleID: .compute,
                 title: title,
@@ -1051,7 +1064,11 @@ internal struct MenuBarPopoverContainerView: View {
             case nil: nil
             }
             // Deduplicate GPU name: left label already shows `Alias · GPU`, so right meta stays crisp.
-            let metaText: String = if tab.isRunning {
+            let metaText: String = if tab.isAwaitingDriveConsent {
+                l10n.computeSlotMetaAwaitingDrive
+            } else if tab.isDriveMountTimedOut {
+                l10n.computeSlotMetaDriveTimedOut
+            } else if tab.isRunning {
                 ":\(tab.localPort)"
             } else if tab.isStopping {
                 l10n.computeSlotMetaStopping

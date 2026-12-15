@@ -29,7 +29,7 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
     }
 
     public enum Event: Sendable, Equatable, Hashable {
-        case startConsent, authLinkReceived(generation: UInt64), authLinkExpired(generation: UInt64)
+        case startConsent, authLinkReceived(generation: UInt64), authCompletedImmediately(generation: UInt64), authLinkExpired(generation: UInt64)
         case userConfirmedConsent, renewAuthLink
         case mountVerificationCompleted(generation: UInt64, hasFuseDriveInProcMounts: Bool, hasMyDriveDirectory: Bool)
         case tickSecond, tickSecondForGeneration(generation: UInt64), countdownExpired(generation: UInt64)
@@ -76,13 +76,14 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
         guard state.isInFlight else { return [] }
         let g = state.activeGeneration
         if let requiredGen, requiredGen != g { return [] }
+        // Pause countdown while actively verifying `/proc/mounts` so a verification near t=0 is never killed mid-flight.
+        if case .verifyingMount = state { return [] }
         let next = state.remainingSeconds - 1
         if next <= 0 { state = .timedOut; return [.abortDriveMountAndCancelPipeline] }
         switch state {
         case .waitingForAuthLink: state = .waitingForAuthLink(generation: g, remainingSeconds: next)
         case .awaitingUserConsent: state = .awaitingUserConsent(generation: g, remainingSeconds: next)
         case .linkExpired: state = .linkExpired(generation: g, remainingSeconds: next)
-        case .verifyingMount: state = .verifyingMount(generation: g, remainingSeconds: next)
         default: break
         }
         return []
@@ -104,6 +105,11 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
             guard case .waitingForAuthLink(let g, let rem) = state, gen == g else { return [] }
             state = .awaitingUserConsent(generation: g, remainingSeconds: max(1, min(Self.consentTimeoutSeconds, rem)))
             return []
+
+        case .authCompletedImmediately(let gen):
+            guard case .waitingForAuthLink(let g, let rem) = state, gen == g else { return [] }
+            state = .verifyingMount(generation: g, remainingSeconds: max(1, min(Self.consentTimeoutSeconds, rem)))
+            return [.verifyProcMountsFuseDrive(generation: g)]
 
         case .authLinkExpired(let gen):
             switch state {
@@ -138,6 +144,7 @@ public struct ColabDriveConsentMachine: Sendable, Equatable, Hashable {
 
         case .countdownExpired(let gen):
             guard state.isInFlight, gen == state.activeGeneration else { return [] }
+            if case .verifyingMount = state { return [] }
             state = .timedOut
             return [.abortDriveMountAndCancelPipeline]
 

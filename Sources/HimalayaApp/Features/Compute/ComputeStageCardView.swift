@@ -86,8 +86,9 @@ struct ComputeStageCardView: View {
             return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .channelUnavailable:
             return (HimalayaColor.statusAmber(isDark), "\(l10n.computeTruthChannelUnavailable) · \(rateStr) \(l10n.computeCUPerHourUnit)")
-        case .workloadFailed:
-            return (HimalayaColor.statusAmber(isDark), "\(l10n.computeTruthWorkloadFailed) · \(rateStr) \(l10n.computeCUPerHourUnit)")
+        case .workloadFailed(_, _, let reason, _):
+            let truthLabel = (reason == .driveMountTimedOut) ? l10n.computeTruthDriveTimedOut : l10n.computeTruthWorkloadFailed
+            return (HimalayaColor.statusAmber(isDark), "\(truthLabel) · \(rateStr) \(l10n.computeCUPerHourUnit)")
         case .recoveringTunnel:
             return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting)
         case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
@@ -129,8 +130,8 @@ struct ComputeStageCardView: View {
                 ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .progress(activeStep: resolvedProgressStep()), isCompact: isCompact)
                 ComputeStartingProgressBlockView(viewModel: viewModel, telemetry: viewModel.telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark, accent: theme.accent, reduceMotion: reduceMotion)
             }
-        case .workloadFailed(_, _, let reason):
-            workloadFailedBody(reason: reason, isDark: isDark)
+        case .workloadFailed(_, _, let reason, let afterBootstrap):
+            workloadFailedBody(reason: reason, afterBootstrap: afterBootstrap, isDark: isDark)
         case .ready, .recoveringTunnel:
             runningBody(isDark: isDark)
         case .channelUnavailable:
@@ -321,10 +322,15 @@ struct ComputeStageCardView: View {
         }
     }
 
-    private func workloadFailedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
+    private func workloadFailedBody(reason: ColabPipelineFailureReason, afterBootstrap: Bool, isDark: Bool) -> some View {
         let amber = HimalayaColor.statusAmber(isDark)
         let presentation = viewModel.resolvedFailureErrorPresentation(for: reason, l10n: l10n)
-        let bodyText = (reason == .driveMountTimedOut) ? l10n.computeWorkloadFailedDriveBody : l10n.computeWorkloadFailedBannerBody
+        let bannerTitle = (reason == .driveMountTimedOut) ? l10n.computeWorkloadFailedDriveTitle : l10n.computeWorkloadFailedBannerTitle
+        let bodyText: String = if reason == .driveMountTimedOut {
+            afterBootstrap ? l10n.computeWorkloadFailedDriveAfterBootstrapBody : l10n.computeWorkloadFailedDriveBody
+        } else {
+            l10n.computeWorkloadFailedBannerBody
+        }
         return VStack(alignment: .leading, spacing: 16) {
             ComputeSentenceComposerView(viewModel: viewModel, l10n: l10n, mode: .receipt, isCompact: isCompact)
             if viewModel.isBalanceFloorWarningActive && viewModel.guardsConfig.balanceFloorCU > 0 {
@@ -334,7 +340,7 @@ struct ComputeStageCardView: View {
                 HStack(alignment: .top, spacing: 10) {
                     HimalayaIcon("checkmark.shield.fill", size: 16).foregroundStyle(amber).padding(.top, 1).accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 4) {
-                        Text(l10n.computeWorkloadFailedBannerTitle).font(.system(size: 14, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
+                        Text(bannerTitle).font(.system(size: 14, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
                         Text(bodyText).font(.system(size: 12.5)).foregroundStyle(HimalayaColor.textSecondary(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
                 }
@@ -369,12 +375,13 @@ struct ComputeStageCardView: View {
         }
     }
 
-    private func workloadFailedFooter(reason: ColabPipelineFailureReason) -> some View {
+    private func workloadFailedFooter(reason: ColabPipelineFailureReason, afterBootstrap: Bool) -> some View {
         let retryBlockedByInvalidArgs = !viewModel.isExtraLlamaArgsValid
         let retryCluster = SentenceFlowLayout(horizontalSpacing: 8, lineSpacing: 8) {
             if reason == .driveMountTimedOut {
+                let skipLabel = afterBootstrap ? l10n.computeWorkloadSkipDriveConnectAction : l10n.computeWorkloadSkipDriveDeployAction
                 HimalayaPrimaryButton(l10n.computeWorkloadRetryDriveAction, systemImage: "arrow.clockwise") { viewModel.retryFailedWorkload() }
-                HimalayaSecondaryButton(l10n.computeWorkloadSkipDriveDeployAction, systemImage: "play.fill", isDisabled: retryBlockedByInvalidArgs) { viewModel.skipDriveAndRetryBootstrap() }
+                HimalayaSecondaryButton(skipLabel, systemImage: "play.fill", isDisabled: !afterBootstrap && retryBlockedByInvalidArgs) { viewModel.skipDriveAndRetryBootstrap() }
             } else {
                 HimalayaPrimaryButton(l10n.computeWorkloadRetryDeployAction, systemImage: "arrow.clockwise", isDisabled: retryBlockedByInvalidArgs) { viewModel.retryFailedWorkload() }
             }
@@ -860,8 +867,8 @@ struct ComputeStageCardView: View {
                     viewModel.presentStopConfirmation()
                 }
             }
-        case .workloadFailed(_, _, let reason):
-            workloadFailedFooter(reason: reason)
+        case .workloadFailed(_, _, let reason, let afterBootstrap):
+            workloadFailedFooter(reason: reason, afterBootstrap: afterBootstrap)
         case .canceling, .windingDown, .receipt:
             Color.clear.frame(height: 1)
         case .ready, .recoveringTunnel:
@@ -1303,7 +1310,15 @@ private struct ComputeStartingProgressBlockView: View {
                 if let startedAt = viewModel.runStartedAt { ComputeStartingElapsedText(startedAt: startedAt, isDark: isDark) }
             }
             if case .mountingDrive = viewModel.pipelineMachine.state, viewModel.driveConsentMachine.isInFlight {
-                ComputeDriveConsentInlineBar(viewModel: viewModel, telemetry: telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark)
+                let isSilentImmediateVerify: Bool = {
+                    if case .verifyingMount = viewModel.driveConsentMachine.state, viewModel.activeDriveChallenge == nil {
+                        return true
+                    }
+                    return false
+                }()
+                if !isSilentImmediateVerify {
+                    ComputeDriveConsentInlineBar(viewModel: viewModel, telemetry: telemetry, l10n: l10n, isCompact: isCompact, isDark: isDark)
+                }
             }
         }
     }
@@ -1534,18 +1549,47 @@ private struct ComputeDriveConsentInlineBar: View {
         let amber = HimalayaColor.statusAmber(isDark)
         let isExpired: Bool = if case .linkExpired = viewModel.driveConsentMachine.state { true } else { false }
         let isVerifying: Bool = if case .verifyingMount = viewModel.driveConsentMachine.state { true } else { false }
-        let isWaiting: Bool = if case .waitingForAuthLink = viewModel.driveConsentMachine.state { true } else { viewModel.activeDriveChallenge == nil }
+        let isWaiting: Bool = if case .waitingForAuthLink = viewModel.driveConsentMachine.state { true } else { viewModel.activeDriveChallenge?.authorizationURL == nil }
+        let promptText: String = if isExpired {
+            l10n.computeDriveConsentExpiredPrompt
+        } else if case .waitingForAuthLink = viewModel.driveConsentMachine.state {
+            l10n.computeDriveConsentWaitingPrompt
+        } else {
+            l10n.computeDriveConsentPrompt(for: viewModel.effectiveExecutionConfig.recipe)
+        }
+        let errorPresentation: (summary: String, details: String?)? = {
+            guard isExpired,
+                  let raw = viewModel.lastErrorDetails?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty
+            else { return nil }
+            if let split = raw.range(of: "\n\n") {
+                let head = String(raw[..<split.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let tail = String(raw[split.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !head.isEmpty { return (head, tail.isEmpty ? nil : tail) }
+            }
+            return (raw, nil)
+        }()
 
         ComputeTintedCallout(tint: amber, isDark: isDark, verticalPadding: 10, fillOpacityLight: 0.09, borderOpacity: 0.32) {
             VStack(alignment: .leading, spacing: 10) {
                 ComputeAdaptiveStack(isCompact: isCompact, compactSpacing: 6, regularSpacing: 8, alignment: .top) {
                     HStack(alignment: .top, spacing: 8) {
                         HimalayaIcon("exclamationmark.circle.fill", size: 14).foregroundStyle(amber).padding(.top, 2).accessibilityHidden(true)
-                        Text(isExpired ? l10n.computeDriveConsentExpiredPrompt : l10n.computeDriveConsentPrompt)
+                        Text(promptText)
                             .font(.system(size: 13, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark)).fixedSize(horizontal: false, vertical: true)
                     }
                 } trailing: {
-                    ComputeDriveCountdownBadgeView(telemetry: telemetry, l10n: l10n, isDark: isDark)
+                    ComputeDriveCountdownBadgeView(telemetry: telemetry, isVerifying: isVerifying, l10n: l10n, isDark: isDark)
+                }
+
+                if let err = errorPresentation {
+                    HimalayaErrorCardView(
+                        summary: err.summary,
+                        details: err.details,
+                        showDetailsLabel: l10n.showDetails,
+                        hideDetailsLabel: l10n.hideDetails,
+                        copyHelpText: l10n.copyError
+                    )
                 }
 
                 if isCompact {
@@ -1576,9 +1620,9 @@ private struct ComputeDriveConsentInlineBar: View {
 }
 
 private struct ComputeDriveCountdownBadgeView: View {
-    let telemetry: ComputeLiveTelemetryModel; let l10n: L10n; let isDark: Bool
+    let telemetry: ComputeLiveTelemetryModel; let isVerifying: Bool; let l10n: L10n; let isDark: Bool
     var body: some View {
-        Text(l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(telemetry.driveRemainingSeconds)))
+        Text(isVerifying ? l10n.computeDriveVerifyingBadge : l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(telemetry.driveRemainingSeconds)))
             .font(.system(size: 12, weight: .medium)).monospacedDigit().foregroundStyle(HimalayaColor.statusAmber(isDark))
     }
 }

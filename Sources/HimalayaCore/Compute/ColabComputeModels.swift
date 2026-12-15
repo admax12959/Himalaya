@@ -28,6 +28,7 @@ public enum ComputeRecipe: String, Sendable, Equatable, Hashable, Codable, CaseI
     public var defaultModelID: String { switch self { case .llm: "qwen3-32b"; case .comfyui: "flux-dev"; case .notebook: "nb-blank" } }
     public var defaultLocalPort: Int { switch self { case .llm: 8000; case .comfyui: 8188; case .notebook: 8888 } }
     public var defaultEndpointPath: String { switch self { case .llm: "/v1"; case .comfyui: ""; case .notebook: "/lab" } }
+    public var defaultMountDrive: Bool { switch self { case .llm: false; case .comfyui: true; case .notebook: true } }
     public var supportsModelHotSwap: Bool { self != .notebook }
 }
 
@@ -761,7 +762,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         recipe: ComputeRecipe, accelerator: ColabAccelerator, require80GB: Bool, requestHighMem: Bool = false,
         modelID: String, customModelRepoID: String? = nil, quantization: QuantizationPreset = .auto,
         contextLength: ComputeContextLengthOption = .auto,
-        mountDrive: Bool = true, localPort: Int, enableCloudflareTunnel: Bool = true,
+        mountDrive: Bool? = nil, localPort: Int, enableCloudflareTunnel: Bool = true,
         cloudflareExposureMinutes: Int = ComputeGuardsConfig.sessionLifetimeCloudflareMinutes,
         idleShutdownMinutes: Int = ComputeGuardsConfig.neverIdleShutdownMinutes, saveBeforeShutdown: Bool = true,
         extraLlamaArgs: String = ""
@@ -769,7 +770,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
         self.recipe = recipe; self.accelerator = accelerator; self.require80GB = require80GB; self.requestHighMem = requestHighMem
         self.modelID = modelID; self.customModelRepoID = nonEmptyTrimmed(customModelRepoID)
         self.quantization = quantization; self.contextLength = contextLength
-        self.mountDrive = mountDrive; self.localPort = localPort; self.enableCloudflareTunnel = enableCloudflareTunnel
+        self.mountDrive = mountDrive ?? recipe.defaultMountDrive; self.localPort = localPort; self.enableCloudflareTunnel = enableCloudflareTunnel
         self.cloudflareExposureMinutes = ComputeGuardsConfig.clampCloudflareMinutes(cloudflareExposureMinutes)
         self.idleShutdownMinutes = ComputeGuardsConfig.clampIdleMinutes(idleShutdownMinutes)
         self.saveBeforeShutdown = saveBeforeShutdown
@@ -793,7 +794,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
             customModelRepoID: try c.decodeIfPresent(String.self, forKey: .customModelRepoID),
             quantization: try c.opt(.quantization, .auto),
             contextLength: try c.opt(.contextLength, .auto),
-            mountDrive: try c.opt(.mountDrive, true),
+            mountDrive: try c.opt(.mountDrive, recipe.defaultMountDrive),
             localPort: try c.opt(.localPort, recipe.defaultLocalPort),
             enableCloudflareTunnel: try c.opt(.enableCloudflareTunnel, true),
             cloudflareExposureMinutes: try c.opt(.cloudflareExposureMinutes, ComputeGuardsConfig.sessionLifetimeCloudflareMinutes),
@@ -845,7 +846,7 @@ public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public var isCloudflareSessionLifetime: Bool { cloudflareExposureMinutes == ComputeGuardsConfig.sessionLifetimeCloudflareMinutes }
 
     public static func defaultConfig(for recipe: ComputeRecipe, guards: ComputeGuardsConfig = ComputeGuardsConfig()) -> ComputeDraftConfig {
-        ComputeDraftConfig(recipe: recipe, accelerator: recipe.defaultAccelerator, require80GB: recipe.defaultRequire80GB, modelID: recipe.defaultModelID, localPort: recipe.defaultLocalPort, cloudflareExposureMinutes: guards.defaultCloudflareMinutes, idleShutdownMinutes: guards.defaultIdleMinutes)
+        ComputeDraftConfig(recipe: recipe, accelerator: recipe.defaultAccelerator, require80GB: recipe.defaultRequire80GB, modelID: recipe.defaultModelID, mountDrive: recipe.defaultMountDrive, localPort: recipe.defaultLocalPort, cloudflareExposureMinutes: guards.defaultCloudflareMinutes, idleShutdownMinutes: guards.defaultIdleMinutes)
     }
 
     public static func validatePort(_ port: Int) -> ComputePortValidationError? {
@@ -1144,6 +1145,7 @@ private struct LossyDecodableElement<Element: Decodable>: Decodable {
 /// One corrupt lease, sniper entry, run history entry, custom model, or metadata entry never drops healthy siblings.
 public struct ComputePersistedState: Codable, Sendable, Equatable {
     public static let currentMetadataCacheVersion = 3
+    public static let currentDriveDefaultMigrationVersion = 1
 
     public var draftConfig: ComputeDraftConfig
     public var guardsConfig: ComputeGuardsConfig
@@ -1154,6 +1156,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
     public var favoriteModelKeys: [String]
     public var customModelMetadataCache: [String: ComputeModelSpec]
     public var customModelMetadataCacheVersion: Int
+    public var driveDefaultMigrationVersion: Int
     public var autoRetryOnAllocationFailure: Bool
     public var sniperScheduleConfig: SniperScheduleConfig
     public var sniperTelemetry: SniperTelemetryRingBuffer
@@ -1223,6 +1226,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         favoriteModelKeys: [String] = [],
         customModelMetadataCache: [String: ComputeModelSpec] = [:],
         customModelMetadataCacheVersion: Int = ComputePersistedState.currentMetadataCacheVersion,
+        driveDefaultMigrationVersion: Int = ComputePersistedState.currentDriveDefaultMigrationVersion,
         autoRetryOnAllocationFailure: Bool = false,
         sniperScheduleConfig: SniperScheduleConfig = SniperScheduleConfig(),
         sniperTelemetry: SniperTelemetryRingBuffer = SniperTelemetryRingBuffer(),
@@ -1245,6 +1249,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         self.favoriteModelKeys = favoriteModelKeys
         self.customModelMetadataCache = customModelMetadataCache
         self.customModelMetadataCacheVersion = customModelMetadataCacheVersion
+        self.driveDefaultMigrationVersion = driveDefaultMigrationVersion
         self.autoRetryOnAllocationFailure = autoRetryOnAllocationFailure
         self.sniperScheduleConfig = sniperScheduleConfig
         self.sniperTelemetry = sniperTelemetry
@@ -1271,6 +1276,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case draftConfig, guardsConfig, artifactSyncConfig, recentRuns, agentPreferences
         case savedCustomModels, favoriteModelKeys, customModelMetadataCache, customModelMetadataCacheVersion
+        case driveDefaultMigrationVersion
         case autoRetryOnAllocationFailure, sniperScheduleConfig, sniperTelemetry
         case activeRunLeases, armedSnipersBySlot, slotDescriptors, codingAgentOwnerSlotID, selectedSlotID
         case customColabPath, larkWebhookConfig
@@ -1385,7 +1391,21 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         }
 
         let rawDescriptors = ((try? c.decodeIfPresent([LossyDecodableElement<ComputeSlotPersistedDescriptor>].self, forKey: .slotDescriptors)) ?? []).compactMap(\.value)
-        slotDescriptors = Self.sanitizeDescriptors(rawDescriptors)
+        var sanitizedDescriptors = Self.sanitizeDescriptors(rawDescriptors)
+
+        // One-time migration: prior versions defaulted `mountDrive = true` for all recipes including `.llm`
+        // (which does not use Google Drive). Clear legacy `.llm` `mountDrive` once without overriding future explicit opt-ins.
+        let persistedDriveMigVer = (try? c.decodeIfPresent(Int.self, forKey: .driveDefaultMigrationVersion)) ?? 0
+        driveDefaultMigrationVersion = Self.currentDriveDefaultMigrationVersion
+        if persistedDriveMigVer < Self.currentDriveDefaultMigrationVersion {
+            if draftConfig.recipe == .llm && draftConfig.mountDrive {
+                draftConfig.mountDrive = false
+            }
+            for idx in sanitizedDescriptors.indices where sanitizedDescriptors[idx].draftConfig.recipe == .llm && sanitizedDescriptors[idx].draftConfig.mountDrive {
+                sanitizedDescriptors[idx].draftConfig.mountDrive = false
+            }
+        }
+        slotDescriptors = sanitizedDescriptors
         codingAgentOwnerSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .codingAgentOwnerSlotID)) ?? nil
         selectedSlotID = (try? c.decodeIfPresent(ComputeSlotID.self, forKey: .selectedSlotID)) ?? nil
         larkWebhookConfig = (try? c.decodeIfPresent(ColabLarkWebhookConfig.self, forKey: .larkWebhookConfig)) ?? ColabLarkWebhookConfig()
@@ -1402,6 +1422,7 @@ public struct ComputePersistedState: Codable, Sendable, Equatable {
         try c.encode(favoriteModelKeys, forKey: .favoriteModelKeys)
         try c.encode(customModelMetadataCache, forKey: .customModelMetadataCache)
         try c.encode(customModelMetadataCacheVersion, forKey: .customModelMetadataCacheVersion)
+        try c.encode(driveDefaultMigrationVersion, forKey: .driveDefaultMigrationVersion)
         try c.encode(autoRetryOnAllocationFailure, forKey: .autoRetryOnAllocationFailure)
         try c.encode(sniperScheduleConfig, forKey: .sniperScheduleConfig)
         try c.encode(sniperTelemetry, forKey: .sniperTelemetry)
@@ -2148,8 +2169,21 @@ public struct ComputeAllocationResult: Sendable, Equatable, Hashable, Codable {
 }
 
 public struct ComputeDriveMountChallenge: Sendable, Equatable, Hashable {
-    public let authorizationURL: URL, expiresAt: Date
-    public init(authorizationURL: URL, expiresAt: Date) { self.authorizationURL = authorizationURL; self.expiresAt = expiresAt }
+    public let authorizationURL: URL?, expiresAt: Date
+    public let completedImmediately: Bool
+    public let immediateResult: ComputeDriveMountResult?
+
+    public init(
+        authorizationURL: URL?,
+        expiresAt: Date,
+        completedImmediately: Bool = false,
+        immediateResult: ComputeDriveMountResult? = nil
+    ) {
+        self.authorizationURL = authorizationURL
+        self.expiresAt = expiresAt
+        self.completedImmediately = completedImmediately
+        self.immediateResult = immediateResult
+    }
 }
 
 public struct ComputeDriveMountResult: Sendable, Equatable, Hashable, Codable {

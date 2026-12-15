@@ -2711,6 +2711,16 @@ ColabDriveReceiveLink ==
     /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
+ColabDriveCompletedImmediately ==
+    /\ colabState = "mountingDrive"
+    /\ colabDriveState = "waitingForAuthLink"
+    /\ colabPrevState' = colabState
+    /\ colabDriveState' = "verifyingMount"
+    /\ colabLastEvent' = "driveCompletedImmediately"
+    /\ colabLastEffect' = "verifyProcMountsFuseDrive"
+    /\ UNCHANGED <<colabState, colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabPendingDriveMount, colabDriveAfterBootstrap, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, colabDriveRemaining, colabDriveFuseVerified, colabDriveMyDriveVerified, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
 ColabDriveUserConfirm ==
     /\ colabState = "mountingDrive"
     /\ colabDriveState = "awaitingUserConsent"
@@ -2776,14 +2786,14 @@ ColabDriveSkipped ==
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
-(* Preserve-GPU-First: Drive timeout enters workloadFailed keeping GPU & billing alive! *)
+(* Preserve-GPU-First: Drive timeout enters workloadFailed keeping GPU & billing alive, preserving colabDriveAfterBootstrap, and never interrupting verifyingMount! *)
 ColabDriveTimeout ==
     /\ colabState = "mountingDrive"
-    /\ colabDriveState \in {"waitingForAuthLink", "awaitingUserConsent", "linkExpired", "verifyingMount"}
+    /\ colabDriveState \in {"waitingForAuthLink", "awaitingUserConsent", "linkExpired"}
     /\ colabPrevState' = colabState
     /\ colabState' = "workloadFailed"
     /\ colabPendingDriveMount' = FALSE
-    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabDriveAfterBootstrap' = colabDriveAfterBootstrap
     /\ colabDriveState' = "timedOut"
     /\ colabDriveRemaining' = 0
     /\ colabDriveFuseVerified' = FALSE
@@ -2860,7 +2870,7 @@ ColabRetryDriveMount(rid) ==
     /\ colabPrevState' = colabState
     /\ colabState' = "mountingDrive"
     /\ colabPendingDriveMount' = FALSE
-    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabDriveAfterBootstrap' = colabDriveAfterBootstrap
     /\ colabDriveState' = "waitingForAuthLink"
     /\ colabDriveRemaining' = 120
     /\ colabDriveFuseVerified' = FALSE
@@ -2869,6 +2879,27 @@ ColabRetryDriveMount(rid) ==
     /\ colabLastEvent' = "retryDriveMount"
     /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
     /\ UNCHANGED <<colabTunnelState, colabTunnelAttempt, colabTunnelSSHPhase, colabTunnelCFPhase, orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
+
+ColabSkipDriveAfterTimeout(rid) ==
+    /\ colabState = "workloadFailed"
+    /\ rid = colabActiveRunID
+    /\ colabDriveState = "timedOut"
+    /\ colabPrevState' = colabState
+    /\ colabState' = IF colabDriveAfterBootstrap THEN "exposing" ELSE "bootstrapping"
+    /\ colabPendingDriveMount' = FALSE
+    /\ colabDriveAfterBootstrap' = FALSE
+    /\ colabDriveState' = "skipped"
+    /\ colabDriveRemaining' = 0
+    /\ colabDriveFuseVerified' = FALSE
+    /\ colabDriveMyDriveVerified' = FALSE
+    /\ colabTunnelState' = IF colabDriveAfterBootstrap THEN "active" ELSE colabTunnelState
+    /\ colabTunnelAttempt' = IF colabDriveAfterBootstrap THEN 0 ELSE colabTunnelAttempt
+    /\ colabTunnelSSHPhase' = IF colabDriveAfterBootstrap THEN "connecting" ELSE colabTunnelSSHPhase
+    /\ colabTunnelCFPhase' = IF colabDriveAfterBootstrap THEN "starting" ELSE colabTunnelCFPhase
+    /\ colabLastEffect' = IF colabDriveAfterBootstrap THEN "openTunnel" ELSE "startBootstrapWorkload"
+    /\ colabLastEvent' = "driveMountSkippedAfterTimeout"
+    /\ UNCHANGED <<colabActiveRunID, colabNextRunID, colabAllocAttempt, colabReconnectAttempt, colabReadyConfirmActive, colabReattachOrigin, colabCancelKind>>
+    /\ UNCHANGED <<orphanBannerPhase, orphanRow1, orphanRow2, orphanRowRestart, orphanBulkStop>>
 
 ColabWorkloadFailed404(rid) ==
     /\ colabState = "workloadFailed"
@@ -3573,6 +3604,7 @@ CombinedColabNext ==
     \/ \E rid \in ColabRunIDs, wd \in BOOLEAN, dd \in BOOLEAN : ColabAllocationSucceeded(rid, wd, dd)
     \/ \E rid \in ColabRunIDs : ColabStaleAllocationCleanup(rid)
     \/ ColabDriveReceiveLink
+    \/ ColabDriveCompletedImmediately
     \/ ColabDriveUserConfirm
     \/ \E hf \in BOOLEAN, hm \in BOOLEAN : ColabDriveVerifyResult(hf, hm)
     \/ ColabDriveSkipped
@@ -3581,6 +3613,7 @@ CombinedColabNext ==
     \/ \E rid \in ColabRunIDs : ColabBootstrapFailed(rid)
     \/ \E rid \in ColabRunIDs : ColabRetryBootstrap(rid)
     \/ \E rid \in ColabRunIDs : ColabRetryDriveMount(rid)
+    \/ \E rid \in ColabRunIDs : ColabSkipDriveAfterTimeout(rid)
     \/ \E rid \in ColabRunIDs : ColabWorkloadFailed404(rid)
     \/ \E rid \in ColabRunIDs, sshWon \in BOOLEAN : ColabExposeSucceeded(rid, sshWon)
     \/ \E rid \in ColabRunIDs : ColabExposeFailed(rid)

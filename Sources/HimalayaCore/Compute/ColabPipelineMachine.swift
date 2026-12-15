@@ -94,8 +94,8 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case mountingDrive(runID: UInt64, endpoint: String, afterBootstrap: Bool = false)
         case bootstrapping(runID: UInt64, endpoint: String, pendingDriveMount: Bool = false)
         /// GPU is allocated & preserved (still billing), but Drive mount or workload bootstrap failed.
-        /// Exits ONLY via `.retryBootstrap`, `.retryDriveMount`, explicit stop with `UserReleaseToken`, authoritative 404, or local-only app termination.
-        case workloadFailed(runID: UInt64, endpoint: String, reason: ColabPipelineFailureReason)
+        /// Exits ONLY via `.retryBootstrap`, `.retryDriveMount`, `.driveMountSkipped`, explicit stop with `UserReleaseToken`, authoritative 404, or local-only app termination.
+        case workloadFailed(runID: UInt64, endpoint: String, reason: ColabPipelineFailureReason, afterBootstrap: Bool = false)
         case exposing(runID: UInt64, endpoint: String)
         case channelUnavailable(runID: UInt64, endpoint: String)
         case ready(runID: UInt64, endpoint: String, readyConfirmationActive: Bool)
@@ -114,7 +114,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         public var activeRunID: UInt64 {
             switch self {
             case .preflight(let id), .allocating(let id, _), .mountingDrive(let id, _, _),
-                 .bootstrapping(let id, _, _), .workloadFailed(let id, _, _), .exposing(let id, _),
+                 .bootstrapping(let id, _, _), .workloadFailed(let id, _, _, _), .exposing(let id, _),
                  .channelUnavailable(let id, _), .ready(let id, _, _), .recoveringTunnel(let id, _, _),
                  .reattaching(let id, _, _), .windingDown(let id, _, _), .canceling(let id, _): id
             case .idle, .parkedForShuttle, .handedOff, .receipt, .sessionLost, .failed: 0
@@ -123,7 +123,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
 
         public var activeEndpoint: String? {
             switch self {
-            case .mountingDrive(_, let ep, _), .bootstrapping(_, let ep, _), .workloadFailed(_, let ep, _),
+            case .mountingDrive(_, let ep, _), .bootstrapping(_, let ep, _), .workloadFailed(_, let ep, _, _),
                  .exposing(_, let ep), .channelUnavailable(_, let ep), .ready(_, let ep, _),
                  .recoveringTunnel(_, let ep, _), .reattaching(_, let ep, _),
                  .parkedForShuttle(let ep, _, _), .handedOff(let ep, _, _),
@@ -413,7 +413,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch state {
             case .mountingDrive(let id, let ep, _) where runID == id,
                  .bootstrapping(let id, let ep, _) where runID == id,
-                 .workloadFailed(let id, let ep, _) where runID == id,
+                 .workloadFailed(let id, let ep, _, _) where runID == id,
                  .exposing(let id, let ep) where runID == id,
                  .channelUnavailable(let id, let ep) where runID == id,
                  .recoveringTunnel(let id, let ep, _) where runID == id:
@@ -433,7 +433,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch state {
             case .mountingDrive(let id, let ep, _) where runID == id,
                  .bootstrapping(let id, let ep, _) where runID == id,
-                 .workloadFailed(let id, let ep, _) where runID == id,
+                 .workloadFailed(let id, let ep, _, _) where runID == id,
                  .exposing(let id, let ep) where runID == id,
                  .channelUnavailable(let id, let ep) where runID == id,
                  .recoveringTunnel(let id, let ep, _) where runID == id:
@@ -541,7 +541,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             switch state {
             case .mountingDrive(_, let ep, _),
                  .bootstrapping(_, let ep, _),
-                 .workloadFailed(_, let ep, _),
+                 .workloadFailed(_, let ep, _, _),
                  .exposing(_, let ep),
                  .channelUnavailable(_, let ep),
                  .recoveringTunnel(_, let ep, _):
@@ -564,7 +564,7 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case .requestWindDown(let reason, let saveToDrive):
             guard reason != .errorCleanup, state.allowsGuardShutdown else { return [] }
             switch state {
-            case .workloadFailed(_, let ep, _), .exposing(_, let ep), .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
+            case .workloadFailed(_, let ep, _, _), .exposing(_, let ep), .channelUnavailable(_, let ep), .recoveringTunnel(_, let ep, _):
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive)
             case .ready(_, let ep, let confirm):
                 return enterWindDown(endpoint: ep, reason: reason, saveToDrive: saveToDrive, hadConfirmation: confirm)
@@ -644,10 +644,10 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
             state = .bootstrapping(runID: activeID, endpoint: ep, pendingDriveMount: false)
             return [.startBootstrapWorkload(runID: activeID, endpoint: ep)]
 
-        case (.mountingDrive(let activeID, let ep, _), .driveMountTimedOut(let runID)):
+        case (.mountingDrive(let activeID, let ep, let afterBootstrap), .driveMountTimedOut(let runID)):
             guard runID == activeID else { return [] }
-            // Preserve-GPU-First: Drive mount timeout NEVER auto-unassigns the live GPU.
-            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .driveMountTimedOut)
+            // Preserve-GPU-First: Drive mount timeout NEVER auto-unassigns the live GPU and preserves `afterBootstrap`.
+            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .driveMountTimedOut, afterBootstrap: afterBootstrap)
             return []
 
         case (.bootstrapping(let activeID, let ep, let pendingDriveMount), .bootstrapSucceeded(let runID)):
@@ -662,18 +662,27 @@ public struct ColabPipelineMachine: Sendable, Equatable, Hashable {
         case (.bootstrapping(let activeID, let ep, _), .bootstrapFailed(let runID)):
             guard runID == activeID else { return [] }
             // Preserve-GPU-First: bootstrap failure NEVER auto-unassigns the live GPU.
-            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .bootstrapFailed)
+            state = .workloadFailed(runID: activeID, endpoint: ep, reason: .bootstrapFailed, afterBootstrap: false)
             return []
 
-        case (.workloadFailed(let activeID, let ep, _), .retryBootstrap(let runID)):
+        case (.workloadFailed(let activeID, let ep, _, _), .retryBootstrap(let runID)):
             guard runID == activeID else { return [] }
             state = .bootstrapping(runID: activeID, endpoint: ep, pendingDriveMount: false)
             return [.startBootstrapWorkload(runID: activeID, endpoint: ep)]
 
-        case (.workloadFailed(let activeID, let ep, let reason), .retryDriveMount(let runID)):
+        case (.workloadFailed(let activeID, let ep, let reason, let afterBootstrap), .retryDriveMount(let runID)):
             guard runID == activeID, reason == .driveMountTimedOut else { return [] }
-            state = .mountingDrive(runID: activeID, endpoint: ep, afterBootstrap: false)
+            state = .mountingDrive(runID: activeID, endpoint: ep, afterBootstrap: afterBootstrap)
             return [.startDriveMount(runID: activeID, endpoint: ep)]
+
+        case (.workloadFailed(let activeID, let ep, let reason, let afterBootstrap), .driveMountSkipped(let runID)):
+            guard runID == activeID, reason == .driveMountTimedOut else { return [] }
+            if afterBootstrap {
+                state = .exposing(runID: activeID, endpoint: ep)
+                return [.openTunnel(runID: activeID, endpoint: ep)]
+            }
+            state = .bootstrapping(runID: activeID, endpoint: ep, pendingDriveMount: false)
+            return [.startBootstrapWorkload(runID: activeID, endpoint: ep)]
 
         case (.exposing(let activeID, let ep), .exposeSucceeded(let runID)),
              (.channelUnavailable(let activeID, let ep), .exposeSucceeded(let runID)):

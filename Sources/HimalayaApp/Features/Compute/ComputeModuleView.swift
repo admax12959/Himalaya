@@ -817,6 +817,12 @@ private struct ComputeSlotTabPillView: View {
     }
 
     private func resolvedShortMeta() -> String {
+        if tab.isAwaitingDriveConsent {
+            return l10n.computeSlotMetaAwaitingDrive
+        }
+        if tab.isDriveMountTimedOut {
+            return l10n.computeSlotMetaDriveTimedOut
+        }
         if tab.isRunning {
             return "\(tab.accelerator.cliFlagValue) · :\(tab.localPort)"
         }

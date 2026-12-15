@@ -35,11 +35,12 @@ struct ColabFormalTests {
                 endpoint: endpoint,
                 pendingDriveMount: pendingDriveMount
             )
-        case .workloadFailed(let runID, let endpoint, let reason):
+        case .workloadFailed(let runID, let endpoint, let reason, let afterBootstrap):
             normalizedState = .workloadFailed(
                 runID: normalizeGen(runID),
                 endpoint: endpoint,
-                reason: reason
+                reason: reason,
+                afterBootstrap: afterBootstrap
             )
         case .exposing(let runID, let endpoint):
             normalizedState = .exposing(runID: normalizeGen(runID), endpoint: endpoint)
@@ -278,6 +279,9 @@ struct ColabFormalTests {
         var bootstrapFailedPreservedGPUWitnesses = 0
         var workloadFailedRetryBootstrapWitnesses = 0
         var workloadFailedRetryDriveWitnesses = 0
+        var workloadFailedRetryDriveAfterBootstrapWitnesses = 0
+        var workloadFailedSkipDriveBeforeBootstrapWitnesses = 0
+        var workloadFailedSkipDriveAfterBootstrapWitnesses = 0
         var workloadFailedExplicitStopWitnesses = 0
         var comfyDriveFirstWitnesses = 0
         var deferredDriveBootstrapWitnesses = 0
@@ -671,11 +675,12 @@ struct ColabFormalTests {
                 }
 
                 // Invariant 1f (Phase 0 Preserve-GPU-First): `.driveMountTimedOut` & `.bootstrapFailed` enter `.workloadFailed` (NEVER auto-unassign GPU!)
-                if case .mountingDrive(let activeID, let activeEP, _) = current.state,
+                // and preserve `afterBootstrap` across Drive mount timeout, retry, and skip so running workloads are never killed!
+                if case .mountingDrive(let activeID, let activeEP, let afterBootstrap) = current.state,
                    case .driveMountTimedOut(let rid) = event,
                    rid == activeID {
                     driveTimeoutPreservedGPUWitnesses += 1
-                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .driveMountTimedOut)
+                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .driveMountTimedOut, afterBootstrap: afterBootstrap)
                         || !effects.isEmpty
                         || !nextMachine.isBilling
                         || nextMachine.activeEndpoint != activeEP
@@ -687,7 +692,7 @@ struct ColabFormalTests {
                    case .bootstrapFailed(let rid) = event,
                    rid == activeID {
                     bootstrapFailedPreservedGPUWitnesses += 1
-                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .bootstrapFailed)
+                    if nextMachine.state != .workloadFailed(runID: activeID, endpoint: activeEP, reason: .bootstrapFailed, afterBootstrap: false)
                         || !effects.isEmpty
                         || !nextMachine.isBilling
                         || nextMachine.activeEndpoint != activeEP
@@ -695,7 +700,7 @@ struct ColabFormalTests {
                         violations += 1
                     }
                 }
-                if case .workloadFailed(let activeID, let activeEP, let failReason) = current.state {
+                if case .workloadFailed(let activeID, let activeEP, let failReason, let afterBootstrap) = current.state {
                     if !current.isBilling || !current.isBusy || !current.isWorkloadFailed || current.isRunning {
                         violations += 1
                     }
@@ -709,10 +714,27 @@ struct ColabFormalTests {
                         }
                     case .retryDriveMount(let rid) where rid == activeID && failReason == .driveMountTimedOut:
                         workloadFailedRetryDriveWitnesses += 1
-                        if nextMachine.state != .mountingDrive(runID: activeID, endpoint: activeEP, afterBootstrap: false)
+                        if afterBootstrap { workloadFailedRetryDriveAfterBootstrapWitnesses += 1 }
+                        if nextMachine.state != .mountingDrive(runID: activeID, endpoint: activeEP, afterBootstrap: afterBootstrap)
                             || effects != [.startDriveMount(runID: activeID, endpoint: activeEP)]
                         {
                             violations += 1
+                        }
+                    case .driveMountSkipped(let rid) where rid == activeID && failReason == .driveMountTimedOut:
+                        if afterBootstrap {
+                            workloadFailedSkipDriveAfterBootstrapWitnesses += 1
+                            if nextMachine.state != .exposing(runID: activeID, endpoint: activeEP)
+                                || effects != [.openTunnel(runID: activeID, endpoint: activeEP)]
+                            {
+                                violations += 1
+                            }
+                        } else {
+                            workloadFailedSkipDriveBeforeBootstrapWitnesses += 1
+                            if nextMachine.state != .bootstrapping(runID: activeID, endpoint: activeEP, pendingDriveMount: false)
+                                || effects != [.startBootstrapWorkload(runID: activeID, endpoint: activeEP)]
+                            {
+                                violations += 1
+                            }
                         }
                     case .requestExplicitStop(let token, let reason, _) where reason != .errorCleanup && token.authorizes(endpoint: activeEP):
                         workloadFailedExplicitStopWitnesses += 1
@@ -1172,6 +1194,9 @@ struct ColabFormalTests {
         #expect(bootstrapFailedPreservedGPUWitnesses > 0)
         #expect(workloadFailedRetryBootstrapWitnesses > 0)
         #expect(workloadFailedRetryDriveWitnesses > 0)
+        #expect(workloadFailedRetryDriveAfterBootstrapWitnesses > 0)
+        #expect(workloadFailedSkipDriveBeforeBootstrapWitnesses > 0)
+        #expect(workloadFailedSkipDriveAfterBootstrapWitnesses > 0)
         #expect(workloadFailedExplicitStopWitnesses > 0)
         #expect(comfyDriveFirstWitnesses > 0)
         #expect(deferredDriveBootstrapWitnesses > 0)
@@ -1556,6 +1581,7 @@ struct ColabFormalTests {
         for gen in gens {
             events += [
                 .authLinkReceived(generation: gen),
+                .authCompletedImmediately(generation: gen),
                 .authLinkExpired(generation: gen),
                 .mountVerificationCompleted(generation: gen, hasFuseDriveInProcMounts: true, hasMyDriveDirectory: true),
                 .mountVerificationCompleted(generation: gen, hasFuseDriveInProcMounts: true, hasMyDriveDirectory: false),
@@ -1577,6 +1603,8 @@ struct ColabFormalTests {
         var timedOutWitnesses = 0
         var staleTickDroppedWitnesses = 0
         var validGenTickWitnesses = 0
+        var verifyingTickPausedWitnesses = 0
+        var immediateCompleteWitnesses = 0
 
         func tag(_ s: ColabDriveConsentMachine.State) -> String {
             switch s {
@@ -1635,10 +1663,16 @@ struct ColabFormalTests {
                     }
                 }
 
-                // Invariant 3: Cross-generation `.tickSecondForGeneration` is strictly dropped
+                // Invariant 3: Cross-generation `.tickSecondForGeneration` is strictly dropped,
+                // and `.verifyingMount` pauses countdown ticks & countdownExpired so active verification is never killed mid-flight.
                 if case .tickSecondForGeneration(let g) = event, current.isInFlight {
                     if g != current.activeGeneration {
                         staleTickDroppedWitnesses += 1
+                        if next.state != current.state || !effects.isEmpty {
+                            violations += 1
+                        }
+                    } else if case .verifyingMount = current.state {
+                        verifyingTickPausedWitnesses += 1
                         if next.state != current.state || !effects.isEmpty {
                             violations += 1
                         }
@@ -1647,6 +1681,22 @@ struct ColabFormalTests {
                         if next.remainingSeconds >= current.remainingSeconds && next.state != .timedOut {
                             violations += 1
                         }
+                    }
+                }
+                if case .verifyingMount(let activeGen, _) = current.state,
+                   case .countdownExpired(let g) = event, g == activeGen {
+                    if next.state != current.state || !effects.isEmpty {
+                        violations += 1
+                    }
+                }
+                if case .waitingForAuthLink(let activeGen, _) = current.state,
+                   case .authCompletedImmediately(let g) = event, g == activeGen {
+                    immediateCompleteWitnesses += 1
+                    if case .verifyingMount(let vg, _) = next.state, vg == activeGen,
+                       effects == [.verifyProcMountsFuseDrive(generation: activeGen)] {
+                        // valid
+                    } else {
+                        violations += 1
                     }
                 }
 
@@ -1688,6 +1738,8 @@ struct ColabFormalTests {
         #expect(queue.count >= 20)
         #expect(unverifiedMountRejectedWitnesses > 0)
         #expect(verifiedMountWitnesses > 0)
+        #expect(verifyingTickPausedWitnesses > 0)
+        #expect(immediateCompleteWitnesses > 0)
         #expect(timedOutWitnesses > 0)
         #expect(staleTickDroppedWitnesses > 0)
         #expect(validGenTickWitnesses > 0)
@@ -1961,6 +2013,7 @@ struct ColabFormalTests {
         case bootstrapFail
         case retryBootstrap
         case retryDriveMount
+        case skipDriveAfterTimeout
         case exposePassSSH
         case exposePassCF
         case exposeFailSSH
@@ -2043,8 +2096,8 @@ struct ColabFormalTests {
             case .allocating(_, let att): pTag = 2; pEp = 0; pAux = UInt64(att)
             case .mountingDrive(_, let ep, let after): pTag = 3; pEp = epCode(ep); pAux = after ? 1 : 0
             case .bootstrapping(_, let ep, let pend): pTag = 4; pEp = epCode(ep); pAux = pend ? 1 : 0
-            case .workloadFailed(_, let ep, let reason):
-                pTag = 15; pEp = epCode(ep); pAux = reason == .driveMountTimedOut ? 1 : 0
+            case .workloadFailed(_, let ep, let reason, let after):
+                pTag = 15; pEp = epCode(ep); pAux = (reason == .driveMountTimedOut ? 1 : 0) | (after ? 2 : 0)
             case .exposing(_, let ep): pTag = 5; pEp = epCode(ep); pAux = 0
             case .channelUnavailable(_, let ep): pTag = 6; pEp = epCode(ep); pAux = 0
             case .ready(_, let ep, let conf): pTag = 7; pEp = epCode(ep); pAux = conf ? 1 : 0
@@ -2208,7 +2261,7 @@ struct ColabFormalTests {
             case .allocating(_, let a): .allocating(runID: 1, attempt: a)
             case .mountingDrive(_, let ep, let after): .mountingDrive(runID: 1, endpoint: ep, afterBootstrap: after)
             case .bootstrapping(_, let ep, let pend): .bootstrapping(runID: 1, endpoint: ep, pendingDriveMount: pend)
-            case .workloadFailed(_, let ep, let reason): .workloadFailed(runID: 1, endpoint: ep, reason: reason)
+            case .workloadFailed(_, let ep, let reason, let after): .workloadFailed(runID: 1, endpoint: ep, reason: reason, afterBootstrap: after)
             case .exposing(_, let ep): .exposing(runID: 1, endpoint: ep)
             case .channelUnavailable(_, let ep): .channelUnavailable(runID: 1, endpoint: ep)
             case .ready(_, let ep, let conf): .ready(runID: 1, endpoint: ep, readyConfirmationActive: conf)
@@ -2374,15 +2427,25 @@ struct ColabFormalTests {
                 case .verifyingMount: list.append(.driveVerifyPass); list.append(.driveVerifyFail)
                 default: break
                 }
-                if state.drive.isInFlight { list.append(.driveSkip); list.append(.driveTimeout) }
+                if state.drive.isInFlight {
+                    list.append(.driveSkip)
+                    if case .verifyingMount = state.drive.state {
+                        // Countdown is paused during active verification.
+                    } else {
+                        list.append(.driveTimeout)
+                    }
+                }
                 list.append(.requestWindDown)
                 list.append(.prepareForAppTermination)
             case .bootstrapping:
                 list.append(.bootstrapPass); list.append(.bootstrapFail)
                 list.append(.requestWindDown); list.append(.prepareForAppTermination)
-            case .workloadFailed(_, _, let reason):
+            case .workloadFailed(_, _, let reason, _):
                 list.append(.retryBootstrap)
-                if reason == .driveMountTimedOut { list.append(.retryDriveMount) }
+                if reason == .driveMountTimedOut {
+                    list.append(.retryDriveMount)
+                    list.append(.skipDriveAfterTimeout)
+                }
                 list.append(.requestWindDown); list.append(.prepareForAppTermination)
             case .exposing:
                 if state.tunnel.state.sshPhase.isInFlight { list.append(.exposePassSSH); list.append(.exposeFailSSH) }
@@ -2526,6 +2589,10 @@ struct ColabFormalTests {
 
             case .retryDriveMount:
                 let effs = p.transition(.retryDriveMount(runID: rid))
+                applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
+
+            case .skipDriveAfterTimeout:
+                let effs = p.transition(.driveMountSkipped(runID: rid))
                 applyCoupledPipelineEffects(effs, tunnel: &t, drive: &d, orphan: &o)
 
             case .exposePassSSH:
@@ -2873,14 +2940,15 @@ struct ColabFormalTests {
                 if case .canceling(_, .newRunBilled) = next.pipeline.state {
                     if !next.tunnel.isLockedClosed { violations += 1 }
                 }
-                if event == .driveTimeout, case .mountingDrive = current.pipeline.state {
+                if event == .driveTimeout, case .mountingDrive(_, _, let after) = current.pipeline.state {
                     coupledDriveTimeoutPreservedGPUWitnesses += 1
-                    if case .workloadFailed(_, _, .driveMountTimedOut) = next.pipeline.state,
+                    if case .workloadFailed(_, _, .driveMountTimedOut, let preservedAfter) = next.pipeline.state,
+                       preservedAfter == after,
                        next.pipeline.isBilling,
                        !next.tunnel.isLockedClosed {
                     } else { violations += 1 }
                 }
-                if (event == .retryBootstrap || event == .retryDriveMount), case .workloadFailed = current.pipeline.state {
+                if (event == .retryBootstrap || event == .retryDriveMount || event == .skipDriveAfterTimeout), case .workloadFailed = current.pipeline.state {
                     coupledWorkloadFailedRecoveryWitnesses += 1
                     if !next.pipeline.isBilling || next.pipeline.isWorkloadFailed { violations += 1 }
                 }

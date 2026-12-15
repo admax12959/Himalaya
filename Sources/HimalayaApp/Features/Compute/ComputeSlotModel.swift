@@ -107,6 +107,8 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
     public let isSSHConnected: Bool
     public let isCloudflareActive: Bool
     public let has412ConcurrencyHint: Bool
+    public let isAwaitingDriveConsent: Bool
+    public let isDriveMountTimedOut: Bool
 
     public var canCloseDirectly: Bool { canClose }
     public var isStarting: Bool { phase == .starting }
@@ -137,7 +139,9 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
         endpoint: String?,
         isSSHConnected: Bool,
         isCloudflareActive: Bool,
-        has412ConcurrencyHint: Bool
+        has412ConcurrencyHint: Bool,
+        isAwaitingDriveConsent: Bool = false,
+        isDriveMountTimedOut: Bool = false
     ) {
         self.id = id
         self.displayAlias = displayAlias
@@ -164,6 +168,8 @@ public struct ComputeSlotTabSnapshot: Sendable, Equatable, Hashable, Identifiabl
         self.isSSHConnected = isSSHConnected
         self.isCloudflareActive = isCloudflareActive
         self.has412ConcurrencyHint = has412ConcurrencyHint
+        self.isAwaitingDriveConsent = isAwaitingDriveConsent
+        self.isDriveMountTimedOut = isDriveMountTimedOut
     }
 }
 
@@ -418,6 +424,7 @@ public final class ComputeSlotModel: Identifiable {
     }
     public internal(set) var activePublicExposure: ComputePublicExposureHandle?
     public internal(set) var activeDriveChallenge: ComputeDriveMountChallenge?
+    @ObservationIgnored internal var pendingDriveCancelTask: Task<Void, Never>?
     public internal(set) var runStartedAt: Date?
     @ObservationIgnored public internal(set) var billingStartedAt: Date?
     public internal(set) var watchdogDeadlineAt: Date?
@@ -579,6 +586,11 @@ public final class ComputeSlotModel: Identifiable {
     public var isDegradedLiveGPU: Bool {
         switch pipelineMachine.state {
         case .channelUnavailable, .workloadFailed, .recoveringTunnel: true
+        case .mountingDrive:
+            switch _driveConsentMachine.state {
+            case .awaitingUserConsent, .linkExpired: true
+            default: false
+            }
         default: false
         }
     }

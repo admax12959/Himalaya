@@ -4678,7 +4678,7 @@ struct ComputeViewModelTests {
             if case .workloadFailed = vm.pipelineMachine.state { break }
             try await Task.sleep(for: .milliseconds(10))
         }
-        guard case .workloadFailed(_, let ep, let failReason) = vm.pipelineMachine.state else {
+        guard case .workloadFailed(_, let ep, let failReason, _) = vm.pipelineMachine.state else {
             Issue.record("Expected .workloadFailed after Drive mount error, got \(vm.pipelineMachine.state)")
             await vm.shutdownLocalSubprocessesOnAppTerminate()
             return
@@ -4703,11 +4703,11 @@ struct ComputeViewModelTests {
         // 2. Skip Drive and retry bootstrap -> hits OOM -> stays in .workloadFailed(.bootstrapFailed), GPU STILL preserved!
         vm.skipDriveAndRetryBootstrap()
         for _ in 0..<200 {
-            if case .workloadFailed(_, _, .bootstrapFailed) = vm.pipelineMachine.state { break }
+            if case .workloadFailed(_, _, .bootstrapFailed, _) = vm.pipelineMachine.state { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect({
-            if case .workloadFailed(_, let ep2, .bootstrapFailed) = vm.pipelineMachine.state { return ep2 == ep }
+            if case .workloadFailed(_, let ep2, .bootstrapFailed, _) = vm.pipelineMachine.state { return ep2 == ep }
             return false
         }(), "Bootstrap OOM must land in .workloadFailed(.bootstrapFailed) on same endpoint")
         #expect(await backend.recordedStoppedEndpoints().isEmpty)
@@ -7974,5 +7974,327 @@ struct ComputeViewModelTests {
         }, "Stability-R1 P1-2: Overlapping nw_path_satisfied superseding proxy_changed must preserve sticky forceTunnelRebuildIfReady and rebuild SSH tunnel")
 
         await vmB.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("Drive Audit Fix 1: LLM defaults mountDrive=false, legacy history.json migrates LLM slots once, and post-migration explicit opt-in is preserved")
+    @MainActor
+    func llmDriveDefaultFalseAndLegacyHistoryMigration() async throws {
+        // 1. Recipe defaults
+        #expect(ComputeRecipe.llm.defaultMountDrive == false)
+        #expect(ComputeRecipe.comfyui.defaultMountDrive == true)
+        #expect(ComputeRecipe.notebook.defaultMountDrive == true)
+        #expect(ComputeDraftConfig.defaultConfig(for: .llm).mountDrive == false)
+        #expect(ComputeDraftConfig.defaultConfig(for: .comfyui).mountDrive == true)
+        #expect(ComputeDraftConfig.defaultConfig(for: .notebook).mountDrive == true)
+
+        // 2. Legacy persisted history.json (no `driveDefaultMigrationVersion`) with LLM `mountDrive: true` migrates to `false` while ComfyUI stays `true`
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-llm-drive-mig-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        try paths.ensureBaseDirectories()
+
+        let legacyJSON = #"""
+        {
+          "draftConfig": {
+            "recipe": "llm",
+            "accelerator": "a100",
+            "require80GB": true,
+            "requestHighMem": false,
+            "modelID": "qwen3-32b",
+            "quantization": "auto",
+            "mountDrive": true,
+            "localPort": 8000,
+            "enableCloudflareTunnel": true,
+            "cloudflareExposureMinutes": 0,
+            "idleShutdownMinutes": 0,
+            "saveBeforeShutdown": true
+          },
+          "guardsConfig": {
+            "maxRunMinutes": 0,
+            "balanceFloorCU": 5.0,
+            "defaultIdleMinutes": 0,
+            "defaultCloudflareMinutes": 0
+          },
+          "slotDescriptors": [
+            {
+              "slotID": "primary",
+              "displayAlias": "Slot 1",
+              "draftConfig": {
+                "recipe": "llm",
+                "accelerator": "a100",
+                "require80GB": true,
+                "requestHighMem": false,
+                "modelID": "qwen3-32b",
+                "quantization": "auto",
+                "mountDrive": true,
+                "localPort": 8000,
+                "enableCloudflareTunnel": true,
+                "cloudflareExposureMinutes": 0,
+                "idleShutdownMinutes": 0,
+                "saveBeforeShutdown": true
+              }
+            },
+            {
+              "slotID": "slot-2",
+              "displayAlias": "Slot 2",
+              "draftConfig": {
+                "recipe": "comfyui",
+                "accelerator": "a100",
+                "require80GB": false,
+                "requestHighMem": false,
+                "modelID": "flux-dev",
+                "quantization": "auto",
+                "mountDrive": true,
+                "localPort": 8188,
+                "enableCloudflareTunnel": true,
+                "cloudflareExposureMinutes": 0,
+                "idleShutdownMinutes": 0,
+                "saveBeforeShutdown": true
+              }
+            }
+          ]
+        }
+        """#
+        try AtomicFileStore.writeAtomically(Data(legacyJSON.utf8), to: paths.computeHistoryFileURL)
+
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let backend = MockComputeBackendService(simulatedDelayMs: 2)
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 64),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) },
+            activityController: MockSystemActivityAsserter()
+        )
+        await vm.bootstrapIfNeeded()
+
+        #expect(vm.slots.first(where: { $0.id == .primary })?.draftConfig.mountDrive == false, "Legacy LLM slot must migrate mountDrive to false")
+        #expect(vm.slots.first(where: { $0.id == ComputeSlotID("slot-2") })?.draftConfig.mountDrive == true, "ComfyUI slot must preserve mountDrive=true")
+
+        // Default LLM launch must skip `.mountingDrive` completely
+        vm.requestStartRun(for: .primary)
+        #expect(try await waitUntil { vm.slots[0].pipelineMachine.isRunning && vm.slots[0].tunnelMachine.isSSHConnected })
+        let order = await backend.recordedLifecycleOrder()
+        #expect(!order.contains("requestDriveMount"), "Default LLM launch must not block on Drive mount, got \(order)")
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+
+        // 3. Explicit user opt-in AFTER migration (driveDefaultMigrationVersion == 1) MUST be preserved on reload
+        var optedInState = ComputePersistedState(
+            draftConfig: ComputeDraftConfig(recipe: .llm, accelerator: .a100, require80GB: true, modelID: "qwen3-32b", mountDrive: true, localPort: 8000),
+            driveDefaultMigrationVersion: ComputePersistedState.currentDriveDefaultMigrationVersion
+        )
+        optedInState.slotDescriptors = [
+            ComputeSlotPersistedDescriptor(slotID: .primary, draftConfig: optedInState.draftConfig)
+        ]
+        let encoded = try JSONEncoder().encode(optedInState)
+        let decoded = try JSONDecoder().decode(ComputePersistedState.self, from: encoded)
+        #expect(decoded.draftConfig.mountDrive == true)
+        #expect(decoded.slotDescriptors.first?.draftConfig.mountDrive == true)
+    }
+
+    @Test("Drive Audit Fix 3: Deferred Drive timeout preserves afterBootstrap so retry & skip never kill or restart the running LLM workload")
+    @MainActor
+    func deferredDriveTimeoutPreservesAfterBootstrapOnRetryAndSkip() async throws {
+        // Case A: Skip Drive after deferred timeout goes straight to .exposing -> .ready with ZERO second bootstrap!
+        do {
+            let backend = MockComputeBackendService(simulatedDelayMs: 3)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.llm)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+
+            #expect(try await waitUntil {
+                if case .mountingDrive(_, _, true) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+            let orderBeforeTimeout = await backend.recordedLifecycleOrder()
+            #expect(orderBeforeTimeout.filter { $0 == "bootstrap" }.count == 1)
+
+            // Trigger 120s timeout
+            vm.applyDriveConsentEventForTesting(.countdownExpired(generation: vm.driveConsentMachine.activeGeneration))
+            #expect(try await waitUntil {
+                if case .workloadFailed(_, _, .driveMountTimedOut, true) = vm.pipelineMachine.state { return true }
+                return false
+            }, "Deferred Drive timeout must preserve afterBootstrap=true in .workloadFailed")
+
+            // Click Skip Drive -> MUST transition directly to .exposing -> .ready without re-running bootstrap!
+            vm.skipDriveAndRetryBootstrap()
+            #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
+            let finalOrder = await backend.recordedLifecycleOrder()
+            #expect(finalOrder.filter { $0 == "bootstrap" }.count == 1, "Skip Drive after deferred timeout must NOT restart workload, got \(finalOrder)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // Case B: Retry Drive after deferred timeout re-enters .mountingDrive(afterBootstrap: true) and confirming goes straight to .exposing -> .ready with ZERO second bootstrap!
+        do {
+            let backend = MockComputeBackendService(simulatedDelayMs: 3)
+            let (vm, _) = makeFixture(backend: backend)
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.llm)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+
+            #expect(try await waitUntil {
+                if case .mountingDrive(_, _, true) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+
+            vm.applyDriveConsentEventForTesting(.countdownExpired(generation: vm.driveConsentMachine.activeGeneration))
+            #expect(try await waitUntil {
+                if case .workloadFailed(_, _, .driveMountTimedOut, true) = vm.pipelineMachine.state { return true }
+                return false
+            })
+
+            // Retry Drive mount -> must stay afterBootstrap: true!
+            vm.retryFailedWorkload()
+            #expect(try await waitUntil {
+                if case .mountingDrive(_, _, true) = vm.pipelineMachine.state,
+                   case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            }, "Retry Drive mount after deferred timeout must preserve afterBootstrap=true")
+
+            vm.confirmDriveConsentAuthorized()
+            #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
+            let finalOrder = await backend.recordedLifecycleOrder()
+            #expect(finalOrder.filter { $0 == "bootstrap" }.count == 1, "Retry Drive mount after deferred timeout must NOT restart workload, got \(finalOrder)")
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+    }
+
+    @Test("Drive Audit Fixes 4, 5, 6, 7, 8: verifyingMount pauses countdown, renewAuthLink serializes cancel before request, completedImmediately skips consent bar & alerts, errors surface, and logCompute records lifecycle")
+    @MainActor
+    func driveConsentHardeningVerifyingPauseRenewOrderImmediateCompleteAndLogging() async throws {
+        // 1. Issue 4: verifyingMount ignores countdown ticks & countdownExpired
+        do {
+            var fsm = ColabDriveConsentMachine()
+            _ = fsm.transition(.startConsent)
+            let gen = fsm.activeGeneration
+            _ = fsm.transition(.authLinkReceived(generation: gen))
+            for _ in 0..<119 { _ = fsm.transition(.tickSecondForGeneration(generation: gen)) }
+            #expect(fsm.remainingSeconds == 1)
+            let verifyEffs = fsm.transition(.userConfirmedConsent)
+            #expect(verifyEffs == [.verifyProcMountsFuseDrive(generation: gen)])
+            #expect(fsm.state == .verifyingMount(generation: gen, remainingSeconds: 1))
+
+            let tickEffs = fsm.transition(.tickSecondForGeneration(generation: gen))
+            #expect(tickEffs.isEmpty)
+            #expect(fsm.state == .verifyingMount(generation: gen, remainingSeconds: 1), "verifyingMount must pause 1Hz countdown ticks")
+
+            let expEffs = fsm.transition(.countdownExpired(generation: gen))
+            #expect(expEffs.isEmpty)
+            #expect(fsm.state == .verifyingMount(generation: gen, remainingSeconds: 1), "verifyingMount must not be killed by countdownExpired")
+
+            let doneEffs = fsm.transition(.mountVerificationCompleted(generation: gen, hasFuseDriveInProcMounts: true, hasMyDriveDirectory: true))
+            #expect(doneEffs == [.notifyDriveMounted])
+            #expect(fsm.state == .mounted)
+        }
+
+        // 2. Issue 5 + 7 + 8: renewAuthLink strictly serializes cancel before request, surfaces errors, fires attention hook, and writes logCompute entries
+        do {
+            let backend = MockComputeBackendService(simulatedDelayMs: 3)
+            await backend.setCancelDriveMountDelayMs(45)
+            await backend.setDriveMountConfirmResultQueue([
+                ComputeDriveMountResult(isMounted: false, mountPoint: nil, verifiedViaProcMounts: false, hasMyDriveDirectory: false),
+                ComputeDriveMountResult(isMounted: true, mountPoint: "/content/drive", verifiedViaProcMounts: true, hasMyDriveDirectory: true)
+            ])
+            let logCenter = AppLogCenter(capacity: 256)
+            let dir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-drive-hardening-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let paths = AppSupportPaths(rootURL: dir)
+            let proxyHub = ProxyHubViewModel(
+                paths: paths, enableIO: false,
+                overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+                autoStartTasks: false
+            )
+            let vm = ComputeViewModel(
+                proxyHub: proxyHub, backend: backend, paths: paths, logCenter: logCenter,
+                enableIO: true, l10nProvider: { L10n(.zhHans) }, activityController: MockSystemActivityAsserter()
+            )
+            var attentionCalls: [(String, String, URL?)] = []
+            vm.onDriveConsentAttentionNeeded = { alias, gpu, url in
+                attentionCalls.append((alias, gpu, url))
+            }
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+
+            #expect(try await waitUntil {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+            #expect(attentionCalls.count == 1, "Receiving real Drive OAuth URL must trigger user attention alert")
+
+            // Failed verification -> lands in .linkExpired with non-empty localized diagnostic error in lastErrorDetails
+            vm.confirmDriveConsentAuthorized()
+            #expect(try await waitUntil {
+                if case .linkExpired = vm.driveConsentMachine.state { return true }
+                return false
+            })
+            #expect(vm.lastErrorDetails?.contains("fuse.drive") == true, "Failed Drive verification must populate lastErrorDetails for ComputeDriveConsentInlineBar")
+
+            // Renew link with 45ms slow cancel -> cancel MUST complete BEFORE second request starts!
+            vm.renewDriveConsentLink()
+            #expect(try await waitUntil {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            })
+            #expect(attentionCalls.count == 2)
+            #expect(vm.lastErrorDetails == nil, "Successful link renewal must clear stale lastErrorDetails")
+
+            let trace = await backend.recordedDriveOperationTrace()
+            let cancelStartIdx = try #require(trace.firstIndex(of: "cancel:start"))
+            let cancelEndIdx = try #require(trace.firstIndex(of: "cancel:end"))
+            let secondRequestStartIdx = try #require(trace.lastIndex(of: "request:start"))
+            #expect(cancelStartIdx < cancelEndIdx && cancelEndIdx < secondRequestStartIdx, "renewAuthLink must finish cancelPendingDriveMount BEFORE requestDriveMount starts, trace=\(trace)")
+
+            // Confirm succeeds -> reaches .ready
+            vm.confirmDriveConsentAuthorized()
+            #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
+
+            let computeLogs = logCenter.snapshot().entries.filter { $0.category == .compute }.map(\.message)
+            #expect(computeLogs.contains { $0.contains("Requesting Google Drive mount auth link") })
+            #expect(computeLogs.contains { $0.contains("Received Google Drive OAuth link") })
+            #expect(computeLogs.contains { $0.contains("Verifying Google Drive mount via /proc/mounts") })
+            #expect(computeLogs.contains { $0.contains("Google Drive mount verified and active") })
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
+
+        // 3. Issue 6: completedImmediately bypasses .awaitingUserConsent and user attention alerts completely
+        do {
+            let backend = MockComputeBackendService(simulatedDelayMs: 3)
+            await backend.setDriveMountImmediateCompletionQueue([
+                ComputeDriveMountResult(isMounted: true, mountPoint: "/content/drive", verifiedViaProcMounts: true, hasMyDriveDirectory: true)
+            ])
+            let (vm, _) = makeFixture(backend: backend)
+            var attentionCalls = 0
+            vm.onDriveConsentAttentionNeeded = { _, _, _ in attentionCalls += 1 }
+            await vm.bootstrapIfNeeded()
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.setCloudflareEnabled(false)
+            vm.requestStartRun()
+
+            #expect(try await waitUntil { vm.pipelineMachine.isRunning && vm.tunnelMachine.isSSHConnected })
+            #expect(attentionCalls == 0, "Immediate Drive completion must NOT trigger OAuth user attention alert")
+            #expect(vm.activeDriveChallenge == nil, "Immediate Drive completion must NOT store a fake authorization URL")
+            #expect(vm.driveConsentMachine.state == .mounted)
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+        }
     }
 }

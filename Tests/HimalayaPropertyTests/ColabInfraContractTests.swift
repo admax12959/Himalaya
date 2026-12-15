@@ -11638,4 +11638,108 @@ struct ColabInfraContractTests {
             #expect(unassigned.contains("m-s-cancel-orphan"), "P1-5 cancel path MUST harvest endpoint written to isolated config and unassign it (got unassigned=\(unassigned))")
         }
     }
+
+    @Test("49. Drive completedImmediately returns nil authorizationURL (never fabricates oauth2/auth URL) and confirmDriveMountAndVerify returns inline verified mount")
+    func driveMountCompletedImmediatelyDoesNotFabricateAuthURL() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-drive-imm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let colabPkg = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        let cmdsPkg = colabPkg.appendingPathComponent("commands", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cmdsPkg, withIntermediateDirectories: true)
+
+        let py = URL(fileURLWithPath: "/usr/bin/python3")
+        try AtomicFileStore.writeAtomically(Data("# fake pkg\n".utf8), to: colabPkg.appendingPathComponent("__init__.py"))
+        try AtomicFileStore.writeAtomically(Data("# fake cmds\n".utf8), to: cmdsPkg.appendingPathComponent("__init__.py"))
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class _Sess:
+                def __init__(self, name):
+                    self.name = name
+                    self.kernel_id = "k-imm"
+                    self.session_id = "s-imm"
+            class _Store:
+                def get(self, name): return _Sess(name)
+                def add(self, s): pass
+            class _State:
+                config_path = None
+                store = _Store()
+                def prune_session(self, *a, **k): pass
+            state = _State()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("common.py")
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json
+            INTERACTIVE_AUTOMATION_TIMEOUT_SEC = 120.0
+            def open_url_in_browser(uri): return False
+            def show_drive_auth_url(uri): return False
+            class ColabRuntime:
+                def __init__(self, session_name=None, kernel_id=None, session_id=None, on_kernel_started=None, on_session_started=None):
+                    self.session_name = session_name
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
+                    self.colab_request_hook = None
+                def execute_code(self, code, allow_stdin=False, timeout=None):
+                    # Simulates immediate completion without showing any browser OAuth URL!
+                    payload = json.dumps({"mounted": True, "mount_point": "/content/drive", "fuse_present": True, "my_drive_present": True})
+                    return [{"output_type": "stream", "text": f"HIMALAYA_DRIVE_CHECK:{payload}\\n"}]
+            def run_automation(session_name, kind, code, allow_stdin=True, path="/content/drive", timeout=120.0):
+                rt = ColabRuntime(session_name=session_name)
+                return rt.execute_code(code, allow_stdin=allow_stdin, timeout=timeout)
+            """.utf8),
+            to: cmdsPkg.appendingPathComponent("automation.py")
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            def get_password(service, username): return "{}"
+            def set_password(service, username, password): pass
+            def delete_password(service, username): pass
+            """.utf8),
+            to: siteDir.appendingPathComponent("keyring.py")
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable("#!/bin/sh\nexit 0\n", at: fakeColab)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let acctDir = try paths.ensureComputeAccountDirectory(accountID: "acct-imm")
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"schemaVersion":1,"accounts":[{"id":"acct-imm","email":"imm@example.com","isActive":true,"isExpired":false}]}"#.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"), permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"imm-sess":{"name":"imm-sess","endpoint":"m-s-imm-1","token":"t","url":"https://imm.example"}}"#.utf8),
+            to: acctDir.appendingPathComponent("colab-state.json"), permissions: 0o600
+        )
+
+        let baseEnv = ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path]
+        let snapshot = ColabToolchainSnapshot(colabExecutableURL: fakeColab, cliPythonURL: py, pySocksAvailable: true, cloudflaredURL: nil)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths, proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot }, baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome, logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths, slotCoordinator: coordinator, secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) }, toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv }, homeDirectoryURL: fakeHome, logCenter: nil
+        )
+
+        let challenge = try await runner.requestDriveMount(accountID: "acct-imm", sessionName: "imm-sess")
+        #expect(challenge.completedImmediately == true)
+        #expect(challenge.authorizationURL == nil, "completedImmediately must NEVER fabricate https://accounts.google.com/o/oauth2/auth")
+        let verified = try await runner.confirmDriveMountAndVerify(accountID: "acct-imm", sessionName: "imm-sess")
+        #expect(verified.isMounted == true)
+        #expect(verified.verifiedViaProcMounts == true)
+        #expect(verified.hasMyDriveDirectory == true)
+    }
 }
