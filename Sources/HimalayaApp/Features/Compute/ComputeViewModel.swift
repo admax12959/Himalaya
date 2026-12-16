@@ -476,11 +476,23 @@ public final class ComputeViewModel {
         didSet { if !isRestoringPersistedState && sniperScheduleConfig != oldValue { schedulePersistState() } }
     }
     public var larkWebhookConfig: ColabLarkWebhookConfig = ColabLarkWebhookConfig() {
-        didSet { if !isRestoringPersistedState && larkWebhookConfig != oldValue { schedulePersistState() } }
+        didSet {
+            if !isRestoringPersistedState && larkWebhookConfig != oldValue {
+                if larkWebhookConfig.provider != oldValue.provider {
+                    larkWebhookDeliveryPhase = .idle
+                }
+                schedulePersistState()
+            }
+        }
     }
     public private(set) var larkWebhookDeliveryPhase: ColabLarkWebhookDeliveryPhase = .idle
     public var hasLarkWebhookURL: Bool { secretMetadata[.larkWebhookURL]?.isPresent == true }
     public var hasLarkWebhookSecret: Bool { secretMetadata[.larkWebhookSecret]?.isPresent == true }
+    public var configuredWebhookURLProvider: ColabWebhookProvider? { secretMetadata[.larkWebhookURL]?.detectedWebhookProvider }
+    public var isWebhookURLProviderMismatch: Bool {
+        guard hasLarkWebhookURL, let detected = configuredWebhookURLProvider else { return false }
+        return detected != larkWebhookConfig.provider
+    }
     public private(set) var sniperTelemetry: SniperTelemetryRingBuffer = SniperTelemetryRingBuffer() {
         didSet { cachedSniperBestHoursSummaryByAccelerator.removeAll() }
     }
@@ -5194,10 +5206,10 @@ public final class ComputeViewModel {
         switch result {
         case .success:
             larkWebhookDeliveryPhase = .succeeded(now)
-            logCompute(.info, "Lark webhook test notification delivered")
+            logCompute(.info, "Compute webhook test notification delivered (\(larkWebhookConfig.provider.rawValue))")
         case .failure(let err):
             larkWebhookDeliveryPhase = .failed(now, err.localizedDescription)
-            logCompute(.warning, "Lark webhook test notification failed: \(err.localizedDescription)")
+            logCompute(.warning, "Compute webhook test notification failed (\(larkWebhookConfig.provider.rawValue)): \(err.localizedDescription)")
         }
         return result
     }
@@ -5205,7 +5217,12 @@ public final class ComputeViewModel {
     private func dispatchLarkWebhookIfEligible(
         for slot: ComputeSlotModel,
         runID: UInt64,
-        kind: ColabLarkWebhookEventKind
+        kind: ColabLarkWebhookEventKind,
+        eventSummary: String? = nil,
+        detailMessage: String? = nil,
+        durationSeconds: Int? = nil,
+        costCU: Double? = nil,
+        dedupDetailKey: String = ""
     ) {
         guard !isTerminating else { return }
         let configSnapshot = larkWebhookConfig
@@ -5221,10 +5238,11 @@ public final class ComputeViewModel {
             ?? execConfig.modelID
         let localURL: String? = (kind == .runtimeReady) ? "http://127.0.0.1:\(execConfig.localPort)" : nil
         let publicURL: String? = (kind == .runtimeReady) ? slot.activePublicExposure?.publicURL.absoluteString : nil
+        let effectiveRunID: UInt64 = runID > 0 ? runID : slot.lastKnownRunID
 
         let event = ColabLarkWebhookEvent(
             kind: kind,
-            runID: runID,
+            runID: effectiveRunID,
             slotAlias: slot.displayAlias,
             accountEmail: accountEmail,
             accelerator: accelerator,
@@ -5235,10 +5253,16 @@ public final class ComputeViewModel {
             wasAcquiredBySniper: wasSniper,
             localAccessURL: localURL,
             publicAccessURL: publicURL,
+            eventSummary: eventSummary,
+            detailMessage: detailMessage,
+            durationSeconds: durationSeconds,
+            costCU: costCU,
+            dedupDetailKey: dedupDetailKey,
             timestamp: clockProvider()
         )
-        let key = ColabLarkWebhookDedupKey(runID: runID, kind: kind)
+        let key = event.dedupKey
         let notifier = larkWebhookNotifier
+        let providerLabel = configSnapshot.provider.rawValue
         tasks.setKeyed(.larkWebhookDelivery(key), task: Task { [weak self] in
             let result = await notifier.send(event: event, config: configSnapshot)
             guard let self, !self.isTerminating, !Task.isCancelled else { return }
@@ -5246,12 +5270,137 @@ public final class ComputeViewModel {
             switch result {
             case .success:
                 self.larkWebhookDeliveryPhase = .succeeded(now)
-                self.logCompute(.info, "[\(slot.displayAlias)] Lark webhook pushed (\(kind.rawValue), sniper=\(wasSniper))")
+                self.logCompute(.info, "[\(slot.displayAlias)] Compute webhook pushed (provider=\(providerLabel), kind=\(kind.rawValue), sniper=\(wasSniper))")
             case .failure(let err):
                 self.larkWebhookDeliveryPhase = .failed(now, err.localizedDescription)
-                self.logCompute(.warning, "[\(slot.displayAlias)] Lark webhook failed (\(kind.rawValue)): \(err.localizedDescription)")
+                self.logCompute(.warning, "[\(slot.displayAlias)] Compute webhook failed (provider=\(providerLabel), kind=\(kind.rawValue)): \(err.localizedDescription)")
             }
         })
+    }
+
+    private func dispatchWebhookErrorIfNeeded(for slot: ComputeSlotModel) {
+        guard !isTerminating else { return }
+        switch slot.pipelineMachine.state {
+        case .workloadFailed(let runID, _, let reason, _):
+            let key = "workload-\(runID)-\(reason)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            let summary = resolvedFailureErrorPresentation(for: reason, in: slot, l10n: l10nProvider()).summary
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: runID,
+                kind: .runtimeError,
+                eventSummary: "\(summary)（GPU 仍保留计费）",
+                detailMessage: slot.lastErrorDetails,
+                dedupDetailKey: key
+            )
+        case .channelUnavailable(let runID, let ep):
+            let key = "channel-\(runID)-\(ep)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: runID,
+                kind: .runtimeError,
+                eventSummary: l10nProvider().computeChannelUnavailableBannerTitle,
+                detailMessage: slot.lastErrorDetails ?? "endpoint=\(ep)",
+                dedupDetailKey: key
+            )
+        case .failed(let reason):
+            // Suppress routine Sniper capacity/throttle retries so groups are never spammed.
+            if slot.sniperMachine.state.isActive { return }
+            if case .stopped(let stopReason) = slot.sniperMachine.state {
+                dispatchWebhookForSniperStoppedIfNeeded(for: slot, stopReason: stopReason)
+                return
+            }
+            let key = "pipeline-failed-\(slot.lastKnownRunID)-\(reason)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            let summary = resolvedFailureErrorPresentation(for: reason, in: slot, l10n: l10nProvider()).summary
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: slot.lastKnownRunID,
+                kind: .runtimeError,
+                eventSummary: summary,
+                detailMessage: slot.lastErrorDetails,
+                dedupDetailKey: key
+            )
+        case .idle, .preflight, .allocating, .ready, .receipt, .sessionLost:
+            slot.lastNotifiedWebhookErrorKey = nil
+        default:
+            break
+        }
+    }
+
+    private func dispatchWebhookForSniperStoppedIfNeeded(
+        for slot: ComputeSlotModel,
+        stopReason: ComputeSniperMachine.StopReason
+    ) {
+        guard !isTerminating else { return }
+        switch stopReason {
+        case .acquired, .cancelled:
+            return
+        case .exhausted(let attempts):
+            let key = "sniper-exhausted-\(slot.lastObservedSniperGeneration)-\(attempts)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: slot.lastKnownRunID,
+                kind: .runtimeError,
+                eventSummary: "Sniper 自动抢卡已终止：达到最大尝试次数（\(attempts) 次）",
+                detailMessage: slot.lastErrorDetails,
+                dedupDetailKey: key
+            )
+        case .windowExpired(let attempts):
+            let key = "sniper-window-expired-\(slot.lastObservedSniperGeneration)-\(attempts)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: slot.lastKnownRunID,
+                kind: .runtimeError,
+                eventSummary: "Sniper 抢卡时间窗口结束，未抢到可用 GPU（共尝试 \(attempts) 次）",
+                detailMessage: slot.lastErrorDetails,
+                dedupDetailKey: key
+            )
+        case .hardBlocked(let blockReason):
+            let key = "sniper-blocked-\(slot.lastObservedSniperGeneration)-\(blockReason)"
+            guard slot.lastNotifiedWebhookErrorKey != key else { return }
+            slot.lastNotifiedWebhookErrorKey = key
+            dispatchLarkWebhookIfEligible(
+                for: slot,
+                runID: slot.lastKnownRunID,
+                kind: .runtimeError,
+                eventSummary: "Sniper 自动抢卡遇阻终止（\(blockReason)）",
+                detailMessage: slot.lastErrorDetails,
+                dedupDetailKey: key
+            )
+        }
+    }
+
+    private static func sessionLostWebhookSummary(for reason: ColabSessionLostReason) -> String {
+        switch reason {
+        case .remoteNotFound404:
+            return "Colab 远端实例已被回收或释放 (404)"
+        case .tunnelReconnectExhausted:
+            return "隧道重连次数耗尽，会话失联"
+        case .proxyGuardBlockedAssign:
+            return "代理守卫触发，会话中断"
+        }
+    }
+
+    private static func autoStopReclaimWebhookSummary(for reason: ColabWindDownReason) -> String? {
+        switch reason {
+        case .idleTimeout:
+            return "闲置超时，已自动停机回收"
+        case .balanceFloorReached:
+            return "余额触底保护，已自动停机回收"
+        case .maxRunLimitReached:
+            return "达到最大运行时长上限，已自动停机回收"
+        case .manualStop, .errorCleanup:
+            return nil
+        }
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) {
@@ -5269,6 +5418,12 @@ public final class ComputeViewModel {
                 for slot in self.slots {
                     slot.cloudflareRateLimitCooldownUntil = nil
                     slot.lastCloudflareFailureWasRateLimit = false
+                }
+            }
+            if kind == .larkWebhookURL {
+                self.larkWebhookDeliveryPhase = .idle
+                if let detected = meta.detectedWebhookProvider, self.larkWebhookConfig.provider != detected {
+                    self.larkWebhookConfig.provider = detected
                 }
             }
         }
@@ -5978,6 +6133,9 @@ public final class ComputeViewModel {
 
     private func applyPipelineEffectsCore(_ effects: [ColabPipelineMachine.Effect], for slot: ComputeSlotModel, deferShuttleRetainToCaller: Bool) {
         guard isSlotLive(slot) else { return }
+        if slot.pipelineMachine.activeRunID > 0 {
+            slot.lastKnownRunID = slot.pipelineMachine.activeRunID
+        }
         for effect in effects {
             switch effect {
             case .detachLocalOnlyForTermination(let ep):
@@ -6154,6 +6312,17 @@ public final class ComputeViewModel {
                 }
             case .recordSessionLost(let ep, let reason, let costCU):
                 recordTimelineMilestone(for: slot, stage: "sessionLost", detail: "endpoint=\(ep) reason=\(reason.rawValue)")
+                let lostDuration = slot.telemetry.liveElapsedSeconds
+                dispatchLarkWebhookIfEligible(
+                    for: slot,
+                    runID: slot.lastKnownRunID,
+                    kind: .sessionReclaimed,
+                    eventSummary: Self.sessionLostWebhookSummary(for: reason),
+                    detailMessage: "endpoint=\(ep)",
+                    durationSeconds: lostDuration > 0 ? lostDuration : nil,
+                    costCU: costCU > 0 ? costCU : nil,
+                    dedupDetailKey: "session-lost-\(ep)-\(reason.rawValue)"
+                )
                 if reason == .remoteNotFound404, slot.activeRunLease?.endpoint == ep {
                     clearActiveRunLease(for: slot)
                 }
@@ -6196,6 +6365,7 @@ public final class ComputeViewModel {
         reconcileSystemActivityAssertion()
         reconcileAccountLeaseKeepers()
         reconcileSniperWithPipelineState(for: slot)
+        dispatchWebhookErrorIfNeeded(for: slot)
         reconcileModelSwapWithPipelineState(for: slot)
         if slot.id == selectedSlotID { reconcileActivePopoverWithState() }
     }
@@ -6419,6 +6589,30 @@ public final class ComputeViewModel {
         }
         if !slot.modelSwapMachine.isBusy, slot.pipelineMachine.activeRunID > 0 {
             reconcileCodingAgentsForOwnerSlotIfReady(slot, runID: slot.pipelineMachine.activeRunID)
+        }
+        if case .failed(let runID, let swapID, let target, let reason, let oldStillServing, let rolledBack, _) = slot.modelSwapMachine.state,
+           reason != .sessionLost404 {
+            let key = "swap-failed-\(runID)-\(swapID)-\(reason.rawValue)"
+            if slot.lastNotifiedWebhookErrorKey != key {
+                slot.lastNotifiedWebhookErrorKey = key
+                let statusNote: String
+                if rolledBack {
+                    statusNote = "已自动回滚至原模型继续服务"
+                } else if oldStillServing {
+                    statusNote = "原模型仍在继续提供服务"
+                } else {
+                    statusNote = "原模型已停止，当前无推理服务运行"
+                }
+                let summary = "\(l10nProvider().computeHotSwapFailureSummary(reason))（\(target.displayName) · \(statusNote)）"
+                dispatchLarkWebhookIfEligible(
+                    for: slot,
+                    runID: runID,
+                    kind: .runtimeError,
+                    eventSummary: summary,
+                    detailMessage: slot.modelSwapLastErrorDetails,
+                    dedupDetailKey: key
+                )
+            }
         }
     }
 
@@ -6962,7 +7156,7 @@ public final class ComputeViewModel {
                 return true
             case .backendFailure(let code):
                 let lower = code.lowercased()
-                if lower.contains("rolled_back=true") || lower.contains("oom") || lower.contains("exited_early") || lower.contains("disk_insufficient") || lower.contains("hf_auth") {
+                if lower.contains("rolled_back=true") || lower.contains("oom") || lower.contains("exited_early") || lower.contains("disk_insufficient") || lower.contains("hf_auth") || lower.contains("incomplete_gguf_shards") {
                     return false
                 }
                 return ["connection", "broken_pipe", "eof", "network", "transport", "poll_timeout", "exec_timeout"].contains(where: lower.contains)
@@ -6983,7 +7177,7 @@ public final class ComputeViewModel {
         if ["hf_auth_401", "hf_auth_403", "hf_token", "gated", "401", "403", "unauthorized", "forbidden"].contains(where: lower.contains) { return .missingHFToken }
         if ["warmup_timeout", "workload_healthcheck_timeout", "health_timeout", "healthcheck", "health_check"].contains(where: lower.contains) || (stage == .healthChecking && lower.contains("timeout")) { return .healthCheckTimeout }
         if ["server_start_oom", "workload_exited_early", "stuck_old_server", "oom", "out of memory", "cuda", "server_start", "workload_warmup_failed"].contains(where: lower.contains) { return .serverStartOrOOMFailed }
-        if stage == .downloading || ["hf_not_found_404", "disk_insufficient", "download", "hf_hub", "disk", "space"].contains(where: lower.contains) { return .downloadFailed }
+        if stage == .downloading || ["hf_not_found_404", "incomplete_gguf_shards", "disk_insufficient", "download", "hf_hub", "disk", "space"].contains(where: lower.contains) { return .downloadFailed }
         if stage == .restartingServer { return .serverStartOrOOMFailed }
         if stage == .healthChecking { return .healthCheckTimeout }
         return oldServerStopped ? .serverStartOrOOMFailed : .backendError
@@ -7050,6 +7244,9 @@ public final class ComputeViewModel {
 
     private func applySniperEffects(_ effects: [ComputeSniperMachine.Effect], for slot: ComputeSlotModel) {
         guard isSlotLive(slot) else { return }
+        if let gen = slot._sniperMachine.state.activeGeneration {
+            slot.lastObservedSniperGeneration = gen
+        }
         for effect in effects {
             switch effect {
             case .cancelTickTimer:
@@ -7096,6 +7293,9 @@ public final class ComputeViewModel {
         }
         _ = syncSlotIntoCoordinator(slot)
         reconcileSystemActivityAssertion()
+        if case .stopped(let stopReason) = slot._sniperMachine.state {
+            dispatchWebhookForSniperStoppedIfNeeded(for: slot, stopReason: stopReason)
+        }
     }
 
     private func activeSniperProbeContext(for slot: ComputeSlotModel) -> (gen: UInt64, accelerator: ColabAccelerator?)? {
@@ -8619,6 +8819,18 @@ public final class ComputeViewModel {
                     case .errorCleanup: .cancelled
                     }
                     self.recordHistory(for: slot, outcome: outcome, costCU: cost)
+                    if let reclaimSummary = Self.autoStopReclaimWebhookSummary(for: reason) {
+                        self.dispatchLarkWebhookIfEligible(
+                            for: slot,
+                            runID: runID,
+                            kind: .sessionReclaimed,
+                            eventSummary: reclaimSummary,
+                            detailMessage: saveToDrive ? "已尝试同步数据至 Google Drive" : nil,
+                            durationSeconds: duration > 0 ? duration : nil,
+                            costCU: cost > 0 ? cost : nil,
+                            dedupDetailKey: "auto-stop-\(reason.rawValue)"
+                        )
+                    }
                     self.clearActiveAllocationTelemetry(for: slot)
                     self.applyPipelineEffects(slot.pipelineMachine.transition(.windDownVerified(runID: runID, durationSeconds: duration, costCU: cost)), for: slot)
                 }

@@ -147,7 +147,14 @@ public struct CodingAgentEndpointDescriptor: Sendable, Equatable, Hashable, Coda
     }
 
     public static func recommendedMaxTokens(contextWindow: Int) -> Int {
-        min(8_192, max(2_048, contextWindow / 2))
+        let ctx = max(4_096, contextWindow)
+        return min(32_768, max(2_048, ctx / 4))
+    }
+
+    public static func recommendedCodexAutoCompactTokenLimit(contextWindow: Int, maxTokens: Int) -> Int {
+        let ctx = max(4_096, contextWindow)
+        let reserve = max(maxTokens, ctx / 5)
+        return max(2_048, ctx - reserve)
     }
 
     public static func detectsReasoningSupport(modelID: String, customModelRepoID: String?) -> Bool {

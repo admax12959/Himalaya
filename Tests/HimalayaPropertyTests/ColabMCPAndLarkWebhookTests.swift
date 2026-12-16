@@ -296,20 +296,26 @@ struct ColabMCPAndLarkWebhookTests {
         ]))
         #expect(removeAcct.isError)
 
-        // 6) Lark webhook configure via MCP never leaks URL/secret
+        // 6) Multi-platform webhook configure via MCP never leaks URL/secret
         let whCfg = try #require(await provider.callTool(name: "colab_lark_webhook", arguments: [
             "action": .string("configure"),
+            "provider": .string("discord"),
             "enabled": .bool(true),
             "notify_on_sniper_acquire": .bool(true),
             "notify_on_manual_acquire": .bool(true),
             "notify_on_runtime_ready": .bool(false),
+            "notify_on_reclaim": .bool(true),
+            "notify_on_error": .bool(false),
             "proxy_route": .string("followAppProxy")
         ]))
         #expect(!whCfg.isError)
         let whJSON = try decodeJSON(Data(whCfg.content[0].text.utf8))
+        #expect(whJSON["provider"] == .string("discord"))
         #expect(whJSON["enabled"] == .bool(true))
         #expect(whJSON["notify_on_manual_acquire"] == .bool(true))
         #expect(whJSON["notify_on_runtime_ready"] == .bool(false))
+        #expect(whJSON["notify_on_reclaim"] == .bool(true))
+        #expect(whJSON["notify_on_error"] == .bool(false))
         #expect(whJSON["proxy_route"] == .string("followAppProxy"))
 
         // 7) Close idle second slot cleanly
@@ -636,6 +642,398 @@ struct ColabMCPAndLarkWebhookTests {
         let skippedConsent = try await callJSON("colab_drive_consent", args: ["action": .string("status")])
         #expect(skippedConsent["drive_consent_state"] == .string("skipped"))
         #expect(skippedConsent["authorization_url"] == nil)
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    // MARK: - 6. Multi-Platform Webhook Validators, Signatures, Payloads & Event Filters
+
+    @Test("Multi-platform Webhook URL validator strictly enforces Discord, WeCom, DingTalk, and Lark official endpoints")
+    func testMultiPlatformWebhookURLValidators() {
+        let validDiscord = "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-"
+        let validDiscordThread = "https://discordapp.com/api/v10/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-?thread_id=987654321098765432&wait=true"
+        let validWeCom = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=11111111-2222-3333-4444-555555555555"
+        let validDingTalk = "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789abcdef0123456789"
+
+        #expect(ColabLarkWebhookURLValidator.detectProvider(for: validDiscord) == .discord)
+        #expect(ColabLarkWebhookURLValidator.detectProvider(for: validDiscordThread) == .discord)
+        #expect(ColabLarkWebhookURLValidator.detectProvider(for: validWeCom) == .wecom)
+        #expect(ColabLarkWebhookURLValidator.detectProvider(for: validDingTalk) == .dingtalk)
+
+        // Cross-provider mismatch must be rejected fail-closed.
+        if case .success = ColabLarkWebhookURLValidator.validate(validDiscord, for: .lark) {
+            Issue.record("Discord URL must fail Lark provider validation")
+        }
+        if case .success = ColabLarkWebhookURLValidator.validate(validWeCom, for: .dingtalk) {
+            Issue.record("WeCom URL must fail DingTalk provider validation")
+        }
+
+        let invalidURLs = [
+            "http://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "https://discord.com/api/webhooks/notdigits/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789",
+            "https://discord.com/api/webhooks/123456789012345678/short",
+            "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789?evil=1",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=11111111-2222&extra=1",
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/other?key=11111111-2222",
+            "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789&timestamp=123",
+            "https://oapi.dingtalk.com/other?access_token=abcdef0123456789",
+            "https://webhook.evil.example/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+        ]
+        for raw in invalidURLs {
+            if case .success = ColabLarkWebhookURLValidator.validateAnySupportedProvider(raw) {
+                Issue.record("Expected invalid multi-platform webhook URL to be rejected: \(raw)")
+            }
+        }
+    }
+
+    @Test("Discord, WeCom, and DingTalk payload builders, DingTalk HMAC query signing, and response parsers match platform contracts")
+    func testMultiPlatformPayloadsSigningAndResponses() throws {
+        let ts: Int64 = 1_700_000_000
+        let reclaimEvent = ColabLarkWebhookEvent(
+            kind: .sessionReclaimed,
+            runID: 19,
+            slotAlias: "LLM",
+            accountEmail: "dev@example.com",
+            accelerator: .g4,
+            measuredVRAMGB: 95.6,
+            runtimeRegion: "us-east5",
+            recipe: .llm,
+            modelDisplayName: "Qwen4-35B",
+            wasAcquiredBySniper: true,
+            eventSummary: "Colab 远端实例已被回收或释放 (404)",
+            detailMessage: "endpoint=gpu-g4-test",
+            durationSeconds: 3725,
+            costCU: 12.34,
+            timestamp: Date(timeIntervalSince1970: TimeInterval(ts))
+        )
+
+        // 1) Discord Embed payload + HTTP 204 No Content response
+        let discordBody = try ColabLarkWebhookPayloadBuilder.buildRequestBody(
+            event: reclaimEvent,
+            provider: .discord,
+            secret: "ignored-by-discord",
+            timestampSeconds: ts
+        )
+        let discordJSON = try decodeJSON(discordBody)
+        #expect(discordJSON["username"] == .string("Himalaya"))
+        let embed = try #require(discordJSON["embeds"]?.arrayValue?.first)
+        #expect(embed["title"]?.stringValue?.contains("已回收") == true)
+        #expect(embed["color"] == .int(0xF59E0B))
+        let embedFields = try #require(embed["fields"]?.arrayValue)
+        #expect(embedFields.contains { $0["value"]?.stringValue?.contains("404") == true })
+        #expect(embedFields.contains { $0["value"]?.stringValue == "12.34 CU" })
+        #expect((try? ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 204, data: Data(), provider: .discord).get()) != nil)
+        #expect((try? ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 200, data: Data(#"{"id":"123"}"#.utf8), provider: .discord).get()) != nil)
+
+        // 2) WeCom Markdown payload + errcode parsing + 45009 retryability
+        let wecomBody = try ColabLarkWebhookPayloadBuilder.buildRequestBody(
+            event: reclaimEvent,
+            provider: .wecom,
+            timestampSeconds: ts
+        )
+        let wecomJSON = try decodeJSON(wecomBody)
+        #expect(wecomJSON["msgtype"] == .string("markdown"))
+        let wecomContent = try #require(wecomJSON["markdown"]?["content"]?.stringValue)
+        #expect(wecomContent.contains("已回收"))
+        #expect(wecomContent.contains("1h 2m"))
+        #expect((try? ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 200, data: Data(#"{"errcode":0,"errmsg":"ok"}"#.utf8), provider: .wecom).get()) != nil)
+        let wecomRateLimit = ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 200, data: Data(#"{"errcode":45009,"errmsg":"freq out of limit"}"#.utf8), provider: .wecom)
+        guard case .failure(let wecomErr) = wecomRateLimit else {
+            Issue.record("Expected WeCom errcode 45009 failure")
+            return
+        }
+        #expect(wecomErr.isRetryable == true)
+
+        // 3) DingTalk Markdown payload + HMAC-SHA256 millisecond timestamp query signing + 130101 retryability
+        let dingBase = try #require(URL(string: "https://oapi.dingtalk.com/robot/send?access_token=abcdef0123456789abcdef0123456789"))
+        let secret = "SECtest-dingtalk-secret"
+        let signedURL = ColabLarkWebhookPayloadBuilder.signedRequestURL(
+            baseURL: dingBase,
+            provider: .dingtalk,
+            secret: secret,
+            timestampSeconds: ts
+        )
+        let tsMs = ts * 1000
+        let expectedMAC = HMAC<SHA256>.authenticationCode(
+            for: Data("\(tsMs)\n\(secret)".utf8),
+            using: SymmetricKey(data: Data(secret.utf8))
+        )
+        let expectedSign = Data(expectedMAC).base64EncodedString()
+        #expect(ColabLarkWebhookPayloadBuilder.computeDingTalkSignature(timestampMilliseconds: tsMs, secret: secret) == expectedSign)
+        let expectedEncoded = ColabLarkWebhookPayloadBuilder.percentEncodeQueryValue(expectedSign)
+        #expect(signedURL.absoluteString.contains("timestamp=\(tsMs)"))
+        #expect(signedURL.absoluteString.contains("sign=\(expectedEncoded)"))
+
+        let dingBody = try ColabLarkWebhookPayloadBuilder.buildRequestBody(
+            event: reclaimEvent,
+            provider: .dingtalk,
+            secret: secret,
+            timestampSeconds: ts
+        )
+        let dingJSON = try decodeJSON(dingBody)
+        #expect(dingJSON["msgtype"] == .string("markdown"))
+        #expect(dingJSON["markdown"]?["title"]?.stringValue?.contains("Himalaya") == true)
+        #expect((try? ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 200, data: Data(#"{"errcode":0,"errmsg":"ok"}"#.utf8), provider: .dingtalk).get()) != nil)
+        let dingRateLimit = ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: 200, data: Data(#"{"errcode":130101,"errmsg":"too many messages"}"#.utf8), provider: .dingtalk)
+        guard case .failure(let dingErr) = dingRateLimit else {
+            Issue.record("Expected DingTalk errcode 130101 failure")
+            return
+        }
+        #expect(dingErr.isRetryable == true)
+    }
+
+    @Test("ColabLarkWebhookConfig decodes legacy JSON safely and honors per-event toggles independently")
+    func testWebhookConfigLegacyDecodeAndEventMatrix() throws {
+        // Legacy persisted JSON without provider/notifyOnReclaim/notifyOnError defaults safely.
+        let legacyJSON = Data(#"{"enabled":true,"notifyOnSniperAcquire":true,"notifyOnManualAcquire":false,"notifyOnRuntimeReady":true,"proxyRoute":"systemDirect"}"#.utf8)
+        let decoded = try JSONDecoder().decode(ColabLarkWebhookConfig.self, from: legacyJSON)
+        #expect(decoded.provider == .lark)
+        #expect(decoded.notifyOnReclaim == true)
+        #expect(decoded.notifyOnError == true)
+
+        // Independent toggle gating
+        let reclaimOnly = ColabLarkWebhookConfig(
+            provider: .discord,
+            enabled: true,
+            notifyOnSniperAcquire: false,
+            notifyOnManualAcquire: false,
+            notifyOnRuntimeReady: false,
+            notifyOnReclaim: true,
+            notifyOnError: false
+        )
+        #expect(reclaimOnly.shouldNotify(eventKind: .gpuAcquired, wasAcquiredBySniper: true) == false)
+        #expect(reclaimOnly.shouldNotify(eventKind: .runtimeReady, wasAcquiredBySniper: true) == false)
+        #expect(reclaimOnly.shouldNotify(eventKind: .sessionReclaimed, wasAcquiredBySniper: true) == true)
+        #expect(reclaimOnly.shouldNotify(eventKind: .runtimeError, wasAcquiredBySniper: true) == false)
+
+        let errorOnly = ColabLarkWebhookConfig(
+            provider: .wecom,
+            enabled: true,
+            notifyOnSniperAcquire: false,
+            notifyOnManualAcquire: false,
+            notifyOnRuntimeReady: false,
+            notifyOnReclaim: false,
+            notifyOnError: true
+        )
+        #expect(errorOnly.shouldNotify(eventKind: .sessionReclaimed, wasAcquiredBySniper: false) == false)
+        #expect(errorOnly.shouldNotify(eventKind: .runtimeError, wasAcquiredBySniper: false) == true)
+    }
+
+    @Test("ComputeViewModel pushes Discord error notification on workload failure while suppressing routine Sniper 503 retries")
+    func testWebhookErrorDeliveryAndSniper503AntiSpam() async throws {
+        let tempDir = try makeShortTempDir(prefix: "hwh-err")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let discordURL = "https://discord.com/api/webhooks/123456789012345678/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-"
+        let capturedPayloads = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+        let notifier = ComputeLarkWebhookNotifier(
+            secretProvider: { key in
+                key == .larkWebhookURL ? discordURL : nil
+            },
+            httpSender: { request, _ in
+                #expect(request.url?.absoluteString == discordURL)
+                if let body = request.httpBody {
+                    capturedPayloads.withLock { $0.append(body) }
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            sleepProvider: { _ in }
+        )
+
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        await backend.setAllocateErrorQueue([.allocationCapacity503, .allocationCapacity503])
+        let vm = await makeTestComputeVM(backend: backend, notifier: notifier, tempDir: tempDir)
+
+        await MainActor.run {
+            vm.sniperTickDuration = .milliseconds(25)
+            vm.larkWebhookConfig = ColabLarkWebhookConfig(
+                provider: .discord,
+                enabled: true,
+                notifyOnSniperAcquire: false,
+                notifyOnManualAcquire: false,
+                notifyOnRuntimeReady: false,
+                notifyOnReclaim: true,
+                notifyOnError: true,
+                proxyRoute: .systemDirect
+            )
+            vm.setMountDrive(false)
+            vm.setCloudflareEnabled(false)
+        }
+        await vm.bootstrapIfNeeded()
+
+        // 1) Sniper hits routine 503 capacity misses -> must NOT spam runtimeError webhooks.
+        await MainActor.run {
+            vm.startImmediateSniper()
+            vm.triggerSniperNow()
+        }
+        for _ in 0..<80 {
+            let waiting = await MainActor.run { vm.sniperMachine.state.isWaiting }
+            if waiting { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        try await Task.sleep(for: .milliseconds(120))
+        #expect(capturedPayloads.withLock { $0.count } == 0, "Routine Sniper 503 retries must not trigger error webhooks")
+
+        await MainActor.run { vm.cancelSniper() }
+
+        // 2) Workload failure (GPU allocated & billing, Drive mount timed out) MUST push an error notification.
+        await backend.setAllocateErrorQueue([])
+        await backend.setDriveMountConfirmResultQueue([
+            ComputeDriveMountResult(isMounted: false, mountPoint: nil, verifiedViaProcMounts: false, hasMyDriveDirectory: false)
+        ])
+        await MainActor.run {
+            vm.selectRecipe(.comfyui)
+            vm.setMountDrive(true)
+            vm.requestStartRun()
+        }
+        for _ in 0..<150 {
+            let awaiting = await MainActor.run {
+                if case .awaitingUserConsent = vm.driveConsentMachine.state { return true }
+                return false
+            }
+            if awaiting { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await MainActor.run {
+            vm.applyDriveConsentEventForTesting(.countdownExpired(generation: vm.driveConsentMachine.activeGeneration))
+        }
+        for _ in 0..<100 {
+            if capturedPayloads.withLock({ $0.count }) >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let payloads = capturedPayloads.withLock { $0 }
+        try #require(payloads.count == 1, "Expected exactly 1 Discord runtime_error notification, got \(payloads.count)")
+        let errJSON = try decodeJSON(payloads[0])
+        let embed = try #require(errJSON["embeds"]?.arrayValue?.first)
+        #expect(embed["title"]?.stringValue?.contains("出现异常") == true)
+        #expect(embed["color"] == .int(0xEF4444))
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
+
+    @Test("ComputeViewModel pushes WeCom reclaim notification on 404 session loss and excludes manual stop")
+    func testWebhookReclaimDeliveryAndManualStopExclusion() async throws {
+        let tempDir = try makeShortTempDir(prefix: "hwh-rec")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let wecomURL = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=11111111-2222-3333-4444-555555555555"
+        let capturedPayloads = OSAllocatedUnfairLock<[Data]>(initialState: [])
+
+        let notifier = ComputeLarkWebhookNotifier(
+            secretProvider: { key in
+                key == .larkWebhookURL ? wecomURL : nil
+            },
+            httpSender: { request, _ in
+                #expect(request.url?.absoluteString == wecomURL)
+                if let body = request.httpBody {
+                    capturedPayloads.withLock { $0.append(body) }
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"errcode":0,"errmsg":"ok"}"#.utf8))
+            },
+            sleepProvider: { _ in }
+        )
+
+        let backend = MockComputeBackendService(simulatedDelayMs: 5)
+        let vm = await makeTestComputeVM(backend: backend, notifier: notifier, tempDir: tempDir)
+
+        await MainActor.run {
+            vm.larkWebhookConfig = ColabLarkWebhookConfig(
+                provider: .wecom,
+                enabled: true,
+                notifyOnSniperAcquire: false,
+                notifyOnManualAcquire: false,
+                notifyOnRuntimeReady: false,
+                notifyOnReclaim: true,
+                notifyOnError: false,
+                proxyRoute: .systemDirect
+            )
+            vm.setMountDrive(false)
+            vm.setCloudflareEnabled(false)
+        }
+        await vm.bootstrapIfNeeded()
+
+        // 1) Start normally and manually stop -> MUST NOT trigger reclaim webhook.
+        await MainActor.run { vm.requestStartRun() }
+        for _ in 0..<150 {
+            let isReady = await MainActor.run {
+                if case .ready = vm.pipelineMachine.state { return true }
+                return false
+            }
+            if isReady { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let manualEndpoint = try await MainActor.run { try #require(vm.pipelineMachine.activeEndpoint) }
+        await MainActor.run {
+            let token = UserReleaseToken(source: .stopConfirmationSheet, endpoint: manualEndpoint)
+            vm.stopSlot(vm.selectedSlotID, token: token, reason: .manualStop, saveToDrive: false)
+        }
+        for _ in 0..<150 {
+            let done = await MainActor.run {
+                switch vm.pipelineMachine.state {
+                case .receipt, .idle: true
+                default: false
+                }
+            }
+            if done { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(capturedPayloads.withLock { $0.count } == 0, "Manual stop must NOT emit a reclaim webhook")
+
+        await MainActor.run { vm.resetFromTerminalState() }
+
+        // 2) Auto-stop protection (idleTimeout) -> MUST emit WeCom reclaim notification.
+        await MainActor.run { vm.requestStartRun() }
+        for _ in 0..<150 {
+            let isReady = await MainActor.run {
+                if case .ready = vm.pipelineMachine.state { return true }
+                return false
+            }
+            if isReady { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        let idleEndpoint = try await MainActor.run { try #require(vm.pipelineMachine.activeEndpoint) }
+        await MainActor.run {
+            let token = UserReleaseToken(source: .explicitGuardShutdown, endpoint: idleEndpoint)
+            vm.stopSlot(vm.selectedSlotID, token: token, reason: .idleTimeout, saveToDrive: false)
+        }
+        for _ in 0..<150 {
+            if capturedPayloads.withLock({ $0.count }) >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let afterAutoStop = capturedPayloads.withLock { $0 }
+        try #require(afterAutoStop.count == 1, "Expected 1 WeCom reclaim notification on idle auto-stop, got \(afterAutoStop.count)")
+        let autoStopJSON = try decodeJSON(afterAutoStop[0])
+        let autoStopContent = try #require(autoStopJSON["markdown"]?["content"]?.stringValue)
+        #expect(autoStopContent.contains("闲置超时"))
+
+        for _ in 0..<150 {
+            let done = await MainActor.run {
+                switch vm.pipelineMachine.state {
+                case .receipt, .idle: true
+                default: false
+                }
+            }
+            if done { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        await MainActor.run { vm.resetFromTerminalState() }
+
+        // 3) Remote 404 session loss -> MUST emit WeCom reclaim notification.
+        await backend.setSSHTunnelErrorQueue([.sessionLost404])
+        await MainActor.run { vm.requestStartRun() }
+        for _ in 0..<150 {
+            if capturedPayloads.withLock({ $0.count }) >= 2 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let payloads = capturedPayloads.withLock { $0 }
+        try #require(payloads.count == 2, "Expected 2 total WeCom session_reclaimed webhooks, got \(payloads.count)")
+        let recJSON = try decodeJSON(payloads[1])
+        #expect(recJSON["msgtype"] == .string("markdown"))
+        let content = try #require(recJSON["markdown"]?["content"]?.stringValue)
+        #expect(content.contains("已回收"))
+        #expect(content.contains("404"))
 
         await vm.shutdownLocalSubprocessesOnAppTerminate()
     }

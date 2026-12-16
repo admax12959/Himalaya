@@ -2253,14 +2253,27 @@ public enum ComputeSecretKind: String, Sendable, Equatable, Hashable, Codable, C
 }
 
 public struct ComputeSecretMetadata: Sendable, Equatable, Hashable, Codable {
-    public let kind: ComputeSecretKind, isPresent: Bool, maskedPreview: String?
-    public init(kind: ComputeSecretKind, isPresent: Bool, maskedPreview: String?) {
-        self.kind = kind; self.isPresent = isPresent; self.maskedPreview = isPresent ? maskedPreview : nil
+    public let kind: ComputeSecretKind, isPresent: Bool, maskedPreview: String?, detectedWebhookProvider: ColabWebhookProvider?
+    public init(
+        kind: ComputeSecretKind,
+        isPresent: Bool,
+        maskedPreview: String?,
+        detectedWebhookProvider: ColabWebhookProvider? = nil
+    ) {
+        self.kind = kind
+        self.isPresent = isPresent
+        self.maskedPreview = isPresent ? maskedPreview : nil
+        self.detectedWebhookProvider = isPresent ? detectedWebhookProvider : nil
     }
-    private enum CodingKeys: String, CodingKey { case kind, isPresent, maskedPreview }
+    private enum CodingKeys: String, CodingKey { case kind, isPresent, maskedPreview, detectedWebhookProvider }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        self.init(kind: try c.decode(ComputeSecretKind.self, forKey: .kind), isPresent: try c.decode(Bool.self, forKey: .isPresent), maskedPreview: try c.decodeIfPresent(String.self, forKey: .maskedPreview))
+        self.init(
+            kind: try c.decode(ComputeSecretKind.self, forKey: .kind),
+            isPresent: try c.decode(Bool.self, forKey: .isPresent),
+            maskedPreview: try c.decodeIfPresent(String.self, forKey: .maskedPreview),
+            detectedWebhookProvider: try c.decodeIfPresent(ColabWebhookProvider.self, forKey: .detectedWebhookProvider)
+        )
     }
 }
 

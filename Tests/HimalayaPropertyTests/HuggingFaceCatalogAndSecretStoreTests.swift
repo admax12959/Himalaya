@@ -1365,10 +1365,14 @@ struct HuggingFaceCatalogAndSecretStoreTests {
 
     @Test("HuggingFaceCatalogClient filters GLM-5.3-Flash-Maya-GGUF DFlash2/refusal-direction/vocab sidecars and tiny probes without false positives on abliterated models")
     func extractGGUFWeightsGLM53FlashMayaTreeAndGuardrail() throws {
-        // Positive auxiliary filters: DFlash2, numbered eagle/medusa, refusal-direction, control-vector, *-vocab.gguf, mmproj
+        // Positive auxiliary filters: DFlash2, DSpark, numbered eagle/medusa, refusal-direction, control-vector, *-vocab.gguf, mmproj
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DFlash2/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DFlash2-Q4_K_M/GLM-5.3-Flash-DFlash2-Q4_K_M.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DeepSeek-V4.1-Flash-1214-DSpark.gguf"))
+        #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("DeepSeek-V4.1-Flash-1214-DSpark-MXFP4.gguf"))
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("refusal-direction/GLM-5.3-Flash-refusal-direction.gguf"))
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("refusal-directions/GLM-5.3-Flash-F16.gguf"))
         #expect(HuggingFaceCatalogClient.isAuxiliaryGGUFPath("GLM-5.3-Flash-refusal-direction-F32.gguf"))
@@ -1464,6 +1468,61 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         let explicitBreakdown = try #require(explicitEst.breakdown)
         let rawQ4Weight = try #require(weights?[.q4_K_M])
         #expect(abs(explicitBreakdown.weightsGB - (rawQ4Weight + 1.1)) < 0.05)
+    }
+
+    @Test("HuggingFaceCatalogClient rejects incomplete split-GGUF shard sets (e.g. DeepSeek-V4.1-Flash-1214-Maya-S 1/4 shards) so VRAM preflight fails closed")
+    func extractGGUFWeightsRejectsIncompleteSplitShards() throws {
+        let gib: Int64 = 1_073_741_824
+        // Exact real-world tree from peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF:
+        // Maya-S only has shard 00001-of-00004 (44.24 GiB); Maya-XS has all 5-of-5 shards (259.02 GiB).
+        let deepSeekMayaEntries: [[String: Any]] = [
+            ["type": "file", "path": "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00004.gguf", "lfs": ["size": Int64(47_502_366_464)]],
+            ["type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf", "lfs": ["size": Int64(47_592_530_496)]],
+            ["type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf", "lfs": ["size": Int64(47_886_741_408)]],
+            ["type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00003-of-00005.gguf", "lfs": ["size": Int64(21_359_426_432)]],
+            ["type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf", "lfs": ["size": Int64(80_641_295_472)]],
+            ["type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf", "lfs": ["size": Int64(80_643_503_412)]],
+        ]
+        let weights = try #require(HuggingFaceCatalogClient.extractGGUFWeights(from: deepSeekMayaEntries))
+        let q4Fallback = try #require(weights[.q4_K_M])
+        #expect(q4Fallback > 250.0, "Incomplete Maya-S 1/4 shard (44.2 GiB) MUST be dropped; expected complete Maya-XS ~259.0 GiB, got \(q4Fallback)")
+        let autoCandidates = try #require(HuggingFaceCatalogClient.extractAutoGGUFWeightCandidatesGB(from: deepSeekMayaEntries))
+        #expect(autoCandidates.count == 1 && autoCandidates[0] > 250.0, "Only complete Maya-XS (~259.0 GiB) may remain, got \(autoCandidates)")
+
+        // End-to-end VRAM preflight on G4 (95.6 GB) MUST hard-block (.fits == false) instead of false-greening on 44.2 GiB
+        let meta = ComputeHFModelMetadata(
+            repoID: "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+            isGated: false,
+            weightsGBByQuant: weights,
+            kvCacheGB: 6.0,
+            hasGGUFFiles: true,
+            autoWeightCandidatesGB: autoCandidates,
+            mmprojWeightGB: nil
+        )
+        let spec = ComputeModelSpec.fromHFMetadata(meta, recipe: .llm)
+        var draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        draft.accelerator = .g4
+        draft.quantization = .q4_K_M
+        draft.customModelRepoID = meta.repoID
+        let est = ComputeVRAMEstimator.estimate(config: draft, model: spec, actualMeasuredVRAMGB: 95.6)
+        let bd = try #require(est.breakdown)
+        #expect(!bd.fits, "G4 95.6 GB MUST hard-block 259.0 GiB Maya-XS instead of fitting incomplete 44.2 GiB Maya-S")
+
+        // All-incomplete repo returns nil for both weight extraction APIs
+        let onlyIncomplete: [[String: Any]] = [
+            ["type": "file", "path": "Model-Q4_K_M-00001-of-00004.gguf", "lfs": ["size": 40 * gib]],
+            ["type": "file", "path": "Model-Q4_K_M-00002-of-00004.gguf", "lfs": ["size": 40 * gib]],
+        ]
+        #expect(HuggingFaceCatalogClient.extractGGUFWeights(from: onlyIncomplete) == nil)
+        #expect(HuggingFaceCatalogClient.extractAutoGGUFWeightCandidatesGB(from: onlyIncomplete) == nil)
+
+        // Same stem with both unsplit file and incomplete split shard keeps the complete unsplit file
+        let mixedUnsplitAndBrokenSplit: [[String: Any]] = [
+            ["type": "file", "path": "Model-Q4_K_M.gguf", "lfs": ["size": 20 * gib]],
+            ["type": "file", "path": "Model-Q4_K_M-00001-of-00004.gguf", "lfs": ["size": 10 * gib]],
+        ]
+        let mixedWeights = try #require(HuggingFaceCatalogClient.extractGGUFWeights(from: mixedUnsplitAndBrokenSplit))
+        #expect(mixedWeights[.q4_K_M] == 20.0)
     }
 
     @Test("browseModels maps LLM & ComfyUI categories, sorts, expand[] metadata, trustedQuants merge, TTL cache, and 429 degradation")

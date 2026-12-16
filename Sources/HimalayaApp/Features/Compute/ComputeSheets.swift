@@ -93,15 +93,28 @@ struct ComputeSecretEditorSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let webhookProvider = viewModel.larkWebhookConfig.provider
         let (title, openURL, guide, openLabel, placeholder): (String, URL?, String, String, String) = switch kind {
         case .huggingFace:
             (l10n.computeCheckItemName(.hfToken), URL(string: "https://huggingface.co/settings/tokens"), l10n.computeHFTokenGuide, l10n.computeHFTokenOpenPage, l10n.computeTokenSheetPlaceholder)
         case .cloudflareTunnel:
             (l10n.computeCFTokenLabel, URL(string: "https://one.dash.cloudflare.com/"), l10n.computeCFTokenGuide, l10n.computeCFTokenOpenPage, l10n.computeCFTokenPlaceholder)
         case .larkWebhookURL:
-            (l10n.computeLarkWebhookURLLabel, URL(string: "https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot"), l10n.computeLarkWebhookURLGuide, l10n.computeLarkWebhookOpenDocs, l10n.computeLarkWebhookURLPlaceholder)
+            (
+                "\(l10n.computeWebhookProviderLabel(webhookProvider)) \(l10n.computeLarkWebhookURLLabel)",
+                l10n.computeWebhookDocsURL(for: webhookProvider),
+                l10n.computeWebhookURLGuide(for: webhookProvider),
+                l10n.computeWebhookOpenDocs(for: webhookProvider),
+                l10n.computeWebhookURLPlaceholder(for: webhookProvider)
+            )
         case .larkWebhookSecret:
-            (l10n.computeLarkWebhookSecretLabel, URL(string: "https://open.feishu.cn/document/client-docs/bot-v3/add-custom-bot"), l10n.computeLarkWebhookSecretGuide, l10n.computeLarkWebhookOpenDocs, l10n.computeLarkWebhookSecretPlaceholder)
+            (
+                "\(l10n.computeWebhookProviderLabel(webhookProvider)) \(l10n.computeLarkWebhookSecretLabel)",
+                l10n.computeWebhookDocsURL(for: webhookProvider),
+                l10n.computeWebhookSecretGuide(for: webhookProvider),
+                l10n.computeWebhookOpenDocs(for: webhookProvider),
+                l10n.computeLarkWebhookSecretPlaceholder
+            )
         }
         let trimmed = tokenValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let isSubmitting = (viewModel.configSheetActionPhase == .submitting)

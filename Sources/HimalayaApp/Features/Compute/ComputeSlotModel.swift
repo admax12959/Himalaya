@@ -442,6 +442,9 @@ public final class ComputeSlotModel: Identifiable {
         didSet { if concurrencyLimit412Context != oldValue { onProjectionStateChanged?() } }
     }
     @ObservationIgnored public internal(set) var activeTakeoverOriginSession: ColabServerSession?
+    @ObservationIgnored internal var lastKnownRunID: UInt64 = 0
+    @ObservationIgnored internal var lastObservedSniperGeneration: UInt64 = 0
+    @ObservationIgnored internal var lastNotifiedWebhookErrorKey: String?
     public internal(set) var kernelHeartbeatPhase: ComputeKernelHeartbeatPhase = .idle
     public internal(set) var artifactSyncPhase: ComputeArtifactSyncPhase = .idle
     @ObservationIgnored public internal(set) var activeArtifactSyncLocalDirectoryPath: String?

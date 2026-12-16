@@ -1859,6 +1859,140 @@ struct ColabShuttleAndLlamaE2ETests {
         #expect(!detail.contains("short_sig_66"))
     }
 
+    @Test("Shuttle E2E 09b. Incomplete split-GGUF shards are rejected before download/stop and _extract_workload_error_summary preserves root cause ahead of generic llama-server wrappers")
+    func incompleteSplitGGUFGuardrailAndRootCauseErrorSummary() async throws {
+        let dir = try makeTempDir("incomplete-gguf-guard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        var cfg = ComputeDraftConfig.defaultConfig(for: .llm)
+        cfg.customModelRepoID = "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"
+        cfg.quantization = .q4_K_M
+        cfg.localPort = 8000
+
+        let scriptSrc = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: cfg,
+            maxRunMinutes: 120,
+            measuredVRAMGB: 95.6,
+            preserveWatchdogDeadline: false
+        )
+        let scriptFile = dir.appendingPathComponent("swapd_incomplete.py")
+        try AtomicFileStore.writeAtomically(Data(scriptSrc.utf8), to: scriptFile, permissions: 0o600)
+
+        let harness = """
+        import ast, json, os, re, sys, urllib.request
+
+        src = open(sys.argv[1], "r", encoding="utf-8").read()
+        tree = ast.parse(src, filename="<swapd-incomplete>")
+        body_no_main = [n for n in tree.body if not isinstance(n, ast.If)]
+        ns = {"__name__": "swapd_incomplete_sandbox"}
+        exec(compile(ast.Module(body=body_no_main, type_ignores=[]), "<swapd-incomplete>", "exec"), ns, ns)
+
+        GIB = 1_073_741_824
+        class FakeResp:
+            def __init__(self, payload): self._d = json.dumps(payload).encode("utf-8")
+            def read(self): return self._d
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        # 1. Real peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF layout + unsloth DSpark speculative drafter sidecar:
+        # Maya-S has ONLY 00001-of-00004 (44.24 GiB); Maya-XS has complete 00001..00005 (259.02 GiB).
+        ds_maya_tree = [
+            {"type": "file", "path": "dspark-DeepSeek-V4.1-Flash-1214-Q8_0.gguf", "lfs": {"size": int(7.43 * GIB)}},
+            {"type": "file", "path": "dspark/dspark-DeepSeek-V4.1-Flash-1214-BF16.gguf", "lfs": {"size": int(7.92 * GIB)}},
+            {"type": "file", "path": "DeepSeek-V4.1-Flash-1214-DSpark.gguf", "lfs": {"size": int(7.92 * GIB)}},
+            {"type": "file", "path": "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00004.gguf", "lfs": {"size": 47_502_366_464}},
+            {"type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf", "lfs": {"size": 47_592_530_496}},
+            {"type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf", "lfs": {"size": 47_886_741_408}},
+            {"type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00003-of-00005.gguf", "lfs": {"size": 21_359_426_432}},
+            {"type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf", "lfs": {"size": 80_641_295_472}},
+            {"type": "file", "path": "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf", "lfs": {"size": 80_643_503_412}},
+        ]
+        orig_urlopen = ns["urllib"].request.urlopen
+        ns["urllib"].request.urlopen = lambda req, timeout=30: FakeResp(ds_maya_tree)
+        try:
+            for quant_pref, allow_down in (("Q4_K_M", False), ("auto", True)):
+                picked, total, _ = ns["_pick_gguf_files"](
+                    "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", None, quant_pref, 82.0, allow_budget_downgrade=allow_down
+                )
+                assert len(picked) == 5 and all("Maya-XS" in p for p in picked), f"Incomplete Maya-S leaked ({quant_pref}): {picked}"
+                assert total > 250 * GIB, total
+
+            # 2. All-incomplete repo MUST fail fast with incomplete_gguf_shards BEFORE any download
+            only_incomplete = [
+                {"type": "file", "path": "Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00004.gguf", "lfs": {"size": 47_502_366_464}},
+            ]
+            ns["urllib"].request.urlopen = lambda req, timeout=30: FakeResp(only_incomplete)
+            try:
+                ns["_pick_gguf_files"]("peasantsmith/Incomplete-Only-GGUF", None, "Q4_K_M", 82.0, allow_budget_downgrade=False)
+                raise AssertionError("Expected RuntimeError('incomplete_gguf_shards:...')")
+            except RuntimeError as exc:
+                msg = str(exc)
+                assert msg.startswith("incomplete_gguf_shards:"), msg
+                assert "1/4 shards" in msg, msg
+                code, _ = ns["_classify_exception_code"](exc)
+                assert code == "incomplete_gguf_shards", code
+        finally:
+            ns["urllib"].request.urlopen = orig_urlopen
+
+        # 3. _start_recipe header defense-in-depth: renamed single GGUF whose header declares split.count=4 fails BEFORE download/stop
+        dl_called = []
+        stop_called = []
+        os.environ["HIMALAYA_MODELS_DIR"] = os.path.join(os.path.dirname(sys.argv[1]), "models")
+        os.environ["HIMALAYA_LLAMA_BIN_ROOT"] = os.path.join(os.path.dirname(sys.argv[1]), "llama-bin")
+        ns["_install_prebuilt_llama"] = lambda *a, **kw: "/tmp/unused-bin"
+        ns["_pick_gguf_files"] = lambda *a, **kw: (["renamed-single.gguf"], 44 * GIB, {"renamed-single.gguf": 44 * GIB})
+        ns["_read_gguf_header"] = lambda *a, **kw: {"general.architecture": "deepseek41", "split.no": 0, "split.count": 4}
+        ns["_download_gguf_files"] = lambda *a, **kw: dl_called.append(1)
+        ns["_stop_old_and_prepare_start"] = lambda *a, **kw: stop_called.append(1)
+        try:
+            ns["_start_recipe"]()
+            raise AssertionError("Expected _start_recipe to reject header split.count=4 with len(files)=1")
+        except RuntimeError as exc:
+            assert "incomplete_gguf_shards:" in str(exc) and "1/4 shards" in str(exc), str(exc)
+        assert not dl_called, "Must fail before downloading"
+        assert not stop_called, "Must fail before stopping live server"
+
+        # 4. _extract_workload_error_summary MUST preserve root cause ahead of 4 long generic llama-server wrappers
+        long_path = "/content/models/Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00001-of-00004.gguf"
+        missing_path = "/content/models/Maya-S/DeepSeek-V4.1-Flash-1214-Maya-S-IQ2_XXS-00002-of-00004.gguf"
+        crash_log = "\\n".join([
+            f"0.00.151.740 E gguf_init_from_file_impl: failed to open GGUF file '{missing_path}' (No such file or directory)",
+            "0.00.151.748 E llama_model_load_from_file_impl: failed to load model",
+            f"0.00.151.751 E cmn common_init_: failed to load model '{long_path}'",
+            f"0.00.151.754 E srv load_model: failed to load model, '{long_path}'",
+            "0.00.152.355 E srv server_run_i: exiting due to model loading error",
+        ])
+        summary = ns["_extract_workload_error_summary"](crash_log, limit=500)
+        assert "00002-of-00004.gguf" in summary and "No such file or directory" in summary, f"Root cause dropped: {summary}"
+        assert len(summary) <= 500, len(summary)
+
+        print("INCOMPLETE_SHARD_AND_SUMMARY_OK")
+        """
+
+        let res = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", harness, scriptFile.path],
+            environment: ["HIMALAYA_TEST_SANDBOX": "1", "PATH": "/usr/bin:/bin"],
+            timeout: .seconds(20)
+        )
+        #expect(res.exitCode == 0, "stderr: \(res.stderr)\nstdout: \(res.stdout)")
+        #expect(res.stdout.contains("INCOMPLETE_SHARD_AND_SUMMARY_OK"))
+
+        // Swift classifyBootstrapFailure maps incomplete_gguf_shards distinctly (not hf_not_found_404)
+        let classified = ColabCLIRunner.classifyBootstrapFailure(
+            stdout: "",
+            stderr: "RuntimeError: incomplete_gguf_shards:Maya-S/Model (1/4 shards)\nTraceback (most recent call last):\n",
+            exitCode: 1
+        )
+        if case .backendFailure(let code) = classified {
+            #expect(code.hasPrefix("incomplete_gguf_shards"))
+        } else {
+            Issue.record("Expected backendFailure(incomplete_gguf_shards), got \(classified)")
+        }
+    }
+
     @Test("Shuttle E2E 10. Old llama-server unknown architecture triggers single-shot force_refresh=True recovery, preserves old bindir, logs full error to workload.json, and rolls back cleanly on persistent failure")
     func llamaServerAdaptiveSingleShotForceRefreshAndRollback() async throws {
         let dir = try makeTempDir("llama-refresh")

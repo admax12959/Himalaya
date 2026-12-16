@@ -248,14 +248,19 @@ struct ComputeConfigCenterView: View {
     }
 
     private func larkWebhookSection(isDark: Bool) -> some View {
+        let provider = viewModel.larkWebhookConfig.provider
+        let providerOpts: [HimalayaSegmentedOption<ColabWebhookProvider>] = ColabWebhookProvider.allCases.map { p in
+            HimalayaSegmentedOption(p, title: l10n.computeWebhookProviderLabel(p))
+        }
         let routeOpts: [HimalayaSegmentedOption<ColabLarkWebhookProxyRoute>] = [
             HimalayaSegmentedOption(.systemDirect, title: l10n.computeLarkWebhookRouteDirect),
             HimalayaSegmentedOption(.followAppProxy, title: l10n.computeLarkWebhookRouteProxy)
         ]
         let isSending: Bool = (viewModel.larkWebhookDeliveryPhase == .sending)
+        let isURLMismatch: Bool = viewModel.isWebhookURLProviderMismatch
 
         return VStack(alignment: .leading, spacing: 8) {
-            sectionHelpHeader(l10n.computeLarkWebhookSectionTitle, helpBody: l10n.computeLarkWebhookHelpText, popoverWidth: 276, isDark: isDark)
+            sectionHelpHeader(l10n.computeLarkWebhookSectionTitle, helpBody: l10n.computeLarkWebhookHelpText, popoverWidth: 288, isDark: isDark)
             ConcentricCard {
                 LabeledRow(l10n.computeLarkWebhookEnableLabel) {
                     Toggle(l10n.computeLarkWebhookEnableLabel, isOn: $viewModel.larkWebhookConfig.enabled)
@@ -263,21 +268,29 @@ struct ComputeConfigCenterView: View {
                         .toggleStyle(HimalayaSwitchToggleStyle())
                 }
                 HimalayaRowDivider()
+                adaptiveSegmentedRow(l10n.computeWebhookProviderFieldLabel, isDark: isDark) {
+                    HimalayaSegmentedControl(options: providerOpts, selection: $viewModel.larkWebhookConfig.provider)
+                }
+                HimalayaRowDivider()
                 optionalLarkSecretRow(
                     kind: .larkWebhookURL,
                     label: l10n.computeLarkWebhookURLLabel,
-                    helpText: l10n.computeLarkWebhookURLGuide,
+                    helpText: l10n.computeWebhookURLGuide(for: provider),
                     unsetBadge: l10n.computeLarkWebhookNotConfiguredBadge,
+                    mismatchWarning: isURLMismatch,
                     isDark: isDark
                 )
-                HimalayaRowDivider()
-                optionalLarkSecretRow(
-                    kind: .larkWebhookSecret,
-                    label: l10n.computeLarkWebhookSecretLabel,
-                    helpText: l10n.computeLarkWebhookSecretGuide,
-                    unsetBadge: l10n.computeLarkWebhookOptionalBadge,
-                    isDark: isDark
-                )
+                if provider.supportsSigningSecret {
+                    HimalayaRowDivider()
+                    optionalLarkSecretRow(
+                        kind: .larkWebhookSecret,
+                        label: l10n.computeLarkWebhookSecretLabel,
+                        helpText: l10n.computeWebhookSecretGuide(for: provider),
+                        unsetBadge: l10n.computeLarkWebhookOptionalBadge,
+                        mismatchWarning: false,
+                        isDark: isDark
+                    )
+                }
                 if viewModel.larkWebhookConfig.enabled {
                     HimalayaRowDivider()
                     LabeledRow(l10n.computeLarkWebhookNotifySniperLabel) {
@@ -298,6 +311,18 @@ struct ComputeConfigCenterView: View {
                             .toggleStyle(HimalayaSwitchToggleStyle())
                     }
                     HimalayaRowDivider()
+                    LabeledRow(l10n.computeWebhookNotifyReclaimLabel, helpText: l10n.computeWebhookNotifyReclaimHelp) {
+                        Toggle(l10n.computeWebhookNotifyReclaimLabel, isOn: $viewModel.larkWebhookConfig.notifyOnReclaim)
+                            .labelsHidden()
+                            .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+                    HimalayaRowDivider()
+                    LabeledRow(l10n.computeWebhookNotifyErrorLabel, helpText: l10n.computeWebhookNotifyErrorHelp) {
+                        Toggle(l10n.computeWebhookNotifyErrorLabel, isOn: $viewModel.larkWebhookConfig.notifyOnError)
+                            .labelsHidden()
+                            .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+                    HimalayaRowDivider()
                     adaptiveSegmentedRow(l10n.computeLarkWebhookRouteLabel, isDark: isDark) {
                         HimalayaSegmentedControl(options: routeOpts, selection: $viewModel.larkWebhookConfig.proxyRoute)
                     }
@@ -309,7 +334,7 @@ struct ComputeConfigCenterView: View {
                         l10n.computeLarkWebhookTestAction,
                         systemImage: "paperplane",
                         isLoading: isSending,
-                        isDisabled: !viewModel.hasLarkWebhookURL || isSending
+                        isDisabled: !viewModel.hasLarkWebhookURL || isURLMismatch || isSending
                     ) {
                         viewModel.triggerLarkWebhookTest()
                     }
@@ -345,12 +370,17 @@ struct ComputeConfigCenterView: View {
         label: String,
         helpText: String,
         unsetBadge: String,
+        mismatchWarning: Bool,
         isDark: Bool
     ) -> some View {
         let meta = viewModel.secretMetadata[kind]
         return adaptiveRow(label, helpText: helpText, isDark: isDark) {
             if meta?.isPresent == true {
-                HimalayaBadge(l10n.computeLarkWebhookConfiguredBadge, tone: .green).fixedSize()
+                if mismatchWarning {
+                    HimalayaBadge(l10n.computeWebhookURLMismatchBadge, tone: .amber).fixedSize()
+                } else {
+                    HimalayaBadge(l10n.computeLarkWebhookConfiguredBadge, tone: .green).fixedSize()
+                }
                 if let preview = meta?.maskedPreview {
                     Text(preview).font(.system(size: 12, design: .monospaced)).foregroundStyle(HimalayaColor.textSecondary(isDark)).lineLimit(1).fixedSize(horizontal: true, vertical: false)
                 }

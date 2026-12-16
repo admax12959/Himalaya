@@ -210,24 +210,31 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
             let payload = try await secretStore.loadAsync()
             triggerStartupHistoryScrubIfNeeded(preloadedPayload: payload)
             return ComputeSecretKind.allCases.map { kind in
-                let preview = payload.token(for: Self.secretKey(for: kind)).flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
-                return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview)
+                let raw = payload.token(for: Self.secretKey(for: kind))
+                let preview = raw.flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
+                let detectedProvider: ColabWebhookProvider? = (kind == .larkWebhookURL) ? raw.flatMap { ColabLarkWebhookURLValidator.detectProvider(for: $0) } : nil
+                return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview, detectedWebhookProvider: detectedProvider)
             }
         }
     }
 
     public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
+        var detectedProvider: ColabWebhookProvider?
         if kind == .larkWebhookURL {
-            if case .failure(let err) = ColabLarkWebhookURLValidator.validate(value) {
+            switch ColabLarkWebhookURLValidator.validateAnySupportedProvider(value) {
+            case .success(let matched):
+                detectedProvider = matched.provider
+            case .failure(let err):
                 throw ComputeBackendError.backendFailure(code: "lark_webhook_invalid_url:\(err.localizedDescription)")
             }
         }
         let key = Self.secretKey(for: kind)
+        let resolvedProvider = detectedProvider
         let metadata = try await mapSecretErrors(defaultCode: "secret_save_failed") {
             try await secretStore.setToken(value, for: key)
             let preview = (try await secretStore.tokenAsync(for: key)).flatMap { $0.isEmpty ? nil : ComputeSecretStore.maskSecret($0) }
             logInfo("Updated compute secret metadata for \(kind.rawValue)")
-            return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview)
+            return ComputeSecretMetadata(kind: kind, isPresent: preview != nil, maskedPreview: preview, detectedWebhookProvider: resolvedProvider)
         }
         if kind == .huggingFace {
             await hfCatalogClient.clearCache()

@@ -2,7 +2,8 @@ public import Foundation
 public import HimalayaCore
 import os
 
-/// Asynchronous, deduplicated, bounded-retry Lark/Feishu custom bot Webhook notifier.
+/// Asynchronous, deduplicated, bounded-retry multi-platform compute Webhook notifier
+/// (Feishu/Lark, Discord, WeCom, DingTalk).
 /// Credentials are fetched lazily from `ComputeSecretStore` (0600) and never logged or exposed.
 public actor ComputeLarkWebhookNotifier {
     public typealias HTTPSender = @Sendable (URLRequest, HTTPProxyRoute) async throws -> HTTPByteResponse
@@ -36,7 +37,7 @@ public actor ComputeLarkWebhookNotifier {
             try await ProxyAwareHTTPClient.fetchBytesLimited(
                 request: request,
                 route: route,
-                allowedHosts: ColabLarkWebhookURLValidator.allowedHosts,
+                allowedHosts: ColabWebhookProvider.allAllowedHosts,
                 maxBytes: ComputeLarkWebhookNotifier.maxResponseBytes,
                 requestTimeout: 10,
                 resourceTimeout: 15
@@ -73,18 +74,19 @@ public actor ComputeLarkWebhookNotifier {
             }
         }
 
-        let dedupKey = ColabLarkWebhookDedupKey(runID: event.runID, kind: event.kind)
+        let dedupKey = event.dedupKey
         if event.kind != .test, deliveredKeys.contains(dedupKey) {
             return .success(())
         }
 
+        let provider = config.provider
         let rawURL: String?
         let rawSecret: String?
         do {
             rawURL = try await secretProvider(.larkWebhookURL)
-            rawSecret = try await secretProvider(.larkWebhookSecret)
+            rawSecret = provider.supportsSigningSecret ? (try await secretProvider(.larkWebhookSecret)) : nil
         } catch {
-            return .failure(.networkFailed("Failed loading Lark webhook credentials: \(error.localizedDescription)"))
+            return .failure(.networkFailed("Failed loading webhook credentials: \(error.localizedDescription)"))
         }
 
         guard let rawURL, !rawURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -92,7 +94,7 @@ public actor ComputeLarkWebhookNotifier {
         }
 
         let webhookURL: URL
-        switch ColabLarkWebhookURLValidator.validate(rawURL) {
+        switch ColabLarkWebhookURLValidator.validate(rawURL, for: provider) {
         case .success(let url):
             webhookURL = url
         case .failure(let validationError):
@@ -112,14 +114,21 @@ public actor ComputeLarkWebhookNotifier {
             do {
                 bodyData = try ColabLarkWebhookPayloadBuilder.buildRequestBody(
                     event: event,
+                    provider: provider,
                     secret: rawSecret,
                     timestampSeconds: timestampSeconds
                 )
             } catch {
-                return .failure(.networkFailed("Failed encoding Lark payload: \(error.localizedDescription)"))
+                return .failure(.networkFailed("Failed encoding webhook payload: \(error.localizedDescription)"))
             }
 
-            var request = URLRequest(url: webhookURL)
+            let targetURL = ColabLarkWebhookPayloadBuilder.signedRequestURL(
+                baseURL: webhookURL,
+                provider: provider,
+                secret: rawSecret,
+                timestampSeconds: timestampSeconds
+            )
+            var request = URLRequest(url: targetURL)
             request.httpMethod = "POST"
             request.httpBody = bodyData
             request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -127,12 +136,16 @@ public actor ComputeLarkWebhookNotifier {
 
             do {
                 let response = try await httpSender(request, route)
-                switch ColabLarkWebhookPayloadBuilder.parseResponse(statusCode: response.statusCode, data: response.data) {
+                switch ColabLarkWebhookPayloadBuilder.parseResponse(
+                    statusCode: response.statusCode,
+                    data: response.data,
+                    provider: provider
+                ) {
                 case .success:
                     if event.kind != .test {
                         recordDelivered(dedupKey)
                     }
-                    Self.logger.info("Lark webhook delivered (kind=\(event.kind.rawValue, privacy: .public), attempt=\(attempt, privacy: .public))")
+                    Self.logger.info("Compute webhook delivered (provider=\(provider.rawValue, privacy: .public), kind=\(event.kind.rawValue, privacy: .public), attempt=\(attempt, privacy: .public))")
                     return .success(())
                 case .failure(let apiError):
                     lastError = apiError
@@ -154,7 +167,7 @@ public actor ComputeLarkWebhookNotifier {
             }
         }
 
-        Self.logger.warning("Lark webhook failed (kind=\(event.kind.rawValue, privacy: .public)): \(lastError.localizedDescription, privacy: .public)")
+        Self.logger.warning("Compute webhook failed (provider=\(provider.rawValue, privacy: .public), kind=\(event.kind.rawValue, privacy: .public)): \(lastError.localizedDescription, privacy: .public)")
         return .failure(lastError)
     }
 

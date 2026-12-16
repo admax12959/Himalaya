@@ -5197,13 +5197,14 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
 
         let remoteCrashMarkers = ["huggingface.co", "urllib.error.httperror", "urllib.error.urlerror", "traceback (most recent call last)",
                                   "workload_exited_early", "workload_warmup_timeout", "workload_warmup_failed", "workload_healthcheck_timeout",
-                                  "no_gguf_files_in_repo", "no_comfyui_checkpoint_in_repo", "unable_to_download_prebuilt_llama_server",
+                                  "no_gguf_files_in_repo", "incomplete_gguf_shards", "no_comfyui_checkpoint_in_repo", "unable_to_download_prebuilt_llama_server",
                                   "incomplete_download", "no space left on device"]
         if remoteCrashMarkers.contains(where: { combined.contains($0) }) {
             let code: String
             if combined.contains("no space left on device") { code = "disk_insufficient" }
             else if combined.contains("http error 401") { code = "hf_auth_401" }
             else if combined.contains("http error 403") { code = "hf_auth_403" }
+            else if combined.contains("incomplete_gguf_shards") { code = "incomplete_gguf_shards" }
             else if combined.contains("http error 404") || combined.contains("no_gguf_files_in_repo") || combined.contains("no_comfyui_checkpoint_in_repo") { code = "hf_not_found_404" }
             else if combined.contains("workload_warmup_timeout") || combined.contains("workload_healthcheck_timeout") { code = "warmup_timeout" }
             else if combined.contains("timed out") || combined.contains("timeouterror") { code = "download_timeout" }
@@ -5699,6 +5700,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 return "disk_insufficient", str(exc)
             msg, lower, en = str(exc or ""), str(exc or "").lower(), type(exc).__name__.lower()
             if "stuck_old_server" in lower: return "stuck_old_server", msg
+            if "incomplete_gguf_shards" in lower: return "incomplete_gguf_shards", msg
             if any(k in lower for k in ("no_gguf_files_in_repo", "no_gguf_in_repo", "no_comfyui_checkpoint_in_repo")): return "hf_not_found_404", msg
             if "disk_insufficient" in lower or "no space left on device" in lower: return "disk_insufficient", msg
             if _is_oom_failure(None, msg): return "server_start_oom", msg
@@ -6372,21 +6374,35 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
             markers = (
                 "error", "failed", "unknown model", "unsupported", "invalid", "unrecognized",
                 "out of memory", "cudamalloc", "cuda error", "fatal", "exception", "assert", "killed",
+                "no such file", "cannot open", "missing", "corrupt", "incompatible",
             )
             sig = [ln for ln in lines if any(k in ln.lower() for k in markers)]
-            chosen = sig[-6:] if sig else lines[-3:]
-            out, cur_len = [], 0
-            for ln in reversed(chosen):
-                piece = " ".join(ln.split())
-                if not piece: continue
-                add_len = len(piece) + (3 if out else 0)
-                if out and cur_len + add_len > limit: break
-                out.append(piece)
-                cur_len += add_len
-            out.reverse()
-            joined = " ; ".join(out)
+            chosen = sig[-8:] if sig else lines[-3:]
+            def _is_generic_wrapper(ln):
+                lo = ln.lower()
+                return (
+                    ("exiting due to model loading error" in lo)
+                    or ("srv load_model: failed to load model" in lo)
+                    or ("common_init_: failed to load model" in lo)
+                    or ("common_init_from_params: failed to load model" in lo)
+                    or lo.endswith("llama_model_load_from_file_impl: failed to load model")
+                )
+            indexed = [(i, " ".join(ln.split())) for i, ln in enumerate(chosen)]
+            indexed = [(i, p) for i, p in indexed if p]
+            if not indexed: return ""
+            specific = [(i, p) for i, p in indexed if not _is_generic_wrapper(p)]
+            wrappers = [(i, p) for i, p in indexed if _is_generic_wrapper(p)]
+            picked, cur_len = [], 0
+            for group in (specific, wrappers):
+                for i, piece in reversed(group):
+                    add_len = len(piece) + (3 if picked else 0)
+                    if picked and cur_len + add_len > limit: continue
+                    picked.append((i, piece))
+                    cur_len += add_len
+            picked.sort(key=lambda x: x[0])
+            joined = " ; ".join(p for _, p in picked)
             if len(joined) > limit:
-                joined = joined[-limit:]
+                joined = joined[:limit]
             return joined
 
         def _check_proc_alive_or_fail(proc):
@@ -6619,7 +6635,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     if _is_mmproj_local(path) or ("mmproj" in lo): return True
                     parts = [seg for seg in lo.split("/") if seg]
                     aux_dirs = {
-                        "mtp", "draft", "eagle", "dflash", "speculative", "medusa",
+                        "mtp", "draft", "eagle", "dflash", "dspark", "speculative", "medusa",
                         "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer",
                         "refusal", "refusal-direction", "refusal-directions", "refusal_direction", "refusal_directions",
                         "control-vector", "control-vectors", "control_vector", "control_vectors",
@@ -6629,7 +6645,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                         if seg in aux_dirs: return True
                         if any(k in seg for k in ("eagle-head", "eagle_head", "refusal-direction", "refusal_direction", "control-vector", "control_vector")): return True
                         dtoks = {t for t in re.split(r"[-_.]", seg) if t}
-                        if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in dtoks): return True
+                        if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "dspark", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in dtoks): return True
                         if _has_dir_vec_aux(dtoks): return True
                     base = parts[-1] if parts else lo
                     if base == "imatrix.gguf" or base.endswith(".imatrix.gguf"): return True
@@ -6638,7 +6654,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     if any(k in stem for k in ("eagle-head", "eagle_head", "refusal-direction", "refusal_direction", "control-vector", "control_vector")): return True
                     toks = {t for t in re.split(r"[-_.]", stem) if t}
                     if toks & {"mmproj", "mtp", "draft", "speculative", "lora", "adapter", "adapters", "projector", "vocab", "tokenizer"}: return True
-                    if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in toks): return True
+                    if any(_is_numbered_aux(t, "dflash", True) or _is_numbered_aux(t, "dspark", True) or _is_numbered_aux(t, "eagle", False) or _is_numbered_aux(t, "medusa", True) for t in toks): return True
                     return _has_dir_vec_aux(toks)
                 def _pick_mmproj_local(rows, cap):
                     fn = globals().get("_pick_mmproj_file")
@@ -6678,6 +6694,32 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                 globals()["SELECTED_MMPROJ_SIZE"] = int(mm_size or 0)
                 ggufs = [(i["path"], int((i.get("lfs") or {}).get("size") or i.get("size") or 0)) for i in tree if i.get("type") == "file" and i.get("path", "").lower().endswith(".gguf") and not _is_aux_gguf(i.get("path", ""))]
                 if not ggufs: raise RuntimeError("no_gguf_files_in_repo")
+                # Split-GGUF completeness guardrail (aligned with Swift `HuggingFaceCatalogClient.prepareCompleteGGUFWeightFiles`):
+                # drop any `-NNNNN-of-MMMMM.gguf` group missing shards in `1..total` before size guardrails or quant selection.
+                def _filter_complete_gguf_shards(rows):
+                    unsplit, split_groups, incomplete_notes = [], {}, []
+                    for p, s in rows:
+                        m = re.match(r"^(.*)-(\\d{5})-of-(\\d{5})\\.gguf$", p, re.I)
+                        if not m:
+                            unsplit.append((p, s))
+                            continue
+                        stem_raw, idx, tot = m.group(1), int(m.group(2)), int(m.group(3))
+                        if tot < 1 or idx < 1 or idx > tot:
+                            incomplete_notes.append(f"{p.rsplit('/', 1)[-1]} (invalid {idx}/{tot})")
+                            continue
+                        grp = split_groups.setdefault((stem_raw.lower(), tot), {"stem": stem_raw, "by_idx": {}})
+                        grp["by_idx"].setdefault(idx, (p, s))
+                    complete = list(unsplit)
+                    for (_, tot), grp in split_groups.items():
+                        if len(grp["by_idx"]) == tot:
+                            for i in range(1, tot + 1):
+                                complete.append(grp["by_idx"][i])
+                        else:
+                            incomplete_notes.append(f"{grp['stem']} ({len(grp['by_idx'])}/{tot} shards)")
+                    return complete, incomplete_notes
+                ggufs, incomplete_shards = _filter_complete_gguf_shards(ggufs)
+                if not ggufs:
+                    raise RuntimeError("incomplete_gguf_shards:" + ", ".join(incomplete_shards[:3]))
                 # Cross-stem relative size guardrail (aligned with Swift `HuggingFaceCatalogClient.extractGGUFWeights`)
                 by_stem_all = {}
                 for p, s in ggufs: by_stem_all.setdefault(_gguf_shard_stem(p), []).append((p, s))
@@ -7068,6 +7110,12 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     mm_file = globals().get("SELECTED_MMPROJ")
                     mm_size = int(globals().get("SELECTED_MMPROJ_SIZE") or 0)
                     gguf_meta = _read_gguf_header(MODEL_REPO, files[0], hf_token=hf_token)
+                    raw_split_count = gguf_meta.get("split.count") if isinstance(gguf_meta, dict) else None
+                    raw_split_no = gguf_meta.get("split.no") if isinstance(gguf_meta, dict) else None
+                    if isinstance(raw_split_no, int) and not isinstance(raw_split_no, bool) and raw_split_no > 0:
+                        raise RuntimeError(f"incomplete_gguf_shards:{files[0]} (split.no={raw_split_no}, expected 0)")
+                    if isinstance(raw_split_count, int) and not isinstance(raw_split_count, bool) and raw_split_count > 1 and len(files) < raw_split_count:
+                        raise RuntimeError(f"incomplete_gguf_shards:{files[0]} (have {len(files)}/{raw_split_count} shards)")
                     kv_bpt_f16, model_ctx, has_mtp = _gguf_kv_params(gguf_meta)
                     if extra_ctx is not None:
                         if extra_ctx == 0:
@@ -7112,7 +7160,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     if isinstance(exc, _WorkloadFailureError) and exc.code in (
                         "server_start_oom", "silent_cpu_fallback", "cuda_device_not_visible",
                         "invalid_extra_llama_args", "hf_auth_401", "hf_auth_403", "hf_not_found_404",
-                        "disk_insufficient", "stuck_old_server",
+                        "incomplete_gguf_shards", "disk_insufficient", "stuck_old_server",
                     ):
                         return False
                     log_tail = ""
@@ -7127,7 +7175,10 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
                     combined = (str(exc or "") + "\\n" + log_tail).lower()
                     oom_fn = globals().get("_is_oom_failure")
                     if callable(oom_fn) and oom_fn(None, combined): return False
-                    if any(k in combined for k in ("permission denied", "eacces", "eperm", "operation not permitted", "unauthorized", "forbidden")):
+                    if any(k in combined for k in (
+                        "permission denied", "eacces", "eperm", "operation not permitted", "unauthorized", "forbidden",
+                        "no such file or directory", "failed to open gguf file", "incomplete_gguf_shards",
+                    )):
                         return False
                     return any(k in combined for k in (
                         "unknown model architecture", "unsupported model", "unrecognized option",

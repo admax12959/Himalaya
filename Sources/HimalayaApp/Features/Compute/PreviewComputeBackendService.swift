@@ -281,7 +281,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata {
         try await pace()
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        let meta = ComputeSecretMetadata(kind: kind, isPresent: !trimmed.isEmpty, maskedPreview: trimmed.count >= 8 ? "\(trimmed.prefix(3))••••\(trimmed.suffix(4))" : "••••")
+        let detectedProvider: ColabWebhookProvider? = (kind == .larkWebhookURL) ? ColabLarkWebhookURLValidator.detectProvider(for: trimmed) : nil
+        let meta = ComputeSecretMetadata(kind: kind, isPresent: !trimmed.isEmpty, maskedPreview: trimmed.count >= 8 ? "\(trimmed.prefix(3))••••\(trimmed.suffix(4))" : "••••", detectedWebhookProvider: detectedProvider)
         secrets[kind] = meta; return meta
     }
 

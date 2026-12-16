@@ -256,7 +256,7 @@ struct ComputeContextAndCloudflareRegressionTests {
             actualContextWindow: 262_144
         )
         #expect(d256.contextWindow == 262_144)
-        #expect(d256.maxTokens == 8_192)
+        #expect(d256.maxTokens == 32_768)
 
         let d40 = CodingAgentEndpointDescriptor.make(
             endpointID: "ep-1",
@@ -267,6 +267,7 @@ struct ComputeContextAndCloudflareRegressionTests {
             actualContextWindow: 40_960
         )
         #expect(d40.contextWindow == 40_960)
+        #expect(d40.maxTokens == 10_240)
 
         var cfgWithExtra = cfg
         cfgWithExtra.extraLlamaArgs = "--temp 0.7 -c 262144"

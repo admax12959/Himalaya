@@ -1373,4 +1373,101 @@ struct CodingAgentBindingTests {
             #expect(bakContent2 == originalJSONC, "Subsequent swaps must preserve original user .himalaya.bak untouched")
         }
     }
+
+    @Test("Auto-compaction hardening: scaled maxTokens (up to 32K), Pi llama-server compat, Codex context/auto-compact/idle-timeout, and Claude sub-model tier env keys")
+    func autoCompactionHardeningAcrossAllCodingAgents() async throws {
+        // 1. Proportional maxTokens scaling (eliminates 8192 hard cap that truncates reasoning compaction summaries)
+        #expect(CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 16_384) == 4_096)
+        #expect(CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 32_768) == 8_192)
+        #expect(CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 65_536) == 16_384)
+        #expect(CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 131_072) == 32_768)
+        #expect(CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 1_048_576) == 32_768)
+
+        // Codex auto-compact token limit keeps 20-25% safety headroom below hard n_ctx
+        #expect(CodingAgentEndpointDescriptor.recommendedCodexAutoCompactTokenLimit(contextWindow: 32_768, maxTokens: 8_192) == 24_576)
+        #expect(CodingAgentEndpointDescriptor.recommendedCodexAutoCompactTokenLimit(contextWindow: 65_536, maxTokens: 16_384) == 49_152)
+        #expect(CodingAgentEndpointDescriptor.recommendedCodexAutoCompactTokenLimit(contextWindow: 1_048_576, maxTokens: 32_768) == 838_861)
+
+        let sb = try makeSandbox("compaction-hardening")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        // Seed pre-existing Claude Haiku override to verify lossless snapshot & restoration
+        let initialClaude: [String: Any] = [
+            "env": [
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5",
+                "UNRELATED_USER_FLAG": "1"
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: initialClaude, options: [.prettyPrinted]),
+            to: sb.manager.claudeSettingsURL(),
+            permissions: 0o600
+        )
+
+        let desc = CodingAgentEndpointDescriptor(
+            endpointID: "ep-compact",
+            baseURLRoot: "http://127.0.0.1:8001",
+            openAIBaseURL: "http://127.0.0.1:8001/v1",
+            modelAlias: "himalaya-qwen4-35b-a3b",
+            modelDisplayName: "Qwen4-35B-A3B",
+            contextWindow: 262_144,
+            maxTokens: CodingAgentEndpointDescriptor.recommendedMaxTokens(contextWindow: 262_144),
+            supportsReasoning: true
+        )
+        #expect(desc.maxTokens == 32_768)
+
+        let imported = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: desc)
+        for agent in CodingAgentKind.allCases {
+            #expect(imported[agent]?.phase == .imported)
+        }
+
+        // Pi: compat prevents llama-server 400 on reasoning_effort / developer role / store / max_completion_tokens
+        let piRoot = try readJSONDict(at: sb.manager.piModelsURL())
+        let piProviders = try #require(piRoot["providers"] as? [String: Any])
+        let piHimalaya = try #require(piProviders["himalaya-colab"] as? [String: Any])
+        let piModels = try #require(piHimalaya["models"] as? [[String: Any]])
+        #expect(piModels[0]["maxTokens"] as? Int == 32_768)
+        let piCompat = try #require(piModels[0]["compat"] as? [String: Any])
+        #expect(piCompat["supportsStore"] as? Bool == false)
+        #expect(piCompat["supportsDeveloperRole"] as? Bool == false)
+        #expect(piCompat["supportsReasoningEffort"] as? Bool == false)
+        #expect(piCompat["maxTokensField"] as? String == "max_tokens")
+
+        // OpenCode: output limit reflects scaled maxTokens
+        let ocRoot = try readJSONDict(at: sb.manager.opencodeConfigURL())
+        let ocProviders = try #require(ocRoot["provider"] as? [String: Any])
+        let ocHimalaya = try #require(ocProviders["himalaya-colab"] as? [String: Any])
+        let ocModels = try #require(ocHimalaya["models"] as? [String: Any])
+        let ocModel = try #require(ocModels["himalaya-qwen4-35b-a3b"] as? [String: Any])
+        let ocLimit = try #require(ocModel["limit"] as? [String: Any])
+        #expect(ocLimit["context"] as? Int == 262_144)
+        #expect(ocLimit["output"] as? Int == 32_768)
+
+        // Codex: stream_idle_timeout_ms + model_context_window + model_auto_compact_token_limit
+        let codexConfig = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self)
+        #expect(codexConfig.contains("stream_idle_timeout_ms = 300000"))
+        let codexProfile = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexProfileURL()), as: UTF8.self)
+        #expect(codexProfile.contains("model_context_window = 262144"))
+        let expectedAutoCompact = CodingAgentEndpointDescriptor.recommendedCodexAutoCompactTokenLimit(contextWindow: 262_144, maxTokens: 32_768)
+        #expect(codexProfile.contains("model_auto_compact_token_limit = \(expectedAutoCompact)"))
+
+        // Claude Code: all sub-model tier env keys mapped to alias, then cleanly restored on cleanup
+        let claudeRoot = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        let claudeEnv = try #require(claudeRoot["env"] as? [String: Any])
+        for key in ["ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL", "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL"] {
+            #expect(claudeEnv[key] as? String == "himalaya-qwen4-35b-a3b", "Missing Claude env key \(key)")
+        }
+
+        let cleaned = await sb.manager.cleanupBindings(agents: Set(CodingAgentKind.allCases))
+        for agent in CodingAgentKind.allCases {
+            #expect(cleaned[agent]?.phase == .readyToImport)
+        }
+        let restoredClaude = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        let restoredEnv = try #require(restoredClaude["env"] as? [String: Any])
+        #expect(restoredEnv["ANTHROPIC_DEFAULT_HAIKU_MODEL"] as? String == "claude-haiku-4-5")
+        #expect(restoredEnv["UNRELATED_USER_FLAG"] as? String == "1")
+        #expect(restoredEnv["ANTHROPIC_SMALL_FAST_MODEL"] == nil)
+        #expect(restoredEnv["ANTHROPIC_DEFAULT_SONNET_MODEL"] == nil)
+        #expect(restoredEnv["ANTHROPIC_DEFAULT_OPUS_MODEL"] == nil)
+    }
 }

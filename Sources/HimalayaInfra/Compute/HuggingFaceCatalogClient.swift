@@ -947,7 +947,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         if lo.contains("mmproj") { return true }
         let parts = lo.split(separator: "/").map(String.init)
         let auxDirs: Set<String> = [
-            "mtp", "draft", "eagle", "dflash", "speculative", "medusa",
+            "mtp", "draft", "eagle", "dflash", "dspark", "speculative", "medusa",
             "lora", "adapter", "adapters", "projector", "mmproj", "vocab", "tokenizer",
             "refusal", "refusal-direction", "refusal-directions", "refusal_direction", "refusal_directions",
             "control-vector", "control-vectors", "control_vector", "control_vectors",
@@ -963,6 +963,7 @@ public struct HuggingFaceCatalogClient: Sendable {
             let dirTokens = Set(dirSeg.split { $0 == "-" || $0 == "_" || $0 == "." }.map(String.init))
             if dirTokens.contains(where: {
                 isNumberedAuxPrefix($0, prefix: "dflash", allowBare: true)
+                    || isNumberedAuxPrefix($0, prefix: "dspark", allowBare: true)
                     || isNumberedAuxPrefix($0, prefix: "eagle", allowBare: false)
                     || isNumberedAuxPrefix($0, prefix: "medusa", allowBare: true)
             }) {
@@ -995,6 +996,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         if !tokenSet.isDisjoint(with: auxTokens) { return true }
         if tokenSet.contains(where: {
             isNumberedAuxPrefix($0, prefix: "dflash", allowBare: true)
+                || isNumberedAuxPrefix($0, prefix: "dspark", allowBare: true)
                 || isNumberedAuxPrefix($0, prefix: "eagle", allowBare: false)
                 || isNumberedAuxPrefix($0, prefix: "medusa", allowBare: true)
         }) {
@@ -1202,6 +1204,8 @@ public struct HuggingFaceCatalogClient: Sendable {
         let stem: String
         let stemUpper: String
         let size: Int64
+        let splitIndex: Int?
+        let splitTotal: Int?
     }
 
     /// Ordered quantization family aliases mapped to each concrete preset tier.
@@ -1232,17 +1236,56 @@ public struct HuggingFaceCatalogClient: Sendable {
         ]
     ]
 
-    static func extractGGUFWeights(from entries: [[String: Any]]) -> [QuantizationPreset: Double]? {
-        var files: [PreparedWeightFile] = []; files.reserveCapacity(entries.count)
+    /// Extracts non-auxiliary GGUF files, drops incomplete multi-shard split groups (`-NNNNN-of-MMMMM.gguf`
+    /// missing any shard in `1...total`), and applies the cross-stem relative size guardrail.
+    /// Aligned with Python `_pick_gguf_files` so preflight VRAM estimation never treats a partial upload as runnable.
+    private static func prepareCompleteGGUFWeightFiles(from entries: [[String: Any]]) -> [PreparedWeightFile] {
+        var rawFiles: [PreparedWeightFile] = []; rawFiles.reserveCapacity(entries.count)
         for e in entries {
             if let t = e["type"] as? String, t != "file" { continue }
             guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
             let lo = name.lowercased()
             guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
-            let stem = ggufShardStem(name)
-            files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
+            let split = ggufSplitInfo(name)
+            let stem = split?.stem ?? ggufShardStem(name)
+            rawFiles.append(PreparedWeightFile(
+                pathLower: lo,
+                pathUpper: name.uppercased(),
+                stem: stem,
+                stemUpper: stem.uppercased(),
+                size: sz,
+                splitIndex: split?.index,
+                splitTotal: split?.total
+            ))
         }
-        guard !files.isEmpty else { return nil }
+        guard !rawFiles.isEmpty else { return [] }
+
+        // Split-GGUF completeness guardrail: unsplit files pass through; split files must form a complete `1...total` set.
+        var unsplitFiles: [PreparedWeightFile] = []
+        var splitGroups: [String: (total: Int, byIndex: [Int: PreparedWeightFile])] = [:]
+        var splitGroupOrder: [String] = []
+        for f in rawFiles {
+            guard let idx = f.splitIndex, let tot = f.splitTotal else {
+                unsplitFiles.append(f)
+                continue
+            }
+            guard tot >= 1, idx >= 1, idx <= tot else { continue }
+            let key = "\(f.stem.lowercased())|\(tot)"
+            if splitGroups[key] == nil {
+                splitGroupOrder.append(key)
+                splitGroups[key] = (total: tot, byIndex: [idx: f])
+            } else if splitGroups[key]?.byIndex[idx] == nil {
+                splitGroups[key]?.byIndex[idx] = f
+            }
+        }
+        var files = unsplitFiles
+        for key in splitGroupOrder {
+            guard let grp = splitGroups[key], grp.byIndex.count == grp.total else { continue }
+            for i in 1...grp.total {
+                if let shard = grp.byIndex[i] { files.append(shard) }
+            }
+        }
+        guard !files.isEmpty else { return [] }
 
         // Cross-stem relative size guardrail (aligned with Python `_pick_gguf_files`):
         // if max main-model stem >= 1 GiB, drop anomalous tiny stems (< 5% of max stem AND < 512 MiB).
@@ -1264,6 +1307,12 @@ public struct HuggingFaceCatalogClient: Sendable {
                 files = filtered
             }
         }
+        return files
+    }
+
+    static func extractGGUFWeights(from entries: [[String: Any]]) -> [QuantizationPreset: Double]? {
+        let files = prepareCompleteGGUFWeightFiles(from: entries)
+        guard !files.isEmpty else { return nil }
 
         var result: [QuantizationPreset: Double] = [:]
         for preset in QuantizationPreset.concretePresets {
@@ -1298,36 +1347,8 @@ public struct HuggingFaceCatalogClient: Sendable {
     /// Extracts ordered auto-mode candidate main-model weights (GiB) across all quant tiers & multi-stem variants,
     /// mirroring Python `_pick_gguf_files` so `.auto` selects the highest-quality fitting stem (e.g. Maya-XS 73.4 GiB on G4).
     static func extractAutoGGUFWeightCandidatesGB(from entries: [[String: Any]]) -> [Double]? {
-        var files: [PreparedWeightFile] = []; files.reserveCapacity(entries.count)
-        for e in entries {
-            if let t = e["type"] as? String, t != "file" { continue }
-            guard let name = (e["rfilename"] as? String) ?? (e["path"] as? String) else { continue }
-            let lo = name.lowercased()
-            guard lo.hasSuffix(".gguf"), !isAuxiliaryGGUFPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
-            let stem = ggufShardStem(name)
-            files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
-        }
+        let files = prepareCompleteGGUFWeightFiles(from: entries)
         guard !files.isEmpty else { return nil }
-
-        // Same cross-stem relative size guardrail as `extractGGUFWeights` / Python `_pick_gguf_files`.
-        var stemSeenPaths: [String: Set<String>] = [:]
-        var stemTotals: [String: Int64] = [:]
-        for f in files {
-            if stemSeenPaths[f.stem, default: []].insert(f.pathLower).inserted {
-                stemTotals[f.stem, default: 0] += f.size
-            }
-        }
-        let maxStemBytes = stemTotals.values.max() ?? 0
-        if maxStemBytes >= 1_073_741_824 {
-            let minRelative = Double(maxStemBytes) * 0.05
-            let filtered = files.filter { file in
-                let total = stemTotals[file.stem] ?? 0
-                return !(Double(total) < minRelative && total < 536_870_912)
-            }
-            if !filtered.isEmpty {
-                files = filtered
-            }
-        }
 
         var orderedGiB: [Double] = []
         var emittedStems = Set<String>()
@@ -1450,7 +1471,7 @@ public struct HuggingFaceCatalogClient: Sendable {
                 let lo = name.lowercased()
                 guard lo.hasSuffix(ext), !isAuxiliaryCheckpointPath(lo), let sz = extractSiblingByteSize(e), sz > 0 else { continue }
                 let stem = checkpointShardStem(name, extensionSuffix: ext)
-                files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz))
+                files.append(PreparedWeightFile(pathLower: lo, pathUpper: name.uppercased(), stem: stem, stemUpper: stem.uppercased(), size: sz, splitIndex: nil, splitTotal: nil))
             }
             guard !files.isEmpty else { continue }
             if let total = pickBestMainStemBytes(from: files), total > 0 {
@@ -1459,6 +1480,24 @@ public struct HuggingFaceCatalogClient: Sendable {
             }
         }
         return nil
+    }
+
+    static func ggufSplitInfo(_ path: String) -> (stem: String, index: Int, total: Int)? {
+        guard path.lowercased().hasSuffix(".gguf"), path.count > 5 else { return nil }
+        let noExt = String(path.dropLast(5))
+        guard noExt.utf8.count > 15 else { return nil }
+        let s = Array(noExt.utf8.suffix(15))
+        guard s[0] == 0x2D,
+              (1...5).allSatisfy({ s[$0] >= 0x30 && s[$0] <= 0x39 }),
+              s[6] == 0x2D,
+              (s[7] == 0x6F || s[7] == 0x4F),
+              (s[8] == 0x66 || s[8] == 0x46),
+              s[9] == 0x2D,
+              (10...14).allSatisfy({ s[$0] >= 0x30 && s[$0] <= 0x39 })
+        else { return nil }
+        let idx = (1...5).reduce(0) { $0 * 10 + Int(s[$1] - 0x30) }
+        let tot = (10...14).reduce(0) { $0 * 10 + Int(s[$1] - 0x30) }
+        return (String(noExt.dropLast(15)), idx, tot)
     }
 
     static func ggufShardStem(_ path: String) -> String {

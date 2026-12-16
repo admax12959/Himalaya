@@ -356,12 +356,15 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
                 "max_window_attempts": .int(Int64(vm.sniperScheduleConfig.maxWindowAttempts))
             ]),
             "lark_webhook": .object([
+                "provider": .string(vm.larkWebhookConfig.provider.rawValue),
                 "enabled": .bool(vm.larkWebhookConfig.enabled),
                 "has_url": .bool(vm.hasLarkWebhookURL),
                 "has_signing_secret": .bool(vm.hasLarkWebhookSecret),
                 "notify_on_sniper_acquire": .bool(vm.larkWebhookConfig.notifyOnSniperAcquire),
                 "notify_on_manual_acquire": .bool(vm.larkWebhookConfig.notifyOnManualAcquire),
                 "notify_on_runtime_ready": .bool(vm.larkWebhookConfig.notifyOnRuntimeReady),
+                "notify_on_reclaim": .bool(vm.larkWebhookConfig.notifyOnReclaim),
+                "notify_on_error": .bool(vm.larkWebhookConfig.notifyOnError),
                 "proxy_route": .string(vm.larkWebhookConfig.proxyRoute.rawValue),
                 "last_delivery": describeWebhookPhase(vm.larkWebhookDeliveryPhase)
             ]),
@@ -1356,6 +1359,7 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
         switch action {
         case "status":
             return .json(MCPJSONValue.object([
+                "provider": .string(vm.larkWebhookConfig.provider.rawValue),
                 "enabled": .bool(vm.larkWebhookConfig.enabled),
                 "has_url": .bool(vm.hasLarkWebhookURL),
                 "url_preview": vm.secretMetadata[.larkWebhookURL]?.maskedPreview.map { .string($0) } ?? .null,
@@ -1363,16 +1367,26 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
                 "notify_on_sniper_acquire": .bool(vm.larkWebhookConfig.notifyOnSniperAcquire),
                 "notify_on_manual_acquire": .bool(vm.larkWebhookConfig.notifyOnManualAcquire),
                 "notify_on_runtime_ready": .bool(vm.larkWebhookConfig.notifyOnRuntimeReady),
+                "notify_on_reclaim": .bool(vm.larkWebhookConfig.notifyOnReclaim),
+                "notify_on_error": .bool(vm.larkWebhookConfig.notifyOnError),
                 "proxy_route": .string(vm.larkWebhookConfig.proxyRoute.rawValue),
                 "last_delivery": describeWebhookPhase(vm.larkWebhookDeliveryPhase)
             ]))
 
         case "configure":
             var updated = vm.larkWebhookConfig
+            if let rawProvider = args["provider"]?.stringValue {
+                guard let parsed = ColabWebhookProvider(rawValue: rawProvider.lowercased()) else {
+                    return .error("Invalid provider '\(rawProvider)'. Expected 'lark', 'discord', 'wecom', or 'dingtalk'.")
+                }
+                updated.provider = parsed
+            }
             if let v = args["enabled"]?.boolValue { updated.enabled = v }
             if let v = args["notify_on_sniper_acquire"]?.boolValue { updated.notifyOnSniperAcquire = v }
             if let v = args["notify_on_manual_acquire"]?.boolValue { updated.notifyOnManualAcquire = v }
             if let v = args["notify_on_runtime_ready"]?.boolValue { updated.notifyOnRuntimeReady = v }
+            if let v = args["notify_on_reclaim"]?.boolValue { updated.notifyOnReclaim = v }
+            if let v = args["notify_on_error"]?.boolValue { updated.notifyOnError = v }
             if let rawRoute = args["proxy_route"]?.stringValue {
                 guard let parsed = ColabLarkWebhookProxyRoute(rawValue: rawRoute) else {
                     return .error("Invalid proxy_route '\(rawRoute)'. Expected 'systemDirect' or 'followAppProxy'.")
@@ -1382,10 +1396,13 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
             vm.updateLarkWebhookConfig(updated)
             return .json(MCPJSONValue.object([
                 "ok": .bool(true),
+                "provider": .string(vm.larkWebhookConfig.provider.rawValue),
                 "enabled": .bool(vm.larkWebhookConfig.enabled),
                 "notify_on_sniper_acquire": .bool(vm.larkWebhookConfig.notifyOnSniperAcquire),
                 "notify_on_manual_acquire": .bool(vm.larkWebhookConfig.notifyOnManualAcquire),
                 "notify_on_runtime_ready": .bool(vm.larkWebhookConfig.notifyOnRuntimeReady),
+                "notify_on_reclaim": .bool(vm.larkWebhookConfig.notifyOnReclaim),
+                "notify_on_error": .bool(vm.larkWebhookConfig.notifyOnError),
                 "proxy_route": .string(vm.larkWebhookConfig.proxyRoute.rawValue)
             ]))
 
@@ -1673,16 +1690,19 @@ public final class ComputeMCPToolProvider: MCPToolProvider, @unchecked Sendable 
         ),
         MCPToolDefinition(
             name: "colab_lark_webhook",
-            description: "Inspect Lark/Feishu webhook notification status (redacted; never exposes plaintext URL/secret), configure notification triggers/proxy route, or send a live test card.",
+            description: "Inspect multi-platform compute webhook status (Lark/Feishu, Discord, WeCom, DingTalk; redacted, never exposes plaintext URL/secret), configure provider/event triggers/proxy route, or send a live test push.",
             inputSchema: MCPSchema.object(properties: [
                 "action": MCPSchema.string("Webhook action", enumValues: ["status", "configure", "test"]),
-                "enabled": MCPSchema.boolean("Enable or disable Lark webhook notifications"),
+                "provider": MCPSchema.string("Target webhook platform", enumValues: ["lark", "discord", "wecom", "dingtalk"]),
+                "enabled": MCPSchema.boolean("Enable or disable compute webhook notifications"),
                 "notify_on_sniper_acquire": MCPSchema.boolean("Push immediately when GPU Sniper acquires a GPU"),
                 "notify_on_manual_acquire": MCPSchema.boolean("Also push when manual Start acquires a GPU"),
-                "notify_on_runtime_ready": MCPSchema.boolean("Push a follow-up card when runtime becomes ready with access URLs"),
-                "proxy_route": MCPSchema.string("Network route for Lark webhook", enumValues: ["systemDirect", "followAppProxy"])
+                "notify_on_runtime_ready": MCPSchema.boolean("Push a follow-up message when runtime becomes ready with access URLs"),
+                "notify_on_reclaim": MCPSchema.boolean("Push when Colab reclaims the instance (404), tunnel drops, or idle/balance/max-run protection auto-stops it"),
+                "notify_on_error": MCPSchema.boolean("Push on workload/Drive failure, model hot-swap failure, channel loss, manual launch failure, or Sniper abnormal halt"),
+                "proxy_route": MCPSchema.string("Network route for webhook push", enumValues: ["systemDirect", "followAppProxy"])
             ]),
-            annotations: MCPToolAnnotations(title: "Colab Lark Webhook", readOnlyHint: false)
+            annotations: MCPToolAnnotations(title: "Colab Webhook Notifications", readOnlyHint: false)
         )
     ]
 

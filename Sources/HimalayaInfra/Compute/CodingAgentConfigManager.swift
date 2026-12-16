@@ -16,7 +16,22 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     public static let managedFenceEnd = "# END HIMALAYA-COLAB MANAGED"
 
     private static let opencodeDefaultSchemaURL = "https://opencode.ai/config.json"
-    private static let claudeManagedEnvKeys = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_MODEL"]
+    private static let claudeManagedEnvKeys = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL"
+    ]
+    private static let claudeManagedModelEnvKeys = [
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL"
+    ]
 
     private enum EnvValueSnapshot: Codable, Sendable, Equatable { case absent, present(String), presentNonStringJSON(String) }
     private struct ClaudeEnvSnapshot: Codable, Sendable, Equatable {
@@ -317,7 +332,13 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
     private func prepareAgentImport(agent: CodingAgentKind, descriptor d: CodingAgentEndpointDescriptor, previousEntry prev: AgentLedgerEntry?) throws -> PreparedAgentImport {
         switch agent {
         case .pi:
-            let model: [String: Any] = ["id": d.modelAlias, "name": "\(d.modelDisplayName) (Himalaya Colab)", "reasoning": d.supportsReasoning, "input": ["text"], "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0], "contextWindow": d.contextWindow, "maxTokens": d.maxTokens]
+            let compat: [String: Any] = [
+                "supportsStore": false,
+                "supportsDeveloperRole": false,
+                "supportsReasoningEffort": false,
+                "maxTokensField": "max_tokens"
+            ]
+            let model: [String: Any] = ["id": d.modelAlias, "name": "\(d.modelDisplayName) (Himalaya Colab)", "reasoning": d.supportsReasoning, "input": ["text"], "cost": ["input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0], "contextWindow": d.contextWindow, "maxTokens": d.maxTokens, "compat": compat]
             return try prepareJSONProviderImport(agent: .pi, url: piModelsURL(), sectionKey: "providers", allowJSONC: false, descriptor: d, previousEntry: prev, providerEntry: ["baseUrl": d.openAIBaseURL, "api": "openai-completions", "apiKey": CodingAgentEndpointDescriptor.localPlaceholderAPIKey, "models": [model]])
         case .opencode:
             let prov: [String: Any] = ["npm": "@ai-sdk/openai-compatible", "name": "Himalaya Colab", "options": ["baseURL": d.openAIBaseURL, "apiKey": CodingAgentEndpointDescriptor.localPlaceholderAPIKey], "models": [d.modelAlias: ["name": "\(d.modelDisplayName) (Himalaya Colab)", "limit": ["context": d.contextWindow, "output": d.maxTokens]]]]
@@ -455,8 +476,9 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         let (profText, profPerms, profExisted) = try readUTF8ForWrite(at: profURL)
         try Self.validateNoUnmanagedCodexProviderConflict(in: cfgText)
         try Self.validateNoUnmanagedCodexProfileRootConflict(in: profText)
-        let provBlock = [Self.managedFenceBegin, "[model_providers.\(CodingAgentEndpointDescriptor.codexProviderID)]", #"name = "Himalaya Colab""#, #"base_url = "\#(Self.escapeTOMLBasicString(descriptor.openAIBaseURL))""#, #"wire_api = "responses""#, "requires_openai_auth = false", "supports_websockets = false", Self.managedFenceEnd].joined(separator: "\n")
-        let profBlock = [Self.managedFenceBegin, #"model_provider = "\#(CodingAgentEndpointDescriptor.codexProviderID)""#, #"model = "\#(Self.escapeTOMLBasicString(descriptor.modelAlias))""#, Self.managedFenceEnd].joined(separator: "\n")
+        let autoCompactLimit = CodingAgentEndpointDescriptor.recommendedCodexAutoCompactTokenLimit(contextWindow: descriptor.contextWindow, maxTokens: descriptor.maxTokens)
+        let provBlock = [Self.managedFenceBegin, "[model_providers.\(CodingAgentEndpointDescriptor.codexProviderID)]", #"name = "Himalaya Colab""#, #"base_url = "\#(Self.escapeTOMLBasicString(descriptor.openAIBaseURL))""#, #"wire_api = "responses""#, "requires_openai_auth = false", "supports_websockets = false", "stream_idle_timeout_ms = 300000", Self.managedFenceEnd].joined(separator: "\n")
+        let profBlock = [Self.managedFenceBegin, #"model_provider = "\#(CodingAgentEndpointDescriptor.codexProviderID)""#, #"model = "\#(Self.escapeTOMLBasicString(descriptor.modelAlias))""#, "model_context_window = \(descriptor.contextWindow)", "model_auto_compact_token_limit = \(autoCompactLimit)", Self.managedFenceEnd].joined(separator: "\n")
         let newCfgText = try Self.upsertManagedTOMLBlock(in: cfgText, block: provBlock)
         let newProfText = try Self.upsertManagedTOMLBlock(in: profText, block: profBlock, prependTopLevel: true)
         let entry = makeLedgerEntry(agent: .codex, descriptor: descriptor, configExistedBefore: previousEntry?.configFileExistedBefore ?? cfgExisted, secondaryExistedBefore: previousEntry?.secondaryFileExistedBefore ?? profExisted)
@@ -513,7 +535,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             if s.hasPrefix("[") { break }
             if let eq = s.firstIndex(of: "=") {
                 let k = s[..<eq].trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "\"'"))
-                if k == "model_provider" || k == "model" { throw CodingAgentConfigError.conflictingUnmanagedTOML("himalaya.config.toml:\(k)") }
+                if k == "model_provider" || k == "model" || k == "model_context_window" || k == "model_auto_compact_token_limit" { throw CodingAgentConfigError.conflictingUnmanagedTOML("himalaya.config.toml:\(k)") }
             }
         }
     }
@@ -597,7 +619,15 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             guard let d = raw as? [String: Any] else { throw CodingAgentConfigError.invalidJSONSection("env") }
             envDict = d
         } else { envDict = [:] }
-        let written = ["ANTHROPIC_BASE_URL": descriptor.baseURLRoot, "ANTHROPIC_AUTH_TOKEN": CodingAgentEndpointDescriptor.localPlaceholderAPIKey, "ANTHROPIC_MODEL": descriptor.modelAlias]
+        let written = [
+            "ANTHROPIC_BASE_URL": descriptor.baseURLRoot,
+            "ANTHROPIC_AUTH_TOKEN": CodingAgentEndpointDescriptor.localPlaceholderAPIKey,
+            "ANTHROPIC_MODEL": descriptor.modelAlias,
+            "ANTHROPIC_SMALL_FAST_MODEL": descriptor.modelAlias,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": descriptor.modelAlias,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": descriptor.modelAlias,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": descriptor.modelAlias
+        ]
         let snap: ClaudeEnvSnapshot
         if var prev = previousEntry?.claudeEnvSnapshot {
             for k in Self.claudeManagedEnvKeys where (envDict[k] as? String) != prev.writtenValues[k] {
@@ -636,7 +666,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             envDict = d
         } else { envDict = [:] }
         var userModified = false
-        for k in Self.claudeManagedEnvKeys {
+        for k in Self.claudeManagedEnvKeys where snapshot.writtenValues[k] != nil {
             let orig = snapshot.originalValues[k] ?? .absent
             if let cur = envDict[k] as? String, cur == snapshot.writtenValues[k] {
                 switch orig {
@@ -656,7 +686,9 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
 
     private static func containsUntrackedHimalayaClaudeResidue(in envDict: [String: Any]) -> Bool {
         if let t = envDict["ANTHROPIC_AUTH_TOKEN"] as? String, t.trimmingCharacters(in: .whitespacesAndNewlines) == CodingAgentEndpointDescriptor.localPlaceholderAPIKey { return true }
-        if let m = envDict["ANTHROPIC_MODEL"] as? String, m.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("himalaya-") { return true }
+        for k in Self.claudeManagedModelEnvKeys {
+            if let m = envDict[k] as? String, m.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("himalaya-") { return true }
+        }
         return false
     }
 
