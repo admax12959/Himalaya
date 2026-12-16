@@ -2,6 +2,21 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.19.3] - 2026-12-16
+
+### 新增 / Added
+- **云算力多平台 Webhook 推送通知（Multi-Platform Compute Webhook Push: Lark / Discord / WeCom / DingTalk）**：
+  - 将云算力 Webhook 推送扩展支持 **飞书 / Lark**、**Discord**（彩色 Embed + `?thread_id=` 子区 + HTTP 204 解析）、**企业微信**（Markdown 卡片）与 **钉钉**（Markdown 卡片 + 可选毫秒时间戳 HMAC-SHA256 URL 加签）；四平台均执行官方 HTTPS 白名单校验（防 SSRF），保存 URL 时自动识别并切换平台，保留原有 `0600` 本地凭据存储并零迁移兼容旧版飞书配置。
+  - 新增可独立勾选的事件触发开关：**抢到通知**（Sniper 抢到 / 手动分配 / 服务就绪带访问地址）、**回收通知**（远端 404 回收、隧道重连耗尽、闲置/余额/最大时长保护自动停机，排除手动停止）与 **出现问题通知**（GPU 已分配但启动/挂载失败、模型热切换失败、通道不可用、手动启动失败与 Sniper 异常终止，自动过滤 Sniper 常规 503/429 排队重试防刷屏）；同步扩展 MCP `colab_lark_webhook` 与 `colab_get_status` 字段及五语本地化。
+
+### 修复与优化 / Fixed & Improved
+- **Coding Agent 自动压缩稳定性加固（Auto-Compaction Hardening for Pi / OpenCode / Codex / Claude Code）**：
+  - 将默认 `recommendedMaxTokens` 上限由 `8,192` 提升为按上下文窗口动态扩展（最高 `32,768`），避免长上下文会话自动压缩摘要在 `8K` 处截断导致 `stopReason: "length"` 失败。
+  - 为 Pi（`~/.pi/agent/models.json`）注入 `llama-server` 兼容声明 `compat`（禁用 `store`/`developer` 角色/`reasoning_effort` 并指定 `max_tokens`）；为 Codex（`~/.codex/config.toml`）写入 `stream_idle_timeout_ms = 300000`、`model_context_window` 与留有 20–25% 安全裕度的 `model_auto_compact_token_limit`；为 Claude Code（`~/.claude/settings.json`）补齐 `ANTHROPIC_SMALL_FAST_MODEL` 与 Haiku/Sonnet/Opus 默认映射并确保清理时无损还原。
+- **不完整分片 GGUF 校验、`dspark` 辅助文件过滤与错误根因保留（Incomplete Split-GGUF Guard & Root-Cause Error Summary）**：
+  - 在 Hugging Face 目录解析与远端 `_pick_gguf_files` / GGUF Header 读取阶段拦截残缺分片（如 `00001-of-00004` 缺少后续分片）与 DeepSeek-V4.1 `dspark` 辅助权重，在下载或停掉现有服务前直接 fail-fast 报 `incomplete_gguf_shards`（不触发无意义的 `llama.cpp` 强制重拉）。
+  - 优化 `_extract_workload_error_summary` 优先级，避免通用包装行挤占 500 字符日志尾预算导致真实错误根因被截断。
+
 ## [v0.19.2] - 2026-12-15
 
 ### 修复与优化 / Fixed & Improved
