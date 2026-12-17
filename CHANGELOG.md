@@ -2,6 +2,18 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.19.4] - 2026-12-17
+
+### 修复与优化 / Fixed & Improved
+- **云算力 Sniper 连续 503 阶梯退避、防封熔断与限流计数保护（Anti-Abuse 503 Backoff & Circuit Breaker）**：
+  - 为 `ComputeSniperMachine` 引入连续 `capacityMiss503` 阶梯退避（前 5 次保持基础节奏；6–12 次底线 `90s`；13–20 次 `180s`；21 次及以上 `300s`，均带 ±25% 抖动；切换节奏档位不击穿当前退避底线），并在连续 `30` 次 503 后自动安全熔断（`SniperHardBlockReason.capacity503CircuitBroken`，附五语提示引导前往 Colab Web UI 核查或静置冷却），尊重 Colab 约 15 分钟的高阶卡冷却窗口并防止高频 503 循环触发反滥用风控。
+  - 修复每次 `capacityMiss503` 清零 `429/412` 联合限流计数的问题（503 仅清零代理错误计数），防止穿插 503 绕过 4 次联合熔断保护；同步更新 `specs/HimalayaMachines.tla` 与形式化 BFS / 属性测试证明。
+- **多槽同 IP 全局 Sniper 错峰节流（Cross-Slot Same-IP Sniper Pacing）**：
+  - 在 `ComputeViewModel` 中串行化多槽位的自动 Sniper 探测（同一时刻至多一个槽位发起 `/tun/m/assign`），并在不同槽位之间强制保持至少 `15s` 静默间隔（不影响单槽计时与手动「立即尝试」，且具备时钟回拨防死锁保护）。
+- **消除 4 层分配错误折叠黑盒与反滥用 403 识别（Allocation Diagnostics & Anti-Abuse 403 Detection）**：
+  - 在 `colabAssignWorker` 与 `ColabSlotCoordinator.mapCLIError` 中补齐 `INELIGIBLE_RUNTIME_SPEC`、`PERMISSION_DENIED` 与 `suspected abusive / blocked from accessing Colab` 标记识别，统一精确归类为 `.denylisted403` 立即硬熔断。
+  - `colabAssignWorker` 每次请求透传精确耗时 `elapsed_ms` 与 HTML 去标签、密钥脱敏后的 `body_excerpt`；`ColabCLIRunner` 在日志中完整记录原始 `status`、`elapsedMs`、`readTimeout`、`proxyErr`、`errorType`、`bodyCodes` 与摘要，并将 65s Worker IPC 超时独立日志化并映射为 `.gatewayTimeout502_504`；`ComputeViewModel` 对非 `ComputeBackendError` 异常改为 fail-closed（`.preflightRejected`）不再静默伪装为可重试 `capacity503`。
+
 ## [v0.19.3] - 2026-12-16
 
 ### 新增 / Added
