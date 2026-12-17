@@ -266,6 +266,7 @@ private struct AssignWorkerResponse: Sendable {
     let id: String?; let event: String?; let ok: Bool; let cmd: String?
     let errorCode: String?; let errorType: String?; let statusCode: Int?; let retryAfterSeconds: Int?
     let bodyCodes: [String]; let isReadTimeout: Bool; let isProxyError: Bool
+    let elapsedMs: Int?; let bodyExcerpt: String?
     let session: AssignWorkerSessionPayload?; let activeAssignments: Int?
     let newMatchingEndpoints: [String]; let allEndpoints: [String]; let supportsNBHReconcile: Bool
     let balanceCU: Double?; let burnRateCUPerHour: Double?; let listedSessions: [AssignWorkerListedSession]; let verifiedAbsent: Bool
@@ -303,6 +304,7 @@ private struct AssignWorkerResponse: Sendable {
             errorCode: obj["error_code"] as? String, errorType: obj["error_type"] as? String,
             statusCode: (obj["status_code"] as? NSNumber)?.intValue, retryAfterSeconds: (obj["retry_after_seconds"] as? NSNumber)?.intValue,
             bodyCodes: (obj["body_codes"] as? [String]) ?? [], isReadTimeout: (obj["is_read_timeout"] as? Bool) ?? false, isProxyError: (obj["is_proxy_error"] as? Bool) ?? false,
+            elapsedMs: (obj["elapsed_ms"] as? NSNumber)?.intValue, bodyExcerpt: obj["body_excerpt"] as? String,
             session: sess, activeAssignments: (obj["active_assignments"] as? NSNumber)?.intValue ?? (obj["assignments_count"] as? NSNumber)?.intValue,
             newMatchingEndpoints: (obj["new_matching_endpoints"] as? [String]) ?? [], allEndpoints: allEndpoints,
             supportsNBHReconcile: (obj["supports_nbh_reconcile"] as? Bool) ?? false,
@@ -532,7 +534,12 @@ private actor AssignWorkerProcess {
         if resp.errorCode == "keyring_timeout" || resp.errorCode == "keyring_unavailable" { return .keyringUnavailable }
         if resp.statusCode == 412 || resp.bodyCodes.contains("TooManyAssignments") || resp.bodyCodes.contains("PreconditionFailed") { return .precondition412(activeAssignments: nil) }
         if resp.statusCode == 429 || resp.bodyCodes.contains("RATE_LIMIT_EXCEEDED") { return .assignRateLimit429(retryAfterSeconds: resp.retryAfterSeconds) }
-        if resp.statusCode == 403 { return resp.bodyCodes.contains("DENYLISTED") ? .denylisted403 : .quotaExceeded403 }
+        if resp.statusCode == 403 {
+            let isDenied = resp.bodyCodes.contains("DENYLISTED")
+                || resp.bodyCodes.contains("INELIGIBLE_RUNTIME_SPEC")
+                || resp.bodyCodes.contains("PERMISSION_DENIED")
+            return isDenied ? .denylisted403 : .quotaExceeded403
+        }
         if resp.statusCode == 400 || resp.bodyCodes.contains("INVALID_ARGUMENT") { return .acceleratorRejected400 }
         if resp.statusCode == 502 || resp.statusCode == 504 { return .gatewayTimeout502_504 }
         if resp.statusCode == 503 || resp.isReadTimeout { return .allocationCapacity503 }
@@ -1846,6 +1853,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 return (payload.endpoint, url.isEmpty ? nil : url)
             }
             let mapped = AssignWorkerProcess.mapErrorResponse(resp)
+            let excerptSummary = resp.bodyExcerpt.flatMap { Self.sanitizeDiagnosticDetail($0, maxCharacters: 180) } ?? ""
+            let codesSummary = resp.bodyCodes.isEmpty ? "none" : resp.bodyCodes.joined(separator: ",")
+            logWarning("AssignWorker assign failed (acc=\(request.accelerator.cliFlagValue), status=\(resp.statusCode.map(String.init) ?? "none"), elapsedMs=\(resp.elapsedMs.map(String.init) ?? "unknown"), readTimeout=\(resp.isReadTimeout), proxyErr=\(resp.isProxyError), errorType=\(resp.errorType ?? "none"), bodyCodes=\(codesSummary), mapped=\(mapped)\(excerptSummary.isEmpty ? "" : ", excerpt=\(excerptSummary)"))")
             if mapped == .oauthAuthorizationRequired {
                 await slotCoordinator.invalidateActiveSlotVerification()
                 await invalidateWorkers(forAccountID: request.accountID)
@@ -1879,7 +1889,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                let rec = try? await reconcileWithWorker(worker: fresh, workerKey: workerKey, accountID: request.accountID, claimSessionName: uniqueSessionName, knownEndpoints: preAssignKnownEndpoints, expectedAccelerator: request.accelerator, expectedHighMem: hmFlag, notebookHash: notebookHash, cliPythonURL: cliPythonURL, stateFileURL: stateFileURL, environment: environment),
                let claimed = rec.claimedEndpoint { return (claimed, rec.runtimeProxyURL) }
             if Task.isCancelled { throw ComputeBackendError.cancelled }
-            throw ComputeBackendError.allocationCapacity503
+            logWarning("AssignWorker IPC timed out after \(max(20, requestTimeoutSeconds + 15))s (acc=\(request.accelerator.cliFlagValue)); reconcile found no orphaned endpoint")
+            throw ComputeBackendError.gatewayTimeout502_504
         } catch let err as ComputeBackendError {
             if case .backendFailure(let c) = err, c.hasPrefix("assign_worker_") {
                 await invalidateAndTerminateWorker(slot: assignSlot, expected: worker)
@@ -4593,6 +4604,7 @@ print("HIMALAYA_SWAP_CANCELLED:" + json.dumps({"epoch": cur}, separators=(",", "
     }
 
     private func logInfo(_ message: String) { Self.logger.info("\(message, privacy: .public)"); logCenter?.info(category: logCategory, source: "Compute", message) }
+    private func logWarning(_ message: String) { Self.logger.warning("\(message, privacy: .public)"); logCenter?.warning(category: logCategory, source: "Compute", message) }
     private func logCLIErrorSummary(command: String, exitCode: Int32, stdout: String, stderr: String) {
         let msg = Self.formatCLIErrorLog(command: command, exitCode: exitCode, stdout: stdout, stderr: stderr)
         Self.logger.warning("\(msg, privacy: .public)"); logCenter?.warning(category: logCategory, source: "Compute", msg)

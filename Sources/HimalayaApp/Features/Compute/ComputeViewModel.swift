@@ -605,7 +605,11 @@ public final class ComputeViewModel {
     @ObservationIgnored private var pendingExternalTakeoverForceNewSlotEndpoints: Set<String> = []
     @ObservationIgnored private var pendingRestoredCodingAgentOwnerSlotID: ComputeSlotID?
     @ObservationIgnored private var nextAllocationSessionSequence: UInt64 = 0
+    public static let multiSlotSniperMinSpacingSeconds: TimeInterval = 15
     @ObservationIgnored internal var sniperTickDuration: Duration = .seconds(1)
+    @ObservationIgnored private var lastGlobalSniperProbeSlotID: ComputeSlotID?
+    @ObservationIgnored private var lastGlobalSniperProbeStartedAt: Date?
+    @ObservationIgnored private var lastGlobalSniperProbeSettledAt: Date?
     @ObservationIgnored internal var clockProvider: @Sendable () -> Date = { Date() }
     @ObservationIgnored internal var jitterUnitProvider: @Sendable () -> Double = { Double.random(in: 0.0...1.0) }
     @ObservationIgnored internal var calendar: Calendar = .current
@@ -4454,7 +4458,11 @@ public final class ComputeViewModel {
         if slot.sniperWaitTotalSeconds != 0 { slot.sniperWaitTotalSeconds = 0 }
         guard slot.sniperMachine.state != .idle else { return }
         let wasArmed = slot.sniperMachine.state.isArmed
+        let wasProbing = slot.sniperMachine.state.isProbing
         applySniperEffects(transitionSniper(.cancel, for: slot), for: slot)
+        if wasProbing && lastGlobalSniperProbeSlotID == slot.id {
+            lastGlobalSniperProbeSettledAt = clockProvider()
+        }
         if case .stopped = slot.sniperMachine.state {
             applySniperEffects(transitionSniper(.dismissToIdle, for: slot), for: slot)
         }
@@ -4475,7 +4483,28 @@ public final class ComputeViewModel {
 
     public func reconcileSniperClock(for slotID: ComputeSlotID, now: Date? = nil) {
         guard let slot = slot(for: slotID), slot.sniperMachine.state.isActive else { return }
-        applySniperEffects(transitionSniper(.reconcileClock(generation: nil, now: now ?? clockProvider(), pipelineBusy: slot.pipelineMachine.isBusy, calendar: calendar), for: slot), for: slot)
+        let effectiveNow = now ?? clockProvider()
+        let effectiveBusy = slot.pipelineMachine.isBusy || isOtherSlotHoldingGlobalSniperPace(excluding: slot.id, now: effectiveNow)
+        applySniperEffects(transitionSniper(.reconcileClock(generation: nil, now: effectiveNow, pipelineBusy: effectiveBusy, calendar: calendar), for: slot), for: slot)
+    }
+
+    /// Serializes automatic Sniper probes across slots sharing the same host IP and enforces a
+    /// quiet spacing window between different slots without affecting single-slot timing.
+    private func isOtherSlotHoldingGlobalSniperPace(excluding slotID: ComputeSlotID, now: Date) -> Bool {
+        if slots.contains(where: { $0.id != slotID && $0.sniperMachine.state.isProbing }) {
+            return true
+        }
+        guard let lastSlotID = lastGlobalSniperProbeSlotID, lastSlotID != slotID else { return false }
+        let minSpacing = Self.multiSlotSniperMinSpacingSeconds
+        if let settled = lastGlobalSniperProbeSettledAt {
+            let elapsed = now.timeIntervalSince(settled)
+            if elapsed >= 0 && elapsed < minSpacing { return true }
+        }
+        if let started = lastGlobalSniperProbeStartedAt {
+            let elapsed = now.timeIntervalSince(started)
+            if elapsed >= 0 && elapsed < minSpacing { return true }
+        }
+        return false
     }
 
     // MARK: - Error Presentation & Channel Controls
@@ -7258,8 +7287,10 @@ public final class ComputeViewModel {
                         try? await Task.sleep(for: tickDuration)
                         guard !Task.isCancelled, let self, let slot, self.isSlotLive(slot),
                               slot._sniperMachine.state.activeGeneration == generation else { return }
+                        let tickNow = self.clockProvider()
+                        let effectiveBusy = slot.pipelineMachine.isBusy || self.isOtherSlotHoldingGlobalSniperPace(excluding: slot.id, now: tickNow)
                         self.applySniperEffects(
-                            self.transitionSniper(.reconcileClock(generation: generation, now: self.clockProvider(), pipelineBusy: slot.pipelineMachine.isBusy, calendar: self.calendar), for: slot),
+                            self.transitionSniper(.reconcileClock(generation: generation, now: tickNow, pipelineBusy: effectiveBusy, calendar: self.calendar), for: slot),
                             for: slot
                         )
                     }
@@ -7285,6 +7316,8 @@ public final class ComputeViewModel {
                 slot.activeExecutionConfig = execConfig
                 slot.activeRunOriginatesFromSniper = true
                 slot.wasAcquiredBySniper = false
+                lastGlobalSniperProbeSlotID = slot.id
+                lastGlobalSniperProbeStartedAt = clockProvider()
                 logCompute(.info, "[\(slot.displayAlias)] Sniper launching GPU allocation attempt \(attempt)/\(slot._sniperMachine.state.maxAttempts) (\(candidate.accelerator.cliFlagValue), highMem=\(candidate.requestHighMem), require80GB=\(candidate.require80GB), gen=\(generation))")
                 slot.isSniperLaunchInFlight = true
                 requestStartRun(for: slot.id, confirmUnknownVRAM: slot.sniperConfirmedUnknownVRAM)
@@ -7329,7 +7362,9 @@ public final class ComputeViewModel {
         switch slot.pipelineMachine.state {
         case .mountingDrive, .bootstrapping, .workloadFailed, .exposing, .channelUnavailable, .ready, .recoveringTunnel, .reattaching:
             if let probe = activeSniperProbeContext(for: slot) {
-                if let gpu = slot.activeAllocationAccelerator ?? probe.accelerator { recordSniperTelemetry(at: clockProvider(), accelerator: gpu, outcome: .acquired) }
+                let now = clockProvider()
+                if lastGlobalSniperProbeSlotID == slot.id { lastGlobalSniperProbeSettledAt = now }
+                if let gpu = slot.activeAllocationAccelerator ?? probe.accelerator { recordSniperTelemetry(at: now, accelerator: gpu, outcome: .acquired) }
                 slot.wasAcquiredBySniper = true; logCompute(.info, "[\(slot.displayAlias)] GPU allocated; sniper acquired resource cleanly")
                 applySniperEffects(transitionSniper(.probeSucceeded(generation: probe.gen), for: slot), for: slot)
             } else if slot._sniperMachine.state.isActive { cancelSniper(for: slot.id) }
@@ -7338,11 +7373,14 @@ public final class ComputeViewModel {
                 let outcome: SniperProbeOutcome = (reason == .preflightRejected && slot.lastPreflightBlockedReason != nil)
                     ? Self.sniperOutcome(forBlockedReason: slot.lastPreflightBlockedReason!) : SniperProbeOutcome.fromPipelineFailureReason(reason)
                 let now = clockProvider(), prevAttempt = slot._sniperMachine.state.currentAttempt
+                if lastGlobalSniperProbeSlotID == slot.id { lastGlobalSniperProbeSettledAt = now }
                 if let gpu = probe.accelerator ?? slot.activeExecutionConfig?.accelerator { recordSniperTelemetry(at: now, accelerator: gpu, outcome: Self.telemetryOutcome(for: outcome)) }
                 applySniperEffects(transitionSniper(.probeOutcome(generation: probe.gen, outcome: outcome, now: now, jitterUnit: jitterUnitProvider(), calendar: calendar), for: slot), for: slot)
                 switch slot._sniperMachine.state {
                 case .stopped(let r): logCompute(.warning, "[\(slot.displayAlias)] Sniper halted after attempt \(prevAttempt): \(r)")
-                case .waiting(_, _, _, _, _, let nextA, let maxA, _, _, _, _, _, _, let rem, let b): logCompute(.info, "[\(slot.displayAlias)] Sniper attempt \(prevAttempt) settled (\(b)); next \(nextA)/\(maxA) in \(rem)s")
+                case .waiting(_, _, _, _, _, let nextA, let maxA, _, _, _, _, _, _, let rem, let b):
+                    let streakSuffix = (b == .capacity503 && slot._sniperMachine.consecutiveCapacity503 > 0) ? ", streak=\(slot._sniperMachine.consecutiveCapacity503)" : ""
+                    logCompute(.info, "[\(slot.displayAlias)] Sniper attempt \(prevAttempt) settled (\(b)\(streakSuffix)); next \(nextA)/\(maxA) in \(rem)s")
                 case .armed: logCompute(.info, "[\(slot.displayAlias)] Sniper window ended on attempt \(prevAttempt); rolled over to next daily window")
                 case .idle, .probing: break
                 }
@@ -7440,6 +7478,7 @@ public final class ComputeViewModel {
                     slot.activeAllocationTask = nil
                 }
             }
+            let allocStartedAt = self.clockProvider()
             do {
                 let result = try await self.backend.allocateSession(request: request)
                 if slot.pendingAllocationSessionName == sessionName {
@@ -7589,7 +7628,11 @@ public final class ComputeViewModel {
                     slot.concurrencyLimit412Context = nil
                 }
 
-                let reason = backendError.map(ColabPipelineFailureReason.fromAllocationError) ?? .allocationCapacity503
+                // Fail-closed: never fold unknown non-ComputeBackendError exceptions into retryable `.allocationCapacity503`.
+                let reason = backendError.map(ColabPipelineFailureReason.fromAllocationError) ?? .preflightRejected
+                let elapsedMs = max(0, Int((self.clockProvider().timeIntervalSince(allocStartedAt) * 1000.0).rounded()))
+                let errorTag = backendError.map { String(describing: $0) } ?? String(describing: type(of: error))
+                self.logCompute(.warning, "[\(slot.displayAlias)] GPU allocation failed after \(elapsedMs)ms (acc=\(execConfig.accelerator.cliFlagValue), reason=\(reason), error=\(errorTag))")
                 self.recordTimelineMilestone(for: slot, stage: "allocation_failed", detail: slot.lastErrorDetails)
                 self.applyPipelineEffects(slot.pipelineMachine.transition(.allocationFailed(runID: runID, reason: reason)), for: slot)
             }

@@ -3776,6 +3776,7 @@ VARIABLES
     sniperConsecutive412,
     sniperConsecutiveThrottleOr412,
     sniperConsecutiveProxyErr,
+    sniperConsecutive503,
     sniperCandidatesLeft,
     sniperWindowOpen,
     sniperWindowExpiredFlag,
@@ -3794,6 +3795,7 @@ SniperVars == <<
     sniperConsecutive412,
     sniperConsecutiveThrottleOr412,
     sniperConsecutiveProxyErr,
+    sniperConsecutive503,
     sniperCandidatesLeft,
     sniperWindowOpen,
     sniperWindowExpiredFlag,
@@ -3815,6 +3817,7 @@ SniperInit ==
     /\ sniperConsecutive412 = 0
     /\ sniperConsecutiveThrottleOr412 = 0
     /\ sniperConsecutiveProxyErr = 0
+    /\ sniperConsecutive503 = 0
     /\ sniperCandidatesLeft = 2
     /\ sniperWindowOpen = FALSE
     /\ sniperWindowExpiredFlag = FALSE
@@ -3840,6 +3843,7 @@ SniperStartImmediate ==
     /\ sniperConsecutive412' = 0
     /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
     /\ sniperStopReason' = "none"
@@ -3862,6 +3866,7 @@ SniperStartWindowedArmed(recur) ==
     /\ sniperConsecutive412' = 0
     /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
     /\ sniperStopReason' = "none"
@@ -3876,7 +3881,7 @@ SniperClockWindowOpened ==
     /\ UNCHANGED <<
         sniperState, sniperMode, sniperRecurrence, sniperGen, sniperNextGen, sniperAttempt,
         sniperConsecutive429, sniperConsecutive412, sniperConsecutiveThrottleOr412,
-        sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked,
+        sniperConsecutiveProxyErr, sniperConsecutive503, sniperCandidatesLeft, sniperHardBlocked,
         sniperStopReason, sniperLastEffect, CombinedColabVars
        >>
 
@@ -3886,21 +3891,23 @@ SniperClockWindowClosed ==
     /\ sniperWindowOpen' = FALSE
     /\ IF sniperState = "probing"
        THEN /\ sniperWindowExpiredFlag' = TRUE
-            /\ UNCHANGED <<sniperState, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperGen, sniperNextGen>>
+            /\ UNCHANGED <<sniperState, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperConsecutive503, sniperGen, sniperNextGen>>
        ELSE IF sniperState \in {"armed", "waiting"}
             THEN IF sniperRecurrence = "daily"
                  THEN /\ sniperState' = "armed"
                       /\ sniperConsecutiveThrottleOr412' = 0
+                      /\ sniperConsecutive503' = 0
                       /\ sniperGen' = sniperNextGen
                       /\ sniperNextGen' = NextColabRunID(sniperNextGen)
                       /\ sniperLastEffect' = "startTick"
                       /\ UNCHANGED <<sniperWindowExpiredFlag, sniperStopReason>>
                  ELSE /\ sniperState' = "stopped"
                       /\ sniperConsecutiveThrottleOr412' = 0
+                      /\ sniperConsecutive503' = 0
                       /\ sniperStopReason' = "windowExpired"
                       /\ sniperLastEffect' = "cancelTick"
                       /\ UNCHANGED <<sniperWindowExpiredFlag, sniperGen, sniperNextGen>>
-            ELSE UNCHANGED <<sniperState, sniperWindowExpiredFlag, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperGen, sniperNextGen>>
+            ELSE UNCHANGED <<sniperState, sniperWindowExpiredFlag, sniperStopReason, sniperLastEffect, sniperConsecutiveThrottleOr412, sniperConsecutive503, sniperGen, sniperNextGen>>
     /\ UNCHANGED <<
         sniperMode, sniperRecurrence, sniperAttempt,
         sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr,
@@ -3913,6 +3920,7 @@ SniperUpdateCadenceExpired ==
     /\ sniperMode = "windowed"
     /\ ~sniperWindowOpen
     /\ sniperConsecutiveThrottleOr412' = 0
+    /\ sniperConsecutive503' = 0
     /\ IF sniperRecurrence = "daily"
        THEN /\ sniperState' = "armed"
             /\ sniperGen' = sniperNextGen
@@ -3943,7 +3951,7 @@ SniperLaunchProbe ==
     /\ sniperLastEffect' = "sniperLaunch"
     /\ UNCHANGED <<
         sniperMode, sniperRecurrence, sniperConsecutive429, sniperConsecutive412,
-        sniperConsecutiveThrottleOr412, sniperConsecutiveProxyErr, sniperCandidatesLeft,
+        sniperConsecutiveThrottleOr412, sniperConsecutiveProxyErr, sniperConsecutive503, sniperCandidatesLeft,
         sniperWindowOpen, sniperHardBlocked, sniperStopReason
        >>
 
@@ -3952,6 +3960,7 @@ SniperProbeSucceeded ==
     /\ colabState \in {"ready", "channelUnavailable"}
     /\ sniperState' = "stopped"
     /\ sniperConsecutiveThrottleOr412' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperStopReason' = "acquired"
     /\ sniperLastEffect' = "cancelTick"
     /\ UNCHANGED <<
@@ -3968,12 +3977,14 @@ SniperProbeFailedSettled(outcome) ==
     /\ IF outcome = "hard401_403" THEN
            /\ sniperState' = "stopped"
            /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperConsecutive503' = 0
            /\ sniperHardBlocked' = TRUE
            /\ sniperStopReason' = "hardBlocked"
            /\ sniperLastEffect' = "cancelTick"
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperGen, sniperNextGen, sniperAttempt>>
        ELSE IF (sniperMode = "windowed" /\ (sniperWindowExpiredFlag \/ ~sniperWindowOpen)) THEN
            /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperConsecutive503' = 0
            /\ IF sniperRecurrence = "daily" THEN
                   /\ sniperState' = "armed"
                   /\ sniperGen' = sniperNextGen
@@ -3986,6 +3997,7 @@ SniperProbeFailedSettled(outcome) ==
                   /\ sniperLastEffect' = "cancelTick"
                   /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
        ELSE IF outcome = "limit429" THEN
+           /\ sniperConsecutive503' = 0
            /\ IF sniperConsecutive429 + 1 >= 3 \/ sniperConsecutiveThrottleOr412 + 1 >= 4 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperConsecutive429' = IF sniperConsecutive429 + 1 >= 3 THEN 3 ELSE sniperConsecutive429 + 1
@@ -4012,6 +4024,7 @@ SniperProbeFailedSettled(outcome) ==
            /\ sniperConsecutive412' = 0
            /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperCandidatesLeft>>
        ELSE IF outcome = "proxyErr" THEN
+           /\ sniperConsecutive503' = 0
            /\ IF sniperConsecutiveProxyErr + 1 >= 5 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperConsecutiveProxyErr' = 5
@@ -4037,6 +4050,7 @@ SniperProbeFailedSettled(outcome) ==
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperCandidatesLeft>>
        ELSE IF outcome = "reject400" THEN
            /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperConsecutive503' = 0
            /\ IF sniperCandidatesLeft <= 1 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperCandidatesLeft' = 0
@@ -4059,6 +4073,7 @@ SniperProbeFailedSettled(outcome) ==
                   /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr>>
        ELSE IF outcome = "limit412" THEN
+           /\ sniperConsecutive503' = 0
            /\ IF sniperConsecutive412 + 1 >= 3 \/ sniperConsecutiveThrottleOr412 + 1 >= 4 THEN
                   /\ sniperState' = "stopped"
                   /\ sniperConsecutive412' = IF sniperConsecutive412 + 1 >= 3 THEN 3 ELSE sniperConsecutive412 + 1
@@ -4084,29 +4099,37 @@ SniperProbeFailedSettled(outcome) ==
                   /\ UNCHANGED <<sniperHardBlocked, sniperStopReason>>
            /\ sniperConsecutive429' = 0
            /\ UNCHANGED <<sniperConsecutiveProxyErr, sniperCandidatesLeft>>
+       ELSE IF sniperConsecutive503 + 1 >= 30 THEN
+           /\ sniperState' = "stopped"
+           /\ sniperConsecutive503' = 0
+           /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperHardBlocked' = TRUE
+           /\ sniperStopReason' = "hardBlocked"
+           /\ sniperLastEffect' = "cancelTick"
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperGen, sniperNextGen, sniperAttempt>>
        ELSE IF sniperAttempt >= 3 THEN
            /\ sniperState' = "stopped"
            /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperConsecutive503' = 0
            /\ sniperStopReason' = "exhausted"
            /\ sniperLastEffect' = "cancelTick"
            /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveProxyErr, sniperCandidatesLeft, sniperHardBlocked, sniperGen, sniperNextGen, sniperAttempt>>
        ELSE
            /\ sniperState' = "waiting"
-           /\ sniperConsecutive429' = 0
-           /\ sniperConsecutive412' = 0
-           /\ sniperConsecutiveThrottleOr412' = 0
+           /\ sniperConsecutive503' = sniperConsecutive503 + 1
            /\ sniperConsecutiveProxyErr' = 0
            /\ sniperAttempt' = sniperAttempt + 1
            /\ sniperGen' = sniperNextGen
            /\ sniperNextGen' = NextColabRunID(sniperNextGen)
            /\ sniperLastEffect' = "startTick"
-           /\ UNCHANGED <<sniperCandidatesLeft, sniperHardBlocked, sniperStopReason>>
+           /\ UNCHANGED <<sniperConsecutive429, sniperConsecutive412, sniperConsecutiveThrottleOr412, sniperCandidatesLeft, sniperHardBlocked, sniperStopReason>>
     /\ UNCHANGED <<sniperMode, sniperRecurrence, sniperWindowOpen, sniperWindowExpiredFlag, CombinedColabVars>>
 
 SniperCancel ==
     /\ sniperState \in {"armed", "waiting", "probing"}
     /\ sniperState' = "stopped"
     /\ sniperConsecutiveThrottleOr412' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperStopReason' = "cancelled"
     /\ sniperLastEffect' = "cancelTick"
     /\ UNCHANGED <<
@@ -4123,6 +4146,7 @@ SniperManualPipelineInterference ==
     /\ ColabStartNewRun
     /\ sniperState' = "stopped"
     /\ sniperConsecutiveThrottleOr412' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperStopReason' = "cancelled"
     /\ sniperLastEffect' = "cancelTick"
     /\ UNCHANGED <<
@@ -4140,6 +4164,7 @@ SniperDismissToIdle ==
     /\ sniperConsecutive412' = 0
     /\ sniperConsecutiveThrottleOr412' = 0
     /\ sniperConsecutiveProxyErr' = 0
+    /\ sniperConsecutive503' = 0
     /\ sniperCandidatesLeft' = 2
     /\ sniperWindowExpiredFlag' = FALSE
     /\ sniperHardBlocked' = FALSE
@@ -4173,7 +4198,7 @@ SniperWindowGuard ==
         (sniperState /= "waiting" /\ sniperLastEffect /= "sniperLaunch" /\ (sniperState = "probing" => sniperWindowExpiredFlag))
 
 SniperCircuitBreaker ==
-    (sniperConsecutive429 >= 3 \/ sniperConsecutive412 >= 3 \/ sniperConsecutiveThrottleOr412 >= 4 \/ sniperConsecutiveProxyErr >= 5 \/ sniperHardBlocked) =>
+    (sniperConsecutive429 >= 3 \/ sniperConsecutive412 >= 3 \/ sniperConsecutiveThrottleOr412 >= 4 \/ sniperConsecutiveProxyErr >= 5 \/ sniperConsecutive503 >= 30 \/ sniperHardBlocked) =>
         sniperState = "stopped"
 
 SniperLiveness ==
@@ -4190,6 +4215,7 @@ SniperSafetyInvariant ==
     /\ sniperConsecutive412 \in 0..3
     /\ sniperConsecutiveThrottleOr412 \in 0..4
     /\ sniperConsecutiveProxyErr \in 0..5
+    /\ sniperConsecutive503 \in 0..30
     /\ sniperCandidatesLeft \in 0..2
     /\ SniperPipelineMutex
     /\ SniperWindowGuard

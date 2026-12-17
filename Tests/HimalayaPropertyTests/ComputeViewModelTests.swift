@@ -8345,4 +8345,73 @@ struct ComputeViewModelTests {
             await vm.shutdownLocalSubprocessesOnAppTerminate()
         }
     }
+
+    @Test("Multi-slot Sniper same-IP global pacing serializes probes and enforces quiet spacing across slots without slowing single-slot probes")
+    @MainActor
+    func multiSlotSniperGlobalPacingSerializesProbes() async throws {
+        let acctA = ComputeAccountSummary(id: "acct-a", email: "alice@example.com", isActive: true, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let acctB = ComputeAccountSummary(id: "acct-b", email: "bob@example.com", isActive: false, isExpired: false, lastKnownBalanceCU: 100.0, lastSyncedAt: Date())
+        let backend = MockComputeBackendService(accounts: [acctA, acctB], simulatedDelayMs: 1)
+        let (vm, _) = makeFixture(backend: backend)
+        let baseNow = Date(timeIntervalSince1970: 1_760_000_000)
+        let nowLock = OSAllocatedUnfairLock(initialState: baseNow)
+        vm.clockProvider = { nowLock.withLock { $0 } }
+        vm.jitterUnitProvider = { 0.5 }
+        vm.sniperTickDuration = .seconds(3600) // drive clock deterministically via reconcileSniperClock
+        await vm.bootstrapIfNeeded()
+
+        let s1 = vm.selectedSlot
+        let s2 = try vm.createSlot(recipe: .llm, accountID: "acct-b", select: false).get()
+        vm.setMountDrive(false, for: s1.id)
+        vm.setMountDrive(false, for: s2.id)
+        vm.setCloudflareEnabled(false, for: s1.id)
+        vm.setCloudflareEnabled(false, for: s2.id)
+
+        // Hold Slot 1's allocation on a barrier and fail with 503 when released
+        let s1Barrier = AsyncTestBarrier()
+        await backend.setAllocateBarrier(s1Barrier, forAccount: "acct-a")
+        await backend.setAllocateErrorQueue([.allocationCapacity503], forAccount: "acct-a")
+        await backend.setAllocateErrorQueue([.allocationCapacity503], forAccount: "acct-b")
+
+        // Arm both slots in immediate mode (both wait 30s -> due at baseNow + 30)
+        vm.startImmediateSniper(for: s1.id)
+        vm.startImmediateSniper(for: s2.id)
+        #expect(s1.sniperMachine.state.isWaiting && s2.sniperMachine.state.isWaiting)
+
+        // Advance clock to baseNow + 31s -> reconcile s1 first (starts probing and blocks on barrier)
+        nowLock.withLock { $0 = baseNow.addingTimeInterval(31) }
+        vm.reconcileSniperClock(for: s1.id)
+        await s1Barrier.waitUntilArrived(atLeast: 1)
+        #expect(s1.sniperMachine.state.isProbing)
+
+        // While s1 is actively probing, reconciling s2 MUST NOT launch a concurrent probe!
+        vm.reconcileSniperClock(for: s2.id)
+        #expect(s2.sniperMachine.state.isWaiting, "Slot 2 must defer while Slot 1 is actively probing from the same IP")
+        #expect(!s2.pipelineMachine.isBusy)
+
+        // Release s1 -> settles with 503 at baseNow + 31s
+        await s1Barrier.open()
+        await backend.setAllocateBarrier(nil, forAccount: "acct-a")
+        #expect(try await waitUntil { s1.sniperMachine.state.isWaiting && !s1.pipelineMachine.isBusy })
+        #expect(s1.sniperMachine.consecutiveCapacity503 == 1)
+
+        // At baseNow + 40s (9s < 15s min spacing after s1 settled), s2 MUST STILL wait!
+        nowLock.withLock { $0 = baseNow.addingTimeInterval(40) }
+        vm.reconcileSniperClock(for: s2.id)
+        #expect(s2.sniperMachine.state.isWaiting, "Slot 2 must honor 15s quiet spacing after Slot 1 settled")
+
+        // At baseNow + 47s (16s >= 15s min spacing), s2 launches cleanly and settles!
+        nowLock.withLock { $0 = baseNow.addingTimeInterval(47) }
+        vm.reconcileSniperClock(for: s2.id)
+        #expect(s2.sniperMachine.state.isProbing || s2.sniperMachine.consecutiveCapacity503 >= 1)
+        #expect(try await waitUntil { s2.sniperMachine.state.isWaiting && s2.sniperMachine.consecutiveCapacity503 == 1 })
+
+        // Verify localized summary exists for capacity503CircuitBroken in all languages
+        for lang in AppLanguage.allCases {
+            let msg = L10n(lang).computeSniperHardBlockedSummary(.capacity503CircuitBroken)
+            #expect(!msg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }

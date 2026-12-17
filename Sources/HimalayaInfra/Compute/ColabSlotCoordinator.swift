@@ -931,7 +931,15 @@ public actor ColabSlotCoordinator {
                           "network is unreachable", "remotedisconnected"]
         if netNeedles.contains(where: { combined.contains($0) }) { return .proxyOffline }
         if hasCode("403") || combined.contains("forbidden") {
-            if combined.contains("denylist") { return .denylisted403 }
+            if combined.contains("denylist")
+                || combined.contains("ineligible_runtime_spec")
+                || combined.contains("permission_denied")
+                || combined.contains("suspected abusive")
+                || combined.contains("abusive activity")
+                || combined.contains("blocked from accessing colab")
+            {
+                return .denylisted403
+            }
             if combined.contains("quota") { return .quotaExceeded403 }
             return .backendFailure(code: "http_403_forbidden")
         }

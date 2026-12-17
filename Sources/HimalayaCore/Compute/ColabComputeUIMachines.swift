@@ -630,6 +630,26 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
     public static let maxConsecutive412: Int = 3
     public static let maxConsecutiveThrottleOrPrecondition: Int = 4
     public static let maxConsecutiveProxyErrors: Int = 5
+    public static let maxConsecutiveCapacity503: Int = 30
+
+    /// Gentle stepped backoff for consecutive 503 capacity misses to respect Colab's ~15m G4 cooldown
+    /// and avoid triggering anti-abuse high-frequency retry detectors.
+    public static func capacity503BaseSeconds(baseCadence: SniperCadence, consecutive503: Int) -> Int {
+        let tierFloor: Int = switch consecutive503 {
+        case ..<6: baseCadence.baseSeconds
+        case 6...12: 90
+        case 13...20: 180
+        default: 300
+        }
+        return max(baseCadence.baseSeconds, tierFloor)
+    }
+
+    public static func capacity503DelaySeconds(baseCadence: SniperCadence, consecutive503: Int, unitRandom: Double) -> Int {
+        SniperCadence.jitteredDelaySeconds(
+            baseSeconds: capacity503BaseSeconds(baseCadence: baseCadence, consecutive503: consecutive503),
+            unitRandom: unitRandom
+        )
+    }
 
     public enum Mode: Sendable, Equatable, Hashable, Codable { case immediate, windowed(SniperWindowSchedule) }
     public enum BackoffReason: Sendable, Equatable, Hashable, Codable {
@@ -729,11 +749,13 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
     public private(set) var state: State
     public private(set) var nextGeneration: UInt64
     public private(set) var consecutiveThrottleOrPrecondition: Int
+    public private(set) var consecutiveCapacity503: Int
 
-    public init(state: State = .idle, nextGeneration: UInt64 = 1, consecutiveThrottleOrPrecondition: Int = 0) {
+    public init(state: State = .idle, nextGeneration: UInt64 = 1, consecutiveThrottleOrPrecondition: Int = 0, consecutiveCapacity503: Int = 0) {
         self.state = state
         self.nextGeneration = nextNonZeroAfter(state.activeGeneration ?? 0, minimum: nextGeneration)
         self.consecutiveThrottleOrPrecondition = (state.isWaiting || state.isProbing) ? max(0, consecutiveThrottleOrPrecondition) : 0
+        self.consecutiveCapacity503 = (state.isWaiting || state.isProbing) ? max(0, consecutiveCapacity503) : 0
     }
 
     private static func activityMode(_ keepAwake: Bool) -> SystemActivityAssertionMode { keepAwake ? .preventAppNapAndIdleSleep : .preventAppNap }
@@ -750,7 +772,7 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
     }
 
     private mutating func stop(_ reason: StopReason) -> [Effect] {
-        consecutiveThrottleOrPrecondition = 0; state = .stopped(reason: reason)
+        consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0; state = .stopped(reason: reason)
         return [.cancelTickTimer, .updateActivityMode(.none)]
     }
 
@@ -778,7 +800,7 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
     }
 
     private mutating func transitionExpiredWindow(mode: Mode, cadence: SniperCadence, candidates: [SniperCandidate], attemptsCompleted: Int, maxAttempts: Int, keepMacAwake: Bool, now: Date, calendar: Calendar) -> [Effect] {
-        consecutiveThrottleOrPrecondition = 0
+        consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0
         if case .windowed(let sched) = mode, sched.recurrence == .daily,
            let next = SniperWindowMath.nextWindow(for: sched, after: now, calendar: calendar) {
             let gen = allocateNonZeroGeneration(&nextGeneration)
@@ -793,14 +815,14 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
         case .startImmediate(let cadence, let candidates, let rawMax, let keepAwake, let now, let jitterUnit, let pipelineBusy):
             guard !pipelineBusy else { return [] }
             guard !candidates.isEmpty else { return stop(.hardBlocked(.acceleratorQuotaUnavailable)) }
-            consecutiveThrottleOrPrecondition = 0
+            consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0
             let ctx = SniperContext(mode: .immediate, cadence: cadence, candidates: candidates, maxAttempts: max(1, min(Self.hardImmediateMaxAttempts, rawMax)), keepMacAwake: keepAwake, windowEndAt: nil)
             return enterWaiting(ctx, delaySeconds: cadence.jitteredDelaySeconds(unitRandom: jitterUnit), now: now, backoff: .capacity503, includeActivityUpdate: true)
 
         case .startWindowed(let sched, let cadence, let candidates, let rawMax, let keepAwake, let pipelineBusy, let now, let calendar):
             guard !pipelineBusy else { return [] }
             guard !candidates.isEmpty else { return stop(.hardBlocked(.acceleratorQuotaUnavailable)) }
-            consecutiveThrottleOrPrecondition = 0
+            consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0
             let maxAttempts = max(1, min(Self.hardWindowMaxAttempts, rawMax))
             let resolved = SniperWindowMath.resolveWindow(for: sched, at: now, calendar: calendar)
             if let active = resolved.active {
@@ -829,8 +851,17 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
                 let (updatedNext, updatedRem): (Date, Int) = switch w.backoff {
                 case .capacity503, .acceleratorFallback400:
                     {
-                        let candNext = now.addingTimeInterval(TimeInterval(newCadence.jitteredDelaySeconds(unitRandom: jitterUnit)))
-                        let nextAt = newCadence.baseSeconds > oldCadence.baseSeconds ? max(w.nextProbeAt, candNext) : min(w.nextProbeAt, candNext)
+                        let oldBase = w.backoff == .capacity503
+                            ? Self.capacity503BaseSeconds(baseCadence: oldCadence, consecutive503: consecutiveCapacity503)
+                            : oldCadence.baseSeconds
+                        let newBase = w.backoff == .capacity503
+                            ? Self.capacity503BaseSeconds(baseCadence: newCadence, consecutive503: consecutiveCapacity503)
+                            : newCadence.baseSeconds
+                        let delaySecs = w.backoff == .capacity503
+                            ? Self.capacity503DelaySeconds(baseCadence: newCadence, consecutive503: consecutiveCapacity503, unitRandom: jitterUnit)
+                            : newCadence.jitteredDelaySeconds(unitRandom: jitterUnit)
+                        let candNext = now.addingTimeInterval(TimeInterval(delaySecs))
+                        let nextAt = newBase > oldBase ? max(w.nextProbeAt, candNext) : min(w.nextProbeAt, candNext)
                         let target = w.ctx.windowEndAt.map { min($0, nextAt) } ?? nextAt
                         return (nextAt, Self.positiveSecondsUntil(target, from: now))
                     }()
@@ -920,14 +951,25 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
 
             switch outcome {
             case .capacityMiss503:
-                consecutiveThrottleOrPrecondition = 0
+                let next503 = consecutiveCapacity503 + 1
+                if next503 >= Self.maxConsecutiveCapacity503 {
+                    return stop(.hardBlocked(.capacity503CircuitBroken))
+                }
                 if attempt >= p.ctx.maxAttempts { return stop(.exhausted(attempts: attempt)) }
+                consecutiveCapacity503 = next503
                 p.ctx.candidateIndex = (safeIdx + 1) % p.ctx.candidates.count
-                p.ctx.consecutive429 = 0; p.ctx.consecutive412 = 0; p.ctx.consecutiveProxyErr = 0
-                return enterWaiting(p.ctx, delaySeconds: p.ctx.cadence.jitteredDelaySeconds(unitRandom: jitterUnit), now: now, backoff: .capacity503)
+                // Preserve 429/412 throttle/precondition streaks across 503s so interleaved 503s cannot evade circuit breakers;
+                // only clear proxy errors because reaching Colab's 503 gateway proves proxy/network reachability.
+                p.ctx.consecutiveProxyErr = 0
+                return enterWaiting(
+                    p.ctx,
+                    delaySeconds: Self.capacity503DelaySeconds(baseCadence: p.ctx.cadence, consecutive503: next503, unitRandom: jitterUnit),
+                    now: now,
+                    backoff: .capacity503
+                )
 
             case .acceleratorRejected400:
-                consecutiveThrottleOrPrecondition = 0
+                consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0
                 let rejectedGPU = p.ctx.candidates[safeIdx].accelerator
                 let remaining = p.ctx.candidates.filter { $0.accelerator != rejectedGPU }
                 guard !remaining.isEmpty else { return stop(.hardBlocked(.acceleratorQuotaUnavailable)) }
@@ -937,6 +979,7 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
                 return enterWaiting(p.ctx, delaySeconds: p.ctx.cadence.jitteredDelaySeconds(unitRandom: jitterUnit), now: now, backoff: .acceleratorFallback400)
 
             case .precondition412:
+                consecutiveCapacity503 = 0
                 let next412 = p.ctx.consecutive412 + 1
                 let nextCombined = consecutiveThrottleOrPrecondition + 1
                 if next412 >= Self.maxConsecutive412 || nextCombined >= Self.maxConsecutiveThrottleOrPrecondition {
@@ -949,6 +992,7 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
                 return enterWaiting(p.ctx, delaySeconds: next412 == 1 ? 180 : 360, now: now, backoff: .precondition412)
 
             case .rateLimited429(let retryAfter):
+                consecutiveCapacity503 = 0
                 let next429 = p.ctx.consecutive429 + 1
                 let nextCombined = consecutiveThrottleOrPrecondition + 1
                 if next429 >= Self.maxConsecutive429 || nextCombined >= Self.maxConsecutiveThrottleOrPrecondition {
@@ -961,6 +1005,7 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
                 return enterWaiting(p.ctx, delaySeconds: max(next429 == 1 ? 120 : 300, max(0, retryAfter ?? 0)), now: now, backoff: .rateLimit429(retryAfterSeconds: retryAfter))
 
             case .proxyOrBalanceTransient:
+                consecutiveCapacity503 = 0
                 let nextProxy = p.ctx.consecutiveProxyErr + 1
                 if nextProxy >= Self.maxConsecutiveProxyErrors { return stop(.hardBlocked(.proxyUnavailable)) }
                 if attempt >= p.ctx.maxAttempts { return stop(.exhausted(attempts: attempt)) }
@@ -974,12 +1019,12 @@ public struct ComputeSniperMachine: Sendable, Equatable, Hashable {
         case .cancel:
             if state.isActive { return stop(.cancelled) }
             guard case .stopped = state else { return [] }
-            consecutiveThrottleOrPrecondition = 0; state = .idle
+            consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0; state = .idle
             return [.cancelTickTimer, .updateActivityMode(.none)]
 
         case .dismissToIdle:
             guard case .stopped = state else { return [] }
-            consecutiveThrottleOrPrecondition = 0; state = .idle
+            consecutiveThrottleOrPrecondition = 0; consecutiveCapacity503 = 0; state = .idle
             return [.cancelTickTimer, .updateActivityMode(.none)]
         }
     }

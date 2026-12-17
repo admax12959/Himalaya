@@ -1592,6 +1592,64 @@ struct ColabCorePropertyTests {
             #expect(ColabPipelineFailureReason.fromAllocationError(.cloudflareTunnelFailed(detail: "cloudflared 502")) == .exposeFailed)
             #expect(!ColabPipelineFailureReason.exposeFailed.supportsAutoRetry)
         }
+
+        // 8. Consecutive 503 stepped backoff (<=5 base, 6..12 90s, 13..20 180s, >=21 300s), 30x circuit breaker,
+        //    updateCadence floor preservation, and 503 NOT resetting 429/412 combined throttle counters
+        do {
+            var m = ComputeSniperMachine()
+            _ = m.transition(.startImmediate(cadence: .balanced, candidates: cands, maxAttempts: 120, now: day, jitterUnit: 0.5))
+            var t = day
+            for step in 1...ComputeSniperMachine.maxConsecutiveCapacity503 {
+                let effs = m.transition(.triggerNow(now: t, calendar: cal))
+                guard case .launchProbe(let pGen, _, _) = effs.last else {
+                    Issue.record("Expected launchProbe at 503 step \(step)")
+                    return
+                }
+                _ = m.transition(.probeOutcome(generation: pGen, outcome: .capacityMiss503, now: t, jitterUnit: 0.5, calendar: cal))
+                if step < ComputeSniperMachine.maxConsecutiveCapacity503 {
+                    #expect(m.consecutiveCapacity503 == step)
+                    let expectedDelay: Int = switch step {
+                    case 1...5: 30
+                    case 6...12: 90
+                    case 13...20: 180
+                    default: 300
+                    }
+                    #expect(m.state.remainingSeconds == expectedDelay, "Step \(step) expected \(expectedDelay)s backoff, got \(m.state.remainingSeconds)s")
+                    if step == 10 {
+                        // Switching conservative -> balanced during escalated 503 streak must keep 90s floor
+                        _ = m.transition(.updateCadence(.conservative, now: t, jitterUnit: 0.5, calendar: cal))
+                        #expect(m.state.remainingSeconds == 120)
+                        _ = m.transition(.updateCadence(.balanced, now: t, jitterUnit: 0.5, calendar: cal))
+                        #expect(m.state.remainingSeconds == 90)
+                    }
+                    t = t.addingTimeInterval(TimeInterval(expectedDelay + 1))
+                } else {
+                    #expect(m.state == .stopped(reason: .hardBlocked(.capacity503CircuitBroken)))
+                    #expect(m.consecutiveCapacity503 == 0)
+                }
+            }
+
+            // Interleaved 503 MUST NOT clear 429/412 throttle streak
+            var m2 = ComputeSniperMachine()
+            _ = m2.transition(.startImmediate(cadence: .balanced, candidates: cands, maxAttempts: 20, now: day, jitterUnit: 0.5))
+            let mixed: [SniperProbeOutcome] = [
+                .rateLimited429(retryAfterSeconds: 120),
+                .capacityMiss503,
+                .precondition412(activeAssignments: 1),
+                .capacityMiss503,
+                .rateLimited429(retryAfterSeconds: 120),
+                .precondition412(activeAssignments: 1)
+            ]
+            for (idx, outcome) in mixed.enumerated() {
+                let effs = m2.transition(.triggerNow(now: day.addingTimeInterval(TimeInterval(idx * 400)), calendar: cal))
+                guard case .launchProbe(let pGen, _, _) = effs.last else {
+                    Issue.record("Expected probe at mixed idx \(idx)")
+                    return
+                }
+                _ = m2.transition(.probeOutcome(generation: pGen, outcome: outcome, now: day.addingTimeInterval(TimeInterval(idx * 400 + 1)), jitterUnit: 0.5, calendar: cal))
+            }
+            #expect(m2.state == .stopped(reason: .hardBlocked(.precondition412Exhausted)))
+        }
     }
 
     // MARK: - 11. Preserve-GPU-First (.channelUnavailable), Session-Lifetime Cloudflare & Diagnostic Bundle Formatter

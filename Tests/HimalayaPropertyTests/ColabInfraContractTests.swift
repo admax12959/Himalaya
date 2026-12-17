@@ -4192,6 +4192,8 @@ struct ColabInfraContractTests {
         #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "ProxyError: cannot connect to proxy", exitCode: 1) == .proxyOffline)
         #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 Forbidden: QUOTA_EXCEEDED", exitCode: 1) == .quotaExceeded403)
         #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 Forbidden: account DENYLISTED", exitCode: 1) == .denylisted403)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 PERMISSION_DENIED: INELIGIBLE_RUNTIME_SPEC", exitCode: 1) == .denylisted403)
+        #expect(ColabSlotCoordinator.mapCLIError(stdout: "", stderr: "403 Forbidden: blocked from accessing Colab runtimes due to suspected abusive activity", exitCode: 1) == .denylisted403)
 
         let dir = try makeTempDir("assign-worker")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -4265,6 +4267,7 @@ struct ColabInfraContractTests {
             logCenter: nil
         )
         let acct = try #require(try await coordinator.adoptActiveKeyringAccount())
+        let workerLogCenter = AppLogCenter(capacity: 128)
         let runner = ColabCLIRunner(
             paths: paths,
             slotCoordinator: coordinator,
@@ -4273,10 +4276,10 @@ struct ColabInfraContractTests {
             toolchainProvider: { snapshot },
             baseEnvironmentProvider: { baseEnv },
             homeDirectoryURL: fakeHome,
-            logCenter: nil
+            logCenter: workerLogCenter
         )
 
-        // Seed queued actions: ok(L4) -> 502 -> 429(Retry-After:45) -> 412(activeAssignments:2) -> 403 QUOTA_EXCEEDED -> 403 DENYLISTED -> 400 -> ok(A100)
+        // Seed queued actions: ok(L4) -> 502 -> 429(Retry-After:45) -> 412(activeAssignments:2) -> 403 QUOTA_EXCEEDED -> 403 DENYLISTED -> 403 INELIGIBLE_RUNTIME_SPEC -> 503 HTML w/ secret -> 400 -> ok(A100)
         let seedState: [String: Any] = [
             "queue": [
                 ["type": "ok", "endpoint": "m-s-l4-keepalive"],
@@ -4285,6 +4288,8 @@ struct ColabInfraContractTests {
                 ["type": "http", "status": 412, "body": "TooManyAssignments"],
                 ["type": "http", "status": 403, "body": "QUOTA_EXCEEDED"],
                 ["type": "http", "status": 403, "body": "DENYLISTED"],
+                ["type": "http", "status": 403, "body": "PERMISSION_DENIED: INELIGIBLE_RUNTIME_SPEC"],
+                ["type": "http", "status": 503, "body": "<html><title>Error 503</title><body>Service Unavailable Bearer secret_tok_999</body></html>"],
                 ["type": "http", "status": 400, "body": "INVALID_ARGUMENT"],
                 ["type": "ok", "endpoint": "m-s-a100-respawn"]
             ],
@@ -4352,13 +4357,28 @@ struct ColabInfraContractTests {
                 request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-403d", accelerator: .l4, requestHighMem: false, require80GB: false)
             )
         }
+        await #expect(throws: ComputeBackendError.denylisted403) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-403-ineligible", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
+        await #expect(throws: ComputeBackendError.allocationCapacity503) {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-503-html", accelerator: .l4, requestHighMem: false, require80GB: false)
+            )
+        }
         await #expect(throws: ComputeBackendError.acceleratorRejected400) {
             _ = try await runner.allocateSession(
                 request: ComputeAllocationRequest(accountID: acct.id, sessionName: "s-400", accelerator: .h100, requestHighMem: false, require80GB: false)
             )
         }
 
-        // Verify all 7 calls above reused the exact same worker PID and enforced COLAB_CLI_ASSIGN_RETRIES=0
+        // Verify structured worker diagnostics log status, elapsedMs, redacted body excerpt, and bodyCodes
+        let workerDiagMessages = workerLogCenter.snapshot().entries.map(\.message)
+        #expect(workerDiagMessages.contains(where: { $0.contains("status=503") && $0.contains("elapsedMs=") && $0.contains("Error 503") && $0.contains("[REDACTED]") && !$0.contains("secret_tok_999") }))
+        #expect(workerDiagMessages.contains(where: { $0.contains("status=403") && $0.contains("INELIGIBLE_RUNTIME_SPEC") && $0.contains("mapped=denylisted403") }))
+
+        // Verify all 9 calls above reused the exact same worker PID and enforced COLAB_CLI_ASSIGN_RETRIES=0
         let logText1 = String(decoding: try AtomicFileStore.readData(at: workerLogPath), as: UTF8.self)
         let events1 = logText1.components(separatedBy: .newlines).compactMap { line -> [String: Any]? in
             guard !line.isEmpty, let d = line.data(using: .utf8) else { return nil }
@@ -4368,7 +4388,7 @@ struct ColabInfraContractTests {
         #expect(initPIDs1.count == 1)
         let firstWorkerPID = try #require(initPIDs1.first)
         let assignRetries = events1.filter { ($0["event"] as? String) == "assign" }.compactMap { $0["retries"] as? String }
-        #expect(assignRetries.count == 7)
+        #expect(assignRetries.count == 9)
         #expect(assignRetries.allSatisfy { $0 == "0" })
 
         // 3. Proxy config fingerprint change -> respawns new worker PID; require80GB=true triggers nvidia-smi

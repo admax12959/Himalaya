@@ -1421,16 +1421,31 @@ if __name__ == "__main__": sys.exit(main())
     // MARK: - 6. Persistent Warm Control-Plane Worker (`assign`, `reconcile`, `usage`, `sessions`, `account_sync`, `unassign_and_verify`)
 
     public static let colabAssignWorker: String = commonPrelude + "\n" + slotKeyringShimSnippet + "\n" + slotClientBuilderSnippet + "\n" + sealPruneSessionSnippet + "\n" + flockStateStoreSnippet + "\n" + #"""
-import argparse, email.utils, math, uuid
+import argparse, email.utils, math, re, uuid
 
 _MARKERS = (
-    ("QUOTA_EXCEEDED", ("quota_exceeded", "quota exceeded")), ("DENYLISTED", ("denylisted", "denylist")),
+    ("QUOTA_EXCEEDED", ("quota_exceeded", "quota exceeded")),
+    ("DENYLISTED", ("denylisted", "denylist")),
+    ("INELIGIBLE_RUNTIME_SPEC", ("ineligible_runtime_spec", "suspected abusive", "abusive activity", "blocked from accessing colab")),
+    ("PERMISSION_DENIED", ("permission_denied",)),
     ("TooManyAssignments", ("toomanyassignments", "too many assignments", "too_many_assignments")),
     ("PreconditionFailed", ("preconditionfailed", "failed_precondition", "precondition failed")),
     ("INVALID_ARGUMENT", ("invalid_argument", "backend rejected accelerator")),
     ("UNAUTHENTICATED", ("unauthenticated", "invalid_grant", "unauthorized")),
     ("RATE_LIMIT_EXCEEDED", ("rate_limit_exceeded", "resource_exhausted", "too many requests")),
 )
+
+_EXCERPT_TAG_RE = re.compile(r"<[^>]+>")
+_EXCERPT_SECRET_RE = re.compile(r"(?i)(bearer\s+[a-z0-9._\-~+/=]+|(?:token|secret|password|passwd|api_key|authorization|cookie|key)\s*[:=]\s*[^\s\"',;\}&]+)")
+
+def _redacted_excerpt(exc, limit=180):
+    raw = next((r for r in (getattr(exc, "response_body", None), getattr(getattr(exc, "response", None), "text", None), str(exc)) if isinstance(r, str) and r.strip()), "")
+    if not raw: return None
+    txt = _EXCERPT_TAG_RE.sub(" ", raw)
+    txt = " ".join(txt.split())
+    txt = _EXCERPT_SECRET_RE.sub("[REDACTED]", txt)
+    if len(txt) > limit: txt = txt[:limit - 1] + "…"
+    return txt or None
 
 def _retry_after(exc):
     hdrs = getattr(getattr(exc, "response", None), "headers", None)
@@ -1511,7 +1526,7 @@ def _enum_str(v, prefer_name=False):
 def _persist_session(store, SS, Shape, sn, ep, tok, url, exp, v, acc, sh):
     store.add(SS(name=sn, token=tok or "", url=url or "", endpoint=ep, token_expires_at=exp, variant=v or "GPU", accelerator=acc or "NONE", machine_shape=sh or Shape.STANDARD.name))
 
-def _err_pl(rid, cmd, exc):
+def _err_pl(rid, cmd, exc, elapsed_ms=None):
     sc, bc, et, ec = _extract_http_status(exc), _body_codes(exc), type(exc).__name__, None
     net_refresh = (et == "RefreshError") and (sc is None) and _is_network_refresh_error(exc)
     if et == "TooManyAssignmentsError":
@@ -1527,6 +1542,10 @@ def _err_pl(rid, cmd, exc):
     is_rt = (("ReadTimeout" in {c.__name__ for c in type(exc).__mro__}) or isinstance(exc, TimeoutError)) and ec != "keyring_timeout"
     pl = {"id": rid, "ok": False, "cmd": cmd, "error_type": et, "status_code": sc, "retry_after_seconds": _retry_after(exc), "body_codes": bc, "is_read_timeout": is_rt, "is_proxy_error": net_refresh or ((not is_rt) and (sc is None) and _is_proxy_err(exc))}
     if ec is not None: pl["error_code"] = ec
+    if isinstance(elapsed_ms, (int, float)) and math.isfinite(elapsed_ms) and elapsed_ms >= 0:
+        pl["elapsed_ms"] = int(round(elapsed_ms))
+    ex = _redacted_excerpt(exc)
+    if ex is not None: pl["body_excerpt"] = ex
     return pl
 
 def _rpi_fields(rpi):
@@ -1603,6 +1622,7 @@ def main():
         line = raw_line.strip()
         if not line: continue
         rid = cmd = None
+        t0 = time.monotonic()
         try:
             req = json.loads(line)
             if not isinstance(req, dict): raise ValueError("invalid_request")
@@ -1685,7 +1705,7 @@ def main():
                 else: tok, url, exp, rv, ra = (getattr(res, "runtime_proxy_token", "") or ""), "", None, var.value, acc.value
                 msh, persist = (Shape.HIGH_RAM.name if sh == Shape.HIGH_RAM else Shape.STANDARD.name), bool(req.get("persist", True))
                 if persist: _persist_session(store, SessionState, Shape, sn, res.endpoint, tok, url, exp, rv, ra, msh)
-                _emit({"id": rid, "ok": True, "cmd": "assign", "endpoint": res.endpoint, "session_name": sn, "accelerator": ra, "variant": rv, "machine_shape": msh, "runtime_proxy_url": url, "runtime_proxy_token": tok, "token_expires_at_iso": exp.isoformat() if exp is not None else None, "state_persisted": persist})
+                _emit({"id": rid, "ok": True, "cmd": "assign", "endpoint": res.endpoint, "session_name": sn, "accelerator": ra, "variant": rv, "machine_shape": msh, "runtime_proxy_url": url, "runtime_proxy_token": tok, "token_expires_at_iso": exp.isoformat() if exp is not None else None, "state_persisted": persist, "elapsed_ms": int(round((time.monotonic() - t0) * 1000.0))})
                 continue
 
             if cmd == "persist_session":
@@ -1768,7 +1788,7 @@ def main():
                 continue
 
             _emit({"id": rid, "ok": False, "cmd": cmd, "error_code": "unknown_command", "error_type": "ValueError"})
-        except Exception as exc: _emit(_err_pl(rid, cmd, exc))
+        except Exception as exc: _emit(_err_pl(rid, cmd, exc, elapsed_ms=(time.monotonic() - t0) * 1000.0))
     return 0
 
 if __name__ == "__main__": sys.exit(main())

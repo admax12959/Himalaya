@@ -3893,7 +3893,8 @@ struct ColabFormalTests {
             return ComputeSniperMachine(
                 state: normState,
                 nextGeneration: nextGen,
-                consecutiveThrottleOrPrecondition: min(m.consecutiveThrottleOrPrecondition, ComputeSniperMachine.maxConsecutiveThrottleOrPrecondition)
+                consecutiveThrottleOrPrecondition: min(m.consecutiveThrottleOrPrecondition, ComputeSniperMachine.maxConsecutiveThrottleOrPrecondition),
+                consecutiveCapacity503: min(m.consecutiveCapacity503, 3)
             )
         }
 
@@ -4294,6 +4295,46 @@ struct ColabFormalTests {
             }
         }
 
+        // Direct deterministic witness for 30x consecutive 503 circuit breaker & 503-preserving-throttle-counter
+        var circuit503Witnesses = 0
+        do {
+            var s503 = ComputeSniperMachine()
+            _ = s503.transition(.startImmediate(cadence: .balanced, candidates: candidates, maxAttempts: 120, now: inWindowEarly))
+            for _ in 0..<ComputeSniperMachine.maxConsecutiveCapacity503 {
+                _ = s503.transition(.triggerNow(now: inWindowEarly, pipelineBusy: false, calendar: utc))
+                guard let g = s503.state.activeGeneration else { break }
+                _ = s503.transition(.probeOutcome(generation: g, outcome: .capacityMiss503, now: inWindowEarly, calendar: utc))
+            }
+            if case .stopped(reason: .hardBlocked(.capacity503CircuitBroken)) = s503.state {
+                circuit503Witnesses += 1
+            } else {
+                violations += 1
+            }
+
+            // Interleaved 503 between 429 & 412 MUST NOT reset combined throttle/precondition counter
+            var interleaved = ComputeSniperMachine()
+            _ = interleaved.transition(.startImmediate(cadence: .balanced, candidates: candidates, maxAttempts: 20, now: inWindowEarly))
+            let seq: [SniperProbeOutcome] = [
+                .rateLimited429(retryAfterSeconds: nil),
+                .capacityMiss503,
+                .precondition412(activeAssignments: 1),
+                .capacityMiss503,
+                .rateLimited429(retryAfterSeconds: nil),
+                .capacityMiss503,
+                .precondition412(activeAssignments: 1)
+            ]
+            for outcome in seq {
+                _ = interleaved.transition(.triggerNow(now: inWindowEarly, pipelineBusy: false, calendar: utc))
+                guard let g = interleaved.state.activeGeneration else { break }
+                _ = interleaved.transition(.probeOutcome(generation: g, outcome: outcome, now: inWindowEarly, calendar: utc))
+            }
+            if case .stopped(reason: .hardBlocked(.precondition412Exhausted)) = interleaved.state {
+                alternating429_412CircuitWitnesses += 1
+            } else {
+                violations += 1
+            }
+        }
+
         #expect(violations == 0)
         #expect(deadlocks == 0)
         #expect(canReachClean.count == queue.count, "Every reachable coupled Sniper x Pipeline state must reach clean idle")
@@ -4302,6 +4343,7 @@ struct ColabFormalTests {
         #expect(windowExpiryWitnesses > 0)
         #expect(circuit429Witnesses > 0)
         #expect(circuit412Witnesses > 0)
+        #expect(circuit503Witnesses > 0)
         #expect(alternating429_412CircuitWitnesses > 0)
         #expect(hard403Witnesses > 0)
         #expect(updateCadenceExpiredWitnesses > 0)

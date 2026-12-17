@@ -350,9 +350,13 @@ public enum SniperCadence: String, Sendable, Equatable, Hashable, Codable, CaseI
     public var id: String { rawValue }
     public var baseSeconds: Int { switch self { case .balanced: 30; case .steady: 60; case .conservative: 120 } }
 
-    public func jitteredDelaySeconds(unitRandom: Double) -> Int {
+    public static func jitteredDelaySeconds(baseSeconds: Int, unitRandom: Double) -> Int {
         let r = unitRandom.isFinite ? min(1.0, max(0.0, unitRandom)) : 0.5
         return max(Self.minimumJitteredSeconds, Int((Double(baseSeconds) * ((1.0 - Self.jitterRatio) + 2.0 * Self.jitterRatio * r)).rounded()))
+    }
+
+    public func jitteredDelaySeconds(unitRandom: Double) -> Int {
+        Self.jitteredDelaySeconds(baseSeconds: baseSeconds, unitRandom: unitRandom)
     }
 }
 
@@ -507,7 +511,7 @@ public struct SniperCandidate: Sendable, Equatable, Hashable, Codable {
 
 public enum SniperHardBlockReason: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case oauthAuthorizationRequired, quotaExceeded403, denylisted403
-    case rateLimit429CircuitBroken, precondition412Exhausted, acceleratorQuotaUnavailable
+    case rateLimit429CircuitBroken, precondition412Exhausted, capacity503CircuitBroken, acceleratorQuotaUnavailable
     case proxyUnavailable, balanceBelowFloor, launchGateBlocked
 }
 

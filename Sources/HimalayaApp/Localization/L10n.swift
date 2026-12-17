@@ -5836,6 +5836,8 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Halted after consecutive 429 rate-limit responses to protect your account.", zhHans: "连续多次触发云端 429 频率限制，为保护账号已自动熔断停止。", zhHant: "連續多次觸發雲端 429 頻率限制，為保護帳號已自動熔斷停止。", ja: "連続した 429 レート制限のためアカウント保護で停止しました。", de: "Nach wiederholtem 429-Rate-Limit zum Kontoschutz gestoppt.")
         case .precondition412Exhausted:
             return t(en: "Halted after repeated 412 allocation rejections (check existing active runtimes).", zhHans: "连续触发 412 分配前置拒绝，请检查是否已有占用的云端实例或额度限制。", zhHant: "連續觸發 412 分配前置拒絕，請檢查是否有占用中的執行個體。", ja: "412 割り当て拒否が続いたため停止しました（既存インスタンスを確認してください）。", de: "Nach wiederholter 412-Ablehnung gestoppt.")
+        case .capacity503CircuitBroken:
+            return t(en: "Halted after consecutive 503 capacity timeouts to protect your account and respect Colab cooldowns. Check runtime access in Colab Web UI or wait 15–20 min before retrying.", zhHans: "连续多次触发 503 算力超时，为保护账号并尊重 Colab 冷却窗口已自动熔断停止。建议先在 Colab 网页端确认账号状态，或静置 15–20 分钟／切换区域后再试。", zhHant: "連續多次觸發 503 算力逾時，為保護帳號並尊重 Colab 冷卻視窗已自動熔斷停止。建議先在 Colab 網頁端確認帳號狀態，或靜置 15–20 分鐘／切換區域後再試。", ja: "連続した 503 容量タイムアウトのためアカウント保護と冷却のため停止しました。Colab Web UI で状態を確認するか、15〜20 分待ってから再試行してください。", de: "Nach wiederholten 503-Kapazitäts-Timeouts zum Kontoschutz gestoppt. Bitte prüfen Sie den Status im Colab-Web-UI oder warten Sie 15–20 Min.")
         case .acceleratorQuotaUnavailable:
             return t(en: "No compatible fallback GPUs remain available for this model.", zhHans: "所选显卡及全部兼容显存梯队均被云端拒绝，请更换模型或量化规格。", zhHant: "所選顯示卡及全部相容顯存梯隊均被雲端拒絕，請更換模型或量化規格。", ja: "モデルに適合する利用可能な GPU 候補が残っていません。", de: "Keine kompatiblen Fallback-GPUs mehr verfügbar.")
         case .proxyUnavailable:
